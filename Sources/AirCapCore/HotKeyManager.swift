@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 enum HotKeyAction: UInt32, Sendable, CaseIterable {
     case captureArea = 1
     case quickOCR = 2
+    case quickTranslate = 3
 }
 
 @MainActor

@@ -36,6 +36,29 @@ public final class QuickOCRStore: ObservableObject {
 
     public var mode: QuickResultMode { isTranslationExpanded ? .translation : .ocr }
 
+    private var containsHan: Bool {
+        recognizedText.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value) || (0x3400...0x4DBF).contains(scalar.value)
+        }
+    }
+
+    var sourceLanguageLabel: String {
+        let trimmed = recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "原文" }
+        return containsHan ? "中文（简体）" : "英语"
+    }
+
+    var targetLanguageLabel: String {
+        switch direction {
+        case .automatic:
+            return containsHan ? "英语（美国）" : "中文（简体）"
+        case .englishToChinese:
+            return "中文（简体）"
+        case .chineseToEnglish:
+            return "英语（美国）"
+        }
+    }
+
     func reset(autoTranslate: Bool = false) {
         debouncedRetranslateTask?.cancel()
         debouncedRetranslateTask = nil
@@ -262,27 +285,28 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
     init(store: QuickOCRStore) {
         self.store = store
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 268),
-            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+            contentRect: NSRect(x: 0, y: 0, width: 360, height: 244),
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        titleVisibility = .hidden
-        titlebarAppearsTransparent = true
-        titlebarSeparatorStyle = .none
+        isOpaque = false
+        backgroundColor = .clear
         hasShadow = true
         isMovableByWindowBackground = true
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        minSize = NSSize(width: 340, height: 220)
+        minSize = NSSize(width: 320, height: 200)
         delegate = self
-        standardWindowButton(.miniaturizeButton)?.isHidden = true
-        standardWindowButton(.zoomButton)?.isHidden = true
-        contentView = NSHostingView(rootView: QuickResultView(store: store))
+        contentView = NSHostingView(rootView: QuickResultView(store: store) { [weak self] in
+            self?.close()
+        })
     }
 
+    override var canBecomeKey: Bool { true }
+
     func updateHeight(expanded: Bool, animated: Bool) {
-        let targetHeight: CGFloat = expanded ? 442 : 268
+        let targetHeight: CGFloat = expanded ? 372 : 244
         guard abs(frame.height - targetHeight) > 4 else { return }
         var nextFrame = frame
         let topY = frame.maxY
@@ -347,181 +371,247 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
 
 private struct QuickResultView: View {
     @ObservedObject var store: QuickOCRStore
+    var onClose: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            headerBar
-            Divider()
-            QuickResultCardsView(store: store)
-                .padding(12)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(.regularMaterial)
-        .ignoresSafeArea(.all)
-    }
-
-    private var headerBar: some View {
-        ZStack {
-            Picker("模式", selection: $store.isTranslationExpanded) {
-                Text("识字").tag(false)
-                Text("翻译").tag(true)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-            .frame(width: 124)
-            .onChange(of: store.isTranslationExpanded) { _, expanded in
-                if expanded {
-                    if store.translatedText.isEmpty || store.errorMessage != nil { Task { await store.runTranslation() } }
-                } else {
-                    store.errorMessage = nil
-                }
-            }
-
-            HStack(spacing: 6) {
-                Spacer(minLength: 0)
-                Button("") { Task { await store.toggleTranslation() } }
-                    .keyboardShortcut("t", modifiers: .command)
-                    .frame(width: 0, height: 0).opacity(0)
-
-                Button { store.isPinned.toggle() } label: {
-                    Image(systemName: store.isPinned ? "pin.fill" : "pin")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(store.isPinned ? Color.accentColor : .secondary)
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(store.isPinned ? Color.accentColor.opacity(0.14) : Color.clear))
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help(store.isPinned ? "取消钉住（点击空白自动关闭）" : "钉住浮窗")
-            }
-        }
-        .frame(height: 36)
-        .padding(.leading, 34)
-        .padding(.trailing, 12)
-    }
-}
-
-struct QuickResultCardsView: View {
-    @ObservedObject var store: QuickOCRStore
-    var onTextEditorFocusChange: ((Bool) -> Void)? = nil
-    @FocusState private var isSourceFocused: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sourceCard
-            if store.isTranslationExpanded {
-                translationCard.transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .onChange(of: isSourceFocused) { _, focused in
-            onTextEditorFocusChange?(focused)
-        }
-        .onDisappear {
-            onTextEditorFocusChange?(false)
-        }
-    }
-
-    private var sourceCard: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Text("原文").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-                if store.isOCRRunning { ProgressView().controlSize(.mini) }
-                Spacer(minLength: 4)
-                Button { store.mergeNewlines() } label: {
-                    Label("合并换行", systemImage: "text.alignleft")
-                        .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                        .padding(.horizontal, 6).padding(.vertical, 3).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(store.recognizedText.isEmpty)
-                .help("合并多余换行（保留列表项）")
-
-                copyButton(copied: store.copiedSourceFeedback, disabled: store.recognizedText.isEmpty, help: "复制识别原文") {
-                    store.copySourceText()
-                }
-                if store.isTranslationExpanded {
-                    Button("") { Task { await store.retranslate() } }
-                        .keyboardShortcut(.return, modifiers: .command)
-                        .frame(width: 0, height: 0).opacity(0)
-                }
-            }
-            .padding(.horizontal, 10).padding(.top, 7).padding(.bottom, 4)
-
-            Divider().opacity(0.45)
-
+            sourceHeader
             TextEditor(text: $store.recognizedText)
-                .font(.system(size: 13))
+                .font(.system(size: 13.5, weight: .medium))
                 .scrollContentBackground(.hidden)
-                .focused($isSourceFocused)
-                .padding(.horizontal, 8).padding(.vertical, 6)
-                .onChange(of: store.recognizedText) { _, _ in store.scheduleDebouncedRetranslate() }
+                .frame(
+                    minHeight: store.isTranslationExpanded ? 64 : 132,
+                    maxHeight: store.isTranslationExpanded ? 92 : .infinity
+                )
+                .padding(.top, 4)
+                .padding(.horizontal, -4)
+                .onChange(of: store.recognizedText) { _, _ in
+                    store.scheduleDebouncedRetranslate()
+                }
+
+            if store.isTranslationExpanded {
+                Divider()
+                    .opacity(0.45)
+                    .padding(.vertical, 10)
+                translationSection
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+
+            footerBar
+                .padding(.top, 10)
         }
-        .cardSurface()
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.primary.opacity(0.12), lineWidth: 0.5)
+        )
+        .background {
+            hiddenShortcuts
+        }
     }
 
-    private var translationCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Text("译文").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-                Picker("翻译方向", selection: $store.direction) {
-                    Text("自动").tag(TranslationDirection.automatic)
-                    Text("英 → 中").tag(TranslationDirection.englishToChinese)
-                    Text("中 → 英").tag(TranslationDirection.chineseToEnglish)
-                }
-                .labelsHidden().controlSize(.mini).frame(width: 78)
-                .onChange(of: store.direction) { _, _ in Task { await store.runTranslation() } }
-
-                if store.isTranslationRunning { ProgressView().controlSize(.mini) }
-                Spacer(minLength: 4)
-                copyButton(copied: store.copiedTranslationFeedback, disabled: store.translatedText.isEmpty, help: "复制译文") {
-                    store.copyTranslatedText()
-                }
+    private var sourceHeader: some View {
+        HStack(spacing: 6) {
+            Text(store.sourceLanguageLabel)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+            if store.isOCRRunning {
+                ProgressView().controlSize(.mini)
             }
-            .padding(.horizontal, 10).padding(.top, 7).padding(.bottom, 4)
+            Spacer(minLength: 4)
+            Button {
+                store.mergeNewlines()
+            } label: {
+                Label("合并换行", systemImage: "text.alignleft")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.recognizedText.isEmpty)
+            .help("合并多余换行（保留列表项）")
 
-            Divider().opacity(0.45)
+            Button {
+                store.isPinned.toggle()
+            } label: {
+                Image(systemName: store.isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(store.isPinned ? Color.accentColor : .secondary)
+                    .frame(width: 22, height: 22)
+                    .background(Circle().fill(store.isPinned ? Color.accentColor.opacity(0.14) : Color.clear))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help(store.isPinned ? "取消钉住（失焦自动关闭）" : "钉住浮窗")
+
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("关闭 (Esc)")
+        }
+    }
+
+    private var translationSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Menu {
+                    Button("自动识别") { updateDirection(.automatic) }
+                    Button("英 → 中") { updateDirection(.englishToChinese) }
+                    Button("中 → 英") { updateDirection(.chineseToEnglish) }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(store.targetLanguageLabel)
+                            .font(.system(size: 11.5, weight: .medium))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("切换目标翻译方向")
+
+                if store.isTranslationRunning {
+                    ProgressView().controlSize(.mini)
+                }
+                Spacer(minLength: 4)
+            }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     if let error = store.errorMessage {
-                        Text(error).font(.system(size: 12.5)).foregroundStyle(.red)
+                        Text(error)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.red)
                     } else {
                         Text(store.translatedText.isEmpty ? (store.isTranslationRunning ? "正在翻译…" : "暂无译文") : store.translatedText)
-                            .font(.system(size: 13.5))
+                            .font(.system(size: 14))
+                            .lineSpacing(3)
+                            .foregroundStyle(store.translatedText.isEmpty ? Color.secondary : Color.accentColor)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
                     }
                     if store.downloadSource != nil, store.downloadTarget != nil, store.errorMessage != nil {
-                        Button("下载系统语言包并重试") { Task { await store.prepareTranslationDownload() } }
-                            .buttonStyle(.glassProminent).controlSize(.small)
+                        Button("下载系统语言包并重试") {
+                            Task { await store.prepareTranslationDownload() }
+                        }
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.small)
                     }
                 }
-                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(maxHeight: .infinity)
         }
-        .cardSurface()
     }
 
-    private func copyButton(copied: Bool, disabled: Bool, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 3) {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                Text(copied ? "已复制" : "复制")
+    private var footerBar: some View {
+        HStack(spacing: 8) {
+            if store.isTranslationExpanded {
+                pillCopyButton(
+                    title: store.copiedTranslationFeedback ? "已拷贝" : "拷贝译文",
+                    copied: store.copiedTranslationFeedback,
+                    disabled: store.translatedText.isEmpty
+                ) {
+                    store.copyTranslatedText()
+                }
+                Button {
+                    store.copySourceText()
+                } label: {
+                    Text(store.copiedSourceFeedback ? "✓ 已拷贝原文" : "拷贝原文")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(store.copiedSourceFeedback ? .green : .secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(store.recognizedText.isEmpty)
+
+                Spacer(minLength: 4)
+
+                Button("收起") {
+                    withAnimation(.spring(duration: 0.22)) {
+                        store.switchBackToSource()
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            } else {
+                pillCopyButton(
+                    title: store.copiedSourceFeedback ? "已拷贝" : "拷贝原文",
+                    copied: store.copiedSourceFeedback,
+                    disabled: store.recognizedText.isEmpty
+                ) {
+                    store.copySourceText()
+                }
+
+                Button {
+                    Task { await store.switchToTranslation() }
+                } label: {
+                    Label("翻译", systemImage: "translate")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(store.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .help("展开离线译文 (⌘T)")
+
+                Spacer(minLength: 4)
             }
-            .foregroundStyle(copied ? .green : .secondary)
-            .font(.system(size: 11, weight: .medium))
-            .padding(.horizontal, 6).padding(.vertical, 3).contentShape(Rectangle())
+        }
+    }
+
+    private func pillCopyButton(title: String, copied: Bool, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if copied {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                }
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .foregroundStyle(copied ? .green : .primary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        .help(help)
     }
-}
 
-private extension View {
-    func cardSurface() -> some View {
-        background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
+    private var hiddenShortcuts: some View {
+        Group {
+            Button("") { Task { await store.toggleTranslation() } }
+                .keyboardShortcut("t", modifiers: .command)
+            if store.isTranslationExpanded {
+                Button("") { Task { await store.retranslate() } }
+                    .keyboardShortcut(.return, modifiers: .command)
+            }
+        }
+        .frame(width: 0, height: 0)
+        .opacity(0)
+        .allowsHitTesting(false)
+    }
+
+    private func updateDirection(_ dir: TranslationDirection) {
+        store.direction = dir
+        Task { await store.runTranslation() }
     }
 }

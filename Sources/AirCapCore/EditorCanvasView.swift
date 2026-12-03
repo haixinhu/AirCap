@@ -434,6 +434,6 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
 
     @objc private func translateSelectedLiveText() {
         let text = liveTextOverlay?.selectedText ?? ""
-        store?.openInspector(autoTranslate: true, selectedTextOverride: text)
+        store?.onTranslateLiveText?(text)
     }
 }

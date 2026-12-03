@@ -13,6 +13,7 @@ struct InlineSelectionToolbar: View {
 
     var onPin: () -> Void
     var onSave: () -> Void
+    var onQuickOCR: () -> Void
     var onOpenDeepEditor: () -> Void
     var onCopyAndClose: () -> Void
     var onCancel: () -> Void
@@ -73,6 +74,15 @@ struct InlineSelectionToolbar: View {
                         }
 
                         LiquidGlassDivider()
+
+                        LiquidGlassIconButton(
+                            symbol: "text.viewfinder",
+                            help: "识字 / 翻译",
+                            size: 32,
+                            height: 32,
+                            iconSize: 14.5,
+                            action: onQuickOCR
+                        )
 
                         LiquidGlassIconButton(
                             symbol: "pin",

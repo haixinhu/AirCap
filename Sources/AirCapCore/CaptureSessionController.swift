@@ -11,6 +11,7 @@ enum InteractiveCaptureOutcome {
     case copy(CapturedImage, EditorStore)
     case save(CapturedImage, EditorStore)
     case pin(CapturedImage, EditorStore)
+    case quickOCR(CapturedImage, NSRect)
     case deepEdit(CapturedImage, EditorStore, [BarcodeResult])
     case copiedColor(String)
     case cancelled
@@ -594,6 +595,12 @@ private final class AreaSelectionView: NSView {
             model: toolbarModel,
             onPin: { [weak self] in self?.finishInline { .pin($0, $1) } },
             onSave: { [weak self] in self?.finishInline { .save($0, $1) } },
+            onQuickOCR: { [weak self] in
+                guard let self, let captured = self.capturedResult, let selection = self.selection else { return }
+                self.commitInlineText()
+                let screenRect = self.window?.convertToScreen(self.convert(selection, to: nil)) ?? selection
+                self.onCompleteOutcome?(.quickOCR(captured, screenRect))
+            },
             onOpenDeepEditor: { [weak self] in
                 guard let self else { return }
                 self.finishInline { .deepEdit($0, $1, self.toolbarModel.qrResults) }

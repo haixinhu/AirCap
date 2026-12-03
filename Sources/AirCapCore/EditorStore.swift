@@ -68,25 +68,20 @@ public final class EditorStore: ObservableObject {
     @Published public var counterDiameter = 32.0
     @Published public var isBackdropPanelActive = false
     @Published public var isLiveTextActive = false
-    @Published public var isInspectorVisible = false
     @Published public var liveTextSelectedText = ""
     @Published public var isLiveTextAnalyzing = false
-    @Published var isEditingInspectorText = false
-
-    public let inspectorOCR = QuickOCRStore()
 
     var onCommitInlineText: (() -> Void)?
     var onCancelInlineText: (() -> Void)?
+    var onTranslateLiveText: ((String) -> Void)?
 
     public var isEditingTextInput: Bool {
-        isEditingInlineText || isEditingHexField || isEditingZoomField || isEditingInspectorText
+        isEditingInlineText || isEditingHexField || isEditingZoomField
     }
 
     var shouldYieldCopyShortcut: Bool {
         isEditingTextInput || (isLiveTextActive && !liveTextSelectedText.isEmpty)
     }
-
-    private var lastInspectorImageID: ObjectIdentifier?
 
     private var history = AnnotationHistory()
     private var gestureStart: AnnotationDocument?
@@ -266,46 +261,6 @@ public final class EditorStore: ObservableObject {
             isLiveTextAnalyzing = false
         }
         bumpRevision()
-    }
-
-    public func openInspector(
-        autoTranslate: Bool,
-        activateLiveText: Bool = false,
-        imageOverride: CGImage? = nil,
-        selectedTextOverride: String? = nil
-    ) {
-        isInspectorVisible = true
-        if activateLiveText {
-            setLiveTextActive(true)
-        }
-        if let text = selectedTextOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-            Task { await inspectorOCR.loadAndTranslate(text: text, autoTranslate: autoTranslate) }
-            return
-        }
-        if autoTranslate {
-            let selected = liveTextSelectedText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !selected.isEmpty {
-                Task { await inspectorOCR.loadAndTranslate(text: selected, autoTranslate: true) }
-                return
-            }
-        }
-        let targetImage = imageOverride ?? document.image
-        let imageID = ObjectIdentifier(targetImage)
-        if lastInspectorImageID != imageID || inspectorOCR.recognizedText.isEmpty {
-            lastInspectorImageID = imageID
-            Task { await inspectorOCR.runOCR(on: targetImage, autoTranslate: autoTranslate) }
-        } else {
-            inspectorOCR.isTranslationExpanded = autoTranslate
-            if autoTranslate && (inspectorOCR.translatedText.isEmpty || inspectorOCR.errorMessage != nil) {
-                Task { await inspectorOCR.runTranslation() }
-            }
-        }
-    }
-
-    public func closeInspector() {
-        isInspectorVisible = false
-        isEditingInspectorText = false
-        setLiveTextActive(false)
     }
 
     public func removeBackdrop() {
@@ -674,7 +629,6 @@ public final class EditorStore: ObservableObject {
 
     func rotate() {
         commitPendingInlineTextIfNeeded()
-        lastInspectorImageID = nil
         commit {
             try document.rotateClockwise()
             pendingCrop = nil
@@ -686,7 +640,6 @@ public final class EditorStore: ObservableObject {
     func applyCrop() {
         commitPendingInlineTextIfNeeded()
         guard let pendingCrop else { return }
-        lastInspectorImageID = nil
         commit {
             try document.crop(to: pendingCrop)
             self.pendingCrop = nil

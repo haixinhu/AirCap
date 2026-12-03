@@ -30,20 +30,12 @@ public final class CaptureStore: ObservableObject {
     private(set) var hasCompletedCurrentSession = false
 
     private init() {
-        pinnedManager.onEditImage = { [weak self] image, scale in
-            guard let self else { return }
-            let captured = CapturedImage(
-                image: image,
-                scale: scale,
-                displayID: nil,
-                sourceName: "置顶贴图",
-                elapsed: nil
-            )
-            self.present(captured)
-            self.showMainWindow()
-        }
         pinnedManager.onTranslateText = { [weak self] text, anchorRect in
             self?.translateText(text, near: anchorRect)
+        }
+        pinnedManager.onTranslateImage = { [weak self] image, anchorRect in
+            self?.quickOCR.present(image: image, near: anchorRect, autoTranslate: true, preferSideAnchor: true)
+            self?.status = "正在离线翻译置顶图片"
         }
     }
 
@@ -72,6 +64,17 @@ public final class CaptureStore: ObservableObject {
         }
         if ocrStatus != noErr {
             status = "截图识字热键注册失败，OSStatus \(ocrStatus)"
+        }
+
+        let translateStatus = hotKeys.register(
+            action: .quickTranslate,
+            keyCode: UInt32(kVK_ANSI_T),
+            modifiers: UInt32(controlKey | optionKey | cmdKey)
+        ) { [weak self] in
+            Task { @MainActor in await self?.captureQuickOCR(autoTranslate: true) }
+        }
+        if translateStatus != noErr {
+            status = "截图翻译热键注册失败，OSStatus \(translateStatus)"
         }
     }
 
@@ -114,6 +117,14 @@ public final class CaptureStore: ObservableObject {
 
     func runEditorOCR(autoTranslate: Bool) {
         guard let editor else { return }
+        let anchorRect = editorWindow.allNonPanelWindow?.frame ?? .zero
+        if autoTranslate {
+            let selected = editor.liveTextSelectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !selected.isEmpty {
+                translateText(selected, near: anchorRect)
+                return
+            }
+        }
         let baseImage = editor.document.image
         let targetImage: CGImage
         if let pendingCrop = editor.pendingCrop {
@@ -133,26 +144,22 @@ public final class CaptureStore: ObservableObject {
         } else {
             targetImage = baseImage
         }
-        editor.openInspector(
+        quickOCR.present(
+            image: targetImage,
+            near: anchorRect,
             autoTranslate: autoTranslate,
-            activateLiveText: !autoTranslate,
-            imageOverride: targetImage
+            preferSideAnchor: true
         )
     }
 
     public func translateText(_ text: String, near anchorRect: NSRect = .zero) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            status = "剪贴板或选中内容中没有可翻译的文字"
+            status = "选中内容中没有可翻译的文字"
             return
         }
         quickOCR.presentText(trimmed, near: anchorRect)
         status = "正在离线翻译文字"
-    }
-
-    public func translateClipboard() {
-        let text = NSPasteboard.general.string(forType: .string) ?? ""
-        translateText(text)
     }
 
     func captureFullScreen() async {
@@ -207,6 +214,9 @@ public final class CaptureStore: ObservableObject {
         case .pin(let capturedImage, let inlineEditor):
             present(capturedImage, existingEditor: inlineEditor)
             await pinCurrentImage()
+        case .quickOCR(let capturedImage, let screenRect):
+            quickOCR.present(image: capturedImage.image, near: screenRect, autoTranslate: false)
+            status = "正在识别选中区域文字"
         case .deepEdit(let capturedImage, let inlineEditor, let qrResults):
             present(capturedImage, existingEditor: inlineEditor, barcodes: qrResults)
             showMainWindow()
@@ -219,6 +229,7 @@ public final class CaptureStore: ObservableObject {
             guard let output = try await outputImage() else { return }
             try await ImageOutputService.copyToPasteboard(image: output.image, scale: output.scale)
             hasCompletedCurrentSession = true
+            hideMainWindow()
             status = "已复制编辑后的真实图片到剪贴板"
         } catch {
             status = "复制失败：\(error.localizedDescription)"
@@ -234,6 +245,7 @@ public final class CaptureStore: ObservableObject {
                 scale: output.scale
             )
             hasCompletedCurrentSession = true
+            hideMainWindow()
             status = "已保存：\(url.lastPathComponent)"
         } catch ImageOutputError.saveCancelled {
             status = "已取消保存"
@@ -248,6 +260,7 @@ public final class CaptureStore: ObservableObject {
             guard let output = try await outputImage() else { return }
             pinnedManager.pin(image: output.image, scale: output.scale)
             hasCompletedCurrentSession = true
+            hideMainWindow()
             status = "已置顶编辑后的图片；双击或点右上角 × 关闭，右键更多操作"
         } catch {
             status = "置顶失败：\(error.localizedDescription)"
@@ -331,6 +344,11 @@ public final class CaptureStore: ObservableObject {
                 image: result.image,
                 scale: result.scale
             ))
+        }
+        editor?.onTranslateLiveText = { [weak self] text in
+            guard let self else { return }
+            let anchor = self.editorWindow.allNonPanelWindow?.frame ?? .zero
+            self.translateText(text, near: anchor)
         }
         let logical = ScreenCoordinateMapper.logicalSize(
             pixelWidth: result.image.width,

@@ -38,15 +38,14 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     private let onSave: () -> Void
     private let onResetZoom: () -> Void
     private let onResetOpacity: () -> Void
-    private let onEdit: () -> Void
     private let onToggleLiveText: () -> Void
     private let onTranslateText: (String) -> Void
+    private let onTranslateImage: () -> Void
     private let onClose: () -> Void
     private let onCloseAll: () -> Void
 
     private let overlayGlass = NSGlassEffectView()
     private let liveTextButton = NSButton()
-    private let editButton = NSButton()
     private let copyButton = NSButton()
     private let closeButton = NSButton()
     private var hoverTrackingArea: NSTrackingArea?
@@ -62,9 +61,9 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
         onSave: @escaping () -> Void,
         onResetZoom: @escaping () -> Void,
         onResetOpacity: @escaping () -> Void,
-        onEdit: @escaping () -> Void,
         onToggleLiveText: @escaping () -> Void,
         onTranslateText: @escaping (String) -> Void,
+        onTranslateImage: @escaping () -> Void,
         onClose: @escaping () -> Void,
         onCloseAll: @escaping () -> Void
     ) {
@@ -74,9 +73,9 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
         self.onSave = onSave
         self.onResetZoom = onResetZoom
         self.onResetOpacity = onResetOpacity
-        self.onEdit = onEdit
         self.onToggleLiveText = onToggleLiveText
         self.onTranslateText = onTranslateText
+        self.onTranslateImage = onTranslateImage
         self.onClose = onClose
         self.onCloseAll = onCloseAll
         super.init(frame: .zero)
@@ -102,11 +101,10 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
         overlayGlass.contentView = container
 
         configureIconButton(liveTextButton, symbol: "text.viewfinder", tooltip: "实况选字 (T)", action: #selector(toggleLiveTextTapped))
-        configureIconButton(editButton, symbol: "pencil", tooltip: "回到深度编辑器 (E)", action: #selector(editTapped))
         configureIconButton(copyButton, symbol: "doc.on.doc", tooltip: "复制图片 (⌘C)", action: #selector(copyTapped))
         configureIconButton(closeButton, symbol: "xmark", tooltip: "取消置顶 (Esc / 双击)", action: #selector(closeTapped))
 
-        let buttons = [liveTextButton, editButton, copyButton, closeButton]
+        let buttons = [liveTextButton, copyButton, closeButton]
         for (index, button) in buttons.enumerated() {
             container.addSubview(button)
             NSLayoutConstraint.activate([
@@ -122,7 +120,7 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
             overlayGlass.topAnchor.constraint(equalTo: topAnchor, constant: 8),
             overlayGlass.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             overlayGlass.heightAnchor.constraint(equalToConstant: 28),
-            overlayGlass.widthAnchor.constraint(equalToConstant: 116)
+            overlayGlass.widthAnchor.constraint(equalToConstant: 88)
         ])
     }
 
@@ -167,6 +165,7 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     }
 
     override func mouseExited(with event: NSEvent) {
+        guard !isLiveTextActive else { return }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
             overlayGlass.animator().alphaValue = 0
@@ -176,6 +175,12 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     override func draw(_ dirtyRect: NSRect) {
         NSGraphicsContext.current?.imageInterpolation = .high
         image.draw(in: bounds)
+        if isLiveTextActive {
+            NSColor.controlAccentColor.withAlphaComponent(0.9).setStroke()
+            let border = NSBezierPath(rect: bounds.insetBy(dx: 1, dy: 1))
+            border.lineWidth = 2
+            border.stroke()
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -198,6 +203,7 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
         isLiveTextActive = active
         liveTextButton.contentTintColor = active ? .controlAccentColor : .labelColor
         window?.invalidateCursorRects(for: self)
+        needsDisplay = true
 
         guard active, LiveTextService.isSupported else {
             liveTextTask?.cancel()
@@ -206,6 +212,8 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
             liveTextOverlay?.isHidden = true
             return
         }
+
+        overlayGlass.alphaValue = 1
 
         let overlay: ImageAnalysisOverlayView
         if let existing = liveTextOverlay {
@@ -260,7 +268,7 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
         let menu = NSMenu()
         let items: [(title: String?, symbol: String?, action: Selector?)] = [
             (isLiveTextActive ? "退出实况选字 (T)" : "实况选字 (T)", "text.viewfinder", #selector(toggleLiveTextTapped)),
-            ("回到深度编辑器 (E)", "pencil", #selector(editTapped)),
+            ("翻译图片", "translate", #selector(translateImageTapped)),
             (nil, nil, nil),
             ("复制图片", "doc.on.doc", #selector(copyTapped)),
             ("保存 PNG…", "square.and.arrow.down", #selector(saveTapped)),
@@ -296,7 +304,7 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     }
 
     @objc private func toggleLiveTextTapped() { onToggleLiveText() }
-    @objc private func editTapped() { onEdit() }
+    @objc private func translateImageTapped() { onTranslateImage() }
     @objc private func translateSelectedTapped() {
         if let text = liveTextOverlay?.selectedText, !text.isEmpty {
             onTranslateText(text)
@@ -316,8 +324,8 @@ public final class PinnedImagePanel: NSPanel {
     private let sourceImage: CGImage
     private let imageScale: Double
     public var onCloseAll: (() -> Void)?
-    public var onEdit: ((CGImage, Double) -> Void)?
     public var onTranslateText: ((String, NSRect) -> Void)?
+    public var onTranslateImage: ((CGImage, NSRect) -> Void)?
 
     public init(image: CGImage, scale: Double) {
         self.sourceImage = image
@@ -349,14 +357,14 @@ public final class PinnedImagePanel: NSPanel {
             onSave: { [weak self] in self?.saveImage() },
             onResetZoom: { [weak self] in self?.resetZoom() },
             onResetOpacity: { [weak self] in self?.resetOpacity() },
-            onEdit: { [weak self] in
-                guard let self else { return }
-                self.onEdit?(self.sourceImage, self.imageScale)
-            },
             onToggleLiveText: { [weak self] in self?.toggleLiveText() },
             onTranslateText: { [weak self] text in
                 guard let self else { return }
                 self.onTranslateText?(text, self.frame)
+            },
+            onTranslateImage: { [weak self] in
+                guard let self else { return }
+                self.onTranslateImage?(self.sourceImage, self.frame)
             },
             onClose: { [weak self] in self?.close() },
             onCloseAll: { [weak self] in self?.onCloseAll?() }
@@ -424,15 +432,9 @@ public final class PinnedImagePanel: NSPanel {
             return
         }
         if !flags.contains(.command),
-           let keyChar = event.charactersIgnoringModifiers?.lowercased() {
-            if keyChar == "t" {
-                toggleLiveText()
-                return
-            }
-            if keyChar == "e" {
-                onEdit?(sourceImage, imageScale)
-                return
-            }
+           event.charactersIgnoringModifiers?.lowercased() == "t" {
+            toggleLiveText()
+            return
         }
         if flags.contains(.command),
            let keyChar = event.charactersIgnoringModifiers?.lowercased() {
@@ -467,8 +469,8 @@ public final class PinnedImagePanel: NSPanel {
 @MainActor
 public final class PinnedWindowManager: NSObject, NSWindowDelegate {
     private var panels: [PinnedImagePanel] = []
-    public var onEditImage: ((CGImage, Double) -> Void)?
     public var onTranslateText: ((String, NSRect) -> Void)?
+    public var onTranslateImage: ((CGImage, NSRect) -> Void)?
 
     public override init() {}
 
@@ -480,11 +482,11 @@ public final class PinnedWindowManager: NSObject, NSWindowDelegate {
         panel.onCloseAll = { [weak self] in
             self?.closeAll()
         }
-        panel.onEdit = { [weak self] img, sc in
-            self?.onEditImage?(img, sc)
-        }
         panel.onTranslateText = { [weak self] text, rect in
             self?.onTranslateText?(text, rect)
+        }
+        panel.onTranslateImage = { [weak self] img, rect in
+            self?.onTranslateImage?(img, rect)
         }
         panel.makeKeyAndOrderFront(nil)
         panel.orderFrontRegardless()
