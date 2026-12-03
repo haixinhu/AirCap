@@ -146,8 +146,8 @@ private final class ZoomableScrollView: NSScrollView {
 }
 
 @MainActor
-final class EditorCanvasView: NSView {
-    static weak var verificationCanvas: EditorCanvasView?
+public final class EditorCanvasView: NSView {
+    public static weak var verificationCanvas: EditorCanvasView?
 
     var store: EditorStore!
     private lazy var interactionEngine = CanvasInteractionEngine(
@@ -165,15 +165,15 @@ final class EditorCanvasView: NSView {
         onNeedsDisplay: { [weak self] in self?.needsDisplay = true }
     )
 
-    override var acceptsFirstResponder: Bool { true }
-    override var isOpaque: Bool { store?.document.backdrop == nil }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    public override var acceptsFirstResponder: Bool { true }
+    public override var isOpaque: Bool { store?.document.backdrop == nil }
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     func syncInlineEditorLifecycle() {
         textSession.syncLifecycle()
     }
 
-    override func draw(_ dirtyRect: NSRect) {
+    public override func draw(_ dirtyRect: NSRect) {
         if store.document.backdrop == nil {
             NSColor.white.setFill()
             bounds.fill()
@@ -199,7 +199,7 @@ final class EditorCanvasView: NSView {
         }
     }
 
-    override func mouseDown(with event: NSEvent) {
+    public override func mouseDown(with event: NSEvent) {
         if textSession.isActive {
             textSession.commit()
         }
@@ -218,17 +218,17 @@ final class EditorCanvasView: NSView {
         needsDisplay = true
     }
 
-    override func mouseDragged(with event: NSEvent) {
+    public override func mouseDragged(with event: NSEvent) {
         interactionEngine.update(to: documentPoint(event), square: event.modifierFlags.contains(.shift), in: store)
         needsDisplay = true
     }
 
-    override func mouseUp(with event: NSEvent) {
+    public override func mouseUp(with event: NSEvent) {
         interactionEngine.finish(in: store, isInlineTextActive: textSession.isActive)
         needsDisplay = true
     }
 
-    func performVerificationDrag(from start: CGPoint, to end: CGPoint) {
+    public func performVerificationDrag(from start: CGPoint, to end: CGPoint) {
         interactionEngine.begin(at: start, in: store) { [weak self] draft in
             self?.textSession.begin(draft, isDraft: true)
         }
@@ -237,7 +237,7 @@ final class EditorCanvasView: NSView {
         needsDisplay = true
     }
 
-    func performVerificationClick(at point: CGPoint) {
+    public func performVerificationClick(at point: CGPoint) {
         interactionEngine.begin(at: point, in: store) { [weak self] draft in
             self?.textSession.begin(draft, isDraft: true)
         }
@@ -245,7 +245,7 @@ final class EditorCanvasView: NSView {
         needsDisplay = true
     }
 
-    func performInlineTextEdit(id: UUID, text: String) {
+    public func performInlineTextEdit(id: UUID, text: String) {
         guard let annotation = store.document.annotations.first(where: {
             $0.id == id && $0.kind == .text
         }) else { return }
@@ -254,7 +254,7 @@ final class EditorCanvasView: NSView {
         textSession.commit()
     }
 
-    func performVerificationResizeSouthEast(to point: CGPoint) {
+    public func performVerificationResizeSouthEast(to point: CGPoint) {
         guard let selected = store.document.annotations.first(where: {
             $0.id == store.selectedID
         }) else { return }
@@ -267,7 +267,7 @@ final class EditorCanvasView: NSView {
         needsDisplay = true
     }
 
-    func performDraftTextInputForVerification(at point: CGPoint, text: String, styleMutation: (() -> Void)? = nil, commitViaStore: Bool = false, cancel: Bool = false) {
+    public func performDraftTextInputForVerification(at point: CGPoint, text: String, styleMutation: (() -> Void)? = nil, commitViaStore: Bool = false, cancel: Bool = false) {
         store.selectTool(.text)
         interactionEngine.begin(at: point, in: store) { [weak self] draft in
             self?.textSession.begin(draft, isDraft: true)
@@ -284,7 +284,7 @@ final class EditorCanvasView: NSView {
         }
     }
 
-    override func keyDown(with event: NSEvent) {
+    public override func keyDown(with event: NSEvent) {
         if textSession.isActive { return }
         if let selected = store.document.annotations.first(where: { $0.id == store.selectedID }),
            selected.kind == .spotlight,

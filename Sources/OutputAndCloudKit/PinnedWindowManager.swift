@@ -183,23 +183,28 @@ private final class PinnedImageContentView: NSView {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = NSMenu()
-        addMenuItem(menu, title: "复制图片", symbol: "doc.on.doc", action: #selector(copyTapped))
-        addMenuItem(menu, title: "保存 PNG…", symbol: "square.and.arrow.down", action: #selector(saveTapped))
-        menu.addItem(.separator())
-        addMenuItem(menu, title: "重置尺寸 (100%)", symbol: "arrow.up.left.and.arrow.down.right", action: #selector(resetZoomTapped))
-        addMenuItem(menu, title: "恢复不透明 (100%)", symbol: "circle.lefthalf.filled", action: #selector(resetOpacityTapped))
-        menu.addItem(.separator())
-        addMenuItem(menu, title: "取消置顶 (Esc)", symbol: "xmark.circle", action: #selector(closeTapped))
-        addMenuItem(menu, title: "关闭全部置顶", symbol: "pin.slash", action: #selector(closeAllTapped))
+        let items: [(title: String?, symbol: String?, action: Selector?)] = [
+            ("复制图片", "doc.on.doc", #selector(copyTapped)),
+            ("保存 PNG…", "square.and.arrow.down", #selector(saveTapped)),
+            (nil, nil, nil),
+            ("重置尺寸 (100%)", "arrow.up.left.and.arrow.down.right", #selector(resetZoomTapped)),
+            ("恢复不透明 (100%)", "circle.lefthalf.filled", #selector(resetOpacityTapped)),
+            (nil, nil, nil),
+            ("取消置顶 (Esc)", "xmark.circle", #selector(closeTapped)),
+            ("关闭全部置顶", "pin.slash", #selector(closeAllTapped))
+        ]
+        for spec in items {
+            guard let title = spec.title, let symbol = spec.symbol, let action = spec.action else {
+                menu.addItem(.separator())
+                continue
+            }
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            item.preferredImageVisibility = .visible
+            menu.addItem(item)
+        }
         return menu
-    }
-
-    private func addMenuItem(_ menu: NSMenu, title: String, symbol: String, action: Selector) {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-        item.target = self
-        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        item.preferredImageVisibility = .visible
-        menu.addItem(item)
     }
 
     @objc private func copyTapped() {
@@ -237,7 +242,7 @@ public final class PinnedImagePanel: NSPanel {
         baseContentSize = NSSize(width: logical.width * fit, height: logical.height * fit)
         super.init(
             contentRect: NSRect(origin: .zero, size: baseContentSize),
-            styleMask: [.borderless],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )

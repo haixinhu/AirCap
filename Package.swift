@@ -12,6 +12,7 @@ let package = Package(
         .library(name: "OutputAndCloudKit", targets: ["OutputAndCloudKit"]),
         .library(name: "AnnotationEditorKit", targets: ["AnnotationEditorKit"]),
         .library(name: "ImageProcessingKit", targets: ["ImageProcessingKit"]),
+        .library(name: "AirCapCore", targets: ["AirCapCore"]),
         .executable(name: "AirCap", targets: ["AirCap"])
     ],
     targets: [
@@ -22,8 +23,8 @@ let package = Package(
         .target(name: "OutputAndCloudKit", dependencies: ["CoreFoundationKit"]),
         .target(name: "ImageProcessingKit", dependencies: ["CoreFoundationKit"]),
         .target(name: "AnnotationEditorKit", dependencies: ["CoreFoundationKit", "ImageProcessingKit"]),
-        .executableTarget(
-            name: "AirCap",
+        .target(
+            name: "AirCapCore",
             dependencies: [
                 "CoreFoundationKit",
                 "CaptureKitEngine",
@@ -33,6 +34,26 @@ let package = Package(
                 "AnnotationEditorKit",
                 "ImageProcessingKit"
             ],
+            swiftSettings: [.defaultIsolation(MainActor.self)]
+        ),
+        .executableTarget(
+            name: "AirCap",
+            dependencies: ["AirCapCore"],
+            swiftSettings: [.defaultIsolation(MainActor.self)]
+        ),
+        .executableTarget(
+            name: "AirCapVerify",
+            dependencies: [
+                "AirCapCore",
+                "CoreFoundationKit",
+                "CaptureKitEngine",
+                "VisionIntelKit",
+                "TranslationKit",
+                "OutputAndCloudKit",
+                "AnnotationEditorKit",
+                "ImageProcessingKit"
+            ],
+            path: "Verification",
             swiftSettings: [.defaultIsolation(MainActor.self)]
         ),
         .testTarget(

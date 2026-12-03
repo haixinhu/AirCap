@@ -42,7 +42,7 @@
 - **M1 · 筑基收口（✅ 已全部完成）**（详见 [ARCHITECTURE-REFACTOR-PLAN.md](file:///Users/huhaixin/Downloads/macOS%2027%20原生截图应用调研/PrismShot/docs/ARCHITECTURE-REFACTOR-PLAN.md)）：
   - ✅ **M1-1**：`QuickResultPanel` 极简原生浮窗重构（单红灯 + `[ 识字 | 翻译 ]` 分段 + `0.6s` 防抖自动重译）+ 修复 6 条隐式不变量反例 + 10 组随机属性测试。
   - ✅ **M1-2**：100× 渲染提速（Metal GPU 共享 `CIContext`、模糊与 Backdrop 离屏 `CGImage` LRU 缓存、直绘 `CGImage`、主色采样缓存、`ScreenCaptureKit` 进程级排除与 35ms 快速截屏）+ Apple HIG 5 色色盘 + 精简栏色轮 + 修复 `62%` 首帧缩放。
-  - ✅ **M1-3**：统一 `InlineTextSession`、`CanvasInteractionEngine`、`AnnotationAttributesBar` 与 `EditorStore` 样式事务（净减 470 行重复代码，Swift 源码降至 10,740 行），并完成工程、Bundle ID（`com.aircap.app.dev`）与产物（`Build/AirCap.app`）统一更名为 **AirCap（轻截）**。
+  - ✅ **M1-3**：统一 `InlineTextSession`、`CanvasInteractionEngine`、`AnnotationAttributesBar` 与 `EditorStore` 样式事务，并完成深度瘦身（`LRUCache` 泛型化、数据表化 `BackdropConfig`/菜单/缩放预设、合并 `CaptureSessionController` 三路交互、合并 `QuickResultPanel`、剥离 942 行 `*Verification.swift` 至独立 `AirCapVerify` 目标，生产 `Sources/` 源码从 10,740 行降至 **8,782 行**，净减 **1,958 行 / 18.2%**；同时修复全屏空间置顶 `PinnedImagePanel` `.nonactivatingPanel` 可见性），完成工程、Bundle ID（`com.aircap.app.dev`）与产物（`Build/AirCap.app`）统一更名为 **AirCap（轻截）**。
 - **M2 · 消灭割裂**：深度编辑器互斥态 `VisionKit` 实况文本 + 唯一右侧原生 Inspector 侧边栏、置顶贴图选字态、零权限 `NSServices` 右键翻译。
 - **阶段 C**：偏好设置（自定义热键与系统冲突检测、纯菜单栏隐藏 Dock 图标、开机自启、窗口去阴影开关、JPEG 导出、自定义自动保存目录与文件名模板）、参数化非破坏性可重置裁剪、标注复制粘贴（`⌘C`/`⌘V`、`Option+拖拽`）。
 - **阶段 D**：手动滚动长截图（零辅助功能权限）与全量真机授权/发布收口。

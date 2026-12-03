@@ -5,9 +5,9 @@ import OutputAndCloudKit
 import SwiftUI
 
 @MainActor
-enum EditorTool: String, CaseIterable, Identifiable {
+public enum EditorTool: String, CaseIterable, Identifiable {
     case select, rectangle, ellipse, arrow, counter, text, freehand, blur, magnifier, spotlight, crop
-    var id: String { rawValue }
+    public var id: String { rawValue }
     var title: String {
         switch self {
         case .select: "选择"
@@ -41,37 +41,37 @@ enum EditorTool: String, CaseIterable, Identifiable {
 }
 
 @MainActor
-final class EditorStore: ObservableObject {
-    @Published var document: AnnotationDocument
-    @Published var selectedID: UUID?
-    @Published var tool: EditorTool = .select
-    @Published var color = Color(.sRGB, red: 1.0, green: 0.231, blue: 0.188, opacity: 1)
-    @Published var lineWidth = 4.0
-    @Published var text = "文本标注"
-    @Published var textSize = 24.0
-    @Published var isEditingInlineText = false
-    @Published var isEditingHexField = false
-    @Published var isEditingZoomField = false
-    @Published var zoom = 1.0
-    @Published var pendingCrop: CGRect?
-    @Published var errorMessage: String?
-    @Published var editorStatus = ""
-    @Published var nextCounterValue = 1
-    @Published var blurIntensity = 1.0
-    @Published var magnification = 2.0
-    @Published var spotlightDimOpacity = 0.55
-    @Published var textBackgroundEnabled = false
-    @Published private(set) var renderRevision = 0
-    @Published var backdropPreset: BackdropStylePreset = .adaptive
-    @Published var customBackdropColor = Color(.sRGB, red: 0.38, green: 0.48, blue: 0.92, opacity: 1)
-    @Published var backdropPadding = 40.0
-    @Published var counterDiameter = 32.0
-    @Published var isBackdropPanelActive = false
+public final class EditorStore: ObservableObject {
+    @Published public var document: AnnotationDocument
+    @Published public var selectedID: UUID?
+    @Published public var tool: EditorTool = .select
+    @Published public var color = Color(.sRGB, red: 1.0, green: 0.231, blue: 0.188, opacity: 1)
+    @Published public var lineWidth = 4.0
+    @Published public var text = "文本标注"
+    @Published public var textSize = 24.0
+    @Published public var isEditingInlineText = false
+    @Published public var isEditingHexField = false
+    @Published public var isEditingZoomField = false
+    @Published public var zoom = 1.0
+    @Published public var pendingCrop: CGRect?
+    @Published public var errorMessage: String?
+    @Published public var editorStatus = ""
+    @Published public var nextCounterValue = 1
+    @Published public var blurIntensity = 1.0
+    @Published public var magnification = 2.0
+    @Published public var spotlightDimOpacity = 0.55
+    @Published public private(set) var renderRevision = 0
+    @Published public var textBackgroundEnabled = false
+    @Published public var backdropPreset: BackdropStylePreset = .adaptive
+    @Published public var customBackdropColor = Color(.sRGB, red: 0.38, green: 0.48, blue: 0.92, opacity: 1)
+    @Published public var backdropPadding = 40.0
+    @Published public var counterDiameter = 32.0
+    @Published public var isBackdropPanelActive = false
 
     var onCommitInlineText: (() -> Void)?
     var onCancelInlineText: (() -> Void)?
 
-    var isEditingTextInput: Bool {
+    public var isEditingTextInput: Bool {
         isEditingInlineText || isEditingHexField || isEditingZoomField
     }
 
@@ -82,14 +82,14 @@ final class EditorStore: ObservableObject {
     private var draftTextStart: AnnotationDocument?
     private var draftTextID: UUID?
     private var isSyncingSelection = false
-    private(set) var isAutoFitZoom = true
+    public private(set) var isAutoFitZoom = true
     private var lastViewportSize: CGSize = .zero
 
     var maxAutoFitZoom: Double {
         min(3.0, max(2.0, document.scale * 1.5))
     }
 
-    init(document: AnnotationDocument) {
+    public init(document: AnnotationDocument) {
         self.document = document
         let size = document.canvasSize
         let fitW = 860.0 / max(1.0, size.width)
@@ -103,7 +103,7 @@ final class EditorStore: ObservableObject {
         self.backdropPadding = (minPad + (maxPad - minPad) * 0.35).rounded()
     }
 
-    var backdropPaddingRange: ClosedRange<Double> {
+    public var backdropPaddingRange: ClosedRange<Double> {
         BackdropPalette.paddingRange(for: document.baseCanvasSize)
     }
 
@@ -112,8 +112,8 @@ final class EditorStore: ObservableObject {
         return (range.lowerBound + (range.upperBound - range.lowerBound) * 0.35).rounded()
     }
 
-    var canUndo: Bool { history.canUndo }
-    var canRedo: Bool { history.canRedo }
+    public var canUndo: Bool { history.canUndo }
+    public var canRedo: Bool { history.canRedo }
 
     var selectedAnnotation: Annotation? {
         guard let selectedID else { return nil }
@@ -140,7 +140,7 @@ final class EditorStore: ObservableObject {
         }
     }
 
-    func resetZoomToFit() {
+    public func resetZoomToFit() {
         isAutoFitZoom = true
         if lastViewportSize.width > 40, lastViewportSize.height > 40 {
             updateAutoFit(for: lastViewportSize)
@@ -163,11 +163,11 @@ final class EditorStore: ObservableObject {
         bumpRevision()
     }
 
-    func setZoomPercentage(_ percent: Double) {
+    public func setZoomPercentage(_ percent: Double) {
         setZoom(percent / 100.0)
     }
 
-    func multiplyZoom(by factor: Double) {
+    public func multiplyZoom(by factor: Double) {
         setZoom(zoom * factor)
     }
 
@@ -188,7 +188,7 @@ final class EditorStore: ObservableObject {
         bumpRevision()
     }
 
-    func commitPendingInlineTextIfNeeded() {
+    public func commitPendingInlineTextIfNeeded() {
         if isEditingInlineText {
             onCommitInlineText?()
         }
@@ -204,7 +204,7 @@ final class EditorStore: ObservableObject {
         draftTextStart != nil && draftTextID == id
     }
 
-    func selectTool(_ newTool: EditorTool) {
+    public func selectTool(_ newTool: EditorTool) {
         if isEditingInlineText && newTool != .text {
             commitPendingInlineTextIfNeeded()
         }
@@ -221,7 +221,7 @@ final class EditorStore: ObservableObject {
         bumpRevision()
     }
 
-    func toggleBackdropPanel() {
+    public func toggleBackdropPanel() {
         commitPendingInlineTextIfNeeded()
         if document.backdrop == nil {
             setBackdropEnabled(true)
@@ -238,12 +238,12 @@ final class EditorStore: ObservableObject {
         bumpRevision()
     }
 
-    func removeBackdrop() {
+    public func removeBackdrop() {
         setBackdropEnabled(false)
         isBackdropPanelActive = false
     }
 
-    func selectAnnotation(id: UUID?) {
+    public func selectAnnotation(id: UUID?) {
         let wasCounterSelected = selectedAnnotation?.kind == .counter
         if id != nil {
             isBackdropPanelActive = false
@@ -281,7 +281,7 @@ final class EditorStore: ObservableObject {
         bumpRevision()
     }
 
-    func addAnnotation(_ annotation: Annotation) {
+    public func addAnnotation(_ annotation: Annotation) {
         commit {
             document.annotations.append(annotation)
             selectedID = annotation.id
@@ -289,7 +289,7 @@ final class EditorStore: ObservableObject {
     }
 
     @discardableResult
-    func addCounter(at point: CGPoint) -> Annotation {
+    public func addCounter(at point: CGPoint) -> Annotation {
         var number = min(99, max(1, nextCounterValue))
         if let selected = selectedAnnotation, selected.kind == .counter, selected.counterNumber == number {
             number = min(99, max(1, document.nextCounterNumber()))
@@ -308,7 +308,7 @@ final class EditorStore: ObservableObject {
         return annotation
     }
 
-    func applyLiveCounterDiameter() {
+    public func applyLiveCounterDiameter() {
         let clamped = max(24.0, min(64.0, counterDiameter))
         counterDiameter = clamped
         guard !isSyncingSelection,
@@ -324,7 +324,7 @@ final class EditorStore: ObservableObject {
         }
     }
 
-    func updateSelectedCounterNumber(_ value: Int) {
+    public func updateSelectedCounterNumber(_ value: Int) {
         let clamped = min(99, max(1, value))
         nextCounterValue = clamped
         guard !isSyncingSelection,
@@ -385,7 +385,7 @@ final class EditorStore: ObservableObject {
         }
     }
 
-    func applyLiveColor(isEditing: Bool = false) {
+    public func applyLiveColor(isEditing: Bool = false) {
         let rgba = rgbaColor()
         mutateSelectedStyle(allowDraft: true, isEditing: isEditing) { annotation in
             guard annotation.color != rgba else { return false }
@@ -460,7 +460,7 @@ final class EditorStore: ObservableObject {
         }
     }
 
-    func applyLiveTextBackground() {
+    public func applyLiveTextBackground() {
         let bg = defaultTextBackground()
         mutateSelectedStyle(matching: { $0.kind == .text }, allowDraft: true) { annotation in
             guard annotation.textBackground != bg else { return false }
@@ -469,7 +469,7 @@ final class EditorStore: ObservableObject {
         }
     }
 
-    func applyLiveTextSize() {
+    public func applyLiveTextSize() {
         let clampedSize = min(144, max(8, textSize))
         let editingInline = isEditingInlineText
         mutateSelectedStyle(matching: { $0.kind == .text }, allowDraft: true) { annotation in
@@ -488,7 +488,7 @@ final class EditorStore: ObservableObject {
         }
     }
 
-    func beginDraftTextAnnotation(at point: CGPoint) -> Annotation {
+    public func beginDraftTextAnnotation(at point: CGPoint) -> Annotation {
         draftTextStart = document
         let fitted = fittedClampedTextBounds(
             text: "",
@@ -545,7 +545,7 @@ final class EditorStore: ObservableObject {
         bumpRevision()
     }
 
-    func discardDraftTextAnnotation(id: UUID) {
+    public func discardDraftTextAnnotation(id: UUID) {
         guard draftTextStart != nil, draftTextID == id else { return }
         draftTextStart = nil
         draftTextID = nil
@@ -615,7 +615,7 @@ final class EditorStore: ObservableObject {
         reapplyAutoFitIfNeeded()
     }
 
-    func undo() {
+    public func undo() {
         if isEditingInlineText {
             cancelPendingInlineTextIfNeeded()
             return
@@ -651,7 +651,7 @@ final class EditorStore: ObservableObject {
         bumpRevision()
     }
 
-    func renderedImage() throws -> CGImage {
+    public func renderedImage() throws -> CGImage {
         guard let image = AnnotationRenderer.render(document: document) else {
             throw AnnotationRenderError.renderingFailed
         }
@@ -690,7 +690,7 @@ final class EditorStore: ObservableObject {
         }
     }
 
-    func applySpotlightOpacity(_ key: Int) {
+    public func applySpotlightOpacity(_ key: Int) {
         guard (1...9).contains(key) else { return }
         spotlightDimOpacity = Double(key) / 10
         commit {
@@ -715,7 +715,7 @@ final class EditorStore: ObservableObject {
         )
     }
 
-    func setBackdropEnabled(_ enabled: Bool) {
+    public func setBackdropEnabled(_ enabled: Bool) {
         commit {
             if enabled, document.backdrop == nil {
                 let range = backdropPaddingRange
@@ -733,7 +733,7 @@ final class EditorStore: ObservableObject {
         reapplyAutoFitIfNeeded()
     }
 
-    func selectBackdropPreset(_ preset: BackdropStylePreset) {
+    public func selectBackdropPreset(_ preset: BackdropStylePreset) {
         backdropPreset = preset
         updateBackdropStyle()
         editorStatus = "背景配色：\(preset.title)"
@@ -776,7 +776,7 @@ final class EditorStore: ObservableObject {
         }
     }
 
-    func updateBackdropStyle() {
+    public func updateBackdropStyle() {
         commit {
             guard let current = document.backdrop else { return }
             let delta = backdropPadding - current.padding

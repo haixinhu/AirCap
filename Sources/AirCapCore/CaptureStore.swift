@@ -9,21 +9,21 @@ import SwiftUI
 import VisionIntelKit
 
 @MainActor
-final class CaptureStore: ObservableObject {
-    static let shared = CaptureStore()
+public final class CaptureStore: ObservableObject {
+    public static let shared = CaptureStore()
 
-    @Published var previewImage: NSImage?
-    @Published var editor: EditorStore?
-    @Published var status = "选择一种真实截图方式开始"
-    @Published var isCapturing = false
-    @Published var canCopyOrSave = false
-    @Published var delaySeconds = 3
-    @Published var detectedBarcodes: [BarcodeResult] = []
+    @Published public var previewImage: NSImage?
+    @Published public var editor: EditorStore?
+    @Published public var status = "选择一种真实截图方式开始"
+    @Published public var isCapturing = false
+    @Published public var canCopyOrSave = false
+    @Published public var delaySeconds = 3
+    @Published public var detectedBarcodes: [BarcodeResult] = []
 
     private var captured: CapturedImage?
     private let session = CaptureSessionController()
-    let delayedCapture = DelayedCaptureCoordinator()
-    let pinnedManager = PinnedWindowManager()
+    public let delayedCapture = DelayedCaptureCoordinator()
+    public let pinnedManager = PinnedWindowManager()
     let quickOCR = QuickOCRController()
     private let editorWindow = EditorWindowController()
     private let hotKeys = HotKeyManager()
@@ -232,7 +232,7 @@ final class CaptureStore: ObservableObject {
         status = "已关闭全部置顶贴图"
     }
 
-    func copyBarcode(_ result: BarcodeResult) {
+    public func copyBarcode(_ result: BarcodeResult) {
         NSPasteboard.general.clearContents()
         if NSPasteboard.general.setString(result.payload, forType: .string) {
             status = "已复制二维码内容"
@@ -254,7 +254,7 @@ final class CaptureStore: ObservableObject {
         }
     }
 
-    func showMainWindow() {
+    public func showMainWindow() {
         hasCompletedCurrentSession = false
         editorWindow.show(store: self)
     }

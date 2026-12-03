@@ -80,7 +80,7 @@
 | **统一画布交互引擎** | 抽出唯一 `CanvasInteractionEngine` + `InlineTextSession`，让 `EditorCanvasView` 与 `AreaSelectionView` 共享点选、拖拽、8 向缩放、编号放置与原位文字编辑逻辑 | **-1,150 行** |
 | **合并共享属性栏** | 抽出唯一 `AnnotationAttributesBar`，精简选区浮条与深度编辑器通栏直接复用 | **-250 行** |
 | **泛型化 `EditorStore` 样式事务** | 将 8 套重复的 `styleEditStart / commitStyleEditIfChanged` 收口为统一泛型事务 API | **-350 行** |
-| **剥离内嵌自测代码 & 数据化预设** | 将生产 App 中的 ~1,040 行 `*Verification.swift` 与 `CaptureStore` 测试分支迁出至 `Tests/`，精简 `BackdropConfig` 与 `QuickResultPanel` | **-1,450 行** |
+| **剥离内嵌自测代码 & 数据化预设** | 将生产 App 中的 942 行 `*Verification.swift` 与自测入口迁出至独立 `Verification/`（`AirCapVerify` 目标），合并 `QuickResultPanel`、数据表化 `BackdropConfig`/属性条/菜单 | **已完成**（生产 `Sources/` 总行数 10,740 → **8,782 行**，净减 **1,958 行**） |
 
 ---
 

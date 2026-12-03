@@ -1,3 +1,4 @@
+import AirCapCore
 import AppKit
 import CaptureKitEngine
 import Foundation

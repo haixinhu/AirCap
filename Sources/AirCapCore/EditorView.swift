@@ -488,49 +488,34 @@ struct EditorView: View {
 
             Divider()
 
-            zoomPresetRow("适合窗口", shortcut: "⌘0") {
-                store.resetZoomToFit()
-                showZoomPopover = false
-            }
-            zoomPresetRow("实际大小 (100%)", shortcut: "⌘1") {
-                store.setZoom(1.0)
-                showZoomPopover = false
-            }
-            zoomPresetRow("50%", shortcut: nil) {
-                store.setZoom(0.5)
-                showZoomPopover = false
-            }
-            zoomPresetRow("150%", shortcut: nil) {
-                store.setZoom(1.5)
-                showZoomPopover = false
-            }
-            zoomPresetRow("200%", shortcut: nil) {
-                store.setZoom(2.0)
-                showZoomPopover = false
+            ForEach(Self.zoomPresets, id: \.title) { preset in
+                Button {
+                    if let value = preset.zoom { store.setZoom(value) } else { store.resetZoomToFit() }
+                    showZoomPopover = false
+                } label: {
+                    HStack {
+                        Text(preset.title).font(.system(size: 12))
+                        Spacer(minLength: 8)
+                        if let shortcut = preset.shortcut {
+                            Text(shortcut).font(.system(size: 11)).foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 3).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(10)
         .frame(width: 158)
     }
 
-    private func zoomPresetRow(_ title: String, shortcut: String?, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack {
-                Text(title)
-                    .font(.system(size: 12))
-                Spacer(minLength: 8)
-                if let shortcut {
-                    Text(shortcut)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
+    private static let zoomPresets: [(title: String, shortcut: String?, zoom: Double?)] = [
+        ("适合窗口", "⌘0", nil),
+        ("实际大小 (100%)", "⌘1", 1.0),
+        ("50%", nil, 0.5),
+        ("150%", nil, 1.5),
+        ("200%", nil, 2.0)
+    ]
 
     private func commitZoomInput() {
         let cleaned = zoomInputText

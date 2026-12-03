@@ -223,49 +223,30 @@ struct CompactColorWheelView: View {
 
     private func commitHexInput(normalize: Bool) {
         guard let rgb = parseHex(hexText) else {
-            if normalize {
-                hexText = hexString
-            }
+            if normalize { hexText = hexString }
             return
         }
-        let ns = NSColor(srgbRed: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1.0)
-        var h: CGFloat = 0
-        var s: CGFloat = 0
-        var b: CGFloat = 0
-        var a: CGFloat = 1
-        ns.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
-        hue = h.isFinite ? Double(h) : 0
-        saturation = s.isFinite ? Double(s) : 0
-        brightness = min(maxBrightness, max(minBrightness, b.isFinite ? Double(b) : 0.92))
+        syncFromNSColor(NSColor(srgbRed: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1.0))
         selectedColor = currentColor
-        if normalize {
-            hexText = hexString
-        }
+        if normalize { hexText = hexString }
         onUpdate(false)
     }
 
     private func parseHex(_ input: String) -> (r: Double, g: Double, b: Double)? {
-        guard let sampled = SampledPixelColor.parseHex(input) else {
-            return nil
-        }
-        return (
-            Double(sampled.red) / 255.0,
-            Double(sampled.green) / 255.0,
-            Double(sampled.blue) / 255.0
-        )
+        guard let sampled = SampledPixelColor.parseHex(input) else { return nil }
+        return (Double(sampled.red) / 255.0, Double(sampled.green) / 255.0, Double(sampled.blue) / 255.0)
     }
 
     private func syncFromSelected() {
-        let ns = NSColor(selectedColor).usingColorSpace(.sRGB) ?? .red
-        var h: CGFloat = 0
-        var s: CGFloat = 0
-        var b: CGFloat = 0
-        var a: CGFloat = 1
+        syncFromNSColor(NSColor(selectedColor).usingColorSpace(.sRGB) ?? .red)
+    }
+
+    private func syncFromNSColor(_ ns: NSColor) {
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
         ns.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
         hue = h.isFinite ? Double(h) : 0
         saturation = s.isFinite ? Double(s) : 0.85
-        let clampedB = b.isFinite ? Double(b) : 0.92
-        brightness = min(maxBrightness, max(minBrightness, clampedB))
+        brightness = min(maxBrightness, max(minBrightness, b.isFinite ? Double(b) : 0.92))
     }
 }
 

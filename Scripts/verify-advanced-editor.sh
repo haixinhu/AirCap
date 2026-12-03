@@ -6,7 +6,7 @@ cd "$ROOT"
 pkill -x AirCap 2>/dev/null || true
 trap 'pkill -x AirCap 2>/dev/null || true' EXIT
 
-Scripts/build-app.sh
+Scripts/build-app.sh --verify
 : > /tmp/prismshot-advanced-editor-verification.log
 open -W Build/AirCap.app --args --advanced-editor-self-test
 RESULT=$(</tmp/prismshot-advanced-editor-verification.log)

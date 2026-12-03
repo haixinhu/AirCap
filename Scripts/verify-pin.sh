@@ -6,7 +6,7 @@ cd "$ROOT"
 pkill -x AirCap 2>/dev/null || true
 trap 'pkill -x AirCap 2>/dev/null || true' EXIT
 
-Scripts/build-app.sh
+Scripts/build-app.sh --verify
 : > /tmp/prismshot-pin-verification.log
 Build/AirCap.app/Contents/MacOS/AirCap --pin-self-test > Build/pin-verification.log 2>&1
 RESULT=$(</tmp/prismshot-pin-verification.log)
