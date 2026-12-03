@@ -332,7 +332,6 @@ struct EditorView: View {
 
                 Group {
                     if store.isLiveTextActive {
-                        let hasSelection = !store.liveTextSelectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         HStack(spacing: 8) {
                             if store.isLiveTextAnalyzing {
                                 ProgressView().controlSize(.mini)
@@ -340,34 +339,23 @@ struct EditorView: View {
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(.secondary)
                             } else {
-                                Image(systemName: "text.viewfinder")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(Color.accentColor)
-                                Text("图上直接拖选复制")
+                                Text("图上拖选文字直接 ⌘C 复制")
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(.secondary)
                             }
                             LiquidGlassDivider()
-                            Button("提取全文") {
+                            Button {
                                 captureStore.runEditorOCR(autoTranslate: false)
-                            }
-                            .buttonStyle(.glass)
-                            .controlSize(.mini)
-
-                            Button(hasSelection ? "翻译所选" : "翻译全文") {
-                                captureStore.runEditorOCR(autoTranslate: true)
-                            }
-                            .buttonStyle(.glassProminent)
-                            .controlSize(.mini)
-
-                            Button("退出选字") {
-                                withAnimation(.spring(duration: 0.2)) {
-                                    store.setLiveTextActive(false)
-                                }
+                            } label: {
+                                Label("提取全文", systemImage: "doc.plaintext")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                            .help("在浮窗中提取整图文字（支持合并换行）")
                         }
                     } else if store.isBackdropPanelActive && store.document.backdrop != nil {
                         backdropControls

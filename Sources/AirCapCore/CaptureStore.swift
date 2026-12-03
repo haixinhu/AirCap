@@ -214,9 +214,9 @@ public final class CaptureStore: ObservableObject {
         case .pin(let capturedImage, let inlineEditor):
             present(capturedImage, existingEditor: inlineEditor)
             await pinCurrentImage()
-        case .quickOCR(let capturedImage, let screenRect):
-            quickOCR.present(image: capturedImage.image, near: screenRect, autoTranslate: false)
-            status = "正在识别选中区域文字"
+        case .quickOCR(let capturedImage, let screenRect, let autoTranslate):
+            quickOCR.present(image: capturedImage.image, near: screenRect, autoTranslate: autoTranslate)
+            status = autoTranslate ? "正在识别并翻译选中区域" : "正在识别选中区域文字"
         case .deepEdit(let capturedImage, let inlineEditor, let qrResults):
             present(capturedImage, existingEditor: inlineEditor, barcodes: qrResults)
             showMainWindow()

@@ -377,21 +377,21 @@ private struct QuickResultView: View {
         VStack(alignment: .leading, spacing: 0) {
             sourceHeader
             TextEditor(text: $store.recognizedText)
-                .font(.system(size: 13.5, weight: .medium))
+                .font(.system(size: 13.5, weight: .regular))
+                .lineSpacing(2)
                 .scrollContentBackground(.hidden)
                 .frame(
                     minHeight: store.isTranslationExpanded ? 64 : 132,
                     maxHeight: store.isTranslationExpanded ? 92 : .infinity
                 )
                 .padding(.top, 4)
-                .padding(.horizontal, -4)
                 .onChange(of: store.recognizedText) { _, _ in
                     store.scheduleDebouncedRetranslate()
                 }
 
             if store.isTranslationExpanded {
                 Divider()
-                    .opacity(0.45)
+                    .opacity(0.35)
                     .padding(.vertical, 10)
                 translationSection
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -403,7 +403,14 @@ private struct QuickResultView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(.thickMaterial)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color(nsColor: .windowBackgroundColor).opacity(0.35))
+                )
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(Color.primary.opacity(0.12), lineWidth: 0.5)
@@ -414,9 +421,9 @@ private struct QuickResultView: View {
     }
 
     private var sourceHeader: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Text(store.sourceLanguageLabel)
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.secondary)
             if store.isOCRRunning {
                 ProgressView().controlSize(.mini)
@@ -425,16 +432,28 @@ private struct QuickResultView: View {
             Button {
                 store.mergeNewlines()
             } label: {
-                Label("合并换行", systemImage: "text.alignleft")
+                Image(systemName: "text.alignleft")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
+                    .frame(width: 22, height: 22)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .disabled(store.recognizedText.isEmpty)
-            .help("合并多余换行（保留列表项）")
+            .help("合并换行")
+
+            Button {
+                store.copySourceText()
+            } label: {
+                Image(systemName: store.copiedSourceFeedback ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(store.copiedSourceFeedback ? Color.green : Color.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.recognizedText.isEmpty)
+            .help("拷贝原文")
 
             Button {
                 store.isPinned.toggle()
@@ -448,16 +467,6 @@ private struct QuickResultView: View {
             }
             .buttonStyle(.plain)
             .help(store.isPinned ? "取消钉住（失焦自动关闭）" : "钉住浮窗")
-
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .frame(width: 20, height: 20)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help("关闭 (Esc)")
         }
     }
 
@@ -471,14 +480,16 @@ private struct QuickResultView: View {
                 } label: {
                     HStack(spacing: 3) {
                         Text(store.targetLanguageLabel)
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .semibold))
+                            .font(.system(size: 8, weight: .semibold))
+                            .opacity(0.75)
                     }
                     .foregroundStyle(Color.accentColor)
                     .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
                 .help("切换目标翻译方向")
 
@@ -496,8 +507,8 @@ private struct QuickResultView: View {
                             .foregroundStyle(.red)
                     } else {
                         Text(store.translatedText.isEmpty ? (store.isTranslationRunning ? "正在翻译…" : "暂无译文") : store.translatedText)
-                            .font(.system(size: 14))
-                            .lineSpacing(3)
+                            .font(.system(size: 14, weight: .regular))
+                            .lineSpacing(3.5)
                             .foregroundStyle(store.translatedText.isEmpty ? Color.secondary : Color.accentColor)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
@@ -526,29 +537,7 @@ private struct QuickResultView: View {
                 ) {
                     store.copyTranslatedText()
                 }
-                Button {
-                    store.copySourceText()
-                } label: {
-                    Text(store.copiedSourceFeedback ? "✓ 已拷贝原文" : "拷贝原文")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(store.copiedSourceFeedback ? .green : .secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(store.recognizedText.isEmpty)
-
                 Spacer(minLength: 4)
-
-                Button("收起") {
-                    withAnimation(.spring(duration: 0.22)) {
-                        store.switchBackToSource()
-                    }
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
             } else {
                 pillCopyButton(
                     title: store.copiedSourceFeedback ? "已拷贝" : "拷贝原文",
@@ -558,21 +547,21 @@ private struct QuickResultView: View {
                     store.copySourceText()
                 }
 
+                Spacer(minLength: 4)
+
                 Button {
                     Task { await store.switchToTranslation() }
                 } label: {
-                    Label("翻译", systemImage: "translate")
+                    Text("翻译")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(store.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .help("展开离线译文 (⌘T)")
-
-                Spacer(minLength: 4)
             }
         }
     }
@@ -590,7 +579,7 @@ private struct QuickResultView: View {
             .foregroundStyle(copied ? .green : .primary)
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(Color.primary.opacity(0.075), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(disabled)

@@ -11,7 +11,7 @@ enum InteractiveCaptureOutcome {
     case copy(CapturedImage, EditorStore)
     case save(CapturedImage, EditorStore)
     case pin(CapturedImage, EditorStore)
-    case quickOCR(CapturedImage, NSRect)
+    case quickOCR(CapturedImage, NSRect, Bool)
     case deepEdit(CapturedImage, EditorStore, [BarcodeResult])
     case copiedColor(String)
     case cancelled
@@ -595,12 +595,8 @@ private final class AreaSelectionView: NSView {
             model: toolbarModel,
             onPin: { [weak self] in self?.finishInline { .pin($0, $1) } },
             onSave: { [weak self] in self?.finishInline { .save($0, $1) } },
-            onQuickOCR: { [weak self] in
-                guard let self, let captured = self.capturedResult, let selection = self.selection else { return }
-                self.commitInlineText()
-                let screenRect = self.window?.convertToScreen(self.convert(selection, to: nil)) ?? selection
-                self.onCompleteOutcome?(.quickOCR(captured, screenRect))
-            },
+            onQuickOCR: { [weak self] in self?.finishQuickOCR(autoTranslate: false) },
+            onQuickTranslate: { [weak self] in self?.finishQuickOCR(autoTranslate: true) },
             onOpenDeepEditor: { [weak self] in
                 guard let self else { return }
                 self.finishInline { .deepEdit($0, $1, self.toolbarModel.qrResults) }
@@ -670,6 +666,13 @@ private final class AreaSelectionView: NSView {
         guard let captured = capturedResult, let editor else { return }
         commitInlineText()
         onCompleteOutcome?(makeOutcome(captured, editor))
+    }
+
+    private func finishQuickOCR(autoTranslate: Bool) {
+        guard let captured = capturedResult, let selection else { return }
+        commitInlineText()
+        let screenRect = window?.convertToScreen(convert(selection, to: nil)) ?? selection
+        onCompleteOutcome?(.quickOCR(captured, screenRect, autoTranslate))
     }
 
     func teardownInlineAnnotation() {
