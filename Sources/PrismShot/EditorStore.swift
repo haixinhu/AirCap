@@ -357,63 +357,61 @@ final class EditorStore: ObservableObject {
         }
     }
 
-    func applyLiveColor(isEditing: Bool = false) {
+    private func mutateSelectedStyle(
+        matching predicate: (Annotation) -> Bool = { _ in true },
+        allowDraft: Bool = false,
+        isEditing: Bool = false,
+        _ mutation: (inout Annotation) -> Bool
+    ) {
         guard !isSyncingSelection,
               let selectedID,
-              let index = document.annotations.firstIndex(where: { $0.id == selectedID }) else { return }
-        let rgba = rgbaColor()
-        if isActiveDraft(selectedID) {
-            if document.annotations[index].color != rgba {
-                document.annotations[index].color = rgba
-                if document.annotations[index].kind == .text,
-                   document.annotations[index].textBackground != nil {
-                    document.annotations[index].textBackground = rgba
-                }
-                bumpRevision()
-            }
+              let index = document.annotations.firstIndex(where: { $0.id == selectedID && predicate($0) }) else {
             return
         }
-        if styleEditStart == nil {
+        let isDraft = isActiveDraft(selectedID)
+        if !isDraft && styleEditStart == nil {
             styleEditStart = document
         }
-        if document.annotations[index].color != rgba {
-            document.annotations[index].color = rgba
-            if document.annotations[index].kind == .text,
-               document.annotations[index].textBackground != nil {
-                document.annotations[index].textBackground = rgba
-            }
+        if mutation(&document.annotations[index]) {
             bumpRevision()
+        }
+        if isDraft {
+            if allowDraft { return }
+            styleEditStart = nil
+            return
         }
         if !isEditing {
             commitStyleEditIfChanged()
+        }
+    }
+
+    func applyLiveColor(isEditing: Bool = false) {
+        let rgba = rgbaColor()
+        mutateSelectedStyle(allowDraft: true, isEditing: isEditing) { annotation in
+            guard annotation.color != rgba else { return false }
+            annotation.color = rgba
+            if annotation.kind == .text, annotation.textBackground != nil {
+                annotation.textBackground = rgba
+            }
+            return true
         }
     }
 
     func applyLiveLineWidth(isEditing: Bool) {
-        guard !isSyncingSelection,
-              let selectedID,
-              let index = document.annotations.firstIndex(where: { $0.id == selectedID }) else { return }
-        if styleEditStart == nil {
-            styleEditStart = document
-        }
-        document.annotations[index].lineWidth = lineWidth
-        bumpRevision()
-        if !isEditing {
-            commitStyleEditIfChanged()
+        let targetWidth = lineWidth
+        mutateSelectedStyle(isEditing: isEditing) { annotation in
+            guard annotation.lineWidth != targetWidth else { return false }
+            annotation.lineWidth = targetWidth
+            return true
         }
     }
 
     func applyLiveBlurIntensity(isEditing: Bool) {
-        guard !isSyncingSelection,
-              let selectedID,
-              let index = document.annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .blur }) else { return }
-        if styleEditStart == nil {
-            styleEditStart = document
-        }
-        document.annotations[index].blurIntensity = blurIntensity
-        bumpRevision()
-        if !isEditing {
-            commitStyleEditIfChanged()
+        let targetIntensity = blurIntensity
+        mutateSelectedStyle(matching: { $0.kind == .blur }, isEditing: isEditing) { annotation in
+            guard annotation.blurIntensity != targetIntensity else { return false }
+            annotation.blurIntensity = targetIntensity
+            return true
         }
     }
 
@@ -463,54 +461,30 @@ final class EditorStore: ObservableObject {
     }
 
     func applyLiveTextBackground() {
-        guard !isSyncingSelection,
-              let selectedID,
-              let index = document.annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .text }) else { return }
         let bg = defaultTextBackground()
-        guard document.annotations[index].textBackground != bg else { return }
-        if isActiveDraft(selectedID) {
-            document.annotations[index].textBackground = bg
-            bumpRevision()
-            return
-        }
-        commit {
-            document.annotations[index].textBackground = bg
+        mutateSelectedStyle(matching: { $0.kind == .text }, allowDraft: true) { annotation in
+            guard annotation.textBackground != bg else { return false }
+            annotation.textBackground = bg
+            return true
         }
     }
 
     func applyLiveTextSize() {
-        guard !isSyncingSelection,
-              let selectedID,
-              let index = document.annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .text }) else { return }
         let clampedSize = min(144, max(8, textSize))
-        guard abs(document.annotations[index].textSize - clampedSize) > 0.01 else { return }
-        if isActiveDraft(selectedID) {
-            document.annotations[index].textSize = clampedSize
-            if !isEditingInlineText {
-                let current = document.annotations[index]
+        let editingInline = isEditingInlineText
+        mutateSelectedStyle(matching: { $0.kind == .text }, allowDraft: true) { annotation in
+            guard abs(annotation.textSize - clampedSize) > 0.01 else { return false }
+            annotation.textSize = clampedSize
+            if !editingInline {
                 let fitted = fittedClampedTextBounds(
-                    text: current.text,
+                    text: annotation.text,
                     textSize: clampedSize,
-                    origin: current.bounds.origin
+                    origin: annotation.bounds.origin
                 )
-                document.annotations[index].start = fitted.origin
-                document.annotations[index].end = CGPoint(x: fitted.maxX, y: fitted.maxY)
+                annotation.start = fitted.origin
+                annotation.end = CGPoint(x: fitted.maxX, y: fitted.maxY)
             }
-            bumpRevision()
-            return
-        }
-        commit {
-            document.annotations[index].textSize = clampedSize
-            if !isEditingInlineText {
-                let current = document.annotations[index]
-                let fitted = fittedClampedTextBounds(
-                    text: current.text,
-                    textSize: clampedSize,
-                    origin: current.bounds.origin
-                )
-                document.annotations[index].start = fitted.origin
-                document.annotations[index].end = CGPoint(x: fitted.maxX, y: fitted.maxY)
-            }
+            return true
         }
     }
 

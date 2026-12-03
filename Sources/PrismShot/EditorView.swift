@@ -3,15 +3,6 @@ import ImageProcessingKit
 import SwiftUI
 import VisionIntelKit
 
-private enum EditorContextKind {
-    case shape
-    case counter
-    case text
-    case blur
-    case magnifier
-    case spotlight
-}
-
 struct EditorView: View {
     @ObservedObject var store: EditorStore
     @ObservedObject var captureStore: CaptureStore
@@ -358,8 +349,8 @@ struct EditorView: View {
                 Group {
                     if store.isBackdropPanelActive && store.document.backdrop != nil {
                         backdropControls
-                    } else if let kind = activeContextKind {
-                        contextControls(for: kind)
+                    } else if let kind = AnnotationContextKind.resolve(for: store) {
+                        AnnotationAttributesBar(store: store, kind: kind, compact: false)
                     } else {
                         Text("点击标注编辑样式，或选择上方工具开始标注")
                             .font(.system(size: 11.5))
@@ -380,106 +371,6 @@ struct EditorView: View {
             max(1, Int((store.document.canvasSize.width * store.document.scale).rounded())),
             max(1, Int((store.document.canvasSize.height * store.document.scale).rounded()))
         )
-    }
-
-    private var activeContextKind: EditorContextKind? {
-        if let selected = store.selectedAnnotation {
-            switch selected.kind {
-            case .counter: return .counter
-            case .text: return .text
-            case .blur: return .blur
-            case .magnifier: return .magnifier
-            case .spotlight: return .spotlight
-            case .rectangle, .ellipse, .arrow, .freehand: return .shape
-            }
-        }
-        switch store.tool {
-        case .select, .crop: return nil
-        case .counter: return .counter
-        case .text: return .text
-        case .blur: return .blur
-        case .magnifier: return .magnifier
-        case .spotlight: return .spotlight
-        case .rectangle, .ellipse, .arrow, .freehand: return .shape
-        }
-    }
-
-    private func contextControls(for kind: EditorContextKind) -> some View {
-        HStack(spacing: 10) {
-            if kind == .shape || kind == .counter || kind == .text {
-                InlineAnnotationColorPicker(
-                    selectedColor: $store.color,
-                    usePopover: true,
-                    onHexFocusChange: { store.isEditingHexField = $0 }
-                ) { isEditing in
-                    store.applyLiveColor(isEditing: isEditing)
-                }
-            }
-
-            switch kind {
-            case .counter:
-                LiquidGlassDivider()
-                Stepper(
-                    "编号 \(store.nextCounterValue)",
-                    value: Binding(
-                        get: { store.nextCounterValue },
-                        set: { store.updateSelectedCounterNumber($0) }
-                    ),
-                    in: 1...99
-                )
-                .controlSize(.small)
-                .frame(width: 112)
-                LiquidGlassDivider()
-                LiquidGlassCounterSizePicker(diameter: $store.counterDiameter) {
-                    store.applyLiveCounterDiameter()
-                }
-
-            case .text:
-                LiquidGlassDivider()
-                LiquidGlassTextSizePicker(textSize: $store.textSize) {
-                    store.applyLiveTextSize()
-                }
-                LiquidGlassDivider()
-                LiquidGlassTextBackgroundToggle(isEnabled: $store.textBackgroundEnabled) {
-                    store.applyLiveTextBackground()
-                }
-
-            case .blur:
-                LiquidGlassBlurStrengthPicker(intensity: $store.blurIntensity) { editing in
-                    store.applyLiveBlurIntensity(isEditing: editing)
-                }
-
-            case .magnifier:
-                LiquidGlassMagnifierPicker(magnification: $store.magnification) { editing in
-                    store.applyLiveMagnification(isEditing: editing)
-                }
-
-            case .spotlight:
-                LiquidGlassSpotlightDimPicker(dimOpacity: $store.spotlightDimOpacity) { editing in
-                    store.applyLiveSpotlightOpacity(isEditing: editing)
-                }
-
-            case .shape:
-                LiquidGlassDivider()
-                LiquidGlassStrokeSizePicker(lineWidth: $store.lineWidth) { editing in
-                    store.applyLiveLineWidth(isEditing: editing)
-                }
-            }
-
-            if store.selectedID != nil {
-                LiquidGlassDivider()
-                LiquidGlassIconButton(
-                    symbol: "trash",
-                    help: "删除选中 (Delete)",
-                    tint: .red,
-                    size: 26,
-                    height: 24,
-                    iconSize: 13
-                ) {
-                    store.deleteSelected()
-                }
-            }
-        }
     }
 
     private var backdropControls: some View {

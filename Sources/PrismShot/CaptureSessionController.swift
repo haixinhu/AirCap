@@ -437,7 +437,7 @@ private class FrozenImageView: NSView {
 }
 
 @MainActor
-private final class AreaSelectionView: FrozenImageView, NSTextFieldDelegate {
+private final class AreaSelectionView: FrozenImageView {
     var onQuickFinish: ((NSRect) -> Void)?
     var onHoverSelecting: (() -> Void)?
     var onEnterInlineEdit: ((NSRect) -> Void)?
@@ -462,22 +462,36 @@ private final class AreaSelectionView: FrozenImageView, NSTextFieldDelegate {
     private var qrTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
 
-    // Annotation gesture state
-    private var dragStartDoc: CGPoint?
-    private var dragLastDoc: CGPoint?
-    private var draggingID: UUID?
-    private var resizeHandle: ResizeHandle?
-    private var resizeOriginAnnotation: Annotation?
-    private var draggingArrowEndpoint: Bool?
-    private var creating = false
-    private var changed = false
-    private var inlineTextContainer: NSView?
-    private var inlineTextField: NSTextField?
-    private var inlineTextID: UUID?
-    private var isDraftInlineText = false
-    private var isClosingInlineText = false
+    private lazy var interactionEngine = CanvasInteractionEngine(
+        supportsCropAndEffects: false,
+        docToView: { [weak self] point in
+            guard let self, let selection = self.selection else { return .zero }
+            return self.viewPoint(forDocPoint: point, selection: selection)
+        },
+        docRectToView: { [weak self] rect in
+            guard let self, let selection = self.selection else { return .zero }
+            return NSRect(
+                x: selection.minX + rect.minX,
+                y: selection.maxY - rect.maxY,
+                width: rect.width,
+                height: rect.height
+            )
+        },
+        zoomProvider: { 1.0 }
+    )
+    private lazy var textSession = InlineTextSession(
+        hostView: self,
+        storeProvider: { [weak self] in self?.editor },
+        docToView: { [weak self] point in
+            guard let self, let selection = self.selection else { return .zero }
+            return self.viewPoint(forDocPoint: point, selection: selection)
+        },
+        containerBounds: { [weak self] in self?.selection ?? .zero },
+        zoomProvider: { 1.0 },
+        onNeedsDisplay: { [weak self] in self?.needsDisplay = true }
+    )
 
-    var isInlineTextActive: Bool { inlineTextField != nil }
+    var isInlineTextActive: Bool { textSession.isActive }
 
     init(snapshot: DisplaySnapshot, allowInlineEdit: Bool) {
         self.allowInlineEdit = allowInlineEdit
@@ -521,9 +535,11 @@ private final class AreaSelectionView: FrozenImageView, NSTextFieldDelegate {
                 in: selection,
                 zoom: 1.0,
                 selectedID: editor.selectedID,
-                hiddenID: inlineTextID
+                hiddenID: textSession.activeAnnotationID
             )
-            drawSelectionHandles(editor: editor, in: selection)
+            if !textSession.isActive {
+                interactionEngine.drawHandles(for: editor)
+            }
             NSGraphicsContext.restoreGraphicsState()
 
             NSColor.white.withAlphaComponent(0.9).setStroke()
@@ -739,12 +755,8 @@ private final class AreaSelectionView: FrozenImageView, NSTextFieldDelegate {
         cancellables.removeAll()
         qrTask?.cancel()
         qrTask = nil
-        inlineTextField?.delegate = nil
-        inlineTextField?.removeFromSuperview()
-        inlineTextContainer?.removeFromSuperview()
-        inlineTextContainer = nil
-        inlineTextField = nil
-        inlineTextID = nil
+        textSession.close()
+        interactionEngine.reset()
         editor?.onCommitInlineText = nil
         editor?.onCancelInlineText = nil
         toolbarHost?.removeFromSuperview()
@@ -752,21 +764,13 @@ private final class AreaSelectionView: FrozenImageView, NSTextFieldDelegate {
     }
 
     private func syncInlineEditorLifecycle() {
-        guard let inlineTextID, let editor, let selection else { return }
-        let exists = editor.document.annotations.contains { $0.id == inlineTextID && $0.kind == .text }
-        if !exists || editor.selectedID != inlineTextID {
-            commitInlineText()
-            return
-        }
-        if let annotation = editor.document.annotations.first(where: { $0.id == inlineTextID }) {
-            styleInlineTextField(for: annotation, in: selection)
-        }
+        textSession.syncLifecycle()
     }
 
     var isEditingHexField: Bool { editor?.isEditingHexField == true }
 
     func handleKeyboardShortcut(event: NSEvent) -> Bool {
-        if inlineTextField != nil || isEditingHexField {
+        if textSession.isActive || isEditingHexField {
             // Let NSTextField + NSTextFieldDelegate handle all keys (IME-safe Enter/Esc/Delete)
             return false
         }
@@ -816,18 +820,16 @@ private final class AreaSelectionView: FrozenImageView, NSTextFieldDelegate {
     // MARK: - Inline Annotation Canvas Mouse Handling
 
     private func handleAnnotatingMouseDown(_ event: NSEvent) {
-        if inlineTextField != nil { commitInlineText() }
+        if textSession.isActive { commitInlineText() }
         guard let selection, let editor, let capturedResult else { return }
         let localInView = convert(event.locationInWindow, from: nil)
         guard selection.contains(localInView) else { return }
         let point = docPoint(fromViewPoint: localInView, selection: selection, docSize: editor.document.canvasSize)
 
         if event.clickCount == 2 {
-            if let textAnn = editor.document.annotations.reversed().first(where: {
-                $0.kind == .text && $0.hitTest(point)
-            }) {
+            if let textAnn = editor.document.hitTestAnnotation(at: point, matching: .text) {
                 editor.selectAnnotation(id: textAnn.id)
-                beginInlineText(textAnn, in: selection)
+                textSession.begin(textAnn, isDraft: false)
                 return
             }
             if editor.tool == .select {
@@ -837,120 +839,8 @@ private final class AreaSelectionView: FrozenImageView, NSTextFieldDelegate {
             }
         }
 
-        editor.beginGesture()
-        changed = false
-        dragStartDoc = point
-        dragLastDoc = point
-
-        if let selected = editor.document.annotations.first(where: { $0.id == editor.selectedID }) {
-            let viewPt = viewPoint(forDocPoint: point, selection: selection)
-            if selected.kind == .arrow {
-                let sPt = viewPoint(forDocPoint: selected.start, selection: selection)
-                let ePt = viewPoint(forDocPoint: selected.end, selection: selection)
-                if hypot(ePt.x - viewPt.x, ePt.y - viewPt.y) <= 12 {
-                    draggingArrowEndpoint = false
-                    draggingID = selected.id
-                    needsDisplay = true
-                    return
-                }
-                if hypot(sPt.x - viewPt.x, sPt.y - viewPt.y) <= 12 {
-                    draggingArrowEndpoint = true
-                    draggingID = selected.id
-                    needsDisplay = true
-                    return
-                }
-            } else if let handle = resizeHandle(at: viewPt, for: selected, in: selection) {
-                resizeHandle = handle
-                resizeOriginAnnotation = selected
-                draggingID = selected.id
-                needsDisplay = true
-                return
-            }
-        }
-
-        if editor.tool == .select {
-            if let hit = editor.document.annotations.reversed().first(where: { $0.hitTest(point) }) {
-                editor.selectAnnotation(id: hit.id)
-                draggingID = hit.id
-                layoutToolbar(for: selection)
-                needsDisplay = true
-                return
-            }
-            editor.selectAnnotation(id: nil)
-            draggingID = nil
-            layoutToolbar(for: selection)
-            needsDisplay = true
-            return
-        }
-
-        if editor.tool == .text {
-            if let existing = editor.document.annotations.reversed().first(where: { $0.kind == .text && $0.hitTest(point) }) {
-                editor.selectAnnotation(id: existing.id)
-                draggingID = existing.id
-                layoutToolbar(for: selection)
-                needsDisplay = true
-                return
-            }
-            editor.endGesture(changed: false)
-            let draft = editor.beginDraftTextAnnotation(at: point)
-            draggingID = nil
-            beginInlineText(draft, in: selection, isDraft: true)
-            layoutToolbar(for: selection)
-            needsDisplay = true
-            return
-        }
-
-        switch editor.tool {
-        case .select, .text:
-            break
-        case .counter:
-            if let existing = editor.document.annotations.reversed().first(where: {
-                $0.kind == .counter && $0.hitTest(point)
-            }) {
-                editor.selectAnnotation(id: existing.id)
-                draggingID = existing.id
-                layoutToolbar(for: selection)
-                needsDisplay = true
-                return
-            }
-            editor.endGesture(changed: false)
-            let added = editor.addCounter(at: point)
-            draggingID = added.id
-            creating = true
-        case .freehand:
-            let ann = Annotation(
-                kind: .freehand,
-                start: point,
-                end: point,
-                color: editor.rgbaColor(),
-                lineWidth: editor.lineWidth,
-                points: [point]
-            )
-            editor.document.annotations.append(ann)
-            editor.selectedID = ann.id
-            draggingID = ann.id
-            creating = true
-        case .arrow, .rectangle, .ellipse, .blur:
-            let kind: AnnotationKind = switch editor.tool {
-            case .arrow: .arrow
-            case .rectangle: .rectangle
-            case .ellipse: .ellipse
-            default: .blur
-            }
-            let ann = Annotation(
-                kind: kind,
-                start: point,
-                end: point,
-                color: editor.rgbaColor(),
-                lineWidth: editor.lineWidth,
-                blurIntensity: editor.blurIntensity
-            )
-            editor.document.annotations.append(ann)
-            editor.selectedID = ann.id
-            draggingID = ann.id
-            creating = true
-        default:
-            break
+        interactionEngine.begin(at: point, in: editor) { [weak self] draft in
+            self?.textSession.begin(draft, isDraft: true)
         }
         layoutToolbar(for: selection)
         needsDisplay = true
@@ -960,346 +850,26 @@ private final class AreaSelectionView: FrozenImageView, NSTextFieldDelegate {
         guard let selection, let editor else { return }
         let local = convert(event.locationInWindow, from: nil)
         let point = docPoint(fromViewPoint: local, selection: selection, docSize: editor.document.canvasSize)
-        defer { dragLastDoc = point }
-
-        if let isStart = draggingArrowEndpoint, let draggingID,
-           let idx = editor.document.annotations.firstIndex(where: { $0.id == draggingID }) {
-            editor.document.annotations[idx] = AnnotationResizeGeometry.moveArrowEndpoint(
-                editor.document.annotations[idx],
-                isStart: isStart,
-                to: point
-            )
-            changed = true
-            needsDisplay = true
-            return
-        }
-        if let resizeHandle, let draggingID,
-           let origin = resizeOriginAnnotation,
-           let idx = editor.document.annotations.firstIndex(where: { $0.id == draggingID }) {
-            let resized = AnnotationResizeGeometry.resizeFromVisualPoint(
-                origin,
-                handle: resizeHandle,
-                to: point
-            )
-            editor.document.annotations[idx] = resized
-            if resized.kind == .text {
-                editor.textSize = resized.textSize
-            } else if resized.kind == .counter {
-                editor.counterDiameter = max(24, min(64, resized.bounds.width))
-            }
-            changed = true
-            needsDisplay = true
-            return
-        }
-        guard let draggingID,
-              let idx = editor.document.annotations.firstIndex(where: { $0.id == draggingID }) else { return }
-
-        if creating, editor.tool == .counter, let dragStartDoc {
-            let dist = hypot(point.x - dragStartDoc.x, point.y - dragStartDoc.y)
-            if dist > 8.0 {
-                let radius = max(12.0, min(48.0, dist))
-                editor.document.annotations[idx].start = CGPoint(x: dragStartDoc.x - radius, y: dragStartDoc.y - radius)
-                editor.document.annotations[idx].end = CGPoint(x: dragStartDoc.x + radius, y: dragStartDoc.y + radius)
-                editor.counterDiameter = max(24.0, min(64.0, radius * 2.0))
-                needsDisplay = true
-            }
-            return
-        }
-
-        if creating, editor.tool == .freehand {
-            let last = editor.document.annotations[idx].points.last
-            if last == nil || hypot(point.x - last!.x, point.y - last!.y) >= 1.5 {
-                editor.document.annotations[idx].points.append(point)
-                editor.document.annotations[idx].end = point
-                changed = true
-                needsDisplay = true
-            }
-            return
-        }
-        if creating, let dragStartDoc {
-            var end = point
-            if event.modifierFlags.contains(.shift), editor.tool != .arrow {
-                let side = max(abs(point.x - dragStartDoc.x), abs(point.y - dragStartDoc.y))
-                end = CGPoint(
-                    x: dragStartDoc.x + (point.x >= dragStartDoc.x ? side : -side),
-                    y: dragStartDoc.y + (point.y >= dragStartDoc.y ? side : -side)
-                )
-            }
-            editor.document.annotations[idx].end = end
-        } else if let dragLastDoc {
-            editor.document.annotations[idx].translate(by: CGVector(
-                dx: point.x - dragLastDoc.x,
-                dy: point.y - dragLastDoc.y
-            ))
-        }
-        changed = true
+        interactionEngine.update(to: point, square: event.modifierFlags.contains(.shift), in: editor)
         needsDisplay = true
     }
 
     private func handleAnnotatingMouseUp() {
-        if inlineTextField != nil && draggingID == nil && !creating { return }
         guard let editor, let selection else { return }
-        if creating, let draggingID,
-           let ann = editor.document.annotations.first(where: { $0.id == draggingID }),
-           ann.kind != .arrow, ann.kind != .counter, ann.bounds.width < 2 && ann.bounds.height < 2 {
-            editor.document.annotations.removeAll { $0.id == draggingID }
-            editor.selectedID = nil
-        } else if creating, let draggingID,
-                  editor.document.annotations.first(where: { $0.id == draggingID })?.kind == .counter {
-            changed = false
-        } else {
-            changed = changed || creating
-        }
-        editor.endGesture(changed: changed)
-        dragStartDoc = nil
-        dragLastDoc = nil
-        draggingID = nil
-        resizeHandle = nil
-        resizeOriginAnnotation = nil
-        draggingArrowEndpoint = nil
-        creating = false
-        changed = false
+        interactionEngine.finish(in: editor, isInlineTextActive: textSession.isActive)
         layoutToolbar(for: selection)
         needsDisplay = true
     }
 
-    private func beginInlineText(_ annotation: Annotation, in selection: NSRect, isDraft: Bool = false) {
-        closeInlineTextField()
-        isDraftInlineText = isDraft
-        inlineTextID = annotation.id
-
-        let layout = inlineTextLayout(for: annotation, text: annotation.text, in: selection)
-        let container = NSView(frame: layout.containerFrame)
-        container.wantsLayer = true
-
-        let field = NSTextField(frame: layout.fieldFrame)
-        field.delegate = self
-        field.stringValue = annotation.text
-        field.placeholderString = "输入文字…"
-        field.isBordered = false
-        field.isBezeled = false
-        field.focusRingType = .none
-        field.drawsBackground = false
-        field.backgroundColor = .clear
-        field.lineBreakMode = .byWordWrapping
-        field.usesSingleLineMode = false
-        field.cell?.wraps = true
-        field.cell?.isScrollable = false
-
-        field.isEditable = true
-        field.isSelectable = true
-        container.addSubview(field)
-        inlineTextContainer = container
-        inlineTextField = field
-        styleInlineTextField(for: annotation, in: selection)
-        addSubview(container)
-        editor?.isEditingInlineText = true
-        window?.makeFirstResponder(field)
-        styleInlineTextField(for: annotation, in: selection)
-        if !annotation.text.isEmpty {
-            field.currentEditor()?.selectAll(nil)
-        }
-        needsDisplay = true
-    }
-
-    private func styleInlineTextField(for annotation: Annotation, in selection: NSRect) {
-        guard let container = inlineTextContainer, let field = inlineTextField else { return }
-        let targetFont = NSFont.systemFont(ofSize: annotation.textSize, weight: .semibold)
-        let color = NSColor(
-            srgbRed: annotation.color.red,
-            green: annotation.color.green,
-            blue: annotation.color.blue,
-            alpha: annotation.color.alpha
-        )
-        let lum = 0.2126 * annotation.color.red + 0.7152 * annotation.color.green + 0.0722 * annotation.color.blue
-        let targetTextColor: NSColor
-        let targetAlignment: NSTextAlignment
-        if annotation.textBackground != nil {
-            container.layer?.backgroundColor = color.withAlphaComponent(0.94).cgColor
-            targetTextColor = lum > 0.68
-                ? NSColor(srgbRed: 0.10, green: 0.11, blue: 0.14, alpha: 1.0)
-                : NSColor.white
-            targetAlignment = .center
-        } else {
-            targetTextColor = color
-            targetAlignment = .left
-            container.layer?.backgroundColor = (lum > 0.60
-                ? NSColor.black.withAlphaComponent(0.72)
-                : NSColor.white.withAlphaComponent(0.92)).cgColor
-        }
-        container.layer?.borderWidth = 1.5
-        container.layer?.borderColor = NSColor.controlAccentColor.cgColor
-
-        let liveText = field.currentEditor()?.string ?? field.stringValue
-        let layout = inlineTextLayout(for: annotation, text: liveText, in: selection)
-        container.frame = layout.containerFrame
-        field.frame = layout.fieldFrame
-        container.layer?.cornerRadius = annotation.textBackground != nil
-            ? min(10.0, layout.containerFrame.height * 0.38)
-            : 6.0
-
-        let placeholderStyle = NSMutableParagraphStyle()
-        placeholderStyle.alignment = targetAlignment
-        let placeholderAttr = NSAttributedString(
-            string: "输入文字…",
-            attributes: [
-                .font: targetFont,
-                .foregroundColor: targetTextColor.withAlphaComponent(0.58),
-                .paragraphStyle: placeholderStyle
-            ]
-        )
-
-        if let textView = field.currentEditor() as? NSTextView {
-            textView.font = targetFont
-            textView.textColor = targetTextColor
-            textView.insertionPointColor = targetTextColor
-            textView.alignment = targetAlignment
-            var typing = textView.typingAttributes
-            typing[.font] = targetFont
-            typing[.foregroundColor] = targetTextColor
-            textView.typingAttributes = typing
-            if !textView.hasMarkedText(), let storage = textView.textStorage, storage.length > 0 {
-                let fullRange = NSRange(location: 0, length: storage.length)
-                storage.beginEditing()
-                storage.addAttribute(.font, value: targetFont, range: fullRange)
-                storage.addAttribute(.foregroundColor, value: targetTextColor, range: fullRange)
-                storage.endEditing()
-            }
-            if textView.string.isEmpty {
-                field.placeholderAttributedString = placeholderAttr
-            }
-        } else {
-            field.font = targetFont
-            field.textColor = targetTextColor
-            field.alignment = targetAlignment
-            field.placeholderAttributedString = placeholderAttr
-        }
-    }
-
-    private func inlineTextLayout(for annotation: Annotation, text: String, in selection: NSRect) -> (containerFrame: NSRect, fieldFrame: NSRect) {
-        let displayText = text.isEmpty ? "输入文字…" : text
-        let font = NSFont.systemFont(ofSize: annotation.textSize, weight: .semibold)
-        let padX: CGFloat = annotation.textBackground != nil
-            ? max(8, annotation.textPillPadding.width)
-            : 6
-        let padY: CGFloat = annotation.textBackground != nil
-            ? max(4, annotation.textPillPadding.height)
-            : 4
-        let originView = viewPoint(forDocPoint: annotation.bounds.origin, selection: selection)
-        let maxFieldW = max(120, selection.maxX - originView.x - padX * 2 - 12)
-        let measured = (displayText as NSString).boundingRect(
-            with: NSSize(width: maxFieldW, height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: font]
-        )
-        let fieldW = max(92, ceil(measured.width) + 20)
-        let fieldH = max(ceil(annotation.textSize * 1.4), ceil(measured.height) + 6)
-        let containerW = fieldW + padX * 2
-        let containerH = fieldH + padY * 2
-        var containerFrame = NSRect(
-            x: originView.x - padX,
-            y: originView.y - containerH + padY,
-            width: containerW,
-            height: containerH
-        )
-        if containerFrame.maxX > selection.maxX - 4 {
-            containerFrame.origin.x = max(selection.minX + 4, selection.maxX - 4 - containerFrame.width)
-        }
-        if containerFrame.minX < selection.minX + 4 {
-            containerFrame.origin.x = selection.minX + 4
-        }
-        if containerFrame.minY < selection.minY + 4 {
-            containerFrame.origin.y = selection.minY + 4
-        }
-        if containerFrame.maxY > selection.maxY - 4 {
-            containerFrame.origin.y = max(selection.minY + 4, selection.maxY - 4 - containerFrame.height)
-        }
-        let fieldFrame = NSRect(
-            x: padX,
-            y: padY,
-            width: max(24, containerFrame.width - padX * 2),
-            height: max(18, containerFrame.height - padY * 2)
-        )
-        return (containerFrame, fieldFrame)
-    }
-
-    func controlTextDidChange(_ obj: Notification) {
-        guard let container = inlineTextContainer,
-              let field = inlineTextField,
-              let id = inlineTextID,
-              let selection,
-              let annotation = editor?.document.annotations.first(where: { $0.id == id }) else { return }
-        let liveText = field.currentEditor()?.string ?? field.stringValue
-        let layout = inlineTextLayout(for: annotation, text: liveText, in: selection)
-        container.frame = layout.containerFrame
-        field.frame = layout.fieldFrame
-        if annotation.textBackground != nil {
-            container.layer?.cornerRadius = min(10.0, layout.containerFrame.height * 0.38)
-        }
-    }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-            let flags = NSApp.currentEvent?.modifierFlags ?? []
-            if flags.contains(.shift) || flags.contains(.option) {
-                textView.insertNewlineIgnoringFieldEditor(nil)
-                return true
-            }
-            commitInlineText()
-            return true
-        }
-        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            cancelInlineText()
-            return true
-        }
-        return false
-    }
-
-    func controlTextDidEndEditing(_ obj: Notification) {
-        guard !isClosingInlineText else { return }
-        commitInlineText()
-    }
-
     private func commitInlineText() {
-        guard !isClosingInlineText, let field = inlineTextField, let id = inlineTextID else { return }
-        isClosingInlineText = true
-        let value = field.currentEditor()?.string ?? field.stringValue
-        let wasDraft = isDraftInlineText
-        closeInlineTextField()
-        if wasDraft {
-            editor?.commitDraftTextAnnotation(id: id, text: value)
-        } else {
-            editor?.updateText(id: id, text: value)
-        }
-        isClosingInlineText = false
+        textSession.commit()
     }
 
     private func cancelInlineText() {
-        guard !isClosingInlineText else { return }
-        isClosingInlineText = true
-        let id = inlineTextID
-        let wasDraft = isDraftInlineText
-        closeInlineTextField()
-        if wasDraft, let id {
-            editor?.discardDraftTextAnnotation(id: id)
-        }
-        isClosingInlineText = false
+        textSession.cancel()
     }
 
-    private func closeInlineTextField() {
-        inlineTextField?.delegate = nil
-        inlineTextField?.removeFromSuperview()
-        inlineTextContainer?.removeFromSuperview()
-        inlineTextContainer = nil
-        inlineTextField = nil
-        inlineTextID = nil
-        isDraftInlineText = false
-        editor?.isEditingInlineText = false
-        window?.makeFirstResponder(self)
-        needsDisplay = true
-    }
-
-    // MARK: - Loupe & Handles Drawing
+    // MARK: - Loupe & Helpers
 
     private func drawLoupe(at point: NSPoint) {
         let loupeSize: CGFloat = 120
@@ -1392,56 +962,6 @@ private final class AreaSelectionView: FrozenImageView, NSTextFieldDelegate {
         NSColor.white.withAlphaComponent(0.35).setStroke()
         cardPath.lineWidth = 1
         cardPath.stroke()
-    }
-
-    private func drawSelectionHandles(editor: EditorStore, in selection: NSRect) {
-        guard inlineTextField == nil,
-              let selected = editor.document.annotations.first(where: { $0.id == editor.selectedID }) else { return }
-        NSColor.controlAccentColor.setFill()
-        if selected.kind == .arrow {
-            for pt in [viewPoint(forDocPoint: selected.start, selection: selection),
-                       viewPoint(forDocPoint: selected.end, selection: selection)] {
-                let path = NSBezierPath(ovalIn: NSRect(x: pt.x - 5, y: pt.y - 5, width: 10, height: 10))
-                path.fill()
-                NSColor.white.setStroke()
-                path.lineWidth = 1.5
-                path.stroke()
-            }
-            return
-        }
-        for pt in handleLocations(for: selected, in: selection).values {
-            let path = NSBezierPath(rect: NSRect(x: pt.x - 4, y: pt.y - 4, width: 8, height: 8))
-            path.fill()
-            NSColor.white.setStroke()
-            path.lineWidth = 1
-            path.stroke()
-        }
-    }
-
-    private func resizeHandle(at point: NSPoint, for annotation: Annotation, in selection: NSRect) -> ResizeHandle? {
-        handleLocations(for: annotation, in: selection).first(where: {
-            hypot($0.value.x - point.x, $0.value.y - point.y) <= 12
-        })?.key
-    }
-
-    private func handleLocations(for annotation: Annotation, in selection: NSRect) -> [ResizeHandle: NSPoint] {
-        let b = annotation.visualBounds
-        let rect = NSRect(
-            x: selection.minX + b.minX,
-            y: selection.maxY - b.maxY,
-            width: b.width,
-            height: b.height
-        )
-        return [
-            .northWest: NSPoint(x: rect.minX, y: rect.maxY),
-            .north: NSPoint(x: rect.midX, y: rect.maxY),
-            .northEast: NSPoint(x: rect.maxX, y: rect.maxY),
-            .east: NSPoint(x: rect.maxX, y: rect.midY),
-            .southEast: NSPoint(x: rect.maxX, y: rect.minY),
-            .south: NSPoint(x: rect.midX, y: rect.minY),
-            .southWest: NSPoint(x: rect.minX, y: rect.minY),
-            .west: NSPoint(x: rect.minX, y: rect.midY)
-        ]
     }
 
     private func docPoint(fromViewPoint point: NSPoint, selection: NSRect, docSize: CGSize) -> CGPoint {

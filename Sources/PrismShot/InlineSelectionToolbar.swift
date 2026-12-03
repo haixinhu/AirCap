@@ -127,98 +127,16 @@ struct InlineSelectionToolbar: View {
                 }
 
                 // Secondary context attributes capsule
-                if let kind = activeContextKind {
-                    HStack(spacing: 10) {
-                        if kind != .blur {
-                            InlineAnnotationColorPicker(
-                                selectedColor: $editor.color,
-                                usePopover: true,
-                                onHexFocusChange: { editor.isEditingHexField = $0 }
-                            ) { isEditing in
-                                editor.applyLiveColor(isEditing: isEditing)
-                            }
-                        }
-
-                        switch kind {
-                        case .counter:
-                            LiquidGlassDivider()
-                            Stepper(
-                                "编号 \(editor.nextCounterValue)",
-                                value: Binding(
-                                    get: { editor.nextCounterValue },
-                                    set: { editor.updateSelectedCounterNumber($0) }
-                                ),
-                                in: 1...99
-                            )
-                            .controlSize(.small)
-                            LiquidGlassDivider()
-                            LiquidGlassCounterSizePicker(diameter: $editor.counterDiameter) {
-                                editor.applyLiveCounterDiameter()
-                            }
-                        case .blur:
-                            LiquidGlassBlurStrengthPicker(intensity: $editor.blurIntensity) { editing in
-                                editor.applyLiveBlurIntensity(isEditing: editing)
-                            }
-                        case .text:
-                            LiquidGlassDivider()
-                            LiquidGlassTextSizePicker(textSize: $editor.textSize) {
-                                editor.applyLiveTextSize()
-                            }
-                            LiquidGlassDivider()
-                            LiquidGlassTextBackgroundToggle(isEnabled: $editor.textBackgroundEnabled) {
-                                editor.applyLiveTextBackground()
-                            }
-                        case .shape:
-                            LiquidGlassDivider()
-                            LiquidGlassStrokeSizePicker(lineWidth: $editor.lineWidth) { editing in
-                                editor.applyLiveLineWidth(isEditing: editing)
-                            }
-                        }
-
-                        if editor.selectedID != nil {
-                            LiquidGlassDivider()
-                            LiquidGlassIconButton(
-                                symbol: "trash",
-                                help: "删除选中 (Delete)",
-                                tint: .red,
-                                size: 28,
-                                height: 26,
-                                iconSize: 13.5
-                            ) {
-                                editor.deleteSelected()
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .glassEffect(.regular, in: .capsule)
-                    .transition(.scale.combined(with: .opacity))
+                if let kind = AnnotationContextKind.resolve(for: editor) {
+                    AnnotationAttributesBar(store: editor, kind: kind, compact: true)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .glassEffect(.regular, in: .capsule)
+                        .transition(.scale.combined(with: .opacity))
                 }
             }
         }
         .padding(10)
-    }
-
-    private enum InlineContextKind {
-        case shape, counter, text, blur
-    }
-
-    private var activeContextKind: InlineContextKind? {
-        if let selected = editor.selectedAnnotation {
-            switch selected.kind {
-            case .counter: return .counter
-            case .text: return .text
-            case .blur: return .blur
-            default: return .shape
-            }
-        }
-        switch editor.tool {
-        case .select, .crop: return nil
-        case .counter: return .counter
-        case .text: return .text
-        case .blur: return .blur
-        default: return .shape
-        }
     }
 
     @ViewBuilder
