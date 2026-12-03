@@ -132,7 +132,8 @@ struct InlineSelectionToolbar: View {
                         if kind != .blur {
                             InlineAnnotationColorPicker(
                                 selectedColor: $editor.color,
-                                usePopover: false
+                                usePopover: true,
+                                onHexFocusChange: { editor.isEditingHexField = $0 }
                             ) { isEditing in
                                 editor.applyLiveColor(isEditing: isEditing)
                             }

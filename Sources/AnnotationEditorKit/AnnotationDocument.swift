@@ -79,7 +79,7 @@ public struct AnnotationDocument: Sendable {
             translationX: -extent.origin.x,
             y: -extent.origin.y
         ))
-        guard let rotated = CIContext(options: nil).createCGImage(
+        guard let rotated = SharedRenderResources.ciContext.createCGImage(
             normalized,
             from: normalized.extent
         ) else {

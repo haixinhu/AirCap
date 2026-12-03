@@ -53,6 +53,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
                     ),
                     display: true
                 )
+                editor.updateAutoFit(for: CGSize(width: targetW, height: max(200, targetH - 96)))
                 editor.resetZoomToFit()
             } else if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(window.frame) }) {
                 let size = window.frame.size
@@ -80,6 +81,7 @@ private struct DeepEditorRootView: View {
         Group {
             if let editor = store.editor {
                 EditorView(store: editor, captureStore: store)
+                    .id(ObjectIdentifier(editor))
             } else {
                 Text("暂无待编辑截图。可通过菜单栏或全局热键截图。")
                     .foregroundStyle(.secondary)

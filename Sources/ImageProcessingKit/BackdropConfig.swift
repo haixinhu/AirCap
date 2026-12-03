@@ -1,8 +1,9 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import os
 
-public struct BackdropColor: Sendable, Equatable {
+public struct BackdropColor: Sendable, Equatable, Hashable {
     public var red: Double
     public var green: Double
     public var blue: Double
@@ -24,7 +25,7 @@ public struct BackdropColor: Sendable, Equatable {
     }
 }
 
-public struct BackdropGlow: Sendable, Equatable {
+public struct BackdropGlow: Sendable, Equatable, Hashable {
     public var color: BackdropColor
     public var center: CGPoint
     public var radius: Double
@@ -34,9 +35,16 @@ public struct BackdropGlow: Sendable, Equatable {
         self.center = center
         self.radius = radius
     }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(color)
+        hasher.combine(center.x)
+        hasher.combine(center.y)
+        hasher.combine(radius)
+    }
 }
 
-public struct BackdropConfig: Sendable, Equatable {
+public struct BackdropConfig: Sendable, Equatable, Hashable {
     public var padding: Double
     public var cornerRadius: Double
     public var shadowRadius: Double
@@ -487,7 +495,27 @@ public enum BackdropPalette {
         )
     }
 
+    private struct PaletteCacheState {
+        var entries: [ObjectIdentifier: (BackdropColor, BackdropColor, Double)] = [:]
+        var order: [ObjectIdentifier] = []
+    }
+
+    private static let paletteCacheLock = OSAllocatedUnfairLock(initialState: PaletteCacheState())
+    private static let maxPaletteEntries = 16
+
     private static func samplePalette(from image: CGImage) -> (BackdropColor, BackdropColor, Double) {
+        let key = ObjectIdentifier(image)
+        if let hit = paletteCacheLock.withLock({ state -> (BackdropColor, BackdropColor, Double)? in
+            guard let value = state.entries[key] else { return nil }
+            if let idx = state.order.firstIndex(of: key) {
+                state.order.remove(at: idx)
+                state.order.append(key)
+            }
+            return value
+        }) {
+            return hit
+        }
+
         let side = 16
         var pixels = [UInt8](repeating: 0, count: side * side * 4)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -552,7 +580,18 @@ public enum BackdropPalette {
             green: mix(primary.green, 0.55, 0.20),
             blue: mix(primary.blue, 0.85, 0.28)
         )
-        return (primary, secondary, luminance)
+        let result = (primary, secondary, luminance)
+        paletteCacheLock.withLock { state in
+            if state.entries[key] == nil {
+                state.order.append(key)
+            }
+            state.entries[key] = result
+            while state.order.count > maxPaletteEntries {
+                let oldest = state.order.removeFirst()
+                state.entries.removeValue(forKey: oldest)
+            }
+        }
+        return result
     }
 
     private static func mix(_ a: Double, _ b: Double, _ t: Double) -> Double {
@@ -561,7 +600,145 @@ public enum BackdropPalette {
 }
 
 public enum BackdropRenderer {
+    private struct RenderCacheKey: Hashable {
+        let imageID: ObjectIdentifier
+        let config: BackdropConfig
+        let pixelWidth: Int
+        let pixelHeight: Int
+    }
+
+    private struct RenderCacheState {
+        var entries: [RenderCacheKey: CGImage] = [:]
+        var order: [RenderCacheKey] = []
+    }
+
+    private static let renderCacheLock = OSAllocatedUnfairLock(initialState: RenderCacheState())
+    private static let maxRenderCacheEntries = 8
+    private static let maxCachedSidePixels = 4096
+
+    public static func clearCache() {
+        renderCacheLock.withLock { state in
+            state.entries.removeAll(keepingCapacity: false)
+            state.order.removeAll(keepingCapacity: false)
+        }
+    }
+
     public static func draw(
+        image: CGImage,
+        logicalSize: CGSize,
+        config: BackdropConfig,
+        in rect: NSRect,
+        zoom: Double
+    ) {
+        if let cgContext = NSGraphicsContext.current?.cgContext {
+            let deviceSize = cgContext.convertToDeviceSpace(rect.size)
+            let pixelW = max(1, Int(abs(deviceSize.width).rounded()))
+            let pixelH = max(1, Int(abs(deviceSize.height).rounded()))
+            if pixelW <= maxCachedSidePixels && pixelH <= maxCachedSidePixels {
+                let key = RenderCacheKey(
+                    imageID: ObjectIdentifier(image),
+                    config: config,
+                    pixelWidth: pixelW,
+                    pixelHeight: pixelH
+                )
+                if let cached = cachedComposite(for: key) {
+                    cgContext.saveGState()
+                    cgContext.interpolationQuality = .high
+                    cgContext.draw(cached, in: rect)
+                    cgContext.restoreGState()
+                    return
+                }
+                if let offscreen = renderCompositeOffscreen(
+                    image: image,
+                    logicalSize: logicalSize,
+                    config: config,
+                    pixelWidth: pixelW,
+                    pixelHeight: pixelH,
+                    targetSize: rect.size,
+                    zoom: zoom
+                ) {
+                    storeComposite(offscreen, for: key)
+                    cgContext.saveGState()
+                    cgContext.interpolationQuality = .high
+                    cgContext.draw(offscreen, in: rect)
+                    cgContext.restoreGState()
+                    return
+                }
+            }
+        }
+        drawDirect(image: image, logicalSize: logicalSize, config: config, in: rect, zoom: zoom)
+    }
+
+    private static func cachedComposite(for key: RenderCacheKey) -> CGImage? {
+        renderCacheLock.withLock { state in
+            guard let img = state.entries[key] else { return nil }
+            if let idx = state.order.firstIndex(of: key) {
+                state.order.remove(at: idx)
+                state.order.append(key)
+            }
+            return img
+        }
+    }
+
+    private static func storeComposite(_ image: CGImage, for key: RenderCacheKey) {
+        renderCacheLock.withLock { state in
+            if state.entries[key] == nil {
+                state.order.append(key)
+            }
+            state.entries[key] = image
+            while state.order.count > maxRenderCacheEntries {
+                let oldest = state.order.removeFirst()
+                state.entries.removeValue(forKey: oldest)
+            }
+        }
+    }
+
+    private static func renderCompositeOffscreen(
+        image: CGImage,
+        logicalSize: CGSize,
+        config: BackdropConfig,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        targetSize: CGSize,
+        zoom: Double
+    ) -> CGImage? {
+        guard targetSize.width > 0, targetSize.height > 0,
+              let representation = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: pixelWidth,
+                pixelsHigh: pixelHeight,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+              ),
+              let nsContext = NSGraphicsContext(bitmapImageRep: representation) else {
+            return nil
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsContext
+        nsContext.imageInterpolation = .high
+        let cg = nsContext.cgContext
+        cg.scaleBy(
+            x: CGFloat(pixelWidth) / targetSize.width,
+            y: CGFloat(pixelHeight) / targetSize.height
+        )
+        drawDirect(
+            image: image,
+            logicalSize: logicalSize,
+            config: config,
+            in: NSRect(origin: .zero, size: targetSize),
+            zoom: zoom
+        )
+        nsContext.flushGraphics()
+        NSGraphicsContext.restoreGraphicsState()
+        return representation.cgImage
+    }
+
+    private static func drawDirect(
         image: CGImage,
         logicalSize: CGSize,
         config: BackdropConfig,
@@ -649,7 +826,8 @@ public enum BackdropRenderer {
             cgContext.beginTransparencyLayer(auxiliaryInfo: nil)
             NSGraphicsContext.saveGraphicsState()
             roundedPath.addClip()
-            NSImage(cgImage: image, size: logicalSize).draw(in: content)
+            cgContext.interpolationQuality = .high
+            cgContext.draw(image, in: content)
             NSGraphicsContext.restoreGraphicsState()
             cgContext.endTransparencyLayer()
             cgContext.restoreGState()

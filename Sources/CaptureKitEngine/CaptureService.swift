@@ -53,8 +53,9 @@ public enum CaptureService {
         try ensurePermission()
         let content = try await sharedContent()
         var snapshots: [DisplaySnapshot] = []
+        let ownApps = ownApplications(in: content)
         for display in content.displays {
-            snapshots.append(try await snapshot(display: display))
+            snapshots.append(try await snapshot(display: display, excludingApplications: ownApps))
         }
         return snapshots
     }
@@ -66,7 +67,7 @@ public enum CaptureService {
         guard let display = content.displays.first(where: { $0.displayID == id }) else {
             throw CaptureError.displayNotFound
         }
-        let snapshot = try await snapshot(display: display)
+        let snapshot = try await snapshot(display: display, excludingApplications: ownApplications(in: content))
         return CapturedImage(
             image: snapshot.image,
             scale: snapshot.scale,
@@ -82,7 +83,7 @@ public enum CaptureService {
         let content = try await sharedContent()
         guard let display = content.displays.first else { throw CaptureError.noDisplay }
         let start = ContinuousClock.now
-        let snapshot = try await snapshot(display: display)
+        let snapshot = try await snapshot(display: display, excludingApplications: ownApplications(in: content))
         return CapturePOCResult(
             image: snapshot.image,
             displayID: snapshot.displayID,
@@ -201,7 +202,7 @@ public enum CaptureService {
         guard let display = content.displays.first(where: { $0.displayID == region.displayID }) else {
             throw CaptureError.displayNotFound
         }
-        let snapshot = try await snapshot(display: display)
+        let snapshot = try await snapshot(display: display, excludingApplications: ownApplications(in: content))
         let cropped = try crop(snapshot: snapshot, localRect: region.localRect, saveAsPrevious: false)
         return CapturedImage(
             image: cropped.image,
@@ -217,9 +218,21 @@ public enum CaptureService {
         try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
     }
 
+    private static func ownApplications(in content: SCShareableContent) -> [SCRunningApplication] {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        return content.applications.filter { $0.processID == pid }
+    }
+
     @concurrent
-    private static func snapshot(display: SCDisplay) async throws -> DisplaySnapshot {
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+    private static func snapshot(
+        display: SCDisplay,
+        excludingApplications: [SCRunningApplication]
+    ) async throws -> DisplaySnapshot {
+        let filter = SCContentFilter(
+            display: display,
+            excludingApplications: excludingApplications,
+            exceptingWindows: []
+        )
         let configuration = SCScreenshotConfiguration()
         configuration.width = max(1, Int(ceil(filter.contentRect.width * CGFloat(filter.pointPixelScale))))
         configuration.height = max(1, Int(ceil(filter.contentRect.height * CGFloat(filter.pointPixelScale))))

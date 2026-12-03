@@ -45,7 +45,7 @@ final class EditorStore: ObservableObject {
     @Published var document: AnnotationDocument
     @Published var selectedID: UUID?
     @Published var tool: EditorTool = .select
-    @Published var color = Color(.sRGB, red: 0.94, green: 0.24, blue: 0.24, opacity: 1)
+    @Published var color = Color(.sRGB, red: 1.0, green: 0.231, blue: 0.188, opacity: 1)
     @Published var lineWidth = 4.0
     @Published var text = "文本标注"
     @Published var textSize = 24.0

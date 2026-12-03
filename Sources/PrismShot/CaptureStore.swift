@@ -78,7 +78,7 @@ final class CaptureStore: ObservableObject {
         do {
             try ensurePermission()
             hideMainWindow()
-            try await Task.sleep(for: .milliseconds(180))
+            try await Task.sleep(for: .milliseconds(35))
             let outcome = try await session.captureInteractiveSession()
             await handleInteractiveOutcome(outcome)
         } catch CaptureError.cancelled {
@@ -96,7 +96,7 @@ final class CaptureStore: ObservableObject {
         do {
             try ensurePermission()
             hideMainWindow()
-            try await Task.sleep(for: .milliseconds(180))
+            try await Task.sleep(for: .milliseconds(35))
             let quick = try await session.captureQuickRegion()
             quickOCR.present(image: quick.captured.image, near: quick.screenRect, autoTranslate: autoTranslate)
             status = autoTranslate ? "正在识别并翻译选中区域" : "正在识别选中区域文字"
@@ -284,7 +284,7 @@ final class CaptureStore: ObservableObject {
         do {
             try ensurePermission()
             hideMainWindow()
-            try await Task.sleep(for: .milliseconds(180))
+            try await Task.sleep(for: .milliseconds(35))
             let result = try await operation()
             present(result)
             succeeded = true

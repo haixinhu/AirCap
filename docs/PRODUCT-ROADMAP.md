@@ -26,8 +26,9 @@
   - 极简浮窗重构（`QuickResultPanel` 单红灯 + `[ 识字 | 翻译 ]` 原生分段 + `0.6s` 防抖自动重译）；
   - 修复形式化审计发现的 **6 条隐式不变量反例**（锚边守恒、裁剪亚像素零漂移、WCAG AA 全色域对比度、裁剪同步背景参数、WYSIWYG 留白区命中裁剪、有界撤销栈与编号唯一递增）；
   - 编写 **10 组确定性随机属性测试（`SplitMix64`）** 构建回归安全网。
-- **M1-2**：
-  - **100× 渲染提速**：全局共享 Metal GPU `CIContext` + 模糊/Backdrop 离屏 `CGImage` 缓存 + `CGContext.draw` 直绘 + 主色采样缓存 + 压缩截屏前固定等待。
+- **✅ M1-2（已完成）**：
+  - **100× 渲染提速**：全局共享 Metal GPU `CIContext` + 模糊/Backdrop 离屏 `CGImage` LRU 缓存 + `CGContext.draw` 直绘 + 主色采样缓存 + `ScreenCaptureKit` 进程级排除与 35ms 快速截屏。
+  - **体验微调**：Apple HIG 5 色默认色盘、精简栏开启色轮、双击复制限 `.select` 空态、修复 `62%` 首帧缩放。
 - **M1-3**：
   - **代码库瘦身 ~45%–50%**：统一画布交互引擎（`CanvasInteractionEngine` + `InlineTextSession`）、合并共享属性栏、`EditorStore` 泛型化样式事务、剥离生产目标内嵌 `*Verification.swift`；
   - 工程与 App 显示名统一更名为 **AirCap（轻截）**。

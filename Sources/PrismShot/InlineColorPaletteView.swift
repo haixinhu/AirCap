@@ -278,12 +278,11 @@ struct InlineAnnotationColorPicker: View {
     @State private var showCustom = false
 
     private static let presets: [(name: String, color: Color)] = [
-        ("红色", Color(red: 0.94, green: 0.24, blue: 0.24)),
-        ("琥珀", Color(red: 0.98, green: 0.68, blue: 0.14)),
-        ("翠绿", Color(red: 0.16, green: 0.76, blue: 0.44)),
-        ("晴蓝", Color(red: 0.16, green: 0.52, blue: 0.98)),
-        ("纯白", Color(red: 0.98, green: 0.98, blue: 0.99)),
-        ("炭黑", Color(red: 0.14, green: 0.16, blue: 0.20))
+        ("苹果红", Color(.sRGB, red: 1.0, green: 0.231, blue: 0.188, opacity: 1)),
+        ("琥珀橙", Color(.sRGB, red: 1.0, green: 0.584, blue: 0.0, opacity: 1)),
+        ("苹果绿", Color(.sRGB, red: 0.157, green: 0.706, blue: 0.275, opacity: 1)),
+        ("苹果蓝", Color(.sRGB, red: 0.0, green: 0.478, blue: 1.0, opacity: 1)),
+        ("石墨黑", Color(.sRGB, red: 0.114, green: 0.114, blue: 0.122, opacity: 1))
     ]
 
     var body: some View {

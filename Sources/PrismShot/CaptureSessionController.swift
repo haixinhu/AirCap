@@ -173,13 +173,16 @@ final class CaptureSessionController {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             if event.keyCode == 53 {
-                if let active = self.activeAnnotatingView, active.isInlineTextActive {
+                if let active = self.activeAnnotatingView, active.isInlineTextActive || active.isEditingHexField {
                     return event
                 }
                 self.cancel()
                 return nil
             }
             if let active = self.activeAnnotatingView {
+                if active.isEditingHexField {
+                    return event
+                }
                 if active.handleKeyboardShortcut(event: event) {
                     return nil
                 }
@@ -760,8 +763,10 @@ private final class AreaSelectionView: FrozenImageView, NSTextFieldDelegate {
         }
     }
 
+    var isEditingHexField: Bool { editor?.isEditingHexField == true }
+
     func handleKeyboardShortcut(event: NSEvent) -> Bool {
-        if inlineTextField != nil {
+        if inlineTextField != nil || isEditingHexField {
             // Let NSTextField + NSTextFieldDelegate handle all keys (IME-safe Enter/Esc/Delete)
             return false
         }
@@ -825,9 +830,11 @@ private final class AreaSelectionView: FrozenImageView, NSTextFieldDelegate {
                 beginInlineText(textAnn, in: selection)
                 return
             }
-            // Double-click empty area copies & finishes like Snipaste
-            onCompleteOutcome?(.copy(capturedResult, editor))
-            return
+            if editor.tool == .select {
+                // Double-click empty area in select mode copies & finishes
+                onCompleteOutcome?(.copy(capturedResult, editor))
+                return
+            }
         }
 
         editor.beginGesture()
@@ -1326,11 +1333,11 @@ private final class AreaSelectionView: FrozenImageView, NSTextFieldDelegate {
         let srcX = max(0, min(snapshot.image.width - sampleSide, px - gridRadius))
         let srcY = max(0, min(snapshot.image.height - sampleSide, py - gridRadius))
         if let patch = snapshot.image.cropping(to: CGRect(x: srcX, y: srcY, width: sampleSide, height: sampleSide)),
-           let ctx = NSGraphicsContext.current {
-            let oldInterp = ctx.imageInterpolation
-            ctx.imageInterpolation = .none
-            NSImage(cgImage: patch, size: NSSize(width: sampleSide, height: sampleSide)).draw(in: loupeRect)
-            ctx.imageInterpolation = oldInterp
+           let cgContext = NSGraphicsContext.current?.cgContext {
+            cgContext.saveGState()
+            cgContext.interpolationQuality = .none
+            cgContext.draw(patch, in: loupeRect)
+            cgContext.restoreGState()
         }
 
         // Crosshair on center pixel
