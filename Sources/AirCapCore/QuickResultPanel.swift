@@ -287,7 +287,7 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
     init(store: QuickOCRStore) {
         self.store = store
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 368, height: 268),
+            contentRect: NSRect(x: 0, y: 0, width: 356, height: 228),
             styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -295,15 +295,35 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
         titlebarSeparatorStyle = .none
+        isOpaque = false
+        backgroundColor = .clear
         hasShadow = true
         isMovableByWindowBackground = true
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        minSize = NSSize(width: 320, height: 220)
+        minSize = NSSize(width: 310, height: 196)
         delegate = self
         standardWindowButton(.miniaturizeButton)?.isHidden = true
         standardWindowButton(.zoomButton)?.isHidden = true
-        contentView = NSHostingView(rootView: QuickResultView(store: store))
+
+        let effectView = NSVisualEffectView()
+        effectView.material = .popover
+        effectView.blendingMode = .behindWindow
+        effectView.state = .active
+        effectView.autoresizingMask = [.width, .height]
+
+        let hosting = NSHostingView(rootView: QuickResultView(store: store))
+        hosting.translatesAutoresizingMaskIntoConstraints = false
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        effectView.addSubview(hosting)
+        NSLayoutConstraint.activate([
+            hosting.topAnchor.constraint(equalTo: effectView.topAnchor),
+            hosting.bottomAnchor.constraint(equalTo: effectView.bottomAnchor),
+            hosting.leadingAnchor.constraint(equalTo: effectView.leadingAnchor),
+            hosting.trailingAnchor.constraint(equalTo: effectView.trailingAnchor)
+        ])
+        contentView = effectView
     }
 
     override var canBecomeKey: Bool { true }
@@ -317,7 +337,7 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
     }
 
     func updateHeight(expanded: Bool, animated: Bool) {
-        let targetHeight: CGFloat = expanded ? 396 : 268
+        let targetHeight: CGFloat = expanded ? 364 : 228
         guard abs(frame.height - targetHeight) > 4 else { return }
         var nextFrame = frame
         let topY = frame.maxY
@@ -330,7 +350,7 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
     }
 
     func show(near anchorRect: NSRect, expanded: Bool, preferSideAnchor: Bool = false) {
-        let size = NSSize(width: 368, height: expanded ? 396 : 268)
+        let size = NSSize(width: 356, height: expanded ? 364 : 228)
         let centerPt = NSPoint(x: anchorRect.midX, y: anchorRect.midY)
         let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(centerPt) })
             ?? NSScreen.screens.first(where: { $0.frame.intersects(anchorRect) })
@@ -389,17 +409,16 @@ private struct QuickResultView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             topBar
-            Divider().opacity(0.35)
 
             VStack(alignment: .leading, spacing: 0) {
                 sourceHeader
                 TextEditor(text: $store.recognizedText)
-                    .font(.system(size: 13.5, weight: .regular))
-                    .lineSpacing(2)
+                    .font(.system(size: 14, weight: .regular))
+                    .lineSpacing(2.5)
                     .scrollContentBackground(.hidden)
                     .frame(
-                        minHeight: store.isTranslationExpanded ? 64 : 132,
-                        maxHeight: store.isTranslationExpanded ? 92 : .infinity
+                        minHeight: store.isTranslationExpanded ? 56 : 96,
+                        maxHeight: store.isTranslationExpanded ? 84 : .infinity
                     )
                     .padding(.top, 4)
                     .onChange(of: store.recognizedText) { _, _ in
@@ -408,7 +427,7 @@ private struct QuickResultView: View {
 
                 if store.isTranslationExpanded {
                     Divider()
-                        .opacity(0.35)
+                        .opacity(0.28)
                         .padding(.vertical, 10)
                     translationSection
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -418,13 +437,10 @@ private struct QuickResultView: View {
                     .padding(.top, 10)
             }
             .padding(.horizontal, 16)
-            .padding(.top, 10)
+            .padding(.top, 4)
             .padding(.bottom, 14)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(.thickMaterial)
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.35))
-        .ignoresSafeArea(.all)
         .background {
             hiddenShortcuts
         }
@@ -474,7 +490,7 @@ private struct QuickResultView: View {
     private var sourceHeader: some View {
         HStack(spacing: 4) {
             Text(store.sourceLanguageLabel)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(.secondary)
             if store.isOCRRunning {
                 ProgressView().controlSize(.mini)
@@ -492,19 +508,6 @@ private struct QuickResultView: View {
             .buttonStyle(.plain)
             .disabled(store.recognizedText.isEmpty)
             .help("合并换行")
-
-            Button {
-                store.copySourceText()
-            } label: {
-                Image(systemName: store.copiedSourceFeedback ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(store.copiedSourceFeedback ? Color.green : Color.secondary)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .disabled(store.recognizedText.isEmpty)
-            .help("拷贝原文")
         }
     }
 
@@ -532,7 +535,7 @@ private struct QuickResultView: View {
                             .foregroundStyle(.red)
                     } else {
                         Text(store.translatedText.isEmpty ? (store.isTranslationRunning ? "正在翻译…" : "暂无译文") : store.translatedText)
-                            .font(.system(size: 14, weight: .regular))
+                            .font(.system(size: 14.5, weight: .regular))
                             .lineSpacing(3.5)
                             .foregroundStyle(store.translatedText.isEmpty ? Color.secondary : Color.accentColor)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -553,7 +556,7 @@ private struct QuickResultView: View {
     }
 
     private var footerBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             if store.isTranslationExpanded {
                 pillCopyButton(
                     title: store.copiedTranslationFeedback ? "已拷贝" : "拷贝译文",
@@ -562,6 +565,17 @@ private struct QuickResultView: View {
                 ) {
                     store.copyTranslatedText()
                 }
+
+                Button {
+                    store.copySourceText()
+                } label: {
+                    Text(store.copiedSourceFeedback ? "✓ 已拷贝原文" : "拷贝原文")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(store.copiedSourceFeedback ? .green : .secondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(store.recognizedText.isEmpty)
+
                 Spacer(minLength: 4)
             } else {
                 pillCopyButton(
@@ -571,22 +585,7 @@ private struct QuickResultView: View {
                 ) {
                     store.copySourceText()
                 }
-
                 Spacer(minLength: 4)
-
-                Button {
-                    Task { await store.switchToTranslation() }
-                } label: {
-                    Text("翻译")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(store.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .help("展开离线译文 (⌘T)")
             }
         }
     }
@@ -602,11 +601,9 @@ private struct QuickResultView: View {
                     .font(.system(size: 12, weight: .medium))
             }
             .foregroundStyle(copied ? .green : .primary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.075), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.glass)
+        .controlSize(.small)
         .disabled(disabled)
     }
 
