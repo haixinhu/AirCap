@@ -94,6 +94,8 @@ struct InlineSelectionToolbar: View {
                             action: onQuickTranslate
                         )
 
+                        LiquidGlassDivider()
+
                         LiquidGlassIconButton(
                             symbol: "pin",
                             help: "置顶贴图",

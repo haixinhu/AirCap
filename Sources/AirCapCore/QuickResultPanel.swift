@@ -170,13 +170,16 @@ public final class QuickOCRStore: ObservableObject {
         debouncedRetranslateTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(600))
             guard !Task.isCancelled, let self, self.isTranslationExpanded else { return }
-            await self.runTranslation()
+            self.debouncedRetranslateTask = nil
+            await self.runTranslation(cancelPendingDebounce: false)
         }
     }
 
-    func runTranslation() async {
-        debouncedRetranslateTask?.cancel()
-        debouncedRetranslateTask = nil
+    func runTranslation(cancelPendingDebounce: Bool = true) async {
+        if cancelPendingDebounce {
+            debouncedRetranslateTask?.cancel()
+            debouncedRetranslateTask = nil
+        }
         guard !isTranslationRunning else { return }
         let source = recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty else { errorMessage = "没有可翻译的文字"; return }
@@ -200,6 +203,7 @@ public final class QuickOCRStore: ObservableObject {
                 status = "需要准备语言包"
             }
         } catch {
+            if error is CancellationError { return }
             if case TranslationServiceError.unavailable(_, let sourceLang, let targetLang) = error {
                 downloadSource = sourceLang
                 downloadTarget = targetLang
@@ -285,28 +289,37 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
     init(store: QuickOCRStore) {
         self.store = store
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 360, height: 244),
-            styleMask: [.borderless, .nonactivatingPanel],
+            contentRect: NSRect(x: 0, y: 0, width: 368, height: 268),
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        isOpaque = false
-        backgroundColor = .clear
+        titleVisibility = .hidden
+        titlebarAppearsTransparent = true
+        titlebarSeparatorStyle = .none
         hasShadow = true
         isMovableByWindowBackground = true
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        minSize = NSSize(width: 320, height: 200)
+        minSize = NSSize(width: 320, height: 220)
         delegate = self
-        contentView = NSHostingView(rootView: QuickResultView(store: store) { [weak self] in
-            self?.close()
-        })
+        standardWindowButton(.miniaturizeButton)?.isHidden = true
+        standardWindowButton(.zoomButton)?.isHidden = true
+        contentView = NSHostingView(rootView: QuickResultView(store: store))
     }
 
     override var canBecomeKey: Bool { true }
 
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 53 {
+            close()
+            return
+        }
+        super.sendEvent(event)
+    }
+
     func updateHeight(expanded: Bool, animated: Bool) {
-        let targetHeight: CGFloat = expanded ? 372 : 244
+        let targetHeight: CGFloat = expanded ? 396 : 268
         guard abs(frame.height - targetHeight) > 4 else { return }
         var nextFrame = frame
         let topY = frame.maxY
@@ -371,53 +384,90 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
 
 private struct QuickResultView: View {
     @ObservedObject var store: QuickOCRStore
-    var onClose: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            sourceHeader
-            TextEditor(text: $store.recognizedText)
-                .font(.system(size: 13.5, weight: .regular))
-                .lineSpacing(2)
-                .scrollContentBackground(.hidden)
-                .frame(
-                    minHeight: store.isTranslationExpanded ? 64 : 132,
-                    maxHeight: store.isTranslationExpanded ? 92 : .infinity
-                )
-                .padding(.top, 4)
-                .onChange(of: store.recognizedText) { _, _ in
-                    store.scheduleDebouncedRetranslate()
+            topBar
+            Divider().opacity(0.35)
+
+            VStack(alignment: .leading, spacing: 0) {
+                sourceHeader
+                TextEditor(text: $store.recognizedText)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .lineSpacing(2)
+                    .scrollContentBackground(.hidden)
+                    .frame(
+                        minHeight: store.isTranslationExpanded ? 64 : 132,
+                        maxHeight: store.isTranslationExpanded ? 92 : .infinity
+                    )
+                    .padding(.top, 4)
+                    .onChange(of: store.recognizedText) { _, _ in
+                        store.scheduleDebouncedRetranslate()
+                    }
+
+                if store.isTranslationExpanded {
+                    Divider()
+                        .opacity(0.35)
+                        .padding(.vertical, 10)
+                    translationSection
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
 
-            if store.isTranslationExpanded {
-                Divider()
-                    .opacity(0.35)
-                    .padding(.vertical, 10)
-                translationSection
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                footerBar
+                    .padding(.top, 10)
             }
-
-            footerBar
-                .padding(.top, 10)
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 14)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(.thickMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color(nsColor: .windowBackgroundColor).opacity(0.35))
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.primary.opacity(0.12), lineWidth: 0.5)
-        )
+        .background(.thickMaterial)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.35))
+        .ignoresSafeArea(.all)
         .background {
             hiddenShortcuts
         }
+    }
+
+    private var topBar: some View {
+        ZStack {
+            Picker("模式", selection: $store.isTranslationExpanded) {
+                Text("识字").tag(false)
+                Text("翻译").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(width: 112)
+            .onChange(of: store.isTranslationExpanded) { _, expanded in
+                if expanded {
+                    if store.translatedText.isEmpty || store.errorMessage != nil {
+                        Task { await store.runTranslation() }
+                    }
+                } else {
+                    store.errorMessage = nil
+                }
+            }
+
+            HStack(spacing: 4) {
+                Spacer(minLength: 0)
+                Button {
+                    store.isPinned.toggle()
+                } label: {
+                    Image(systemName: store.isPinned ? "pin.fill" : "pin")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(store.isPinned ? Color.accentColor : .secondary)
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(store.isPinned ? Color.accentColor.opacity(0.14) : Color.clear))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help(store.isPinned ? "取消钉住（失焦自动关闭）" : "钉住浮窗")
+            }
+        }
+        .frame(height: 36)
+        .padding(.leading, 34)
+        .padding(.trailing, 14)
     }
 
     private var sourceHeader: some View {
@@ -454,44 +504,18 @@ private struct QuickResultView: View {
             .buttonStyle(.plain)
             .disabled(store.recognizedText.isEmpty)
             .help("拷贝原文")
-
-            Button {
-                store.isPinned.toggle()
-            } label: {
-                Image(systemName: store.isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(store.isPinned ? Color.accentColor : .secondary)
-                    .frame(width: 22, height: 22)
-                    .background(Circle().fill(store.isPinned ? Color.accentColor.opacity(0.14) : Color.clear))
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help(store.isPinned ? "取消钉住（失焦自动关闭）" : "钉住浮窗")
         }
     }
 
     private var translationSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Menu {
-                    Button("自动识别") { updateDirection(.automatic) }
-                    Button("英 → 中") { updateDirection(.englishToChinese) }
-                    Button("中 → 英") { updateDirection(.chineseToEnglish) }
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(store.targetLanguageLabel)
-                            .font(.system(size: 12, weight: .medium))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .semibold))
-                            .opacity(0.75)
-                    }
-                    .foregroundStyle(Color.accentColor)
-                    .contentShape(Rectangle())
+                DirectionMenuButton(
+                    title: store.targetLanguageLabel,
+                    currentDirection: store.direction
+                ) { dir in
+                    updateDirection(dir)
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("切换目标翻译方向")
 
                 if store.isTranslationRunning {
                     ProgressView().controlSize(.mini)
@@ -602,5 +626,65 @@ private struct QuickResultView: View {
     private func updateDirection(_ dir: TranslationDirection) {
         store.direction = dir
         Task { await store.runTranslation() }
+    }
+}
+
+private struct DirectionMenuButton: NSViewRepresentable {
+    let title: String
+    let currentDirection: TranslationDirection
+    let onSelect: (TranslationDirection) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect) }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(title: title, target: context.coordinator, action: #selector(Coordinator.openMenu(_:)))
+        button.isBordered = false
+        button.bezelStyle = .inline
+        button.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        button.contentTintColor = .controlAccentColor
+        button.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 8.5, weight: .semibold))
+        button.imagePosition = .imageTrailing
+        button.toolTip = "切换目标翻译方向"
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.onSelect = onSelect
+        context.coordinator.currentDirection = currentDirection
+        button.title = title
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onSelect: (TranslationDirection) -> Void
+        var currentDirection: TranslationDirection = .automatic
+
+        init(onSelect: @escaping (TranslationDirection) -> Void) {
+            self.onSelect = onSelect
+        }
+
+        @objc func openMenu(_ sender: NSButton) {
+            let menu = NSMenu()
+            let options: [(String, TranslationDirection)] = [
+                ("自动识别", .automatic),
+                ("英 → 中", .englishToChinese),
+                ("中 → 英", .chineseToEnglish)
+            ]
+            for (index, option) in options.enumerated() {
+                let item = NSMenuItem(title: option.0, action: #selector(pick(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = index
+                item.state = option.1 == currentDirection ? .on : .off
+                menu.addItem(item)
+            }
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+        }
+
+        @objc func pick(_ sender: NSMenuItem) {
+            let dirs: [TranslationDirection] = [.automatic, .englishToChinese, .chineseToEnglish]
+            guard dirs.indices.contains(sender.tag) else { return }
+            onSelect(dirs[sender.tag])
+        }
     }
 }
