@@ -1,0 +1,18 @@
+# SwiftPM & Xcode build outputs
+.build/
+Build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+Package.resolved
+
+# macOS system & editor files
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+*.swp
+*~
+.env

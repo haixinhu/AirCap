@@ -1,0 +1,377 @@
+import AppKit
+import Foundation
+
+public struct PinnedImageState: Sendable, Equatable {
+    public private(set) var zoom = 1.0
+    public private(set) var opacity = 1.0
+
+    public init() {}
+
+    public mutating func applyScrollZoom(delta: Double) {
+        zoom = min(4, max(0.2, zoom * (1 - delta * 0.08)))
+    }
+
+    public mutating func applyOpacityKey(_ key: Int) {
+        guard (1...9).contains(key) else { return }
+        opacity = Double(key) / 10.0
+    }
+
+    public mutating func resetZoom() {
+        zoom = 1.0
+    }
+
+    public mutating func resetOpacity() {
+        opacity = 1.0
+    }
+
+    public var shouldShowShadow: Bool {
+        opacity >= 0.99
+    }
+}
+
+private final class PinnedImageContentView: NSView {
+    private let image: NSImage
+    private let onCopy: () -> Void
+    private let onSave: () -> Void
+    private let onResetZoom: () -> Void
+    private let onResetOpacity: () -> Void
+    private let onClose: () -> Void
+    private let onCloseAll: () -> Void
+
+    private let overlayGlass = NSGlassEffectView()
+    private let copyButton = NSButton()
+    private let closeButton = NSButton()
+    private var hoverTrackingArea: NSTrackingArea?
+
+    init(
+        image: NSImage,
+        onCopy: @escaping () -> Void,
+        onSave: @escaping () -> Void,
+        onResetZoom: @escaping () -> Void,
+        onResetOpacity: @escaping () -> Void,
+        onClose: @escaping () -> Void,
+        onCloseAll: @escaping () -> Void
+    ) {
+        self.image = image
+        self.onCopy = onCopy
+        self.onSave = onSave
+        self.onResetZoom = onResetZoom
+        self.onResetOpacity = onResetOpacity
+        self.onClose = onClose
+        self.onCloseAll = onCloseAll
+        super.init(frame: .zero)
+        configureOverlay()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override var mouseDownCanMoveWindow: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func configureOverlay() {
+        overlayGlass.style = .regular
+        overlayGlass.cornerRadius = 14
+        overlayGlass.alphaValue = 0
+        overlayGlass.translatesAutoresizingMaskIntoConstraints = false
+
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        overlayGlass.contentView = container
+
+        configureIconButton(
+            copyButton,
+            symbol: "doc.on.doc",
+            tooltip: "复制图片 (⌘C)",
+            action: #selector(copyTapped)
+        )
+        configureIconButton(
+            closeButton,
+            symbol: "xmark",
+            tooltip: "取消置顶 (Esc / 双击)",
+            action: #selector(closeTapped)
+        )
+
+        container.addSubview(copyButton)
+        container.addSubview(closeButton)
+        addSubview(overlayGlass)
+
+        NSLayoutConstraint.activate([
+            overlayGlass.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            overlayGlass.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            overlayGlass.heightAnchor.constraint(equalToConstant: 28),
+            overlayGlass.widthAnchor.constraint(equalToConstant: 60),
+
+            copyButton.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 4),
+            copyButton.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            copyButton.widthAnchor.constraint(equalToConstant: 24),
+            copyButton.heightAnchor.constraint(equalToConstant: 24),
+
+            closeButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
+            closeButton.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            closeButton.widthAnchor.constraint(equalToConstant: 24),
+            closeButton.heightAnchor.constraint(equalToConstant: 24)
+        ])
+    }
+
+    private func configureIconButton(
+        _ button: NSButton,
+        symbol: String,
+        tooltip: String,
+        action: Selector
+    ) {
+        button.isBordered = false
+        button.bezelStyle = .regularSquare
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        button.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        button.contentTintColor = .labelColor
+        button.toolTip = tooltip
+        button.target = self
+        button.action = action
+        button.translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard bounds.width >= 76, bounds.height >= 40 else { return }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.14
+            overlayGlass.animator().alphaValue = 1
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.16
+            overlayGlass.animator().alphaValue = 0
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSGraphicsContext.current?.imageInterpolation = .high
+        image.draw(in: bounds)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            onClose()
+            return
+        }
+        window?.makeKeyAndOrderFront(nil)
+        window?.performDrag(with: event)
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .openHand)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        addMenuItem(menu, title: "复制图片", symbol: "doc.on.doc", action: #selector(copyTapped))
+        addMenuItem(menu, title: "保存 PNG…", symbol: "square.and.arrow.down", action: #selector(saveTapped))
+        menu.addItem(.separator())
+        addMenuItem(menu, title: "重置尺寸 (100%)", symbol: "arrow.up.left.and.arrow.down.right", action: #selector(resetZoomTapped))
+        addMenuItem(menu, title: "恢复不透明 (100%)", symbol: "circle.lefthalf.filled", action: #selector(resetOpacityTapped))
+        menu.addItem(.separator())
+        addMenuItem(menu, title: "取消置顶 (Esc)", symbol: "xmark.circle", action: #selector(closeTapped))
+        addMenuItem(menu, title: "关闭全部置顶", symbol: "pin.slash", action: #selector(closeAllTapped))
+        return menu
+    }
+
+    private func addMenuItem(_ menu: NSMenu, title: String, symbol: String, action: Selector) {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        item.preferredImageVisibility = .visible
+        menu.addItem(item)
+    }
+
+    @objc private func copyTapped() {
+        onCopy()
+        copyButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "已复制")
+        copyButton.contentTintColor = .systemGreen
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "复制图片")
+            self?.copyButton.contentTintColor = .labelColor
+        }
+    }
+
+    @objc private func saveTapped() { onSave() }
+    @objc private func resetZoomTapped() { onResetZoom() }
+    @objc private func resetOpacityTapped() { onResetOpacity() }
+    @objc private func closeTapped() { onClose() }
+    @objc private func closeAllTapped() { onCloseAll() }
+}
+
+public final class PinnedImagePanel: NSPanel {
+    public private(set) var state = PinnedImageState()
+    private let baseContentSize: NSSize
+    private let sourceImage: CGImage
+    private let imageScale: Double
+    public var onCloseAll: (() -> Void)?
+
+    public init(image: CGImage, scale: Double) {
+        self.sourceImage = image
+        self.imageScale = scale
+        let logical = NSSize(
+            width: Double(image.width) / max(scale, 0.01),
+            height: Double(image.height) / max(scale, 0.01)
+        )
+        let fit = min(1, 720 / max(logical.width, 1), 480 / max(logical.height, 1))
+        baseContentSize = NSSize(width: logical.width * fit, height: logical.height * fit)
+        super.init(
+            contentRect: NSRect(origin: .zero, size: baseContentSize),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        hidesOnDeactivate = false
+        isMovable = true
+        isMovableByWindowBackground = true
+        acceptsMouseMovedEvents = true
+        hasShadow = true
+
+        contentView = PinnedImageContentView(
+            image: NSImage(cgImage: image, size: logical),
+            onCopy: { [weak self] in self?.copyImage() },
+            onSave: { [weak self] in self?.saveImage() },
+            onResetZoom: { [weak self] in self?.resetZoom() },
+            onResetOpacity: { [weak self] in self?.resetOpacity() },
+            onClose: { [weak self] in self?.close() },
+            onCloseAll: { [weak self] in self?.onCloseAll?() }
+        )
+        center()
+    }
+
+    public override var canBecomeKey: Bool { true }
+
+    public override func scrollWheel(with event: NSEvent) {
+        applyScrollZoom(delta: event.scrollingDeltaY)
+    }
+
+    public func applyScrollZoom(delta: Double) {
+        state.applyScrollZoom(delta: delta)
+        let size = NSSize(
+            width: baseContentSize.width * state.zoom,
+            height: baseContentSize.height * state.zoom
+        )
+        let origin = NSPoint(x: frame.origin.x, y: frame.maxY - size.height)
+        setFrame(NSRect(origin: origin, size: size), display: true, animate: false)
+    }
+
+    public func resetZoom() {
+        state.resetZoom()
+        let origin = NSPoint(x: frame.origin.x, y: frame.maxY - baseContentSize.height)
+        setFrame(NSRect(origin: origin, size: baseContentSize), display: true, animate: false)
+    }
+
+    public func resetOpacity() {
+        state.resetOpacity()
+        alphaValue = state.opacity
+        hasShadow = state.shouldShowShadow
+    }
+
+    public func copyImage() {
+        let image = sourceImage
+        let scale = imageScale
+        Task { @MainActor in
+            try? await ImageOutputService.copyToPasteboard(image: image, scale: scale)
+        }
+    }
+
+    public func saveImage() {
+        let image = sourceImage
+        let scale = imageScale
+        Task { @MainActor in
+            _ = try? await ImageOutputService.saveWithPanel(image: image, scale: scale)
+        }
+    }
+
+    public override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == 53 {
+            close()
+            return
+        }
+        if flags.contains(.command),
+           let keyChar = event.charactersIgnoringModifiers?.lowercased() {
+            switch keyChar {
+            case "w":
+                close()
+                return
+            case "c":
+                copyImage()
+                return
+            case "s":
+                saveImage()
+                return
+            default:
+                break
+            }
+        }
+        guard !flags.contains(.command),
+              let characters = event.charactersIgnoringModifiers,
+              characters.count == 1,
+              let key = Int(characters) else { return }
+        applyOpacityKey(key)
+    }
+
+    public func applyOpacityKey(_ key: Int) {
+        state.applyOpacityKey(key)
+        alphaValue = state.opacity
+        hasShadow = state.shouldShowShadow
+    }
+}
+
+@MainActor
+public final class PinnedWindowManager: NSObject, NSWindowDelegate {
+    private var panels: [PinnedImagePanel] = []
+
+    public override init() {}
+
+    @discardableResult
+    public func pin(image: CGImage, scale: Double) -> PinnedImagePanel {
+        panels.removeAll { !$0.isVisible }
+        let panel = PinnedImagePanel(image: image, scale: scale)
+        panel.delegate = self
+        panel.onCloseAll = { [weak self] in
+            self?.closeAll()
+        }
+        panel.makeKeyAndOrderFront(nil)
+        panel.orderFrontRegardless()
+        panels.append(panel)
+        return panel
+    }
+
+    public var panelCount: Int {
+        panels.count
+    }
+
+    public func closeAll() {
+        panels.forEach { $0.close() }
+        panels.removeAll()
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        let closing = notification.object as? PinnedImagePanel
+        panels.removeAll { $0 === closing || !$0.isVisible }
+    }
+}

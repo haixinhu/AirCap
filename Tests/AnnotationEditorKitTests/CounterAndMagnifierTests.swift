@@ -1,0 +1,144 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import AnnotationEditorKit
+
+private func makePatternImage(width: Int, height: Int) throws -> CGImage {
+    let context = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )
+    let graphics = try #require(context)
+    graphics.setFillColor(.white)
+    graphics.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    // Draw a small red square at the exact center (width/2 - 6 ... width/2 + 6)
+    graphics.setFillColor(CGColor(red: 0.95, green: 0.1, blue: 0.1, alpha: 1))
+    graphics.fill(CGRect(x: width / 2 - 6, y: height / 2 - 6, width: 12, height: 12))
+    return try #require(graphics.makeImage())
+}
+
+@Test
+func counterIncrementsAutomaticallyAndKeepsCircularResize() throws {
+    let base = try makePatternImage(width: 200, height: 200)
+    var document = AnnotationDocument(image: base, scale: 1)
+    #expect(document.nextCounterNumber() == 1)
+
+    let first = Annotation(
+        kind: .counter,
+        start: CGPoint(x: 20, y: 20),
+        end: CGPoint(x: 52, y: 52),
+        counterNumber: document.nextCounterNumber()
+    )
+    document.annotations.append(first)
+    #expect(document.nextCounterNumber() == 2)
+
+    let resized = AnnotationResizeGeometry.resize(
+        first,
+        handle: .southEast,
+        to: CGPoint(x: 80, y: 60)
+    )
+    #expect(resized.bounds.width == resized.bounds.height)
+    #expect(resized.bounds.width == 60)
+
+    let tooSmall = AnnotationResizeGeometry.resize(
+        first,
+        handle: .southEast,
+        to: CGPoint(x: 25, y: 25)
+    )
+    #expect(tooSmall.bounds.width == 24 && tooSmall.bounds.height == 24)
+}
+
+@Test
+func magnifierEnforcesCircleResizeAndMagnifiesCenterPixels() async throws {
+    let base = try makePatternImage(width: 120, height: 120)
+    let magnifier = Annotation(
+        kind: .magnifier,
+        start: CGPoint(x: 30, y: 30),
+        end: CGPoint(x: 90, y: 90),
+        magnification: 2.0
+    )
+    let resized = AnnotationResizeGeometry.resize(
+        magnifier,
+        handle: .southEast,
+        to: CGPoint(x: 40, y: 40)
+    )
+    #expect(resized.bounds.width == 48 && resized.bounds.height == 48)
+
+    let document = AnnotationDocument(
+        image: base,
+        scale: 1,
+        annotations: [magnifier]
+    )
+    let rendered = try await AnnotationRenderer.renderOffscreen(document: document)
+    let data = try #require(rendered.dataProvider?.data)
+    let bytes = try #require(CFDataGetBytePtr(data))
+    let bpr = rendered.bytesPerRow
+
+    // Original red square radius is 6 px around (60, 60).
+    // At 2x magnification, red expands to 12 px radius, so (69, 60) becomes red instead of white.
+    let expandedOffset = 60 * bpr + 69 * 4
+    #expect(bytes[expandedOffset] > 180)
+    #expect(bytes[expandedOffset + 1] < 80)
+    #expect(bytes[expandedOffset + 2] < 80)
+}
+
+@Test
+func counterMagnifierAndBlurSurviveFourRotationsAndCrop() throws {
+    let base = try makePatternImage(width: 200, height: 100)
+    var document = AnnotationDocument(
+        image: base,
+        scale: 1,
+        annotations: [
+            Annotation(kind: .counter, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 52, y: 52), counterNumber: 1),
+            Annotation(kind: .magnifier, start: CGPoint(x: 80, y: 20), end: CGPoint(x: 130, y: 70), magnification: 2.0),
+            Annotation(kind: .blur, start: CGPoint(x: 140, y: 10), end: CGPoint(x: 180, y: 40), blurIntensity: 1.2)
+        ]
+    )
+    for _ in 0..<4 {
+        try document.rotateClockwise()
+    }
+    #expect(document.canvasSize == CGSize(width: 200, height: 100))
+    #expect(document.annotations[0].bounds == CGRect(x: 20, y: 20, width: 32, height: 32))
+    #expect(document.annotations[1].bounds == CGRect(x: 80, y: 20, width: 50, height: 50))
+    #expect(document.annotations[2].bounds == CGRect(x: 140, y: 10, width: 40, height: 30))
+
+    try document.crop(to: CGRect(x: 10, y: 10, width: 130, height: 80))
+    #expect(document.annotations.count == 2)
+    #expect(document.annotations[0].bounds == CGRect(x: 10, y: 10, width: 32, height: 32))
+    #expect(document.annotations[1].bounds == CGRect(x: 70, y: 10, width: 50, height: 50))
+}
+
+@Test
+func lightAndWhiteCounterRendersHighContrastDarkDigit() async throws {
+    let base = try makePatternImage(width: 100, height: 100)
+    let whiteCounter = Annotation(
+        kind: .counter,
+        start: CGPoint(x: 26, y: 26),
+        end: CGPoint(x: 74, y: 74),
+        color: RGBAColor(red: 0.98, green: 0.98, blue: 0.99),
+        counterNumber: 1
+    )
+    let document = AnnotationDocument(image: base, scale: 1, annotations: [whiteCounter])
+    let rendered = try await AnnotationRenderer.renderOffscreen(document: document)
+    let data = try #require(rendered.dataProvider?.data)
+    let bytes = try #require(CFDataGetBytePtr(data))
+    let bpr = rendered.bytesPerRow
+
+    var hasDarkDigitPixel = false
+    for y in 36...64 {
+        for x in 36...64 {
+            let offset = y * bpr + x * 4
+            if bytes[offset] < 120 && bytes[offset + 1] < 120 && bytes[offset + 2] < 120 {
+                hasDarkDigitPixel = true
+                break
+            }
+        }
+        if hasDarkDigitPixel { break }
+    }
+    #expect(hasDarkDigitPixel)
+}
