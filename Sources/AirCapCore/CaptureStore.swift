@@ -29,6 +29,24 @@ public final class CaptureStore: ObservableObject {
     private let hotKeys = HotKeyManager()
     private(set) var hasCompletedCurrentSession = false
 
+    private init() {
+        pinnedManager.onEditImage = { [weak self] image, scale in
+            guard let self else { return }
+            let captured = CapturedImage(
+                image: image,
+                scale: scale,
+                displayID: nil,
+                sourceName: "置顶贴图",
+                elapsed: nil
+            )
+            self.present(captured)
+            self.showMainWindow()
+        }
+        pinnedManager.onTranslateText = { [weak self] text, anchorRect in
+            self?.translateText(text, near: anchorRect)
+        }
+    }
+
     var isEditorWindowVisible: Bool {
         editorWindow.allNonPanelWindow?.isVisible == true
     }
@@ -115,13 +133,26 @@ public final class CaptureStore: ObservableObject {
         } else {
             targetImage = baseImage
         }
-        let anchorRect = editorWindow.allNonPanelWindow?.frame ?? .zero
-        quickOCR.present(
-            image: targetImage,
-            near: anchorRect,
+        editor.openInspector(
             autoTranslate: autoTranslate,
-            preferSideAnchor: true
+            activateLiveText: !autoTranslate,
+            imageOverride: targetImage
         )
+    }
+
+    public func translateText(_ text: String, near anchorRect: NSRect = .zero) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            status = "剪贴板或选中内容中没有可翻译的文字"
+            return
+        }
+        quickOCR.presentText(trimmed, near: anchorRect)
+        status = "正在离线翻译文字"
+    }
+
+    public func translateClipboard() {
+        let text = NSPasteboard.general.string(forType: .string) ?? ""
+        translateText(text)
     }
 
     func captureFullScreen() async {

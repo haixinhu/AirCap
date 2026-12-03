@@ -33,10 +33,10 @@
   - **架构瘦身与预热**：统一 `InlineTextSession`、`CanvasInteractionEngine`、`AnnotationAttributesBar`、`EditorStore` 样式事务，剥离 942 行 `*Verification.swift` 至独立 `AirCapVerify` 目标，修复 `PinnedImagePanel` 全屏空间置顶可见性（`.nonactivatingPanel`）；完成 **M1-3D**（`OCRService.prewarm()` 后台预热将首帧冷启动从 `13.99s` 降至 `92.2ms`、新增 `PerfMetrics` 耗时打点、提炼 `EditorView`/`EditorStore`/`CaptureSessionController`/`BackdropConfig` 公共辅助函数，生产 `Sources/` 共 **8,898 行**）。
   - **品牌统一**：工程、Bundle（`com.aircap.app.dev`）与产物（`Build/AirCap.app`）统一更名为 **AirCap（轻截）**。
 
-### M2 · 消灭割裂（核心体验跃升）
-- 深度编辑器**彻底去掉弹窗** → 上线互斥态原生 **`VisionKit` 实况文本**（图上直接划字复制/翻译）+ **唯一右侧原生 Inspector 侧边栏**（统一承载美化 / 识字 / 翻译）。
-- 置顶贴图新增「选字态」实况划词 + 一键回编辑。
-- 全系统零权限 **`NSServices` 右键「用轻截翻译」** + 翻译剪贴板（共用同一极简浮窗）。
+### ✅ M2 · 消灭割裂（已完成）
+- **M2-1**：深度编辑器**彻底去掉弹窗** → 上线互斥态原生 **`VisionKit` 实况文本**（图上直接划字复制/右键翻译）+ **唯一右侧原生 Inspector 侧边栏**（复用 `QuickResultCardsView` 统一承载识字 / 翻译）。
+- **M2-2**：置顶贴图新增「实况选字 (`T`)」模式（右键翻译）+ 一键「回到深度编辑器 (`E`)」。
+- **M2-3**：全系统零权限 **`NSServices` 右键「用轻截翻译」** + 菜单栏「翻译剪贴板」（共用 `QuickResultPanel`）。
 
 ### M3 · 精致手感与完整设置
 - 触控板 **Haptics 微震反馈**（窗口吸附 / 100% 缩放 / 画布中线对齐）+ 画布中线轻磁吸（按 `⌘` 临时禁用）。

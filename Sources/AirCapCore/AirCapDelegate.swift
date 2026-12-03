@@ -21,6 +21,8 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             CaptureStore.shared.registerHotKeys()
+            NSApp.servicesProvider = self
+            NSUpdateDynamicServices()
             Task(priority: .utility) {
                 try? await Task.sleep(for: .seconds(1.5))
                 await OCRService.prewarm()
@@ -49,6 +51,7 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addItem(menu, "区域截图（含取色）  ⌃⌥⌘P", "crop", #selector(captureArea))
         addItem(menu, "截图识字 (OCR)  ⌃⌥⌘O", "text.viewfinder", #selector(captureQuickOCR))
         addItem(menu, "截图翻译", "translate", #selector(captureQuickTranslate))
+        addItem(menu, "翻译剪贴板", "doc.on.clipboard", #selector(translateClipboard))
         menu.addItem(.separator())
         addItem(menu, "全屏截图", "display", #selector(captureFullScreen))
         addItem(menu, "窗口截图", "macwindow.on.rectangle", #selector(captureWindow))
@@ -101,6 +104,18 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func captureArea() { Task { await CaptureStore.shared.captureArea() } }
     @objc private func captureQuickOCR() { Task { await CaptureStore.shared.captureQuickOCR(autoTranslate: false) } }
     @objc private func captureQuickTranslate() { Task { await CaptureStore.shared.captureQuickOCR(autoTranslate: true) } }
+    @objc private func translateClipboard() { CaptureStore.shared.translateClipboard() }
+    @objc public func translateSelectedText(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString>
+    ) {
+        let utf8Type = NSPasteboard.PasteboardType("public.utf8-plain-text")
+        let text = pboard.string(forType: .string) ?? pboard.string(forType: utf8Type) ?? ""
+        Task { @MainActor in
+            CaptureStore.shared.translateText(text)
+        }
+    }
     @objc private func captureFullScreen() { Task { await CaptureStore.shared.captureFullScreen() } }
     @objc private func captureWindow() { Task { await CaptureStore.shared.captureWindow() } }
     @objc private func repeatRegion() { Task { await CaptureStore.shared.repeatPreviousRegion() } }

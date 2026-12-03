@@ -71,6 +71,15 @@ public final class QuickOCRStore: ObservableObject {
         }
     }
 
+    public func loadAndTranslate(text: String, autoTranslate: Bool = true) async {
+        reset(autoTranslate: autoTranslate)
+        recognizedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        status = recognizedText.isEmpty ? "没有可翻译的文字" : "已载入文字"
+        if autoTranslate && !recognizedText.isEmpty {
+            await runTranslation()
+        }
+    }
+
     public func mergeNewlines() {
         let lines = recognizedText.components(separatedBy: .newlines)
         var paragraphs: [String] = []
@@ -220,6 +229,20 @@ final class QuickOCRController {
     private var panel: QuickResultPanel?
 
     func present(image: CGImage, near anchorRect: NSRect, autoTranslate: Bool = false, preferSideAnchor: Bool = false) {
+        ensurePanel()
+        panel?.updateHeight(expanded: autoTranslate, animated: false)
+        panel?.show(near: anchorRect, preferSideAnchor: preferSideAnchor)
+        Task { await store.runOCR(on: image, autoTranslate: autoTranslate) }
+    }
+
+    func presentText(_ text: String, near anchorRect: NSRect = .zero) {
+        ensurePanel()
+        panel?.updateHeight(expanded: true, animated: false)
+        panel?.show(near: anchorRect, preferSideAnchor: false)
+        Task { await store.loadAndTranslate(text: text, autoTranslate: true) }
+    }
+
+    private func ensurePanel() {
         if panel == nil {
             let newPanel = QuickResultPanel(store: store)
             store.onExpansionChanged = { [weak newPanel] expanded in
@@ -227,9 +250,6 @@ final class QuickOCRController {
             }
             panel = newPanel
         }
-        panel?.updateHeight(expanded: autoTranslate, animated: false)
-        panel?.show(near: anchorRect, preferSideAnchor: preferSideAnchor)
-        Task { await store.runOCR(on: image, autoTranslate: autoTranslate) }
     }
 
     func close() { panel?.close() }
@@ -332,13 +352,8 @@ private struct QuickResultView: View {
         VStack(alignment: .leading, spacing: 0) {
             headerBar
             Divider()
-            VStack(alignment: .leading, spacing: 10) {
-                sourceCard
-                if store.isTranslationExpanded {
-                    translationCard.transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-            .padding(12)
+            QuickResultCardsView(store: store)
+                .padding(12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(.regularMaterial)
@@ -385,6 +400,27 @@ private struct QuickResultView: View {
         .padding(.leading, 34)
         .padding(.trailing, 12)
     }
+}
+
+struct QuickResultCardsView: View {
+    @ObservedObject var store: QuickOCRStore
+    var onTextEditorFocusChange: ((Bool) -> Void)? = nil
+    @FocusState private var isSourceFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sourceCard
+            if store.isTranslationExpanded {
+                translationCard.transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .onChange(of: isSourceFocused) { _, focused in
+            onTextEditorFocusChange?(focused)
+        }
+        .onDisappear {
+            onTextEditorFocusChange?(false)
+        }
+    }
 
     private var sourceCard: some View {
         VStack(spacing: 0) {
@@ -417,6 +453,7 @@ private struct QuickResultView: View {
             TextEditor(text: $store.recognizedText)
                 .font(.system(size: 13))
                 .scrollContentBackground(.hidden)
+                .focused($isSourceFocused)
                 .padding(.horizontal, 8).padding(.vertical, 6)
                 .onChange(of: store.recognizedText) { _, _ in store.scheduleDebouncedRetranslate() }
         }

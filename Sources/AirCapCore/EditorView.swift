@@ -30,20 +30,28 @@ struct EditorView: View {
             VStack(spacing: 0) {
                 dockedAccessoryBar
 
-                ZStack(alignment: .top) {
-                    GeometryReader { geo in
-                        EditorCanvasRepresentable(
-                            store: store,
-                            renderRevision: store.renderRevision
-                        )
-                        .onAppear { scheduleAutoFit(geo.size) }
-                        .onChange(of: geo.size) { _, newSize in scheduleAutoFit(newSize) }
-                        .onChange(of: store.document.canvasSize) { _, _ in scheduleAutoFit(geo.size) }
+                HStack(spacing: 0) {
+                    ZStack(alignment: .top) {
+                        GeometryReader { geo in
+                            EditorCanvasRepresentable(
+                                store: store,
+                                renderRevision: store.renderRevision
+                            )
+                            .onAppear { scheduleAutoFit(geo.size) }
+                            .onChange(of: geo.size) { _, newSize in scheduleAutoFit(newSize) }
+                            .onChange(of: store.document.canvasSize) { _, _ in scheduleAutoFit(geo.size) }
+                        }
+
+                        secondaryTopPills
+                            .padding(.top, 10)
+                            .padding(.horizontal, 16)
                     }
 
-                    secondaryTopPills
-                        .padding(.top, 10)
-                        .padding(.horizontal, 16)
+                    if store.isInspectorVisible {
+                        Divider()
+                        EditorInspectorPanel(store: store, ocrStore: store.inspectorOCR)
+                            .transition(.move(edge: .trailing))
+                    }
                 }
             }
             .background {
@@ -113,12 +121,42 @@ struct EditorView: View {
 
                     LiquidGlassDivider()
 
-                    toolbarIcon(symbol: "text.viewfinder", help: "识别图中文字 (OCR)") {
-                        captureStore.runEditorOCR(autoTranslate: false)
+                    LiquidGlassIconButton(
+                        symbol: "text.viewfinder",
+                        help: "实况文本与识字侧栏",
+                        isSelected: store.isLiveTextActive || (store.isInspectorVisible && !store.inspectorOCR.isTranslationExpanded),
+                        size: 28,
+                        height: 28,
+                        iconSize: 14,
+                        namespace: toolNamespace,
+                        id: "editor-tool"
+                    ) {
+                        withAnimation(.spring(duration: 0.25, bounce: 0.2)) {
+                            if store.isInspectorVisible && !store.inspectorOCR.isTranslationExpanded && store.isLiveTextActive {
+                                store.closeInspector()
+                            } else {
+                                captureStore.runEditorOCR(autoTranslate: false)
+                            }
+                        }
                     }
 
-                    toolbarIcon(symbol: "translate", help: "翻译图中文字") {
-                        captureStore.runEditorOCR(autoTranslate: true)
+                    LiquidGlassIconButton(
+                        symbol: "translate",
+                        help: "离线翻译侧栏",
+                        isSelected: store.isInspectorVisible && store.inspectorOCR.isTranslationExpanded,
+                        size: 28,
+                        height: 28,
+                        iconSize: 14,
+                        namespace: toolNamespace,
+                        id: "editor-tool"
+                    ) {
+                        withAnimation(.spring(duration: 0.25, bounce: 0.2)) {
+                            if store.isInspectorVisible && store.inspectorOCR.isTranslationExpanded {
+                                store.closeInspector()
+                            } else {
+                                captureStore.runEditorOCR(autoTranslate: true)
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 4)
@@ -156,7 +194,7 @@ struct EditorView: View {
                 .tint(copyFeedback ? .green : .accentColor)
                 .disabled(!captureStore.canCopyOrSave)
                 .help("复制图片到剪贴板 (⌘C)")
-                .modifier(ConditionalShortcut(active: !store.isEditingTextInput, key: "c", modifiers: .command))
+                .modifier(ConditionalShortcut(active: !store.shouldYieldCopyShortcut, key: "c", modifiers: .command))
             }
         }
         .alert("编辑操作失败", isPresented: Binding(
@@ -181,7 +219,7 @@ struct EditorView: View {
         LiquidGlassIconButton(
             symbol: tool.symbolName,
             help: tool.title,
-            isSelected: !store.isBackdropPanelActive && store.tool == tool,
+            isSelected: !store.isBackdropPanelActive && !store.isLiveTextActive && store.tool == tool,
             size: 28,
             height: 28,
             iconSize: 14,
@@ -320,7 +358,27 @@ struct EditorView: View {
                 .padding(.horizontal, 14)
 
                 Group {
-                    if store.isBackdropPanelActive && store.document.backdrop != nil {
+                    if store.isLiveTextActive {
+                        HStack(spacing: 8) {
+                            if store.isLiveTextAnalyzing {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "text.viewfinder")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            Text(store.isLiveTextAnalyzing ? "正在分析图中文字…" : "实况文本模式：图上直接拖选文字复制，或右键翻译")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                            Button("退出选字") {
+                                withAnimation(.spring(duration: 0.2)) {
+                                    store.setLiveTextActive(false)
+                                }
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.mini)
+                        }
+                    } else if store.isBackdropPanelActive && store.document.backdrop != nil {
                         backdropControls
                     } else if let kind = AnnotationContextKind.resolve(for: store) {
                         AnnotationAttributesBar(store: store, kind: kind, compact: false)
@@ -515,6 +573,97 @@ struct EditorView: View {
         .opacity(0)
         .frame(width: 0, height: 0)
         .allowsHitTesting(false)
+    }
+}
+
+private struct EditorInspectorPanel: View {
+    @ObservedObject var store: EditorStore
+    @ObservedObject var ocrStore: QuickOCRStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Picker("模式", selection: $ocrStore.isTranslationExpanded) {
+                    Text("识字").tag(false)
+                    Text("翻译").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 112)
+                .onChange(of: ocrStore.isTranslationExpanded) { _, expanded in
+                    if expanded {
+                        if ocrStore.translatedText.isEmpty || ocrStore.errorMessage != nil {
+                            Task { await ocrStore.runTranslation() }
+                        }
+                    } else {
+                        ocrStore.errorMessage = nil
+                    }
+                }
+
+                Spacer(minLength: 0)
+
+                Button {
+                    withAnimation(.spring(duration: 0.2)) {
+                        store.setLiveTextActive(!store.isLiveTextActive)
+                    }
+                } label: {
+                    Image(systemName: "text.viewfinder")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(store.isLiveTextActive ? Color.accentColor : .secondary)
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(store.isLiveTextActive ? Color.accentColor.opacity(0.14) : Color.clear))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help(store.isLiveTextActive ? "关闭画布实况选字" : "开启画布实况选字")
+
+                Button {
+                    withAnimation(.spring(duration: 0.22)) {
+                        store.closeInspector()
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("关闭侧栏")
+            }
+            .frame(height: 36)
+            .padding(.horizontal, 12)
+
+            Divider()
+
+            let selectedTrimmed = store.liveTextSelectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !selectedTrimmed.isEmpty {
+                HStack(spacing: 8) {
+                    Text("已划选 \(selectedTrimmed.count) 字")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button("翻译所选") {
+                        store.openInspector(autoTranslate: true, selectedTextOverride: selectedTrimmed)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.accentColor.opacity(0.08))
+                Divider()
+            }
+
+            QuickResultCardsView(store: ocrStore) { focused in
+                store.isEditingInspectorText = focused
+            }
+            .padding(12)
+        }
+        .frame(width: 312)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .background(.regularMaterial)
     }
 }
 

@@ -2,6 +2,8 @@ import AnnotationEditorKit
 import AppKit
 import CoreFoundationKit
 import SwiftUI
+import VisionIntelKit
+import VisionKit
 
 struct EditorCanvasRepresentable: NSViewRepresentable {
     @ObservedObject var store: EditorStore
@@ -68,6 +70,7 @@ struct EditorCanvasRepresentable: NSViewRepresentable {
             scroll.reflectScrolledClipView(clipView)
             clipView.needsDisplay = true
         }
+        canvas.syncLiveTextOverlay()
         canvas.needsDisplay = true
     }
 }
@@ -146,10 +149,13 @@ private final class ZoomableScrollView: NSScrollView {
 }
 
 @MainActor
-public final class EditorCanvasView: NSView {
+public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     public static weak var verificationCanvas: EditorCanvasView?
 
     var store: EditorStore!
+    private var liveTextOverlay: ImageAnalysisOverlayView?
+    private var analyzedImageID: ObjectIdentifier?
+    private var liveTextTask: Task<Void, Never>?
     private lazy var interactionEngine = CanvasInteractionEngine(
         supportsCropAndEffects: true,
         docToView: { [weak self] point in self?.viewPoint(point) ?? .zero },
@@ -171,6 +177,52 @@ public final class EditorCanvasView: NSView {
 
     func syncInlineEditorLifecycle() {
         textSession.syncLifecycle()
+    }
+
+    func syncLiveTextOverlay() {
+        guard let store else { return }
+        guard store.isLiveTextActive, LiveTextService.isSupported else {
+            liveTextTask?.cancel()
+            liveTextTask = nil
+            liveTextOverlay?.resetSelection()
+            liveTextOverlay?.isHidden = true
+            if !store.liveTextSelectedText.isEmpty {
+                store.liveTextSelectedText = ""
+            }
+            if store.isLiveTextAnalyzing {
+                store.isLiveTextAnalyzing = false
+            }
+            return
+        }
+
+        let overlay: ImageAnalysisOverlayView
+        if let existing = liveTextOverlay {
+            overlay = existing
+        } else {
+            let created = ImageAnalysisOverlayView(frame: bounds)
+            created.delegate = self
+            created.autoresizingMask = [.width, .height]
+            created.preferredInteractionTypes = [.textSelection]
+            addSubview(created)
+            liveTextOverlay = created
+            overlay = created
+        }
+        overlay.frame = bounds
+        overlay.isHidden = false
+
+        let image = store.document.image
+        let imageID = ObjectIdentifier(image)
+        guard analyzedImageID != imageID else { return }
+        analyzedImageID = imageID
+        liveTextTask?.cancel()
+        store.isLiveTextAnalyzing = true
+        liveTextTask = Task { @MainActor [weak self, weak overlay] in
+            defer { self?.store?.isLiveTextAnalyzing = false }
+            guard let analysis = try? await LiveTextService.analyze(image: image),
+                  !Task.isCancelled,
+                  self?.analyzedImageID == imageID else { return }
+            overlay?.analysis = analysis
+        }
     }
 
     public override func draw(_ dirtyRect: NSRect) {
@@ -202,6 +254,7 @@ public final class EditorCanvasView: NSView {
     }
 
     public override func mouseDown(with event: NSEvent) {
+        if store.isLiveTextActive { return }
         if textSession.isActive {
             textSession.commit()
         }
@@ -221,11 +274,13 @@ public final class EditorCanvasView: NSView {
     }
 
     public override func mouseDragged(with event: NSEvent) {
+        if store.isLiveTextActive { return }
         interactionEngine.update(to: documentPoint(event), square: event.modifierFlags.contains(.shift), in: store)
         needsDisplay = true
     }
 
     public override func mouseUp(with event: NSEvent) {
+        if store.isLiveTextActive { return }
         interactionEngine.finish(in: store, isInlineTextActive: textSession.isActive)
         needsDisplay = true
     }
@@ -336,5 +391,49 @@ public final class EditorCanvasView: NSView {
             width: rect.width * store.zoom,
             height: rect.height * store.zoom
         )
+    }
+
+    // MARK: - ImageAnalysisOverlayViewDelegate
+
+    public func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect {
+        guard let store, let backdrop = store.document.backdrop else {
+            return CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        let canvas = store.document.canvasSize
+        let base = store.document.baseCanvasSize
+        return CGRect(
+            x: backdrop.padding / max(1, canvas.width),
+            y: backdrop.padding / max(1, canvas.height),
+            width: base.width / max(1, canvas.width),
+            height: base.height / max(1, canvas.height)
+        )
+    }
+
+    public func textSelectionDidChange(_ overlayView: ImageAnalysisOverlayView) {
+        store?.liveTextSelectedText = overlayView.selectedText
+    }
+
+    public func overlayView(
+        _ overlayView: ImageAnalysisOverlayView,
+        updatedMenuFor menu: NSMenu,
+        for event: NSEvent,
+        at point: CGPoint
+    ) -> NSMenu {
+        guard overlayView.hasActiveTextSelection else { return menu }
+        let item = NSMenuItem(
+            title: "用轻截翻译",
+            action: #selector(translateSelectedLiveText),
+            keyEquivalent: ""
+        )
+        item.target = self
+        item.image = NSImage(systemSymbolName: "translate", accessibilityDescription: nil)
+        menu.insertItem(item, at: 0)
+        menu.insertItem(.separator(), at: 1)
+        return menu
+    }
+
+    @objc private func translateSelectedLiveText() {
+        let text = liveTextOverlay?.selectedText ?? ""
+        store?.openInspector(autoTranslate: true, selectedTextOverride: text)
     }
 }

@@ -2,7 +2,7 @@
 
 ## 当前阶段
 
-已完成 **M1 · 筑基收口（极简原生浮窗 + 6 条不变量反例修复 + 10 组属性测试 + 100× GPU/缓存提速 + 双份画布引擎与属性栏合并瘦身 + 统一更名 AirCap 轻截）**。当前版本 0.9.2（Build 12）。
+已完成 **M2 · 消灭割裂（深度编辑器互斥态 `VisionKit` 实况文本 + 唯一右侧原生 Inspector 侧栏 + 置顶贴图实况选字与一键回编辑 + 零权限 `NSServices` 右键翻译 & 剪贴板翻译）**。当前版本 0.9.2（Build 12）。
 
 ## 已完成
 
@@ -35,14 +35,17 @@
 
 ### 质量与验证基线
 
-- `swift test`：6 个测试目标共 **64 项单元测试**（含 **10 组 `SplitMix64` 确定性随机属性测试** + **GPU/缓存像素一致性测试** + **OCR 启动预热与性能打点测试**）全通过；`Scripts/build-app.sh` 与 `codesign` 签名校验通过；`verify-phaseb.sh`、`verify-intelligence.sh`、`verify-advanced-editor.sh`、`verify-pin.sh` 全部通过。
+- `swift test`：6 个测试目标共 **66 项单元测试**（含 **10 组 `SplitMix64` 确定性随机属性测试** + **GPU/缓存像素一致性测试** + **OCR 启动预热、Live Text 缓存、置顶实况选字与性能打点测试**）全通过；`Scripts/build-app.sh` 与 `codesign` 签名校验通过；`verify-phaseb.sh`、`verify-intelligence.sh`、`verify-advanced-editor.sh`、`verify-pin.sh` 全部通过。
 
 ## 下一步计划（详见 [PRODUCT-ROADMAP.md](file:///Users/huhaixin/Downloads/macOS%2027%20原生截图应用调研/PrismShot/docs/PRODUCT-ROADMAP.md)）
 
 - **M1 · 筑基收口（✅ 已全部完成）**（详见 [ARCHITECTURE-REFACTOR-PLAN.md](file:///Users/huhaixin/Downloads/macOS%2027%20原生截图应用调研/PrismShot/docs/ARCHITECTURE-REFACTOR-PLAN.md)）：
   - ✅ **M1-1**：`QuickResultPanel` 极简原生浮窗重构（单红灯 + `[ 识字 | 翻译 ]` 分段 + `0.6s` 防抖自动重译）+ 修复 6 条隐式不变量反例 + 10 组随机属性测试。
   - ✅ **M1-2**：100× 渲染提速（Metal GPU 共享 `CIContext`、模糊与 Backdrop 离屏 `CGImage` LRU 缓存、直绘 `CGImage`、主色采样缓存、`ScreenCaptureKit` 进程级排除与 35ms 快速截屏）+ Apple HIG 5 色色盘 + 精简栏色轮 + 修复 `62%` 首帧缩放。
-  - ✅ **M1-3**：统一 `InlineTextSession`、`CanvasInteractionEngine`、`AnnotationAttributesBar` 与 `EditorStore` 样式事务，剥离 942 行 `*Verification.swift` 至独立 `AirCapVerify` 目标，修复全屏空间置顶 `PinnedImagePanel` `.nonactivatingPanel` 可见性；完成 **M1-3D**（`OCRService.prewarm()` 后台预热将首次 OCR 从 `13.99s` 降至 `92.2ms`、新增 `PerfMetrics` 耗时打点、提炼 `EditorView`/`EditorStore`/`CaptureSessionController`/`BackdropConfig` 公共辅助函数，生产 `Sources/` 共 **8,898 行**），并完成 **AirCap（轻截）** 品牌与 `com.aircap.app.dev` 统一更名。
-- **M2 · 消灭割裂**：深度编辑器互斥态 `VisionKit` 实况文本 + 唯一右侧原生 Inspector 侧边栏、置顶贴图选字态、零权限 `NSServices` 右键翻译。
+  - ✅ **M1-3**：统一 `InlineTextSession`、`CanvasInteractionEngine`、`AnnotationAttributesBar` 与 `EditorStore` 样式事务，剥离 942 行 `*Verification.swift` 至独立 `AirCapVerify` 目标，修复全屏空间置顶 `PinnedImagePanel` `.nonactivatingPanel` 可见性；完成 **M1-3D**（`OCRService.prewarm()` 后台预热将首次 OCR 从 `13.99s` 降至 `92.2ms`、新增 `PerfMetrics` 耗时打点、提炼公共辅助函数），并完成 **AirCap（轻截）** 品牌与 `com.aircap.app.dev` 统一更名。
+- **M2 · 消灭割裂（✅ 已全部完成）**：
+  - ✅ **M2-1**：[LiveTextService.swift](file:///Users/huhaixin/Downloads/macOS%2027%20原生截图应用调研/PrismShot/Sources/VisionIntelKit/LiveTextService.swift) + 深度编辑器互斥态 `VisionKit` 实况文本（画布直接拖选文字复制/右键「用轻截翻译」）+ 唯一右侧原生 Inspector 侧边栏（复用 `QuickResultCardsView`，彻底消灭编辑器内弹窗）；生产 `Sources/` 共 **9,469 行**。
+  - ✅ **M2-2**：置顶贴图新增「实况选字 (`T`)」模式（禁拖防冲突、右键「用轻截翻译」）+ 一键「回到深度编辑器 (`E`)」。
+  - ✅ **M2-3**：零权限系统 `NSServices` 右键「用轻截翻译」+ 菜单栏「翻译剪贴板」（共用 `QuickResultPanel`）。
 - **阶段 C**：偏好设置（自定义热键与系统冲突检测、纯菜单栏隐藏 Dock 图标、开机自启、窗口去阴影开关、JPEG 导出、自定义自动保存目录与文件名模板）、参数化非破坏性可重置裁剪、标注复制粘贴（`⌘C`/`⌘V`、`Option+拖拽`）。
 - **阶段 D**：手动滚动长截图（零辅助功能权限）与全量真机授权/发布收口。
