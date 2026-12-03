@@ -32,18 +32,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 Task { await CaptureStore.shared.runDelaySelfTest() }
             } else if arguments.contains("--intelligence-self-test") {
                 Task { await CaptureStore.shared.runIntelligenceSelfTest() }
-            } else if arguments.contains("--editor-ui-test") {
-                CaptureStore.shared.loadEditorUIVerification()
-            } else if arguments.contains("--editor-self-test") {
-                Task { await CaptureStore.shared.runEditorSelfTest() }
-            } else if arguments.contains("--stage1-self-test") {
-                Task { await CaptureStore.shared.captureFullScreen() }
-            } else if arguments.contains("--area-self-test") {
-                Task { await CaptureStore.shared.captureArea() }
-            } else if arguments.contains("--window-self-test") {
-                Task { await CaptureStore.shared.captureWindow() }
-            } else if arguments.contains("--repeat-self-test") {
-                Task { await CaptureStore.shared.repeatPreviousRegion() }
             } else {
                 CaptureStore.shared.registerHotKeys()
             }

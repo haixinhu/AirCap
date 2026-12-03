@@ -30,7 +30,6 @@ final class CaptureSessionController {
     private var keyMonitor: Any?
     private var quickContinuation: CheckedContinuation<QuickRegionResult, Error>?
     private var interactiveContinuation: CheckedContinuation<InteractiveCaptureOutcome, Error>?
-    private var windowViews: [WindowSelectionView] = []
     private var areaViews: [AreaSelectionView] = []
     private var activeAnnotatingView: AreaSelectionView?
     private var useRGBColorFormat = false
@@ -41,12 +40,10 @@ final class CaptureSessionController {
         }
         async let snapshotsTask = CaptureService.captureAllDisplays()
         async let windowsTask = CaptureService.availableWindows()
-        let (snapshots, windows) = try await (snapshotsTask, windowsTask)
-        self.snapshots = snapshots
-        self.windows = windows
+        (snapshots, windows) = try await (snapshotsTask, windowsTask)
         return try await withCheckedThrowingContinuation { continuation in
             self.interactiveContinuation = continuation
-            showInteractiveAreaPanels()
+            showPanels(mode: .interactiveArea)
         }
     }
 
@@ -54,17 +51,12 @@ final class CaptureSessionController {
         guard quickContinuation == nil && interactiveContinuation == nil else {
             throw CaptureError.sessionAlreadyActive
         }
-        let snapshots = try await CaptureService.captureAllDisplays()
-        self.snapshots = snapshots
-        self.windows = []
+        snapshots = try await CaptureService.captureAllDisplays()
+        windows = []
         return try await withCheckedThrowingContinuation { continuation in
             self.quickContinuation = continuation
-            showQuickAreaPanels()
+            showPanels(mode: .quickArea)
         }
-    }
-
-    func captureRegion() async throws -> CapturedImage {
-        try await captureQuickRegion().captured
     }
 
     func captureWindowSelection() async throws -> CapturedImage {
@@ -73,12 +65,10 @@ final class CaptureSessionController {
         }
         async let snapshotsTask = CaptureService.captureAllDisplays()
         async let windowsTask = CaptureService.availableWindows()
-        let (snapshots, windows) = try await (snapshotsTask, windowsTask)
-        self.snapshots = snapshots
-        self.windows = windows
+        (snapshots, windows) = try await (snapshotsTask, windowsTask)
         let result = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<QuickRegionResult, Error>) in
             self.quickContinuation = continuation
-            showWindowPanels()
+            showPanels(mode: .window)
         }
         return result.captured
     }
@@ -91,35 +81,14 @@ final class CaptureSessionController {
         }
     }
 
-    private func showQuickAreaPanels() {
+    private func showPanels(mode: AreaSelectionView.Mode) {
         var views: [AreaSelectionView] = []
         for snapshot in snapshots {
             guard let screen = screen(for: snapshot.displayID) else { continue }
-            let view = AreaSelectionView(snapshot: snapshot, allowInlineEdit: false)
+            let view = AreaSelectionView(snapshot: snapshot, mode: mode)
+            view.onHoverSelecting = { [weak self] in self?.updateHoveredWindow() }
             view.onQuickFinish = { [weak self] localRect in
                 self?.finishQuickRegion(snapshot: snapshot, screen: screen, viewRect: localRect)
-            }
-            view.onCancel = { [weak self] in self?.cancel() }
-            views.append(view)
-            let panel = CapturePanel(screen: screen, contentView: view)
-            panels.append(panel)
-            panel.orderFrontRegardless()
-        }
-        guard !views.isEmpty else {
-            resumeQuick(.failure(CaptureError.noDisplay))
-            return
-        }
-        areaViews = views
-        beginOverlaySession()
-    }
-
-    private func showInteractiveAreaPanels() {
-        var views: [AreaSelectionView] = []
-        for snapshot in snapshots {
-            guard let screen = screen(for: snapshot.displayID) else { continue }
-            let view = AreaSelectionView(snapshot: snapshot, allowInlineEdit: true)
-            view.onHoverSelecting = { [weak self] in
-                self?.updateInteractiveHover()
             }
             view.onEnterInlineEdit = { [weak self, weak view] localRect in
                 guard let self, let view else { return }
@@ -128,28 +97,7 @@ final class CaptureSessionController {
             view.onCompleteOutcome = { [weak self] outcome in
                 self?.resumeInteractive(.success(outcome))
             }
-            view.onCancel = { [weak self] in self?.cancel() }
-            views.append(view)
-            let panel = CapturePanel(screen: screen, contentView: view)
-            panels.append(panel)
-            panel.orderFrontRegardless()
-        }
-        guard !views.isEmpty else {
-            resumeInteractive(.failure(CaptureError.noDisplay))
-            return
-        }
-        areaViews = views
-        beginOverlaySession()
-        updateInteractiveHover()
-    }
-
-    private func showWindowPanels() {
-        var views: [WindowSelectionView] = []
-        for snapshot in snapshots {
-            guard let screen = screen(for: snapshot.displayID) else { continue }
-            let view = WindowSelectionView(snapshot: snapshot)
-            view.onHover = { [weak self] in self?.updateHoveredWindow() }
-            view.onSelect = { [weak self] in
+            view.onWindowSelect = { [weak self] in
                 guard let window = self?.hoveredWindow else { return }
                 self?.finishWindow(window)
             }
@@ -160,11 +108,18 @@ final class CaptureSessionController {
             panel.orderFrontRegardless()
         }
         guard !views.isEmpty else {
-            resumeQuick(.failure(CaptureError.noDisplay))
+            if mode == .interactiveArea {
+                resumeInteractive(.failure(CaptureError.noDisplay))
+            } else {
+                resumeQuick(.failure(CaptureError.noDisplay))
+            }
             return
         }
-        windowViews = views
+        areaViews = views
         beginOverlaySession()
+        if mode != .quickArea {
+            updateHoveredWindow()
+        }
     }
 
     private func beginOverlaySession() {
@@ -238,7 +193,7 @@ final class CaptureSessionController {
         return true
     }
 
-    private func updateInteractiveHover() {
+    private func updateHoveredWindow() {
         let mouse = NSEvent.mouseLocation
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         let point = CGPoint(x: mouse.x, y: primaryHeight - mouse.y)
@@ -299,39 +254,6 @@ final class CaptureSessionController {
         }
     }
 
-    private func updateHoveredWindow() {
-        let mouse = NSEvent.mouseLocation
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        let point = CGPoint(x: mouse.x, y: primaryHeight - mouse.y)
-        hoveredWindow = windows.first { descriptor in
-            CGRect(
-                x: descriptor.frame.x,
-                y: descriptor.frame.y,
-                width: descriptor.frame.width,
-                height: descriptor.frame.height
-            ).contains(point)
-        }
-        for view in windowViews {
-            view.highlightedRect = highlightRect(for: hoveredWindow, snapshot: view.snapshot)
-            view.needsDisplay = true
-        }
-    }
-
-    private func highlightRect(
-        for window: CaptureWindowDescriptor?,
-        snapshot: DisplaySnapshot
-    ) -> NSRect? {
-        guard let window else { return nil }
-        let localX = window.frame.x - snapshot.cgFrame.x
-        let localY = window.frame.y - snapshot.cgFrame.y
-        return NSRect(
-            x: localX,
-            y: snapshot.cgFrame.height - localY - window.frame.height,
-            width: window.frame.width,
-            height: window.frame.height
-        )
-    }
-
     private func finishWindow(_ window: CaptureWindowDescriptor) {
         clearPanels()
         Task { @MainActor in
@@ -379,10 +301,24 @@ final class CaptureSessionController {
         hoveredWindow = nil
     }
 
+    private func highlightRect(
+        for window: CaptureWindowDescriptor?,
+        snapshot: DisplaySnapshot
+    ) -> NSRect? {
+        guard let window else { return nil }
+        let localX = window.frame.x - snapshot.cgFrame.x
+        let localY = window.frame.y - snapshot.cgFrame.y
+        return NSRect(
+            x: localX,
+            y: snapshot.cgFrame.height - localY - window.frame.height,
+            width: window.frame.width,
+            height: window.frame.height
+        )
+    }
+
     private func clearPanels() {
         panels.forEach { $0.close() }
         panels = []
-        windowViews = []
         areaViews = []
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
@@ -411,43 +347,23 @@ private final class CapturePanel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
 
-private class FrozenImageView: NSView {
-    let snapshot: DisplaySnapshot
-    let image: NSImage
-
-    init(snapshot: DisplaySnapshot) {
-        self.snapshot = snapshot
-        let logical = ScreenCoordinateMapper.logicalSize(
-            pixelWidth: snapshot.image.width,
-            pixelHeight: snapshot.image.height,
-            scale: snapshot.scale
-        )
-        self.image = NSImage(
-            cgImage: snapshot.image,
-            size: NSSize(width: logical.width, height: logical.height)
-        )
-        super.init(frame: .zero)
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    override func draw(_ dirtyRect: NSRect) {
-        image.draw(in: bounds)
-    }
-}
-
 @MainActor
-private final class AreaSelectionView: FrozenImageView {
+private final class AreaSelectionView: NSView {
+    enum Mode { case quickArea, interactiveArea, window }
+
+    let snapshot: DisplaySnapshot
+    private let mode: Mode
+
     var onQuickFinish: ((NSRect) -> Void)?
     var onHoverSelecting: (() -> Void)?
     var onEnterInlineEdit: ((NSRect) -> Void)?
     var onCompleteOutcome: ((InteractiveCaptureOutcome) -> Void)?
+    var onWindowSelect: (() -> Void)?
     var onCancel: (() -> Void)?
 
     var hoveredWindowRect: NSRect?
     var useRGBFormat = false
 
-    private let allowInlineEdit: Bool
     private var tracking: NSTrackingArea?
     private var start: NSPoint?
     private var selection: NSRect?
@@ -493,9 +409,10 @@ private final class AreaSelectionView: FrozenImageView {
 
     var isInlineTextActive: Bool { textSession.isActive }
 
-    init(snapshot: DisplaySnapshot, allowInlineEdit: Bool) {
-        self.allowInlineEdit = allowInlineEdit
-        super.init(snapshot: snapshot)
+    init(snapshot: DisplaySnapshot, mode: Mode) {
+        self.snapshot = snapshot
+        self.mode = mode
+        super.init(frame: .zero)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -514,13 +431,29 @@ private final class AreaSelectionView: FrozenImageView {
     }
 
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: isAnnotating ? .arrow : .crosshair)
+        addCursorRect(bounds, cursor: (isAnnotating || mode == .window) ? .arrow : .crosshair)
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
+        if let cgContext = NSGraphicsContext.current?.cgContext {
+            cgContext.draw(snapshot.image, in: bounds)
+        }
+        if mode == .window {
+            NSColor.black.withAlphaComponent(0.12).setFill()
+            bounds.fill()
+            if let hovered = hoveredWindowRect?.intersection(bounds) {
+                NSColor.systemBlue.withAlphaComponent(0.18).setFill()
+                hovered.fill()
+                NSColor.systemBlue.setStroke()
+                let border = NSBezierPath(rect: hovered)
+                border.lineWidth = 3
+                border.stroke()
+            }
+            return
+        }
+
         let shade = NSBezierPath(rect: bounds)
-        if let activeRect = selection ?? (start == nil && allowInlineEdit ? hoveredWindowRect?.intersection(bounds) : nil) {
+        if let activeRect = selection ?? (start == nil && mode == .interactiveArea ? hoveredWindowRect?.intersection(bounds) : nil) {
             shade.append(NSBezierPath(rect: activeRect))
         }
         shade.windingRule = .evenOdd
@@ -554,7 +487,7 @@ private final class AreaSelectionView: FrozenImageView {
             let border = NSBezierPath(rect: selection)
             border.lineWidth = 2
             border.stroke()
-        } else if allowInlineEdit, start == nil, let hovered = hoveredWindowRect?.intersection(bounds) {
+        } else if mode == .interactiveArea, start == nil, let hovered = hoveredWindowRect?.intersection(bounds) {
             NSColor.systemBlue.setStroke()
             let border = NSBezierPath(rect: hovered)
             border.lineWidth = 2.5
@@ -581,6 +514,10 @@ private final class AreaSelectionView: FrozenImageView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if mode == .window {
+            onWindowSelect?()
+            return
+        }
         if isAnnotating {
             handleAnnotatingMouseDown(event)
             return
@@ -592,6 +529,7 @@ private final class AreaSelectionView: FrozenImageView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard mode != .window else { return }
         if isAnnotating {
             handleAnnotatingMouseDragged(event)
             return
@@ -604,12 +542,13 @@ private final class AreaSelectionView: FrozenImageView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard mode != .window else { return }
         if isAnnotating {
             handleAnnotatingMouseUp()
             return
         }
         if let selection, selection.width >= 4, selection.height >= 4 {
-            if allowInlineEdit {
+            if mode == .interactiveArea {
                 self.selection = selection
                 onEnterInlineEdit?(selection)
             } else {
@@ -617,7 +556,7 @@ private final class AreaSelectionView: FrozenImageView {
             }
             return
         }
-        if allowInlineEdit, let hovered = hoveredWindowRect?.intersection(bounds), hovered.width >= 8, hovered.height >= 8 {
+        if mode == .interactiveArea, let hovered = hoveredWindowRect?.intersection(bounds), hovered.width >= 8, hovered.height >= 8 {
             self.selection = hovered
             onEnterInlineEdit?(hovered)
             return
@@ -982,47 +921,5 @@ private final class AreaSelectionView: FrozenImageView {
         let x = end.x >= start.x ? start.x : start.x - width
         let y = end.y >= start.y ? start.y : start.y - height
         return NSRect(x: x, y: y, width: width, height: height).intersection(bounds)
-    }
-}
-
-private final class WindowSelectionView: FrozenImageView {
-    var highlightedRect: NSRect?
-    var onHover: (() -> Void)?
-    var onSelect: (() -> Void)?
-    var onCancel: (() -> Void)?
-    private var tracking: NSTrackingArea?
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        NSColor.black.withAlphaComponent(0.12).setFill()
-        bounds.fill()
-        if let highlightedRect {
-            NSColor.systemBlue.withAlphaComponent(0.18).setFill()
-            highlightedRect.fill()
-            NSColor.systemBlue.setStroke()
-            let border = NSBezierPath(rect: highlightedRect)
-            border.lineWidth = 3
-            border.stroke()
-        }
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.activeAlways, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        tracking = area
-    }
-
-    override func mouseMoved(with event: NSEvent) { onHover?() }
-    override func mouseEntered(with event: NSEvent) { onHover?() }
-    override func mouseDown(with event: NSEvent) { onSelect?() }
-    override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { onCancel?() }
     }
 }

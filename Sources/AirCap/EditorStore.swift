@@ -586,28 +586,6 @@ final class EditorStore: ObservableObject {
         bumpRevision()
     }
 
-    func applyStyleToSelected() {
-        guard let selectedID else { return }
-        let rgba = rgbaColor()
-        commit {
-            guard let index = document.annotations.firstIndex(where: { $0.id == selectedID }) else { return }
-            document.annotations[index].color = rgba
-            document.annotations[index].lineWidth = lineWidth
-            switch document.annotations[index].kind {
-            case .blur:
-                document.annotations[index].blurIntensity = blurIntensity
-            case .magnifier:
-                document.annotations[index].magnification = magnification
-            case .text:
-                document.annotations[index].textBackground = defaultTextBackground()
-            case .counter:
-                document.annotations[index].counterNumber = min(99, max(1, nextCounterValue))
-            default:
-                break
-            }
-        }
-    }
-
     func defaultTextBackground() -> RGBAColor? {
         textBackgroundEnabled ? rgbaColor() : nil
     }
@@ -725,19 +703,24 @@ final class EditorStore: ObservableObject {
         }
     }
 
+    private func makeBackdropConfig() -> BackdropConfig {
+        let custom = srgbComponents(of: customBackdropColor, fallback: .white)
+        return BackdropPalette.config(
+            for: backdropPreset,
+            image: document.image,
+            customColor: BackdropColor(red: custom.red, green: custom.green, blue: custom.blue, alpha: custom.alpha),
+            padding: backdropPadding,
+            logicalSize: document.baseCanvasSize,
+            outerRounded: true
+        )
+    }
+
     func setBackdropEnabled(_ enabled: Bool) {
         commit {
             if enabled, document.backdrop == nil {
                 let range = backdropPaddingRange
                 backdropPadding = min(range.upperBound, max(range.lowerBound, backdropPadding))
-                let config = BackdropPalette.config(
-                    for: backdropPreset,
-                    image: document.image,
-                    customColor: backdropColor(from: customBackdropColor),
-                    padding: backdropPadding,
-                    logicalSize: document.baseCanvasSize,
-                    outerRounded: true
-                )
+                let config = makeBackdropConfig()
                 translateAll(dx: config.padding, dy: config.padding)
                 document.backdrop = config
                 editorStatus = "已启用背景美化：\(backdropPreset.title)"
@@ -762,14 +745,7 @@ final class EditorStore: ObservableObject {
         if backdropEditStart == nil {
             backdropEditStart = document
         }
-        document.backdrop = BackdropPalette.config(
-            for: .custom,
-            image: document.image,
-            customColor: backdropColor(from: customBackdropColor),
-            padding: backdropPadding,
-            logicalSize: document.baseCanvasSize,
-            outerRounded: true
-        )
+        document.backdrop = makeBackdropConfig()
         bumpRevision()
         if !isEditing, let start = backdropEditStart {
             backdropEditStart = nil
@@ -789,14 +765,7 @@ final class EditorStore: ObservableObject {
         if abs(delta) > 0.001 {
             translateAll(dx: delta, dy: delta)
         }
-        document.backdrop = BackdropPalette.config(
-            for: backdropPreset,
-            image: document.image,
-            customColor: backdropColor(from: customBackdropColor),
-            padding: backdropPadding,
-            logicalSize: document.baseCanvasSize,
-            outerRounded: true
-        )
+        document.backdrop = makeBackdropConfig()
         reapplyAutoFitIfNeeded()
         bumpRevision()
         if !isEditing, let start = backdropEditStart {
@@ -814,14 +783,7 @@ final class EditorStore: ObservableObject {
             if abs(delta) > 0.001 {
                 translateAll(dx: delta, dy: delta)
             }
-            document.backdrop = BackdropPalette.config(
-                for: backdropPreset,
-                image: document.image,
-                customColor: backdropColor(from: customBackdropColor),
-                padding: backdropPadding,
-                logicalSize: document.baseCanvasSize,
-                outerRounded: true
-            )
+            document.backdrop = makeBackdropConfig()
         }
         reapplyAutoFitIfNeeded()
     }
@@ -834,24 +796,14 @@ final class EditorStore: ObservableObject {
         }
     }
 
-    private func backdropColor(from color: Color) -> BackdropColor {
-        let converted = NSColor(color).usingColorSpace(.sRGB) ?? NSColor.white
-        return BackdropColor(
-            red: converted.redComponent,
-            green: converted.greenComponent,
-            blue: converted.blueComponent,
-            alpha: converted.alphaComponent
-        )
+    private func srgbComponents(of color: Color, fallback: NSColor) -> (red: Double, green: Double, blue: Double, alpha: Double) {
+        let c = NSColor(color).usingColorSpace(.sRGB) ?? fallback
+        return (Double(c.redComponent), Double(c.greenComponent), Double(c.blueComponent), Double(c.alphaComponent))
     }
 
     func rgbaColor() -> RGBAColor {
-        let converted = NSColor(color).usingColorSpace(.sRGB) ?? NSColor.red
-        return RGBAColor(
-            red: converted.redComponent,
-            green: converted.greenComponent,
-            blue: converted.blueComponent,
-            alpha: converted.alphaComponent
-        )
+        let c = srgbComponents(of: color, fallback: .red)
+        return RGBAColor(red: c.red, green: c.green, blue: c.blue, alpha: c.alpha)
     }
 
     private func commit(_ mutation: () throws -> Void) {

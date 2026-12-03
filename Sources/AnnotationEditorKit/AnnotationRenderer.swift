@@ -1,9 +1,9 @@
 import AppKit
+import CoreFoundationKit
 import CoreImage
 import Foundation
 import ImageProcessingKit
 import Metal
-import os
 
 internal enum SharedRenderResources {
     private struct BlurCacheKey: Hashable {
@@ -15,11 +15,6 @@ internal enum SharedRenderResources {
         let quantizedIntensity: Int
     }
 
-    private struct CacheState {
-        var entries: [BlurCacheKey: CGImage] = [:]
-        var lruOrder: [BlurCacheKey] = []
-    }
-
     static let ciContext: CIContext = {
         if let device = MTLCreateSystemDefaultDevice() {
             return CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
@@ -27,8 +22,7 @@ internal enum SharedRenderResources {
         return CIContext(options: nil)
     }()
 
-    private static let cacheLock = OSAllocatedUnfairLock(initialState: CacheState())
-    private static let maxBlurEntries = 32
+    private static let blurCache = LRUCache<BlurCacheKey, CGImage>(capacity: 32)
 
     static func cachedBlurImage(
         for image: CGImage,
@@ -44,36 +38,11 @@ internal enum SharedRenderResources {
             height: Int(pixelRect.height.rounded()),
             quantizedIntensity: Int((intensity * 20).rounded())
         )
-        if let hit = cacheLock.withLock({ state -> CGImage? in
-            guard let img = state.entries[key] else { return nil }
-            if let idx = state.lruOrder.firstIndex(of: key) {
-                state.lruOrder.remove(at: idx)
-                state.lruOrder.append(key)
-            }
-            return img
-        }) {
-            return hit
-        }
-
-        guard let created = produce() else { return nil }
-        cacheLock.withLock { state in
-            if state.entries[key] == nil {
-                state.lruOrder.append(key)
-            }
-            state.entries[key] = created
-            while state.lruOrder.count > maxBlurEntries {
-                let oldest = state.lruOrder.removeFirst()
-                state.entries.removeValue(forKey: oldest)
-            }
-        }
-        return created
+        return blurCache.getOrInsert(key, produce: produce)
     }
 
     static func clear() {
-        cacheLock.withLock { state in
-            state.entries.removeAll(keepingCapacity: false)
-            state.lruOrder.removeAll(keepingCapacity: false)
-        }
+        blurCache.removeAll()
     }
 }
 

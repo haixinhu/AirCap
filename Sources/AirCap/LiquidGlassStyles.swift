@@ -20,20 +20,18 @@ struct LiquidGlassIconButton: View {
         Button(action: action) {
             ZStack {
                 if isSelected {
+                    let fill = (tint ?? Color.accentColor).opacity(0.92)
                     if let namespace, let id {
                         Capsule()
-                            .fill((tint ?? Color.accentColor).opacity(0.92))
+                            .fill(fill)
                             .matchedGeometryEffect(id: "liquid-glass-selection-\(id)", in: namespace)
                     } else {
-                        Capsule()
-                            .fill((tint ?? Color.accentColor).opacity(0.92))
+                        Capsule().fill(fill)
                     }
                 } else if isTintedActive {
-                    Capsule()
-                        .fill((tint ?? Color.accentColor).opacity(isHovering ? 0.22 : 0.15))
+                    Capsule().fill((tint ?? Color.accentColor).opacity(isHovering ? 0.22 : 0.15))
                 } else if isHovering && !isDisabled {
-                    Capsule()
-                        .fill(Color.primary.opacity(0.08))
+                    Capsule().fill(Color.primary.opacity(0.08))
                 }
 
                 Image(systemName: symbol)
@@ -45,26 +43,15 @@ struct LiquidGlassIconButton: View {
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
-        .onHover { hovering in
-            isHovering = hovering
-        }
+        .onHover { isHovering = $0 }
         .help(help)
     }
 
     private var foregroundColor: Color {
-        if isDisabled {
-            return Color.primary.opacity(0.28)
-        }
-        if isSelected {
-            return .white
-        }
-        if isTintedActive {
-            return tint ?? Color.accentColor
-        }
-        if let tint {
-            return tint
-        }
-        return .primary
+        if isDisabled { return Color.primary.opacity(0.28) }
+        if isSelected { return .white }
+        if isTintedActive { return tint ?? Color.accentColor }
+        return tint ?? .primary
     }
 }
 
@@ -77,68 +64,111 @@ struct LiquidGlassDivider: View {
     }
 }
 
-struct LiquidGlassStrokeSizePicker: View {
-    @Binding var lineWidth: Double
-    var onCommit: (Bool) -> Void
+struct LiquidGlassOptionPreset {
+    enum LabelStyle {
+        case text(String, width: CGFloat? = nil)
+        case symbol(String)
+        case dot(CGFloat)
+    }
 
-    private static let sizes: [(width: Double, dotDiameter: CGFloat, help: String)] = [
-        (2.5, 6, "细线"),
-        (5.0, 10, "中线"),
-        (9.0, 15, "粗线")
-    ]
+    let value: Double
+    let style: LabelStyle
+    let help: String
+}
+
+struct LiquidGlassOptionStrip: View {
+    @Binding var selection: Double
+    let presets: [LiquidGlassOptionPreset]
+    let tolerance: Double
+    var onSelect: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            ForEach(Self.sizes, id: \.width) { item in
-                let selected = abs(lineWidth - item.width) < 1.3
+        HStack(spacing: 4) {
+            ForEach(presets.indices, id: \.self) { index in
+                let item = presets[index]
+                let selected = abs(selection - item.value) < tolerance
                 Button {
-                    lineWidth = item.width
-                    onCommit(false)
+                    selection = item.value
+                    onSelect()
                 } label: {
-                    ZStack {
-                        Circle()
-                            .fill(selected ? Color.accentColor.opacity(0.18) : Color.clear)
-                            .frame(width: 24, height: 24)
-                        Circle()
-                            .fill(selected ? Color.accentColor : Color.primary.opacity(0.75))
-                            .frame(width: item.dotDiameter, height: item.dotDiameter)
-                    }
+                    labelView(for: item.style, selected: selected)
                 }
                 .buttonStyle(.plain)
                 .help(item.help)
             }
         }
     }
+
+    @ViewBuilder
+    private func labelView(for style: LiquidGlassOptionPreset.LabelStyle, selected: Bool) -> some View {
+        switch style {
+        case .text(let title, let width):
+            Text(title)
+                .font(.system(size: 11.5, weight: selected ? .semibold : .medium).monospacedDigit())
+                .foregroundStyle(selected ? .white : .primary)
+                .padding(.horizontal, width == nil ? 8 : 0)
+                .frame(width: width, height: 24)
+                .background(Capsule().fill(selected ? Color.accentColor : Color.primary.opacity(0.07)))
+        case .symbol(let symbol):
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? .white : .primary)
+                .frame(width: 26, height: 24)
+                .background(Capsule().fill(selected ? Color.accentColor : Color.primary.opacity(0.08)))
+        case .dot(let diameter):
+            ZStack {
+                Circle()
+                    .fill(selected ? Color.accentColor.opacity(0.18) : Color.clear)
+                    .frame(width: 24, height: 24)
+                Circle()
+                    .fill(selected ? Color.accentColor : Color.primary.opacity(0.75))
+                    .frame(width: diameter, height: diameter)
+            }
+        }
+    }
 }
 
-struct LiquidGlassTextSizePicker: View {
-    @Binding var textSize: Double
-    var onCommit: () -> Void
+struct LiquidGlassSliderOptionBar: View {
+    @Binding var value: Double
+    let presets: [LiquidGlassOptionPreset]
+    let tolerance: Double
+    let range: ClosedRange<Double>
+    var leadingSymbol: String? = nil
+    var sliderWidth: CGFloat = 90
+    var sliderHelp: String
+    var readoutText: String? = nil
+    var onUpdate: (Bool) -> Void
 
-    private static let sizes: [(value: Double, label: String, help: String)] = [
-        (16, "16", "小号字 (16pt)"),
-        (24, "24", "中号字 (24pt)"),
-        (36, "36", "大号字 (36pt)")
-    ]
+    @State private var isDraggingSlider = false
 
     var body: some View {
-        HStack(spacing: 4) {
-            ForEach(Self.sizes, id: \.value) { item in
-                let selected = abs(textSize - item.value) < 4
-                Button {
-                    textSize = item.value
-                    onCommit()
-                } label: {
-                    Text(item.label)
-                        .font(.system(size: 11.5, weight: selected ? .semibold : .medium).monospacedDigit())
-                        .foregroundStyle(selected ? .white : .primary)
-                        .frame(width: 28, height: 24)
-                        .background(
-                            Capsule().fill(selected ? Color.accentColor : Color.primary.opacity(0.07))
-                        )
-                }
-                .buttonStyle(.plain)
-                .help(item.help)
+        HStack(spacing: 8) {
+            if let leadingSymbol {
+                Image(systemName: leadingSymbol)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+
+            LiquidGlassOptionStrip(selection: $value, presets: presets, tolerance: tolerance) {
+                isDraggingSlider = false
+                onUpdate(false)
+            }
+
+            Slider(value: $value, in: range) { editing in
+                isDraggingSlider = editing
+                onUpdate(editing)
+            }
+            .onChange(of: value) { _, _ in
+                if isDraggingSlider { onUpdate(true) }
+            }
+            .frame(width: sliderWidth)
+            .help(sliderHelp)
+
+            if let readoutText {
+                Text(readoutText)
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 34, alignment: .trailing)
             }
         }
     }
@@ -151,28 +181,20 @@ struct LiquidGlassTextBackgroundToggle: View {
     var body: some View {
         HStack(spacing: 2) {
             Button {
-                if isEnabled {
-                    isEnabled = false
-                    onToggle()
-                }
+                if isEnabled { isEnabled = false; onToggle() }
             } label: {
                 Text("A")
                     .font(.system(size: 13, weight: .bold, design: .rounded))
                     .foregroundStyle(!isEnabled ? .white : .primary)
                     .frame(width: 30, height: 24)
-                    .background(
-                        Capsule().fill(!isEnabled ? Color.accentColor : Color.clear)
-                    )
+                    .background(Capsule().fill(!isEnabled ? Color.accentColor : Color.clear))
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .help("纯文字（无底衬）")
 
             Button {
-                if !isEnabled {
-                    isEnabled = true
-                    onToggle()
-                }
+                if !isEnabled { isEnabled = true; onToggle() }
             } label: {
                 ZStack {
                     RoundedRectangle(cornerRadius: 4.5, style: .continuous)
@@ -183,212 +205,14 @@ struct LiquidGlassTextBackgroundToggle: View {
                         .foregroundStyle(isEnabled ? Color.accentColor : Color(nsColor: .windowBackgroundColor))
                 }
                 .frame(width: 30, height: 24)
-                .background(
-                    Capsule().fill(isEnabled ? Color.accentColor : Color.clear)
-                )
+                .background(Capsule().fill(isEnabled ? Color.accentColor : Color.clear))
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .help("底衬背景（文字气泡）")
         }
         .padding(2)
-        .background(
-            Capsule().fill(Color.primary.opacity(0.07))
-        )
-    }
-}
-
-struct LiquidGlassCounterSizePicker: View {
-    @Binding var diameter: Double
-    var onCommit: () -> Void
-
-    private static let sizes: [(value: Double, label: String, help: String)] = [
-        (24, "小", "小号编号 (24pt)"),
-        (32, "中", "中号编号 (32pt)"),
-        (44, "大", "大号编号 (44pt)")
-    ]
-
-    var body: some View {
-        HStack(spacing: 4) {
-            ForEach(Self.sizes, id: \.value) { item in
-                let selected = abs(diameter - item.value) < 5
-                Button {
-                    diameter = item.value
-                    onCommit()
-                } label: {
-                    Text(item.label)
-                        .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? .white : .primary)
-                        .frame(width: 26, height: 24)
-                        .background(
-                            Capsule().fill(selected ? Color.accentColor : Color.primary.opacity(0.07))
-                        )
-                }
-                .buttonStyle(.plain)
-                .help(item.help)
-            }
-        }
-    }
-}
-
-struct LiquidGlassBlurStrengthPicker: View {
-    @Binding var intensity: Double
-    var onUpdate: (Bool) -> Void
-    @State private var isDraggingSlider = false
-
-    private static let presets: [(value: Double, symbol: String, help: String)] = [
-        (0.35, "circle.dotted", "轻度模糊"),
-        (1.0, "drop.halffull", "标准模糊"),
-        (2.0, "drop.fill", "强力模糊")
-    ]
-
-    var body: some View {
-        HStack(spacing: 8) {
-            ForEach(Self.presets, id: \.value) { item in
-                let selected = abs(intensity - item.value) < 0.25
-                Button {
-                    isDraggingSlider = false
-                    intensity = item.value
-                    onUpdate(false)
-                } label: {
-                    Image(systemName: item.symbol)
-                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(selected ? .white : .primary)
-                        .frame(width: 26, height: 24)
-                        .background(
-                            Capsule().fill(selected ? Color.accentColor : Color.primary.opacity(0.08))
-                        )
-                }
-                .buttonStyle(.plain)
-                .help(item.help)
-            }
-
-            Slider(value: $intensity, in: 0.25...2.2) { editing in
-                isDraggingSlider = editing
-                onUpdate(editing)
-            }
-            .onChange(of: intensity) { _, _ in
-                if isDraggingSlider {
-                    onUpdate(true)
-                }
-            }
-            .frame(width: 92)
-            .help("精细调整模糊强度")
-        }
-    }
-}
-
-struct LiquidGlassSpotlightDimPicker: View {
-    @Binding var dimOpacity: Double
-    var onUpdate: (Bool) -> Void
-    @State private var isDraggingSlider = false
-
-    private static let presets: [(value: Double, label: String, help: String)] = [
-        (0.30, "30%", "轻度压暗背景"),
-        (0.55, "55%", "标准聚焦暗度"),
-        (0.80, "80%", "深度聚焦暗度")
-    ]
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "sun.min")
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-
-            ForEach(Self.presets, id: \.value) { item in
-                let selected = abs(dimOpacity - item.value) < 0.08
-                Button {
-                    isDraggingSlider = false
-                    dimOpacity = item.value
-                    onUpdate(false)
-                } label: {
-                    Text(item.label)
-                        .font(.system(size: 11.5, weight: selected ? .semibold : .medium).monospacedDigit())
-                        .foregroundStyle(selected ? .white : .primary)
-                        .padding(.horizontal, 8)
-                        .frame(height: 24)
-                        .background(
-                            Capsule().fill(selected ? Color.accentColor : Color.primary.opacity(0.08))
-                        )
-                }
-                .buttonStyle(.plain)
-                .help(item.help)
-            }
-
-            Slider(value: $dimOpacity, in: 0.15...0.85) { editing in
-                isDraggingSlider = editing
-                onUpdate(editing)
-            }
-            .onChange(of: dimOpacity) { _, _ in
-                if isDraggingSlider {
-                    onUpdate(true)
-                }
-            }
-            .frame(width: 90)
-            .help("拖动精细调节聚光灯背景暗度")
-
-            Text("\(Int((dimOpacity * 100).rounded()))%")
-                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(width: 34, alignment: .trailing)
-        }
-    }
-}
-
-struct LiquidGlassMagnifierPicker: View {
-    @Binding var magnification: Double
-    var onUpdate: (Bool) -> Void
-    @State private var isDraggingSlider = false
-
-    private static let presets: [(value: Double, label: String)] = [
-        (1.5, "1.5×"),
-        (2.0, "2×"),
-        (3.0, "3×")
-    ]
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "plus.magnifyingglass")
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-
-            ForEach(Self.presets, id: \.value) { item in
-                let selected = abs(magnification - item.value) < 0.18
-                Button {
-                    isDraggingSlider = false
-                    magnification = item.value
-                    onUpdate(false)
-                } label: {
-                    Text(item.label)
-                        .font(.system(size: 11.5, weight: selected ? .semibold : .medium).monospacedDigit())
-                        .foregroundStyle(selected ? .white : .primary)
-                        .padding(.horizontal, 8)
-                        .frame(height: 24)
-                        .background(
-                            Capsule().fill(selected ? Color.accentColor : Color.primary.opacity(0.08))
-                        )
-                }
-                .buttonStyle(.plain)
-                .help("放大 \(item.label)")
-            }
-
-            Slider(value: $magnification, in: 1.5...4.0) { editing in
-                isDraggingSlider = editing
-                onUpdate(editing)
-            }
-            .onChange(of: magnification) { _, _ in
-                if isDraggingSlider {
-                    onUpdate(true)
-                }
-            }
-            .frame(width: 86)
-            .help("拖动精细调节放大倍率")
-
-            Text(String(format: "%.1f×", magnification))
-                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(width: 34, alignment: .trailing)
-        }
+        .background(Capsule().fill(Color.primary.opacity(0.07)))
     }
 }
 

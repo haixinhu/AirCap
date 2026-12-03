@@ -33,13 +33,6 @@ final class CaptureStore: ObservableObject {
         editorWindow.allNonPanelWindow?.isVisible == true
     }
 
-    var isVerificationRun: Bool {
-        CommandLine.arguments.contains("--stage1-self-test")
-            || CommandLine.arguments.contains("--area-self-test")
-            || CommandLine.arguments.contains("--window-self-test")
-            || CommandLine.arguments.contains("--repeat-self-test")
-    }
-
     func registerHotKeys() {
         let areaStatus = hotKeys.register(
             action: .captureArea,
@@ -65,13 +58,6 @@ final class CaptureStore: ObservableObject {
     }
 
     func captureArea() async {
-        if isVerificationRun {
-            await performCapture(openEditorOnSuccess: false) { [session] in
-                try await session.captureRegion()
-            }
-            return
-        }
-
         guard !isCapturing else { return }
         isCapturing = true
         status = "正在准备区域截图…"
@@ -145,7 +131,7 @@ final class CaptureStore: ObservableObject {
             status = "无法确定光标所在显示器"
             return
         }
-        await performCapture(openEditorOnSuccess: !isVerificationRun) {
+        await performCapture(openEditorOnSuccess: true) {
             try await CaptureService.captureDisplay(id: displayID)
         }
     }
@@ -158,19 +144,19 @@ final class CaptureStore: ObservableObject {
             status = "无法确定延时截图的目标显示器"
             return
         }
-        await performCapture(openEditorOnSuccess: !isVerificationRun) { [delayedCapture] in
+        await performCapture(openEditorOnSuccess: true) { [delayedCapture] in
             try await delayedCapture.capture(after: targetSeconds, screen: screen)
         }
     }
 
     func captureWindow() async {
-        await performCapture(openEditorOnSuccess: !isVerificationRun) { [session] in
+        await performCapture(openEditorOnSuccess: true) { [session] in
             try await session.captureWindowSelection()
         }
     }
 
     func repeatPreviousRegion() async {
-        await performCapture(openEditorOnSuccess: !isVerificationRun) {
+        await performCapture(openEditorOnSuccess: true) {
             try await CaptureService.repeatPreviousRegion()
         }
     }
@@ -290,13 +276,11 @@ final class CaptureStore: ObservableObject {
             succeeded = true
         } catch CaptureError.cancelled {
             status = "已取消截图"
-            finishVerificationIfNeeded(success: false)
         } catch {
             status = error.localizedDescription
-            finishVerificationIfNeeded(success: false)
         }
         isCapturing = false
-        if !isVerificationRun && (openEditorOnSuccess || !succeeded) {
+        if openEditorOnSuccess || !succeeded {
             showMainWindow()
         }
     }
@@ -341,14 +325,13 @@ final class CaptureStore: ObservableObject {
                 }
             }
         }
-        finishVerificationIfNeeded(success: true)
     }
 
     private func ensurePermission() throws {
         guard CaptureService.preflight() else {
             _ = CaptureService.requestPermission()
             showMainWindow()
-            status = "请在系统设置中允许 PrismShot 屏幕录制，授权后重新启动再截图"
+            status = "请在系统设置中允许 AirCap 屏幕录制，授权后重新启动再截图"
             throw CaptureError.screenRecordingPermissionMissing
         }
     }
@@ -358,179 +341,6 @@ final class CaptureStore: ObservableObject {
         for window in NSApp.windows where !(window is NSPanel) {
             window.orderOut(nil)
         }
-    }
-
-    func loadEditorUIVerification() {
-        let url = URL(fileURLWithPath: "/tmp/prismshot-stage1-fullscreen.png")
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            status = "缺少由真实全屏截图生成的编辑器验证输入"
-            return
-        }
-        present(CapturedImage(
-            image: image,
-            scale: 2,
-            displayID: nil,
-            sourceName: "真实截图编辑器验证",
-            elapsed: nil
-        ))
-        editor?.tool = .arrow
-        status = "编辑器 UI 自动验证：正在执行画布手势"
-        showMainWindow()
-        Task { @MainActor in
-            do {
-                try await Task.sleep(for: .seconds(1))
-                guard let editor, let canvas = EditorCanvasView.verificationCanvas else {
-                    throw VerificationError.canvasUnavailable
-                }
-                let size = editor.document.canvasSize
-                canvas.performVerificationDrag(
-                    from: CGPoint(x: size.width * 0.2, y: size.height * 0.2),
-                    to: CGPoint(x: size.width * 0.6, y: size.height * 0.55)
-                )
-                let count = editor.document.annotations.count
-                editor.undo()
-                let undoCount = editor.document.annotations.count
-                editor.redo()
-                let redoCount = editor.document.annotations.count
-                let rendered = try await AnnotationRenderer.renderOffscreen(document: editor.document)
-                try await ImageOutputService.saveForVerification(
-                    image: rendered,
-                    scale: editor.document.scale,
-                    url: URL(fileURLWithPath: "/tmp/prismshot-stage2-ui-editor.png")
-                )
-                try await ImageOutputService.copyToPasteboard(
-                    image: rendered,
-                    scale: editor.document.scale
-                )
-                let message = "画布手势驱动标注数：\(count)，撤销后：\(undoCount)，重做后：\(redoCount)\n"
-                try message.write(
-                    to: URL(fileURLWithPath: "/tmp/prismshot-stage2-ui-verification.log"),
-                    atomically: true,
-                    encoding: .utf8
-                )
-            } catch {
-                try? "编辑器 UI 验证失败：\(error.localizedDescription)\n".write(
-                    to: URL(fileURLWithPath: "/tmp/prismshot-stage2-ui-verification.log"),
-                    atomically: true,
-                    encoding: .utf8
-                )
-            }
-            NSApp.terminate(nil)
-        }
-    }
-
-    func runEditorSelfTest() async {
-        await captureFullScreen()
-        do {
-            guard let editor else {
-                throw VerificationError.invalidState("编辑器未获得真实截图")
-            }
-            let size = editor.document.canvasSize
-            editor.addAnnotation(Annotation(
-                kind: .arrow,
-                start: CGPoint(x: size.width * 0.1, y: size.height * 0.1),
-                end: CGPoint(x: size.width * 0.42, y: size.height * 0.32),
-                lineWidth: 6
-            ))
-            editor.addAnnotation(Annotation(
-                kind: .rectangle,
-                start: CGPoint(x: size.width * 0.52, y: size.height * 0.12),
-                end: CGPoint(x: size.width * 0.78, y: size.height * 0.34),
-                color: RGBAColor(red: 0.1, green: 0.5, blue: 0.95),
-                lineWidth: 5
-            ))
-            editor.addAnnotation(Annotation(
-                kind: .ellipse,
-                start: CGPoint(x: size.width * 0.78, y: size.height * 0.36),
-                end: CGPoint(x: size.width * 0.92, y: size.height * 0.54),
-                color: RGBAColor(red: 0.1, green: 0.75, blue: 0.35),
-                lineWidth: 4
-            ))
-            editor.addAnnotation(Annotation(
-                kind: .text,
-                start: CGPoint(x: size.width * 0.1, y: size.height * 0.48),
-                end: CGPoint(x: size.width * 0.48, y: size.height * 0.48 + 42),
-                text: "PrismShot 真实编辑器",
-                textSize: 32
-            ))
-            editor.addAnnotation(Annotation(
-                kind: .blur,
-                start: CGPoint(x: size.width * 0.58, y: size.height * 0.48),
-                end: CGPoint(x: size.width * 0.82, y: size.height * 0.66),
-                blurIntensity: 1.0
-            ))
-            guard editor.document.annotations.count == 5 else {
-                throw VerificationError.invalidState("标注数量不是预期的 5")
-            }
-
-            let originalSize = editor.document.canvasSize
-            try await saveRendered(editor, path: "/tmp/prismshot-stage2-annotated.png")
-
-            editor.rotate()
-            if let errorMessage = editor.errorMessage {
-                throw VerificationError.invalidState(errorMessage)
-            }
-            let rotatedSize = editor.document.canvasSize
-            guard rotatedSize.width == originalSize.height,
-                  rotatedSize.height == originalSize.width else {
-                throw VerificationError.invalidState("旋转尺寸不符合预期")
-            }
-            try await saveRendered(editor, path: "/tmp/prismshot-stage2-rotated.png")
-
-            editor.undo()
-            let undoSize = editor.document.canvasSize
-            guard undoSize == originalSize else {
-                throw VerificationError.invalidState("撤销没有恢复原尺寸")
-            }
-            editor.redo()
-            editor.pendingCrop = CGRect(
-                x: 10,
-                y: 10,
-                width: max(2, editor.document.canvasSize.width - 20),
-                height: max(2, editor.document.canvasSize.height - 20)
-            )
-            editor.applyCrop()
-            if let errorMessage = editor.errorMessage {
-                throw VerificationError.invalidState(errorMessage)
-            }
-            let final = try await AnnotationRenderer.renderOffscreen(document: editor.document)
-            try await ImageOutputService.saveForVerification(
-                image: final,
-                scale: editor.document.scale,
-                url: URL(fileURLWithPath: "/tmp/prismshot-stage2-editor.png")
-            )
-            try await ImageOutputService.copyToPasteboard(
-                image: final,
-                scale: editor.document.scale
-            )
-            status = "编辑器自动验证：原图 \(Int(originalSize.width))×\(Int(originalSize.height))，旋转 \(Int(rotatedSize.width))×\(Int(rotatedSize.height))，撤销 \(Int(undoSize.width))×\(Int(undoSize.height))，最终 \(final.width)×\(final.height) px"
-            try (status + "\n").write(
-                to: URL(fileURLWithPath: "/tmp/prismshot-stage2-verification.log"),
-                atomically: true,
-                encoding: .utf8
-            )
-        } catch {
-            status = "编辑器自动验证失败：\(error.localizedDescription)"
-            try? (status + "\n").write(
-                to: URL(fileURLWithPath: "/tmp/prismshot-stage2-verification.log"),
-                atomically: true,
-                encoding: .utf8
-            )
-        }
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(300))
-            NSApp.terminate(nil)
-        }
-    }
-
-    private func saveRendered(_ editor: EditorStore, path: String) async throws {
-        let rendered = try await AnnotationRenderer.renderOffscreen(document: editor.document)
-        try await ImageOutputService.saveForVerification(
-            image: rendered,
-            scale: editor.document.scale,
-            url: URL(fileURLWithPath: path)
-        )
     }
 
     private func outputImage() async throws -> (image: CGImage, scale: Double)? {
@@ -548,62 +358,7 @@ final class CaptureStore: ObservableObject {
         return nil
     }
 
-    private func finishVerificationIfNeeded(success: Bool) {
-        guard isVerificationRun else { return }
-        Task { @MainActor in
-            await finishVerification(success: success)
-        }
-    }
-
-    private func finishVerification(success: Bool) async {
-        var message = success ? status : "验证失败或取消：\(status)"
-        if success, let captured {
-            do {
-                let tag: String
-                if CommandLine.arguments.contains("--area-self-test") {
-                    tag = "area"
-                } else if CommandLine.arguments.contains("--window-self-test") {
-                    tag = "window"
-                } else if CommandLine.arguments.contains("--repeat-self-test") {
-                    tag = "repeat"
-                } else {
-                    tag = "fullscreen"
-                }
-                try await ImageOutputService.saveForVerification(
-                    image: captured.image,
-                    scale: captured.scale,
-                    url: URL(fileURLWithPath: "/tmp/prismshot-stage1-\(tag).png")
-                )
-                try await ImageOutputService.copyToPasteboard(
-                    image: captured.image,
-                    scale: captured.scale
-                )
-            } catch {
-                message = "输出验证失败：\(error.localizedDescription)"
-            }
-        }
-        try? (message + "\n").write(
-            to: URL(fileURLWithPath: "/tmp/prismshot-stage1-verification.log"),
-            atomically: true,
-            encoding: .utf8
-        )
-        try? await Task.sleep(for: .milliseconds(300))
-        NSApp.terminate(nil)
-    }
-
     private static func displayID(for screen: NSScreen) -> CGDirectDisplayID? {
         (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
-    }
-}
-
-private enum VerificationError: LocalizedError {
-    case canvasUnavailable
-    case invalidState(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .canvasUnavailable: "未找到真实编辑器画布"
-        case .invalidState(let message): message
-        }
     }
 }
