@@ -30,9 +30,6 @@ public final class CaptureStore: ObservableObject {
     private(set) var hasCompletedCurrentSession = false
 
     private init() {
-        pinnedManager.onTranslateText = { [weak self] text, anchorRect in
-            self?.translateText(text, near: anchorRect)
-        }
         pinnedManager.onTranslateImage = { [weak self] image, anchorRect in
             self?.quickOCR.present(image: image, near: anchorRect, autoTranslate: true, preferSideAnchor: true)
             self?.status = "正在离线翻译置顶图片"
@@ -344,11 +341,6 @@ public final class CaptureStore: ObservableObject {
                 image: result.image,
                 scale: result.scale
             ))
-        }
-        editor?.onTranslateLiveText = { [weak self] text in
-            guard let self else { return }
-            let anchor = self.editorWindow.allNonPanelWindow?.frame ?? .zero
-            self.translateText(text, near: anchor)
         }
         let logical = ScreenCoordinateMapper.logicalSize(
             pixelWidth: result.image.width,

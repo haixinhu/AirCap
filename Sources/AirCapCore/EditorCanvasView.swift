@@ -412,28 +412,4 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     public func textSelectionDidChange(_ overlayView: ImageAnalysisOverlayView) {
         store?.liveTextSelectedText = overlayView.selectedText
     }
-
-    public func overlayView(
-        _ overlayView: ImageAnalysisOverlayView,
-        updatedMenuFor menu: NSMenu,
-        for event: NSEvent,
-        at point: CGPoint
-    ) -> NSMenu {
-        guard overlayView.hasActiveTextSelection else { return menu }
-        let item = NSMenuItem(
-            title: "用轻截翻译",
-            action: #selector(translateSelectedLiveText),
-            keyEquivalent: ""
-        )
-        item.target = self
-        item.image = NSImage(systemSymbolName: "translate", accessibilityDescription: nil)
-        menu.insertItem(item, at: 0)
-        menu.insertItem(.separator(), at: 1)
-        return menu
-    }
-
-    @objc private func translateSelectedLiveText() {
-        let text = liveTextOverlay?.selectedText ?? ""
-        store?.onTranslateLiveText?(text)
-    }
 }

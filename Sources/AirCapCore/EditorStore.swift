@@ -73,7 +73,6 @@ public final class EditorStore: ObservableObject {
 
     var onCommitInlineText: (() -> Void)?
     var onCancelInlineText: (() -> Void)?
-    var onTranslateLiveText: ((String) -> Void)?
 
     public var isEditingTextInput: Bool {
         isEditingInlineText || isEditingHexField || isEditingZoomField

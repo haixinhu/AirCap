@@ -39,7 +39,6 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     private let onResetZoom: () -> Void
     private let onResetOpacity: () -> Void
     private let onToggleLiveText: () -> Void
-    private let onTranslateText: (String) -> Void
     private let onTranslateImage: () -> Void
     private let onClose: () -> Void
     private let onCloseAll: () -> Void
@@ -62,7 +61,6 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
         onResetZoom: @escaping () -> Void,
         onResetOpacity: @escaping () -> Void,
         onToggleLiveText: @escaping () -> Void,
-        onTranslateText: @escaping (String) -> Void,
         onTranslateImage: @escaping () -> Void,
         onClose: @escaping () -> Void,
         onCloseAll: @escaping () -> Void
@@ -74,7 +72,6 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
         self.onResetZoom = onResetZoom
         self.onResetOpacity = onResetOpacity
         self.onToggleLiveText = onToggleLiveText
-        self.onTranslateText = onTranslateText
         self.onTranslateImage = onTranslateImage
         self.onClose = onClose
         self.onCloseAll = onCloseAll
@@ -245,25 +242,6 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
         CGRect(x: 0, y: 0, width: 1, height: 1)
     }
 
-    func overlayView(
-        _ overlayView: ImageAnalysisOverlayView,
-        updatedMenuFor menu: NSMenu,
-        for event: NSEvent,
-        at point: CGPoint
-    ) -> NSMenu {
-        guard overlayView.hasActiveTextSelection else { return menu }
-        let item = NSMenuItem(
-            title: "用轻截翻译",
-            action: #selector(translateSelectedTapped),
-            keyEquivalent: ""
-        )
-        item.target = self
-        item.image = NSImage(systemSymbolName: "translate", accessibilityDescription: nil)
-        menu.insertItem(item, at: 0)
-        menu.insertItem(.separator(), at: 1)
-        return menu
-    }
-
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = NSMenu()
         let items: [(title: String?, symbol: String?, action: Selector?)] = [
@@ -305,11 +283,6 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
 
     @objc private func toggleLiveTextTapped() { onToggleLiveText() }
     @objc private func translateImageTapped() { onTranslateImage() }
-    @objc private func translateSelectedTapped() {
-        if let text = liveTextOverlay?.selectedText, !text.isEmpty {
-            onTranslateText(text)
-        }
-    }
     @objc private func saveTapped() { onSave() }
     @objc private func resetZoomTapped() { onResetZoom() }
     @objc private func resetOpacityTapped() { onResetOpacity() }
@@ -324,7 +297,6 @@ public final class PinnedImagePanel: NSPanel {
     private let sourceImage: CGImage
     private let imageScale: Double
     public var onCloseAll: (() -> Void)?
-    public var onTranslateText: ((String, NSRect) -> Void)?
     public var onTranslateImage: ((CGImage, NSRect) -> Void)?
 
     public init(image: CGImage, scale: Double) {
@@ -358,10 +330,6 @@ public final class PinnedImagePanel: NSPanel {
             onResetZoom: { [weak self] in self?.resetZoom() },
             onResetOpacity: { [weak self] in self?.resetOpacity() },
             onToggleLiveText: { [weak self] in self?.toggleLiveText() },
-            onTranslateText: { [weak self] text in
-                guard let self else { return }
-                self.onTranslateText?(text, self.frame)
-            },
             onTranslateImage: { [weak self] in
                 guard let self else { return }
                 self.onTranslateImage?(self.sourceImage, self.frame)
@@ -469,7 +437,6 @@ public final class PinnedImagePanel: NSPanel {
 @MainActor
 public final class PinnedWindowManager: NSObject, NSWindowDelegate {
     private var panels: [PinnedImagePanel] = []
-    public var onTranslateText: ((String, NSRect) -> Void)?
     public var onTranslateImage: ((CGImage, NSRect) -> Void)?
 
     public override init() {}
@@ -481,9 +448,6 @@ public final class PinnedWindowManager: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.onCloseAll = { [weak self] in
             self?.closeAll()
-        }
-        panel.onTranslateText = { [weak self] text, rect in
-            self?.onTranslateText?(text, rect)
         }
         panel.onTranslateImage = { [weak self] img, rect in
             self?.onTranslateImage?(img, rect)
