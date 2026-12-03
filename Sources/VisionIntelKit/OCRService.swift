@@ -18,7 +18,7 @@ public enum OCRService {
     @MainActor
     public static func recognize(
         image: CGImage,
-        timeoutSeconds: Double = 8
+        timeoutSeconds: Double = 25
     ) async throws -> OCRPOCResult {
         let start = ContinuousClock.now
         var timedOut = false

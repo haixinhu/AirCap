@@ -11,7 +11,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
             let win = NSWindow(contentViewController: hostingController)
             win.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             win.setContentSize(NSSize(width: 1080, height: 700))
-            win.title = "PrismShot"
+            win.title = "AirCap · 轻截"
             win.titleVisibility = .hidden
             win.titlebarAppearsTransparent = true
             win.titlebarSeparatorStyle = .none

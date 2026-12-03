@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "PrismShot",
+    name: "AirCap",
     platforms: [.macOS(.v27)],
     products: [
         .library(name: "CoreFoundationKit", targets: ["CoreFoundationKit"]),
@@ -12,7 +12,7 @@ let package = Package(
         .library(name: "OutputAndCloudKit", targets: ["OutputAndCloudKit"]),
         .library(name: "AnnotationEditorKit", targets: ["AnnotationEditorKit"]),
         .library(name: "ImageProcessingKit", targets: ["ImageProcessingKit"]),
-        .executable(name: "PrismShot", targets: ["PrismShot"])
+        .executable(name: "AirCap", targets: ["AirCap"])
     ],
     targets: [
         .target(name: "CoreFoundationKit"),
@@ -23,7 +23,7 @@ let package = Package(
         .target(name: "ImageProcessingKit", dependencies: ["CoreFoundationKit"]),
         .target(name: "AnnotationEditorKit", dependencies: ["CoreFoundationKit", "ImageProcessingKit"]),
         .executableTarget(
-            name: "PrismShot",
+            name: "AirCap",
             dependencies: [
                 "CoreFoundationKit",
                 "CaptureKitEngine",

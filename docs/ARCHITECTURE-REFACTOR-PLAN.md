@@ -151,4 +151,4 @@
 
 1. **✅ Step 1 / M1-1（已完成并验证）**：落地 `QuickResultPanel` 极简重构（单红灯 + `[ 识字 | 翻译 ]` 分段 + `0.6s` 自动防抖重译）+ 修复全部 6 条隐式不变量反例 + 编写 10 组确定性属性测试（`swift test` 61 项全绿，4 项集成脚本全过）。
 2. **✅ Step 2 / M1-2（已完成并验证）**：落地 Metal GPU 共享 `CIContext` + 模糊/Backdrop 离屏 `CGImage` LRU 缓存 + `CGContext.draw` 直绘 + 主色采样缓存 + `ScreenCaptureKit` 进程级排除与 35ms 快速截屏（`swift test` 62 项全绿，4 项集成脚本全过）。
-3. **⏳ Step 3 / M1-3（代码瘦身近半 + 统一更名 AirCap）**：合并画布交互引擎、合并共享属性栏、泛型化 `EditorStore` 样式事务、迁出内嵌自测代码，并完成工程统一更名。
+3. **✅ Step 3 / M1-3（已完成并验证）**：抽出共享 `InlineTextSession`、`CanvasInteractionEngine`、`AnnotationAttributesBar` 与 `EditorStore` 样式事务（净减 470 行重复代码，总代码 10,740 行），并完成工程包名、Bundle 与构建脚本统一更名为 **AirCap（轻截）**（`Build/AirCap.app`）。

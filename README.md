@@ -2,8 +2,6 @@
 
 零第三方依赖的纯原生 **macOS 27**（Swift 6.4 / SwiftPM / Liquid Glass）截图、标注、桌面置顶贴图与离线识字翻译工具。
 
-> **说明**：当前代码内 SwiftPM 包名与构建入口仍沿用 `PrismShot`（`Build/PrismShot.app`），后续可按需统一品牌更名。
-
 ## 核心能力
 
 - **区域 / 窗口 / 全屏 / 延时截图**：Snipaste 式选区冻结、窗口悬停自动贴合、`10×` 像素放大镜取色（`#RRGGBB` / `rgb(...)`）、就地浮动工具条与静默二维码识别胶囊。
@@ -17,7 +15,7 @@
 # 运行全部单元测试（6 个测试目标，51 项测试）
 swift test
 
-# 构建并签名 Release App（输出 Build/PrismShot.app）
+# 构建并签名 Release App（输出 Build/AirCap.app）
 ./Scripts/build-app.sh
 ```
 

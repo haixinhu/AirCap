@@ -29,9 +29,9 @@
 - **✅ M1-2（已完成）**：
   - **100× 渲染提速**：全局共享 Metal GPU `CIContext` + 模糊/Backdrop 离屏 `CGImage` LRU 缓存 + `CGContext.draw` 直绘 + 主色采样缓存 + `ScreenCaptureKit` 进程级排除与 35ms 快速截屏。
   - **体验微调**：Apple HIG 5 色默认色盘、精简栏开启色轮、双击复制限 `.select` 空态、修复 `62%` 首帧缩放。
-- **M1-3**：
-  - **代码库瘦身 ~45%–50%**：统一画布交互引擎（`CanvasInteractionEngine` + `InlineTextSession`）、合并共享属性栏、`EditorStore` 泛型化样式事务、剥离生产目标内嵌 `*Verification.swift`；
-  - 工程与 App 显示名统一更名为 **AirCap（轻截）**。
+- **✅ M1-3（已完成）**：
+  - **架构瘦身**：统一 `InlineTextSession`、`CanvasInteractionEngine`、`AnnotationAttributesBar` 与 `EditorStore` 样式事务（净减 470 行重复代码）。
+  - **品牌统一**：工程、Bundle（`com.aircap.app.dev`）与产物（`Build/AirCap.app`）统一更名为 **AirCap（轻截）**。
 
 ### M2 · 消灭割裂（核心体验跃升）
 - 深度编辑器**彻底去掉弹窗** → 上线互斥态原生 **`VisionKit` 实况文本**（图上直接划字复制/翻译）+ **唯一右侧原生 Inspector 侧边栏**（统一承载美化 / 识字 / 翻译）。

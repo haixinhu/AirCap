@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 @main
-struct PrismShotApp: App {
+struct AirCapApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
@@ -65,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func configureStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "PrismShot")
+        item.button?.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "AirCap 轻截")
         let menu = NSMenu()
         menu.delegate = self
         addItem(menu, "区域截图（含取色）  ⌃⌥⌘P", "crop", #selector(captureArea))
