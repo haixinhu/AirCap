@@ -257,15 +257,13 @@ final class QuickOCRController {
 
     func present(image: CGImage, near anchorRect: NSRect, autoTranslate: Bool = false, preferSideAnchor: Bool = false) {
         ensurePanel()
-        panel?.updateHeight(expanded: autoTranslate, animated: false)
-        panel?.show(near: anchorRect, preferSideAnchor: preferSideAnchor)
+        panel?.show(near: anchorRect, expanded: autoTranslate, preferSideAnchor: preferSideAnchor)
         Task { await store.runOCR(on: image, autoTranslate: autoTranslate) }
     }
 
     func presentText(_ text: String, near anchorRect: NSRect = .zero) {
         ensurePanel()
-        panel?.updateHeight(expanded: true, animated: false)
-        panel?.show(near: anchorRect, preferSideAnchor: false)
+        panel?.show(near: anchorRect, expanded: true, preferSideAnchor: false)
         Task { await store.loadAndTranslate(text: text, autoTranslate: true) }
     }
 
@@ -331,18 +329,24 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
         setFrame(nextFrame, display: true, animate: animated)
     }
 
-    func show(near anchorRect: NSRect, preferSideAnchor: Bool = false) {
-        if let screen = NSScreen.screens.first(where: { $0.frame.intersects(anchorRect) }) ?? NSScreen.main ?? NSScreen.screens.first {
+    func show(near anchorRect: NSRect, expanded: Bool, preferSideAnchor: Bool = false) {
+        let size = NSSize(width: 368, height: expanded ? 396 : 268)
+        let centerPt = NSPoint(x: anchorRect.midX, y: anchorRect.midY)
+        let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(centerPt) })
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(anchorRect) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        if let screen = targetScreen {
             let visible = screen.visibleFrame
-            let size = frame.size
             let origin: NSPoint
             if anchorRect == .zero {
                 origin = NSPoint(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2)
             } else {
                 origin = anchoredOrigin(for: anchorRect, size: size, in: visible, sideFirst: preferSideAnchor)
             }
-            setFrameOrigin(origin)
+            setFrame(NSRect(origin: origin, size: size), display: true, animate: false)
         } else {
+            setContentSize(size)
             center()
         }
         NSApp.activate(ignoringOtherApps: true)
@@ -350,18 +354,18 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
     }
 
     private func anchoredOrigin(for anchorRect: NSRect, size: NSSize, in visible: NSRect, sideFirst: Bool) -> NSPoint {
-        let clampedX = max(visible.minX + 8, min(visible.maxX - size.width - 8, anchorRect.minX))
-        let clampedY = max(visible.minY + 8, min(visible.maxY - size.height - 8, anchorRect.maxY - size.height))
+        let centeredX = max(visible.minX + 12, min(visible.maxX - size.width - 12, anchorRect.midX - size.width / 2))
+        let centeredY = max(visible.minY + 12, min(visible.maxY - size.height - 12, anchorRect.midY - size.height / 2))
         let candidates: [NSPoint] = sideFirst
             ? [
-                NSPoint(x: anchorRect.maxX + 12, y: clampedY),
-                NSPoint(x: anchorRect.minX - size.width - 12, y: clampedY)
+                NSPoint(x: anchorRect.maxX + 12, y: centeredY),
+                NSPoint(x: anchorRect.minX - size.width - 12, y: centeredY)
             ]
             : [
-                NSPoint(x: clampedX, y: anchorRect.minY - size.height - 10),
-                NSPoint(x: clampedX, y: anchorRect.maxY + 10),
-                NSPoint(x: anchorRect.maxX + 12, y: clampedY),
-                NSPoint(x: anchorRect.minX - size.width - 12, y: clampedY)
+                NSPoint(x: centeredX, y: anchorRect.minY - size.height - 10),
+                NSPoint(x: anchorRect.maxX + 12, y: centeredY),
+                NSPoint(x: anchorRect.minX - size.width - 12, y: centeredY),
+                NSPoint(x: centeredX, y: anchorRect.maxY + 10)
             ]
         for pt in candidates {
             if pt.x >= visible.minX + 8, pt.x + size.width <= visible.maxX - 8,
@@ -369,10 +373,7 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
                 return pt
             }
         }
-        return NSPoint(
-            x: max(visible.minX + 8, min(visible.maxX - size.width - 8, visible.midX - size.width / 2)),
-            y: max(visible.minY + 8, min(visible.maxY - size.height - 8, visible.midY - size.height / 2))
-        )
+        return NSPoint(x: centeredX, y: centeredY)
     }
 
     override func cancelOperation(_ sender: Any?) { close() }
