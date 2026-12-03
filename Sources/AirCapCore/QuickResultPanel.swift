@@ -287,7 +287,7 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
     init(store: QuickOCRStore) {
         self.store = store
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 356, height: 228),
+            contentRect: NSRect(x: 0, y: 0, width: 368, height: 236),
             styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -301,7 +301,7 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
         isMovableByWindowBackground = true
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        minSize = NSSize(width: 310, height: 196)
+        minSize = NSSize(width: 320, height: 204)
         delegate = self
         standardWindowButton(.miniaturizeButton)?.isHidden = true
         standardWindowButton(.zoomButton)?.isHidden = true
@@ -313,6 +313,7 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
         effectView.autoresizingMask = [.width, .height]
 
         let hosting = NSHostingView(rootView: QuickResultView(store: store))
+        hosting.safeAreaRegions = []
         hosting.translatesAutoresizingMaskIntoConstraints = false
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
@@ -337,7 +338,7 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
     }
 
     func updateHeight(expanded: Bool, animated: Bool) {
-        let targetHeight: CGFloat = expanded ? 364 : 228
+        let targetHeight: CGFloat = expanded ? 384 : 236
         guard abs(frame.height - targetHeight) > 4 else { return }
         var nextFrame = frame
         let topY = frame.maxY
@@ -350,7 +351,7 @@ final class QuickResultPanel: NSPanel, NSWindowDelegate {
     }
 
     func show(near anchorRect: NSRect, expanded: Bool, preferSideAnchor: Bool = false) {
-        let size = NSSize(width: 356, height: expanded ? 364 : 228)
+        let size = NSSize(width: 368, height: expanded ? 384 : 236)
         let centerPt = NSPoint(x: anchorRect.midX, y: anchorRect.midY)
         let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(centerPt) })
             ?? NSScreen.screens.first(where: { $0.frame.intersects(anchorRect) })
@@ -412,18 +413,21 @@ private struct QuickResultView: View {
 
             VStack(alignment: .leading, spacing: 0) {
                 sourceHeader
-                TextEditor(text: $store.recognizedText)
-                    .font(.system(size: 14, weight: .regular))
-                    .lineSpacing(2.5)
-                    .scrollContentBackground(.hidden)
-                    .frame(
-                        minHeight: store.isTranslationExpanded ? 56 : 96,
-                        maxHeight: store.isTranslationExpanded ? 84 : .infinity
-                    )
-                    .padding(.top, 4)
-                    .onChange(of: store.recognizedText) { _, _ in
-                        store.scheduleDebouncedRetranslate()
-                    }
+                ScrollView {
+                    TextField("", text: $store.recognizedText, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13.5, weight: .regular))
+                        .lineSpacing(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .onChange(of: store.recognizedText) { _, _ in
+                            store.scheduleDebouncedRetranslate()
+                        }
+                }
+                .frame(
+                    minHeight: store.isTranslationExpanded ? 54 : 96,
+                    maxHeight: store.isTranslationExpanded ? 88 : .infinity
+                )
+                .padding(.top, 5)
 
                 if store.isTranslationExpanded {
                     Divider()
@@ -434,7 +438,7 @@ private struct QuickResultView: View {
                 }
 
                 footerBar
-                    .padding(.top, 10)
+                    .padding(.top, 12)
             }
             .padding(.horizontal, 16)
             .padding(.top, 4)
@@ -482,8 +486,8 @@ private struct QuickResultView: View {
                 .help(store.isPinned ? "取消钉住（失焦自动关闭）" : "钉住浮窗")
             }
         }
-        .frame(height: 36)
-        .padding(.leading, 34)
+        .frame(height: 38)
+        .padding(.leading, 36)
         .padding(.trailing, 14)
     }
 
@@ -520,6 +524,7 @@ private struct QuickResultView: View {
                 ) { dir in
                     updateDirection(dir)
                 }
+                .fixedSize()
 
                 if store.isTranslationRunning {
                     ProgressView().controlSize(.mini)
@@ -638,12 +643,18 @@ private struct DirectionMenuButton: NSViewRepresentable {
         let button = NSButton(title: title, target: context.coordinator, action: #selector(Coordinator.openMenu(_:)))
         button.isBordered = false
         button.bezelStyle = .inline
+        button.alignment = .left
         button.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         button.contentTintColor = .controlAccentColor
         button.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 8.5, weight: .semibold))
         button.imagePosition = .imageTrailing
         button.toolTip = "切换目标翻译方向"
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentHuggingPriority(.required, for: .vertical)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .vertical)
+        button.sizeToFit()
         return button
     }
 
@@ -651,6 +662,12 @@ private struct DirectionMenuButton: NSViewRepresentable {
         context.coordinator.onSelect = onSelect
         context.coordinator.currentDirection = currentDirection
         button.title = title
+        button.sizeToFit()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSButton, context: Context) -> CGSize? {
+        nsView.sizeToFit()
+        return nsView.fittingSize
     }
 
     @MainActor
