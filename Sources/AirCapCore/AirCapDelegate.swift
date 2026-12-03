@@ -1,4 +1,5 @@
 import AppKit
+import VisionIntelKit
 
 @MainActor
 open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -20,6 +21,10 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             CaptureStore.shared.registerHotKeys()
+            Task(priority: .utility) {
+                try? await Task.sleep(for: .seconds(1.5))
+                await OCRService.prewarm()
+            }
         }
     }
 

@@ -35,14 +35,14 @@
 
 ### 质量与验证基线
 
-- `swift test`：6 个测试目标共 **62 项单元测试**（含 **10 组 `SplitMix64` 确定性随机属性测试** + **GPU/缓存像素一致性测试**）全通过；`Scripts/build-app.sh` 与 `codesign` 签名校验通过；`verify-phaseb.sh`、`verify-intelligence.sh`、`verify-advanced-editor.sh`、`verify-pin.sh` 全部通过。
+- `swift test`：6 个测试目标共 **64 项单元测试**（含 **10 组 `SplitMix64` 确定性随机属性测试** + **GPU/缓存像素一致性测试** + **OCR 启动预热与性能打点测试**）全通过；`Scripts/build-app.sh` 与 `codesign` 签名校验通过；`verify-phaseb.sh`、`verify-intelligence.sh`、`verify-advanced-editor.sh`、`verify-pin.sh` 全部通过。
 
 ## 下一步计划（详见 [PRODUCT-ROADMAP.md](file:///Users/huhaixin/Downloads/macOS%2027%20原生截图应用调研/PrismShot/docs/PRODUCT-ROADMAP.md)）
 
 - **M1 · 筑基收口（✅ 已全部完成）**（详见 [ARCHITECTURE-REFACTOR-PLAN.md](file:///Users/huhaixin/Downloads/macOS%2027%20原生截图应用调研/PrismShot/docs/ARCHITECTURE-REFACTOR-PLAN.md)）：
   - ✅ **M1-1**：`QuickResultPanel` 极简原生浮窗重构（单红灯 + `[ 识字 | 翻译 ]` 分段 + `0.6s` 防抖自动重译）+ 修复 6 条隐式不变量反例 + 10 组随机属性测试。
   - ✅ **M1-2**：100× 渲染提速（Metal GPU 共享 `CIContext`、模糊与 Backdrop 离屏 `CGImage` LRU 缓存、直绘 `CGImage`、主色采样缓存、`ScreenCaptureKit` 进程级排除与 35ms 快速截屏）+ Apple HIG 5 色色盘 + 精简栏色轮 + 修复 `62%` 首帧缩放。
-  - ✅ **M1-3**：统一 `InlineTextSession`、`CanvasInteractionEngine`、`AnnotationAttributesBar` 与 `EditorStore` 样式事务，并完成深度瘦身（`LRUCache` 泛型化、数据表化 `BackdropConfig`/菜单/缩放预设、合并 `CaptureSessionController` 三路交互、合并 `QuickResultPanel`、剥离 942 行 `*Verification.swift` 至独立 `AirCapVerify` 目标，生产 `Sources/` 源码从 10,740 行降至 **8,782 行**，净减 **1,958 行 / 18.2%**；同时修复全屏空间置顶 `PinnedImagePanel` `.nonactivatingPanel` 可见性），完成工程、Bundle ID（`com.aircap.app.dev`）与产物（`Build/AirCap.app`）统一更名为 **AirCap（轻截）**。
+  - ✅ **M1-3**：统一 `InlineTextSession`、`CanvasInteractionEngine`、`AnnotationAttributesBar` 与 `EditorStore` 样式事务，剥离 942 行 `*Verification.swift` 至独立 `AirCapVerify` 目标，修复全屏空间置顶 `PinnedImagePanel` `.nonactivatingPanel` 可见性；完成 **M1-3D**（`OCRService.prewarm()` 后台预热将首次 OCR 从 `13.99s` 降至 `92.2ms`、新增 `PerfMetrics` 耗时打点、提炼 `EditorView`/`EditorStore`/`CaptureSessionController`/`BackdropConfig` 公共辅助函数，生产 `Sources/` 共 **8,898 行**），并完成 **AirCap（轻截）** 品牌与 `com.aircap.app.dev` 统一更名。
 - **M2 · 消灭割裂**：深度编辑器互斥态 `VisionKit` 实况文本 + 唯一右侧原生 Inspector 侧边栏、置顶贴图选字态、零权限 `NSServices` 右键翻译。
 - **阶段 C**：偏好设置（自定义热键与系统冲突检测、纯菜单栏隐藏 Dock 图标、开机自启、窗口去阴影开关、JPEG 导出、自定义自动保存目录与文件名模板）、参数化非破坏性可重置裁剪、标注复制粘贴（`⌘C`/`⌘V`、`Option+拖拽`）。
 - **阶段 D**：手动滚动长截图（零辅助功能权限）与全量真机授权/发布收口。

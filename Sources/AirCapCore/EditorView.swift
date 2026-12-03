@@ -36,21 +36,9 @@ struct EditorView: View {
                             store: store,
                             renderRevision: store.renderRevision
                         )
-                        .onAppear {
-                            Task { @MainActor in
-                                store.updateAutoFit(for: geo.size)
-                            }
-                        }
-                        .onChange(of: geo.size) { _, newSize in
-                            Task { @MainActor in
-                                store.updateAutoFit(for: newSize)
-                            }
-                        }
-                        .onChange(of: store.document.canvasSize) { _, _ in
-                            Task { @MainActor in
-                                store.updateAutoFit(for: geo.size)
-                            }
-                        }
+                        .onAppear { scheduleAutoFit(geo.size) }
+                        .onChange(of: geo.size) { _, newSize in scheduleAutoFit(newSize) }
+                        .onChange(of: store.document.canvasSize) { _, _ in scheduleAutoFit(geo.size) }
                     }
 
                     secondaryTopPills
@@ -101,13 +89,7 @@ struct EditorView: View {
 
                     LiquidGlassDivider()
 
-                    LiquidGlassIconButton(
-                        symbol: "rotate.right",
-                        help: "顺时针旋转 90°",
-                        size: 28,
-                        height: 28,
-                        iconSize: 14
-                    ) {
+                    toolbarIcon(symbol: "rotate.right", help: "顺时针旋转 90°") {
                         store.rotate()
                     }
 
@@ -131,23 +113,11 @@ struct EditorView: View {
 
                     LiquidGlassDivider()
 
-                    LiquidGlassIconButton(
-                        symbol: "text.viewfinder",
-                        help: "识别图中文字 (OCR)",
-                        size: 28,
-                        height: 28,
-                        iconSize: 14
-                    ) {
+                    toolbarIcon(symbol: "text.viewfinder", help: "识别图中文字 (OCR)") {
                         captureStore.runEditorOCR(autoTranslate: false)
                     }
 
-                    LiquidGlassIconButton(
-                        symbol: "translate",
-                        help: "翻译图中文字",
-                        size: 28,
-                        height: 28,
-                        iconSize: 14
-                    ) {
+                    toolbarIcon(symbol: "translate", help: "翻译图中文字") {
                         captureStore.runEditorOCR(autoTranslate: true)
                     }
                 }
@@ -199,6 +169,14 @@ struct EditorView: View {
         }
     }
 
+    private func scheduleAutoFit(_ size: CGSize) {
+        Task { @MainActor in store.updateAutoFit(for: size) }
+    }
+
+    private func toolbarIcon(symbol: String, help: String, action: @escaping () -> Void) -> some View {
+        LiquidGlassIconButton(symbol: symbol, help: help, size: 28, height: 28, iconSize: 14, action: action)
+    }
+
     private func toolButton(for tool: EditorTool) -> some View {
         LiquidGlassIconButton(
             symbol: tool.symbolName,
@@ -231,78 +209,73 @@ struct EditorView: View {
     }
 
     @ViewBuilder
+    private func glassPill<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        content()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .glassEffect(.regular, in: .capsule)
+            .transition(.scale(scale: 0.94).combined(with: .opacity))
+    }
+
+    @ViewBuilder
     private var secondaryTopPills: some View {
         GlassEffectContainer(spacing: 8) {
             VStack(spacing: 6) {
                 if copyFeedback {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                        Text("已复制到剪贴板")
-                            .font(.caption.weight(.medium))
+                    glassPill {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                            Text("已复制到剪贴板")
+                                .font(.caption.weight(.medium))
+                        }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .glassEffect(.regular, in: .capsule)
-                    .transition(.scale(scale: 0.92).combined(with: .opacity))
                 }
 
                 if store.pendingCrop != nil {
-                    HStack(spacing: 10) {
-                        Image(systemName: "crop")
-                            .foregroundStyle(Color.accentColor)
-                        Text("已框选裁剪区域")
-                            .font(.caption.weight(.medium))
-                        Button("取消") {
-                            store.pendingCrop = nil
+                    glassPill {
+                        HStack(spacing: 10) {
+                            Image(systemName: "crop")
+                                .foregroundStyle(Color.accentColor)
+                            Text("已框选裁剪区域")
+                                .font(.caption.weight(.medium))
+                            Button("取消") { store.pendingCrop = nil }
+                                .buttonStyle(.glass)
+                                .controlSize(.small)
+                            Button("应用裁剪") { store.applyCrop() }
+                                .buttonStyle(.glassProminent)
+                                .controlSize(.small)
                         }
-                        .buttonStyle(.glass)
-                        .controlSize(.small)
-                        Button("应用裁剪") {
-                            store.applyCrop()
-                        }
-                        .buttonStyle(.glassProminent)
-                        .controlSize(.small)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .glassEffect(.regular, in: .capsule)
-                    .transition(.scale(scale: 0.94).combined(with: .opacity))
                 }
 
                 if let firstQR = captureStore.detectedBarcodes.first {
-                    HStack(spacing: 8) {
-                        Image(systemName: "qrcode.viewfinder")
-                            .foregroundStyle(Color.accentColor)
-                        Text(BarcodeLinkPolicy.displaySummary(for: firstQR.payload))
-                            .font(.caption)
-                            .lineLimit(1)
-                        Button("复制") {
-                            captureStore.copyBarcode(firstQR)
-                        }
-                        .buttonStyle(.glass)
-                        .controlSize(.mini)
+                    glassPill {
+                        HStack(spacing: 8) {
+                            Image(systemName: "qrcode.viewfinder")
+                                .foregroundStyle(Color.accentColor)
+                            Text(BarcodeLinkPolicy.displaySummary(for: firstQR.payload))
+                                .font(.caption)
+                                .lineLimit(1)
+                            Button("复制") { captureStore.copyBarcode(firstQR) }
+                                .buttonStyle(.glass)
+                                .controlSize(.mini)
 
-                        if BarcodeLinkPolicy.validatedWebURL(from: firstQR.payload) != nil {
-                            Button("打开") {
-                                captureStore.openBarcodeLink(firstQR)
+                            if BarcodeLinkPolicy.validatedWebURL(from: firstQR.payload) != nil {
+                                Button("打开") { captureStore.openBarcodeLink(firstQR) }
+                                    .buttonStyle(.glassProminent)
+                                    .controlSize(.mini)
                             }
-                            .buttonStyle(.glassProminent)
-                            .controlSize(.mini)
-                        }
 
-                        Button {
-                            captureStore.detectedBarcodes = []
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2.weight(.semibold))
+                            Button {
+                                captureStore.detectedBarcodes = []
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .glassEffect(.regular, in: .capsule)
-                    .transition(.scale(scale: 0.94).combined(with: .opacity))
                 }
             }
         }
@@ -529,15 +502,15 @@ struct EditorView: View {
     }
 
     private var zoomShortcutButtons: some View {
-        Group {
-            Button("") { store.resetZoomToFit() }
-                .modifier(ConditionalShortcut(active: !store.isEditingTextInput, key: "0", modifiers: .command))
-            Button("") { store.setZoom(1.0) }
-                .modifier(ConditionalShortcut(active: !store.isEditingTextInput, key: "1", modifiers: .command))
-            Button("") { store.stepZoom(by: 0.15) }
-                .modifier(ConditionalShortcut(active: !store.isEditingTextInput, key: "=", modifiers: .command))
-            Button("") { store.stepZoom(by: -0.15) }
-                .modifier(ConditionalShortcut(active: !store.isEditingTextInput, key: "-", modifiers: .command))
+        let bindings: [(id: String, key: KeyEquivalent, action: () -> Void)] = [
+            ("0", "0", { store.resetZoomToFit() }),
+            ("1", "1", { store.setZoom(1.0) }),
+            ("=", "=", { store.stepZoom(by: 0.15) }),
+            ("-", "-", { store.stepZoom(by: -0.15) })
+        ]
+        return ForEach(bindings, id: \.id) { item in
+            Button("", action: item.action)
+                .modifier(ConditionalShortcut(active: !store.isEditingTextInput, key: item.key, modifiers: .command))
         }
         .opacity(0)
         .frame(width: 0, height: 0)

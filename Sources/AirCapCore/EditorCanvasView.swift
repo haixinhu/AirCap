@@ -174,28 +174,30 @@ public final class EditorCanvasView: NSView {
     }
 
     public override func draw(_ dirtyRect: NSRect) {
-        if store.document.backdrop == nil {
-            NSColor.white.setFill()
-            bounds.fill()
-        }
-        AnnotationRenderer.draw(
-            document: store.document,
-            in: bounds,
-            zoom: store.zoom,
-            selectedID: store.selectedID,
-            hiddenID: textSession.activeAnnotationID
-        )
-        if let rect = interactionEngine.dragRect ?? store.pendingCrop {
-            NSColor.systemGreen.withAlphaComponent(0.12).setFill()
-            viewRect(rect).fill()
-            NSColor.systemGreen.setStroke()
-            let path = NSBezierPath(rect: viewRect(rect))
-            path.lineWidth = 2
-            path.setLineDash([6, 4], count: 2, phase: 0)
-            path.stroke()
-        }
-        if !textSession.isActive, store.tool != .crop {
-            interactionEngine.drawHandles(for: store)
+        PerfMetrics.measure("canvas.draw") {
+            if store.document.backdrop == nil {
+                NSColor.white.setFill()
+                bounds.fill()
+            }
+            AnnotationRenderer.draw(
+                document: store.document,
+                in: bounds,
+                zoom: store.zoom,
+                selectedID: store.selectedID,
+                hiddenID: textSession.activeAnnotationID
+            )
+            if let rect = interactionEngine.dragRect ?? store.pendingCrop {
+                NSColor.systemGreen.withAlphaComponent(0.12).setFill()
+                viewRect(rect).fill()
+                NSColor.systemGreen.setStroke()
+                let path = NSBezierPath(rect: viewRect(rect))
+                path.lineWidth = 2
+                path.setLineDash([6, 4], count: 2, phase: 0)
+                path.stroke()
+            }
+            if !textSession.isActive, store.tool != .crop {
+                interactionEngine.drawHandles(for: store)
+            }
         }
     }
 

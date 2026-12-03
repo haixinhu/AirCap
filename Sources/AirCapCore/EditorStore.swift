@@ -415,8 +415,28 @@ public final class EditorStore: ObservableObject {
         }
     }
 
+    private func mutateStyleIndices(
+        _ indices: [Int],
+        isEditing: Bool,
+        _ mutation: (inout Annotation) -> Bool
+    ) {
+        guard !isSyncingSelection, !indices.isEmpty else { return }
+        if styleEditStart == nil {
+            styleEditStart = document
+        }
+        var changed = false
+        for idx in indices where mutation(&document.annotations[idx]) {
+            changed = true
+        }
+        if changed {
+            bumpRevision()
+        }
+        if !isEditing {
+            commitStyleEditIfChanged()
+        }
+    }
+
     func applyLiveMagnification(isEditing: Bool = false) {
-        guard !isSyncingSelection else { return }
         let targetIndex: Int?
         if let selectedID,
            let idx = document.annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .magnifier }) {
@@ -428,18 +448,15 @@ public final class EditorStore: ObservableObject {
             targetIndex = nil
         }
         guard let index = targetIndex else { return }
-        if styleEditStart == nil {
-            styleEditStart = document
-        }
-        document.annotations[index].magnification = magnification
-        bumpRevision()
-        if !isEditing {
-            commitStyleEditIfChanged()
+        let targetScale = magnification
+        mutateStyleIndices([index], isEditing: isEditing) { annotation in
+            guard annotation.magnification != targetScale else { return false }
+            annotation.magnification = targetScale
+            return true
         }
     }
 
     func applyLiveSpotlightOpacity(isEditing: Bool) {
-        guard !isSyncingSelection else { return }
         let indices: [Int]
         if let selectedID,
            let idx = document.annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .spotlight }) {
@@ -447,16 +464,11 @@ public final class EditorStore: ObservableObject {
         } else {
             indices = document.annotations.indices.filter { document.annotations[$0].kind == .spotlight }
         }
-        guard !indices.isEmpty else { return }
-        if styleEditStart == nil {
-            styleEditStart = document
-        }
-        for idx in indices {
-            document.annotations[idx].dimOpacity = spotlightDimOpacity
-        }
-        bumpRevision()
-        if !isEditing {
-            commitStyleEditIfChanged()
+        let targetOpacity = spotlightDimOpacity
+        mutateStyleIndices(indices, isEditing: isEditing) { annotation in
+            guard annotation.dimOpacity != targetOpacity else { return false }
+            annotation.dimOpacity = targetOpacity
+            return true
         }
     }
 
@@ -739,50 +751,54 @@ public final class EditorStore: ObservableObject {
         editorStatus = "背景配色：\(preset.title)"
     }
 
-    func selectCustomBackdropColor(isEditing: Bool = false) {
-        backdropPreset = .custom
-        guard document.backdrop != nil else { return }
+    private func syncBackdropPadding(from currentPadding: Double) {
+        let delta = backdropPadding - currentPadding
+        if abs(delta) > 0.001 {
+            translateAll(dx: delta, dy: delta)
+        }
+    }
+
+    private func mutateBackdropLive(
+        isEditing: Bool,
+        commitStatus: String? = nil,
+        syncPadding: Bool = false
+    ) {
+        guard let current = document.backdrop else { return }
         if backdropEditStart == nil {
             backdropEditStart = document
         }
+        if syncPadding {
+            syncBackdropPadding(from: current.padding)
+        }
         document.backdrop = makeBackdropConfig()
+        if syncPadding {
+            reapplyAutoFitIfNeeded()
+        }
         bumpRevision()
         if !isEditing, let start = backdropEditStart {
             backdropEditStart = nil
             if start.backdrop != document.backdrop {
                 history.push(start)
             }
-            editorStatus = "背景配色：自选配色"
+            if let commitStatus {
+                editorStatus = commitStatus
+            }
         }
     }
 
+    func selectCustomBackdropColor(isEditing: Bool = false) {
+        backdropPreset = .custom
+        mutateBackdropLive(isEditing: isEditing, commitStatus: "背景配色：自选配色")
+    }
+
     func updateBackdropPaddingLive(isEditing: Bool) {
-        guard let current = document.backdrop else { return }
-        if backdropEditStart == nil {
-            backdropEditStart = document
-        }
-        let delta = backdropPadding - current.padding
-        if abs(delta) > 0.001 {
-            translateAll(dx: delta, dy: delta)
-        }
-        document.backdrop = makeBackdropConfig()
-        reapplyAutoFitIfNeeded()
-        bumpRevision()
-        if !isEditing, let start = backdropEditStart {
-            backdropEditStart = nil
-            if abs((start.backdrop?.padding ?? 0) - backdropPadding) > 0.001 {
-                history.push(start)
-            }
-        }
+        mutateBackdropLive(isEditing: isEditing, syncPadding: true)
     }
 
     public func updateBackdropStyle() {
         commit {
             guard let current = document.backdrop else { return }
-            let delta = backdropPadding - current.padding
-            if abs(delta) > 0.001 {
-                translateAll(dx: delta, dy: delta)
-            }
+            syncBackdropPadding(from: current.padding)
             document.backdrop = makeBackdropConfig()
         }
         reapplyAutoFitIfNeeded()

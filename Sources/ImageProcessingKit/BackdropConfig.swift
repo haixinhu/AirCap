@@ -231,18 +231,14 @@ public enum BackdropPalette {
     ) -> BackdropConfig {
         let (primary, secondary, luminance) = samplePalette(from: image)
         let isDark = luminance < 0.42
-        let top = isDark
-            ? BackdropColor(red: mix(primary.red, 0.14, 0.55), green: mix(primary.green, 0.16, 0.55), blue: mix(primary.blue, 0.24, 0.55))
-            : BackdropColor(red: mix(primary.red, 0.96, 0.68), green: mix(primary.green, 0.97, 0.68), blue: mix(primary.blue, 0.99, 0.68))
-        let bottom = isDark
-            ? BackdropColor(red: mix(secondary.red, 0.07, 0.65), green: mix(secondary.green, 0.08, 0.65), blue: mix(secondary.blue, 0.13, 0.65))
-            : BackdropColor(red: mix(secondary.red, 0.84, 0.58), green: mix(secondary.green, 0.88, 0.58), blue: mix(secondary.blue, 0.94, 0.58))
+        let top = isDark ? mixColor(primary, 0.14, 0.16, 0.24, 0.55) : mixColor(primary, 0.96, 0.97, 0.99, 0.68)
+        let bottom = isDark ? mixColor(secondary, 0.07, 0.08, 0.13, 0.65) : mixColor(secondary, 0.84, 0.88, 0.94, 0.58)
         let glowA = isDark
-            ? BackdropColor(red: min(1, primary.red * 0.7 + 0.30), green: min(1, primary.green * 0.7 + 0.35), blue: min(1, primary.blue * 0.7 + 0.42), alpha: 0.34)
-            : BackdropColor(red: mix(primary.red, 0.98, 0.45), green: mix(primary.green, 0.98, 0.45), blue: mix(primary.blue, 1.0, 0.45), alpha: 0.52)
+            ? liftColor(primary, 0.30, 0.35, 0.42, alpha: 0.34)
+            : mixColor(primary, 0.98, 0.98, 1.0, 0.45, alpha: 0.52)
         let glowB = isDark
-            ? BackdropColor(red: min(1, secondary.red * 0.7 + 0.25), green: min(1, secondary.green * 0.7 + 0.22), blue: min(1, secondary.blue * 0.7 + 0.38), alpha: 0.28)
-            : BackdropColor(red: mix(secondary.red, 0.72, 0.45), green: mix(secondary.green, 0.80, 0.45), blue: mix(secondary.blue, 0.92, 0.45), alpha: 0.42)
+            ? liftColor(secondary, 0.25, 0.22, 0.38, alpha: 0.28)
+            : mixColor(secondary, 0.72, 0.80, 0.92, 0.45, alpha: 0.42)
 
         return makeConfig(
             spec: PresetSpec(
@@ -260,6 +256,23 @@ public enum BackdropPalette {
             padding: padding,
             shortSide: shortSide(logicalSize: logicalSize, image: image),
             outerRounded: outerRounded
+        )
+    }
+
+    private static func mixColor(
+        _ base: BackdropColor, _ r: Double, _ g: Double, _ b: Double, _ t: Double, alpha: Double = 1
+    ) -> BackdropColor {
+        BackdropColor(red: mix(base.red, r, t), green: mix(base.green, g, t), blue: mix(base.blue, b, t), alpha: alpha)
+    }
+
+    private static func liftColor(
+        _ base: BackdropColor, _ dr: Double, _ dg: Double, _ db: Double, alpha: Double
+    ) -> BackdropColor {
+        BackdropColor(
+            red: min(1, base.red * 0.7 + dr),
+            green: min(1, base.green * 0.7 + dg),
+            blue: min(1, base.blue * 0.7 + db),
+            alpha: alpha
         )
     }
 
@@ -522,23 +535,22 @@ public enum BackdropRenderer {
             NSGraphicsContext.restoreGraphicsState()
         }
 
+        let hairlineWidth = max(0.75, 1.0 * zoom)
         if config.outerHairlineOpacity > 0 {
-            let outer = NSBezierPath(roundedRect: content, xRadius: cornerRadius, yRadius: cornerRadius)
-            NSColor.black.withAlphaComponent(config.outerHairlineOpacity).setStroke()
-            outer.lineWidth = max(0.75, 1.0 * zoom)
-            outer.stroke()
+            strokeRoundedRect(content, radius: cornerRadius, color: NSColor.black.withAlphaComponent(config.outerHairlineOpacity), lineWidth: hairlineWidth)
         }
-
         if config.borderOpacity > 0 {
-            let inset = max(0.75, 1.0 * zoom)
-            let innerRect = content.insetBy(dx: inset, dy: inset)
+            let innerRect = content.insetBy(dx: hairlineWidth, dy: hairlineWidth)
             if innerRect.width > 4, innerRect.height > 4 {
-                let innerR = max(0, cornerRadius - inset)
-                let inner = NSBezierPath(roundedRect: innerRect, xRadius: innerR, yRadius: innerR)
-                NSColor.white.withAlphaComponent(config.borderOpacity).setStroke()
-                inner.lineWidth = max(0.75, 1.0 * zoom)
-                inner.stroke()
+                strokeRoundedRect(innerRect, radius: max(0, cornerRadius - hairlineWidth), color: NSColor.white.withAlphaComponent(config.borderOpacity), lineWidth: hairlineWidth)
             }
         }
+    }
+
+    private static func strokeRoundedRect(_ rect: NSRect, radius: CGFloat, color: NSColor, lineWidth: CGFloat) {
+        let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+        color.setStroke()
+        path.lineWidth = lineWidth
+        path.stroke()
     }
 }

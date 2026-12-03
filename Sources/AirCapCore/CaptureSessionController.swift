@@ -34,10 +34,14 @@ final class CaptureSessionController {
     private var activeAnnotatingView: AreaSelectionView?
     private var useRGBColorFormat = false
 
-    func captureInteractiveSession() async throws -> InteractiveCaptureOutcome {
+    private func ensureNoActiveSession() throws {
         guard quickContinuation == nil && interactiveContinuation == nil else {
             throw CaptureError.sessionAlreadyActive
         }
+    }
+
+    func captureInteractiveSession() async throws -> InteractiveCaptureOutcome {
+        try ensureNoActiveSession()
         async let snapshotsTask = CaptureService.captureAllDisplays()
         async let windowsTask = CaptureService.availableWindows()
         (snapshots, windows) = try await (snapshotsTask, windowsTask)
@@ -48,9 +52,7 @@ final class CaptureSessionController {
     }
 
     func captureQuickRegion() async throws -> QuickRegionResult {
-        guard quickContinuation == nil && interactiveContinuation == nil else {
-            throw CaptureError.sessionAlreadyActive
-        }
+        try ensureNoActiveSession()
         snapshots = try await CaptureService.captureAllDisplays()
         windows = []
         return try await withCheckedThrowingContinuation { continuation in
@@ -60,9 +62,7 @@ final class CaptureSessionController {
     }
 
     func captureWindowSelection() async throws -> CapturedImage {
-        guard quickContinuation == nil && interactiveContinuation == nil else {
-            throw CaptureError.sessionAlreadyActive
-        }
+        try ensureNoActiveSession()
         async let snapshotsTask = CaptureService.captureAllDisplays()
         async let windowsTask = CaptureService.availableWindows()
         (snapshots, windows) = try await (snapshotsTask, windowsTask)
@@ -212,13 +212,17 @@ final class CaptureSessionController {
         }
     }
 
-    private func enterInlineEdit(view: AreaSelectionView, snapshot: DisplaySnapshot, viewRect: NSRect) {
-        let localCG = ScreenRect(
+    private func localCGRect(from viewRect: NSRect, in snapshot: DisplaySnapshot) -> ScreenRect {
+        ScreenRect(
             x: viewRect.origin.x,
             y: snapshot.cgFrame.height - viewRect.origin.y - viewRect.height,
             width: viewRect.width,
             height: viewRect.height
         )
+    }
+
+    private func enterInlineEdit(view: AreaSelectionView, snapshot: DisplaySnapshot, viewRect: NSRect) {
+        let localCG = localCGRect(from: viewRect, in: snapshot)
         do {
             let captured = try CaptureService.crop(snapshot: snapshot, localRect: localCG)
             activeAnnotatingView = view
@@ -234,12 +238,7 @@ final class CaptureSessionController {
     }
 
     private func finishQuickRegion(snapshot: DisplaySnapshot, screen: NSScreen, viewRect: NSRect) {
-        let localCG = ScreenRect(
-            x: viewRect.origin.x,
-            y: snapshot.cgFrame.height - viewRect.origin.y - viewRect.height,
-            width: viewRect.width,
-            height: viewRect.height
-        )
+        let localCG = localCGRect(from: viewRect, in: snapshot)
         let globalRect = NSRect(
             x: screen.frame.origin.x + viewRect.origin.x,
             y: screen.frame.origin.y + viewRect.origin.y,
@@ -499,14 +498,10 @@ private final class AreaSelectionView: NSView {
         }
     }
 
-    override func mouseMoved(with event: NSEvent) {
-        guard !isAnnotating else { return }
-        cursorPoint = convert(event.locationInWindow, from: nil)
-        onHoverSelecting?()
-        needsDisplay = true
-    }
+    override func mouseMoved(with event: NSEvent) { handleHoverEvent(event) }
+    override func mouseEntered(with event: NSEvent) { handleHoverEvent(event) }
 
-    override func mouseEntered(with event: NSEvent) {
+    private func handleHoverEvent(_ event: NSEvent) {
         guard !isAnnotating else { return }
         cursorPoint = convert(event.locationInWindow, from: nil)
         onHoverSelecting?()
@@ -597,26 +592,13 @@ private final class AreaSelectionView: NSView {
         let toolbar = InlineSelectionToolbar(
             editor: store,
             model: toolbarModel,
-            onPin: { [weak self] in
-                guard let self, let captured = self.capturedResult, let editor = self.editor else { return }
-                self.commitInlineText()
-                self.onCompleteOutcome?(.pin(captured, editor))
-            },
-            onSave: { [weak self] in
-                guard let self, let captured = self.capturedResult, let editor = self.editor else { return }
-                self.commitInlineText()
-                self.onCompleteOutcome?(.save(captured, editor))
-            },
+            onPin: { [weak self] in self?.finishInline { .pin($0, $1) } },
+            onSave: { [weak self] in self?.finishInline { .save($0, $1) } },
             onOpenDeepEditor: { [weak self] in
-                guard let self, let captured = self.capturedResult, let editor = self.editor else { return }
-                self.commitInlineText()
-                self.onCompleteOutcome?(.deepEdit(captured, editor, self.toolbarModel.qrResults))
+                guard let self else { return }
+                self.finishInline { .deepEdit($0, $1, self.toolbarModel.qrResults) }
             },
-            onCopyAndClose: { [weak self] in
-                guard let self, let captured = self.capturedResult, let editor = self.editor else { return }
-                self.commitInlineText()
-                self.onCompleteOutcome?(.copy(captured, editor))
-            },
+            onCopyAndClose: { [weak self] in self?.finishInline { .copy($0, $1) } },
             onCancel: { [weak self] in
                 self?.cancelInlineText()
                 self?.onCancel?()
@@ -648,22 +630,9 @@ private final class AreaSelectionView: NSView {
                 self?.needsDisplay = true
             }
             .store(in: &cancellables)
-        store.$tool
+        Publishers.Merge(store.$tool.map { _ in () }, store.$selectedID.map { _ in () })
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                guard let self else { return }
-                self.syncInlineEditorLifecycle()
-                self.needsDisplay = true
-                if let selection = self.selection {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.layoutToolbar(for: selection)
-                    }
-                }
-            }
-            .store(in: &cancellables)
-        store.$selectedID
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
+            .sink { [weak self] in
                 guard let self else { return }
                 self.syncInlineEditorLifecycle()
                 self.needsDisplay = true
@@ -688,6 +657,12 @@ private final class AreaSelectionView: NSView {
                 self.layoutToolbar(for: selection)
             }
         }
+    }
+
+    private func finishInline(_ makeOutcome: (CapturedImage, EditorStore) -> InteractiveCaptureOutcome) {
+        guard let captured = capturedResult, let editor else { return }
+        commitInlineText()
+        onCompleteOutcome?(makeOutcome(captured, editor))
     }
 
     func teardownInlineAnnotation() {

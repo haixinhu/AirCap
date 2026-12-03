@@ -50,14 +50,16 @@ public enum CaptureService {
 
     @concurrent
     public static func captureAllDisplays() async throws -> [DisplaySnapshot] {
-        try ensurePermission()
-        let content = try await sharedContent()
-        var snapshots: [DisplaySnapshot] = []
-        let ownApps = ownApplications(in: content)
-        for display in content.displays {
-            snapshots.append(try await snapshot(display: display, excludingApplications: ownApps))
+        try await PerfMetrics.measureAsync("capture.allDisplays") {
+            try ensurePermission()
+            let content = try await sharedContent()
+            var snapshots: [DisplaySnapshot] = []
+            let ownApps = ownApplications(in: content)
+            for display in content.displays {
+                snapshots.append(try await snapshot(display: display, excludingApplications: ownApps))
+            }
+            return snapshots
         }
-        return snapshots
     }
 
     @concurrent

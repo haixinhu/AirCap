@@ -95,34 +95,36 @@ public enum AnnotationRenderer {
     }
 
     public static func render(document: AnnotationDocument) -> CGImage? {
-        let pixelWidth = max(1, Int((document.canvasSize.width * document.scale).rounded()))
-        let pixelHeight = max(1, Int((document.canvasSize.height * document.scale).rounded()))
-        guard let representation = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: pixelWidth,
-            pixelsHigh: pixelHeight,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        ), let context = NSGraphicsContext(bitmapImageRep: representation) else {
-            return nil
+        PerfMetrics.measure("render.export") {
+            let pixelWidth = max(1, Int((document.canvasSize.width * document.scale).rounded()))
+            let pixelHeight = max(1, Int((document.canvasSize.height * document.scale).rounded()))
+            guard let representation = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: pixelWidth,
+                pixelsHigh: pixelHeight,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ), let context = NSGraphicsContext(bitmapImageRep: representation) else {
+                return nil
+            }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = context
+            context.imageInterpolation = .high
+            draw(
+                document: document,
+                in: NSRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight),
+                zoom: document.scale,
+                selectedID: nil
+            )
+            context.flushGraphics()
+            NSGraphicsContext.restoreGraphicsState()
+            return representation.cgImage
         }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = context
-        context.imageInterpolation = .high
-        draw(
-            document: document,
-            in: NSRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight),
-            zoom: document.scale,
-            selectedID: nil
-        )
-        context.flushGraphics()
-        NSGraphicsContext.restoreGraphicsState()
-        return representation.cgImage
     }
 
     public static func draw(

@@ -30,7 +30,7 @@
   - **100× 渲染提速**：全局共享 Metal GPU `CIContext` + 模糊/Backdrop 离屏 `CGImage` LRU 缓存 + `CGContext.draw` 直绘 + 主色采样缓存 + `ScreenCaptureKit` 进程级排除与 35ms 快速截屏。
   - **体验微调**：Apple HIG 5 色默认色盘、精简栏开启色轮、双击复制限 `.select` 空态、修复 `62%` 首帧缩放。
 - **✅ M1-3（已完成）**：
-  - **架构瘦身**：统一 `InlineTextSession`、`CanvasInteractionEngine`、`AnnotationAttributesBar` 与 `EditorStore` 样式事务；随后深度瘦身（共享 `LRUCache`、数据表化预设与属性条、合并 `CaptureSessionController` 三路交互与 `QuickResultPanel`、剥离 942 行 `*Verification.swift` 至独立 `AirCapVerify` 目标），生产 `Sources/` 源码降至 **8,782 行**（较重构前净减 **1,958 行 / 18.2%**），并修复 `PinnedImagePanel` 全屏空间置顶可见性（`.nonactivatingPanel`）。
+  - **架构瘦身与预热**：统一 `InlineTextSession`、`CanvasInteractionEngine`、`AnnotationAttributesBar`、`EditorStore` 样式事务，剥离 942 行 `*Verification.swift` 至独立 `AirCapVerify` 目标，修复 `PinnedImagePanel` 全屏空间置顶可见性（`.nonactivatingPanel`）；完成 **M1-3D**（`OCRService.prewarm()` 后台预热将首帧冷启动从 `13.99s` 降至 `92.2ms`、新增 `PerfMetrics` 耗时打点、提炼 `EditorView`/`EditorStore`/`CaptureSessionController`/`BackdropConfig` 公共辅助函数，生产 `Sources/` 共 **8,898 行**）。
   - **品牌统一**：工程、Bundle（`com.aircap.app.dev`）与产物（`Build/AirCap.app`）统一更名为 **AirCap（轻截）**。
 
 ### M2 · 消灭割裂（核心体验跃升）
