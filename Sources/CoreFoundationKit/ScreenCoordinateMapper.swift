@@ -50,3 +50,21 @@ public enum ScreenCoordinateMapper {
         )
     }
 }
+
+public enum ViewportCenteringGeometry {
+    public static func constrainOrigin(
+        proposed: Double,
+        documentLength: Double,
+        visibleLength: Double,
+        leadingInset: Double = 12,
+        trailingInset: Double = 12
+    ) -> Double {
+        let innerVisible = visibleLength - leadingInset - trailingInset
+        if documentLength <= innerVisible + 0.5 {
+            return -(leadingInset + (innerVisible - documentLength) / 2.0)
+        }
+        let minOrigin = -leadingInset
+        let maxOrigin = documentLength - visibleLength + trailingInset
+        return min(max(proposed, minOrigin), maxOrigin)
+    }
+}

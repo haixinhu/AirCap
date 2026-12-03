@@ -1,5 +1,6 @@
 import AnnotationEditorKit
 import AppKit
+import CoreFoundationKit
 import SwiftUI
 
 struct EditorCanvasRepresentable: NSViewRepresentable {
@@ -118,14 +119,20 @@ private final class CenteringClipView: NSClipView {
         guard let documentView else { return rect }
         let docFrame = documentView.frame
         let insets = contentInsets
-        let visibleWidth = rect.width - insets.left - insets.right
-        let visibleHeight = rect.height - insets.top - insets.bottom
-        if docFrame.width <= visibleWidth + 0.5 {
-            rect.origin.x = (docFrame.width - visibleWidth) / 2 - insets.left
-        }
-        if docFrame.height <= visibleHeight + 0.5 {
-            rect.origin.y = (docFrame.height - visibleHeight) / 2 - insets.bottom
-        }
+        rect.origin.x = ViewportCenteringGeometry.constrainOrigin(
+            proposed: rect.origin.x,
+            documentLength: docFrame.width,
+            visibleLength: rect.width,
+            leadingInset: insets.left,
+            trailingInset: insets.right
+        )
+        rect.origin.y = ViewportCenteringGeometry.constrainOrigin(
+            proposed: rect.origin.y,
+            documentLength: docFrame.height,
+            visibleLength: rect.height,
+            leadingInset: insets.bottom,
+            trailingInset: insets.top
+        )
         return rect
     }
 }
@@ -284,14 +291,7 @@ final class EditorCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func hitTestAnnotation(at point: CGPoint) -> Annotation? {
-        if let foreground = store.document.annotations.reversed().first(where: {
-            $0.kind != .spotlight && $0.hitTest(point)
-        }) {
-            return foreground
-        }
-        return store.document.annotations.reversed().first(where: {
-            $0.kind == .spotlight && $0.hitTest(point)
-        })
+        store.document.hitTestAnnotation(at: point)
     }
 
     private func begin(at point: CGPoint) {
@@ -334,9 +334,7 @@ final class EditorCanvasView: NSView, NSTextFieldDelegate {
         }
 
         if store.tool == .text {
-            if let existingText = store.document.annotations.reversed().first(where: {
-                $0.kind == .text && $0.hitTest(point)
-            }) {
+            if let existingText = store.document.hitTestAnnotation(at: point, matching: .text) {
                 store.selectAnnotation(id: existingText.id)
                 draggingID = existingText.id
                 needsDisplay = true
@@ -354,9 +352,7 @@ final class EditorCanvasView: NSView, NSTextFieldDelegate {
         case .select, .text:
             break
         case .counter:
-            if let existing = store.document.annotations.reversed().first(where: {
-                $0.kind == .counter && $0.hitTest(point)
-            }) {
+            if let existing = store.document.hitTestAnnotation(at: point, matching: .counter) {
                 store.selectAnnotation(id: existing.id)
                 draggingID = existing.id
                 needsDisplay = true

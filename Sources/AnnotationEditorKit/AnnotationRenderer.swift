@@ -10,6 +10,34 @@ public enum AnnotationRenderError: LocalizedError {
 }
 
 public enum AnnotationRenderer {
+    public static let darkInkColor = RGBAColor(red: 0.02, green: 0.02, blue: 0.025)
+    public static let lightInkColor = RGBAColor(red: 1.0, green: 1.0, blue: 1.0)
+
+    public static func relativeLuminance(of color: RGBAColor) -> Double {
+        func linearize(_ channel: Double) -> Double {
+            let clamped = min(1.0, max(0.0, channel))
+            return clamped <= 0.04045
+                ? clamped / 12.92
+                : pow((clamped + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linearize(color.red)
+            + 0.7152 * linearize(color.green)
+            + 0.0722 * linearize(color.blue)
+    }
+
+    public static func contrastRatio(between a: RGBAColor, and b: RGBAColor) -> Double {
+        let la = relativeLuminance(of: a)
+        let lb = relativeLuminance(of: b)
+        let lighter = max(la, lb)
+        let darker = min(la, lb)
+        return (lighter + 0.05) / (darker + 0.05)
+    }
+
+    public static func prefersDarkForeground(on background: RGBAColor) -> Bool {
+        contrastRatio(between: background, and: darkInkColor)
+            >= contrastRatio(between: background, and: lightInkColor)
+    }
+
     @concurrent
     public static func renderOffscreen(document: AnnotationDocument) async throws -> CGImage {
         guard let image = render(document: document) else {
@@ -158,8 +186,7 @@ public enum AnnotationRenderer {
                 pillPath.fill()
                 NSGraphicsContext.restoreGraphicsState()
 
-                let lum = 0.2126 * annotation.color.red + 0.7152 * annotation.color.green + 0.0722 * annotation.color.blue
-                let isLightPill = lum > 0.68
+                let isLightPill = prefersDarkForeground(on: annotation.color)
                 let borderInset = max(0.5, 0.5 * zoom)
                 let innerRect = pillRect.insetBy(dx: borderInset, dy: borderInset)
                 if innerRect.width > 2, innerRect.height > 2 {
@@ -177,8 +204,8 @@ public enum AnnotationRenderer {
                 }
 
                 let textColor = isLightPill
-                    ? NSColor(srgbRed: 0.10, green: 0.11, blue: 0.14, alpha: 1.0)
-                    : NSColor.white
+                    ? nsColor(from: darkInkColor)
+                    : nsColor(from: lightInkColor)
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: font,
                     .foregroundColor: textColor
@@ -249,8 +276,7 @@ public enum AnnotationRenderer {
         shadow.shadowOffset = NSSize(width: 0, height: -1 * zoom)
         shadow.set()
 
-        let lum = 0.2126 * annotation.color.red + 0.7152 * annotation.color.green + 0.0722 * annotation.color.blue
-        let isLight = lum > 0.68
+        let isLight = prefersDarkForeground(on: annotation.color)
 
         let circle = NSBezierPath(ovalIn: circleRect)
         nsColor(from: annotation.color).setFill()
@@ -266,8 +292,8 @@ public enum AnnotationRenderer {
         let style = NSMutableParagraphStyle()
         style.alignment = .center
         let textColor = isLight
-            ? NSColor(calibratedRed: 0.10, green: 0.11, blue: 0.14, alpha: 1.0)
-            : NSColor.white
+            ? nsColor(from: darkInkColor)
+            : nsColor(from: lightInkColor)
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: textColor,

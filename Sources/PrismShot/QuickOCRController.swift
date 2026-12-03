@@ -32,12 +32,15 @@ final class QuickOCRStore: ObservableObject {
     @Published var copiedTranslationFeedback = false
 
     var onExpansionChanged: ((Bool) -> Void)?
+    private var debouncedRetranslateTask: Task<Void, Never>?
 
     var mode: QuickResultMode {
         isTranslationExpanded ? .translation : .ocr
     }
 
     func reset(autoTranslate: Bool = false) {
+        debouncedRetranslateTask?.cancel()
+        debouncedRetranslateTask = nil
         isTranslationExpanded = autoTranslate
         recognizedText = ""
         translatedText = ""
@@ -141,12 +144,31 @@ final class QuickOCRStore: ObservableObject {
     }
 
     func switchBackToSource() {
+        debouncedRetranslateTask?.cancel()
+        debouncedRetranslateTask = nil
         isTranslationExpanded = false
         errorMessage = nil
         status = "可编辑原文后重新翻译"
     }
 
+    func scheduleDebouncedRetranslate() {
+        debouncedRetranslateTask?.cancel()
+        debouncedRetranslateTask = nil
+        guard isTranslationExpanded,
+              !isOCRRunning,
+              !recognizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        debouncedRetranslateTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled, let self, self.isTranslationExpanded else { return }
+            await self.runTranslation()
+        }
+    }
+
     func runTranslation() async {
+        debouncedRetranslateTask?.cancel()
+        debouncedRetranslateTask = nil
         guard !isTranslationRunning else { return }
         let source = recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty else {

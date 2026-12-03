@@ -112,15 +112,15 @@ public enum AnnotationResizeGeometry {
             }
             rect.size = CGSize(width: side, height: side)
         } else if annotation.kind != .arrow {
-            if rect.width < 4 {
+            if rect.size.width < 4 {
                 if [.northWest, .southWest, .west].contains(handle) {
-                    rect.origin.x = rect.maxX - 4
+                    rect.origin.x = original.maxX - 4
                 }
                 rect.size.width = 4
             }
-            if rect.height < 4 {
+            if rect.size.height < 4 {
                 if [.northWest, .north, .northEast].contains(handle) {
-                    rect.origin.y = rect.maxY - 4
+                    rect.origin.y = original.maxY - 4
                 }
                 rect.size.height = 4
             }

@@ -75,8 +75,7 @@ final class EditorStore: ObservableObject {
         isEditingInlineText || isEditingHexField || isEditingZoomField
     }
 
-    private var undoStack: [AnnotationDocument] = []
-    private var redoStack: [AnnotationDocument] = []
+    private var history = AnnotationHistory()
     private var gestureStart: AnnotationDocument?
     private var styleEditStart: AnnotationDocument?
     private var backdropEditStart: AnnotationDocument?
@@ -105,10 +104,7 @@ final class EditorStore: ObservableObject {
     }
 
     var backdropPaddingRange: ClosedRange<Double> {
-        let shortSide = min(document.baseCanvasSize.width, document.baseCanvasSize.height)
-        let minPad = max(6.0, min(14.0, (shortSide * 0.04).rounded()))
-        let maxPad = max(64.0, min(120.0, (shortSide * 0.24).rounded()))
-        return minPad...maxPad
+        BackdropPalette.paddingRange(for: document.baseCanvasSize)
     }
 
     func defaultBackdropPadding() -> Double {
@@ -116,8 +112,8 @@ final class EditorStore: ObservableObject {
         return (range.lowerBound + (range.upperBound - range.lowerBound) * 0.35).rounded()
     }
 
-    var canUndo: Bool { !undoStack.isEmpty }
-    var canRedo: Bool { !redoStack.isEmpty }
+    var canUndo: Bool { history.canUndo }
+    var canRedo: Bool { history.canRedo }
 
     var selectedAnnotation: Annotation? {
         guard let selectedID else { return nil }
@@ -186,8 +182,7 @@ final class EditorStore: ObservableObject {
 
     func endGesture(changed: Bool) {
         if changed, let gestureStart {
-            undoStack.append(gestureStart)
-            redoStack = []
+            history.push(gestureStart)
         }
         gestureStart = nil
         bumpRevision()
@@ -249,6 +244,7 @@ final class EditorStore: ObservableObject {
     }
 
     func selectAnnotation(id: UUID?) {
+        let wasCounterSelected = selectedAnnotation?.kind == .counter
         if id != nil {
             isBackdropPanelActive = false
         }
@@ -275,8 +271,12 @@ final class EditorStore: ObservableObject {
             if annotation.kind == .counter {
                 nextCounterValue = min(99, max(1, annotation.counterNumber))
                 counterDiameter = max(24, min(64, min(annotation.bounds.width, annotation.bounds.height)))
+            } else if wasCounterSelected {
+                nextCounterValue = min(99, max(1, document.nextCounterNumber()))
             }
             isSyncingSelection = false
+        } else if wasCounterSelected {
+            nextCounterValue = min(99, max(1, document.nextCounterNumber()))
         }
         bumpRevision()
     }
@@ -290,7 +290,10 @@ final class EditorStore: ObservableObject {
 
     @discardableResult
     func addCounter(at point: CGPoint) -> Annotation {
-        let number = min(99, max(1, nextCounterValue))
+        var number = min(99, max(1, nextCounterValue))
+        if let selected = selectedAnnotation, selected.kind == .counter, selected.counterNumber == number {
+            number = min(99, max(1, document.nextCounterNumber()))
+        }
         let radius = max(12.0, counterDiameter / 2.0)
         let annotation = Annotation(
             kind: .counter,
@@ -300,7 +303,7 @@ final class EditorStore: ObservableObject {
             counterNumber: number
         )
         addAnnotation(annotation)
-        nextCounterValue = min(99, number + 1)
+        nextCounterValue = min(99, max(number + 1, document.nextCounterNumber()))
         editorStatus = "已添加步骤编号 \(number)"
         return annotation
     }
@@ -344,9 +347,13 @@ final class EditorStore: ObservableObject {
         if isEditingInlineText {
             cancelPendingInlineTextIfNeeded()
         }
+        let wasCounter = selectedAnnotation?.kind == .counter
         commit {
             document.annotations.removeAll { $0.id == selectedID }
             self.selectedID = nil
+        }
+        if wasCounter {
+            nextCounterValue = min(99, max(1, document.nextCounterNumber()))
         }
     }
 
@@ -557,8 +564,7 @@ final class EditorStore: ObservableObject {
         document.annotations[index].text = rawText
         document.annotations[index].start = fitted.origin
         document.annotations[index].end = CGPoint(x: fitted.maxX, y: fitted.maxY)
-        undoStack.append(startDoc)
-        redoStack = []
+        history.push(startDoc)
         selectedID = id
         self.text = rawText
         editorStatus = "已添加文字标注"
@@ -601,8 +607,7 @@ final class EditorStore: ObservableObject {
         guard let styleEditStart else { return }
         self.styleEditStart = nil
         if styleEditStart.annotations != document.annotations {
-            undoStack.append(styleEditStart)
-            redoStack = []
+            history.push(styleEditStart)
         }
         bumpRevision()
     }
@@ -651,6 +656,9 @@ final class EditorStore: ObservableObject {
             self.pendingCrop = nil
             selectedID = nil
             tool = .select
+            if let backdrop = document.backdrop {
+                backdropPadding = backdrop.padding
+            }
         }
         reapplyAutoFitIfNeeded()
     }
@@ -660,8 +668,7 @@ final class EditorStore: ObservableObject {
             cancelPendingInlineTextIfNeeded()
             return
         }
-        guard let previous = undoStack.popLast() else { return }
-        redoStack.append(document)
+        guard let previous = history.undo(current: document) else { return }
         document = previous
         syncAfterHistoryChange()
     }
@@ -670,8 +677,7 @@ final class EditorStore: ObservableObject {
         if isEditingInlineText {
             commitPendingInlineTextIfNeeded()
         }
-        guard let next = redoStack.popLast() else { return }
-        undoStack.append(document)
+        guard let next = history.redo(current: document) else { return }
         document = next
         syncAfterHistoryChange()
     }
@@ -794,8 +800,7 @@ final class EditorStore: ObservableObject {
         if !isEditing, let start = backdropEditStart {
             backdropEditStart = nil
             if start.backdrop != document.backdrop {
-                undoStack.append(start)
-                redoStack = []
+                history.push(start)
             }
             editorStatus = "背景配色：自选配色"
         }
@@ -823,8 +828,7 @@ final class EditorStore: ObservableObject {
         if !isEditing, let start = backdropEditStart {
             backdropEditStart = nil
             if abs((start.backdrop?.padding ?? 0) - backdropPadding) > 0.001 {
-                undoStack.append(start)
-                redoStack = []
+                history.push(start)
             }
         }
     }
@@ -880,8 +884,7 @@ final class EditorStore: ObservableObject {
         let previous = document
         do {
             try mutation()
-            undoStack.append(previous)
-            redoStack = []
+            history.push(previous)
             bumpRevision()
         } catch {
             document = previous

@@ -35,13 +35,13 @@
 
 ### 质量与验证基线
 
-- `swift test`：6 个测试目标共 **51 项单元测试**全通过；`Scripts/build-app.sh` 与 `codesign` 签名校验通过；`verify-phaseb.sh`、`verify-intelligence.sh`、`verify-advanced-editor.sh`、`verify-pin.sh` 全部通过。
+- `swift test`：6 个测试目标共 **61 项单元测试**（含 **10 组 `SplitMix64` 确定性随机属性测试**）全通过；`Scripts/build-app.sh` 与 `codesign` 签名校验通过；`verify-phaseb.sh`、`verify-intelligence.sh`、`verify-advanced-editor.sh`、`verify-pin.sh` 全部通过。
 
-## 下一步计划
+## 下一步计划（详见 [PRODUCT-ROADMAP.md](file:///Users/huhaixin/Downloads/macOS%2027%20原生截图应用调研/PrismShot/docs/PRODUCT-ROADMAP.md)）
 
-- **架构重构与质量收口专项**（详见 [ARCHITECTURE-REFACTOR-PLAN.md](file:///Users/huhaixin/Downloads/macOS%2027%20原生截图应用调研/PrismShot/docs/ARCHITECTURE-REFACTOR-PLAN.md)）：
-  - Step 1：`QuickResultPanel` 极简原生浮窗重构（单红灯 + `[ 识字 | 翻译 ]` 分段 + 自动防抖重译）+ 修复 6 条形式化审计发现的不变量反例 + 10 组确定性属性测试。
-  - Step 2：100× 渲染提速（Metal GPU 共享 `CIContext`、模糊与 Backdrop 离屏 `CGImage` 缓存、直绘 `CGImage`、主色采样缓存）。
-  - Step 3：代码库瘦身 ~45%–50%（统一画布交互引擎、合并共享属性栏、泛型化 `EditorStore` 样式事务、迁出内嵌自测代码）。
+- **M1 · 筑基收口**（详见 [ARCHITECTURE-REFACTOR-PLAN.md](file:///Users/huhaixin/Downloads/macOS%2027%20原生截图应用调研/PrismShot/docs/ARCHITECTURE-REFACTOR-PLAN.md)）：
+  - ✅ **M1-1（已完成）**：`QuickResultPanel` 极简原生浮窗重构（单红灯 + `[ 识字 | 翻译 ]` 分段 + `0.6s` 防抖自动重译）+ 修复 6 条隐式不变量反例 + 10 组随机属性测试。
+  - ⏳ **M1-2**：100× 渲染提速（Metal GPU 共享 `CIContext`、模糊与 Backdrop 离屏 `CGImage` 缓存、直绘 `CGImage`、主色采样缓存与压缩截屏等待）。
+  - ⏳ **M1-3**：代码库瘦身 ~45%–50%（统一画布交互引擎、合并共享属性栏、泛型化 `EditorStore` 样式事务、迁出内嵌自测代码）并统一更名为 **AirCap（轻截）**。
 - **阶段 C**：偏好设置（自定义热键与系统冲突检测、纯菜单栏隐藏 Dock 图标、开机自启、窗口去阴影开关、JPEG 导出、自定义自动保存目录与文件名模板）、参数化非破坏性可重置裁剪、标注复制粘贴（`⌘C`/`⌘V`、`Option+拖拽`）。
 - **阶段 D**：手动滚动长截图（零辅助功能权限）与全量真机授权/发布收口。

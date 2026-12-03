@@ -19,6 +19,27 @@ public struct SampledPixelColor: Sendable, Equatable {
     public var rgbString: String {
         "rgb(\(red), \(green), \(blue))"
     }
+
+    public static func parseHex(_ raw: String) -> SampledPixelColor? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("#") {
+            cleaned.removeFirst()
+        }
+        guard cleaned.allSatisfy(\.isHexDigit) else {
+            return nil
+        }
+        if cleaned.count == 3 {
+            cleaned = cleaned.map { "\($0)\($0)" }.joined()
+        }
+        guard cleaned.count == 6, let value = UInt32(cleaned, radix: 16) else {
+            return nil
+        }
+        return SampledPixelColor(
+            red: UInt8((value >> 16) & 0xFF),
+            green: UInt8((value >> 8) & 0xFF),
+            blue: UInt8(value & 0xFF)
+        )
+    }
 }
 
 public enum PixelColorSampler {

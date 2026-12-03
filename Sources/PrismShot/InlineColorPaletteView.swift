@@ -1,4 +1,5 @@
 import AppKit
+import CoreFoundationKit
 import SwiftUI
 
 struct CompactColorWheelView: View {
@@ -244,20 +245,14 @@ struct CompactColorWheelView: View {
     }
 
     private func parseHex(_ input: String) -> (r: Double, g: Double, b: Double)? {
-        var cleaned = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.hasPrefix("#") {
-            cleaned.removeFirst()
-        }
-        if cleaned.count == 3 {
-            cleaned = cleaned.map { "\($0)\($0)" }.joined()
-        }
-        guard cleaned.count == 6, let value = UInt32(cleaned, radix: 16) else {
+        guard let sampled = SampledPixelColor.parseHex(input) else {
             return nil
         }
-        let r = Double((value >> 16) & 0xFF) / 255.0
-        let g = Double((value >> 8) & 0xFF) / 255.0
-        let b = Double(value & 0xFF) / 255.0
-        return (r, g, b)
+        return (
+            Double(sampled.red) / 255.0,
+            Double(sampled.green) / 255.0,
+            Double(sampled.blue) / 255.0
+        )
     }
 
     private func syncFromSelected() {

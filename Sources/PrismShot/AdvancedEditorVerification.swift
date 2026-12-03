@@ -282,6 +282,30 @@ extension CaptureStore {
             guard rendered.width == 520 && rendered.height == 360 else {
                 throw AdvancedEditorVerificationError.exportFailed
             }
+
+            // Regression: Backdrop panel activation clears selection & ignores canvas clicks
+            editor.selectAnnotation(id: editor.document.annotations.first?.id)
+            editor.toggleBackdropPanel()
+            let countWhileBackdropOpen = editor.document.annotations.count
+            guard editor.isBackdropPanelActive, editor.selectedID == nil else {
+                throw AdvancedEditorVerificationError.detail("Backdrop panel did not clear selection")
+            }
+            canvas.performVerificationClick(at: CGPoint(x: 180, y: 140))
+            guard editor.document.annotations.count == countWhileBackdropOpen else {
+                throw AdvancedEditorVerificationError.detail("Canvas click mutated annotations while backdrop panel active")
+            }
+            editor.toggleBackdropPanel()
+
+            // Regression: Updating sole counter #1 and clicking canvas must place #2, never duplicate #1
+            let counterEditor = EditorStore(document: AnnotationDocument(image: base, scale: 1))
+            counterEditor.selectTool(.counter)
+            let c1 = counterEditor.addCounter(at: CGPoint(x: 80, y: 80))
+            counterEditor.selectAnnotation(id: c1.id)
+            counterEditor.updateSelectedCounterNumber(1)
+            let c2 = counterEditor.addCounter(at: CGPoint(x: 160, y: 80))
+            guard c1.counterNumber == 1 && c2.counterNumber == 2 else {
+                throw AdvancedEditorVerificationError.detail("Duplicate counter number produced: c1=\(c1.counterNumber) c2=\(c2.counterNumber)")
+            }
             try await ImageOutputService.saveForVerification(
                 image: rendered,
                 scale: editor.document.scale,

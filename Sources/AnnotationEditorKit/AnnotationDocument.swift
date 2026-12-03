@@ -49,6 +49,24 @@ public struct AnnotationDocument: Sendable {
         )
     }
 
+    public var contentBounds: CGRect {
+        let inset = backdrop?.padding ?? 0
+        return CGRect(origin: CGPoint(x: inset, y: inset), size: baseCanvasSize)
+    }
+
+    public func hitTestAnnotation(at point: CGPoint, matching kind: AnnotationKind? = nil) -> Annotation? {
+        if backdrop != nil, !contentBounds.contains(point) {
+            return nil
+        }
+        if let kind {
+            return annotations.reversed().first { $0.kind == kind && $0.hitTest(point) }
+        }
+        if let foreground = annotations.reversed().first(where: { $0.kind != .spotlight && $0.hitTest(point) }) {
+            return foreground
+        }
+        return annotations.reversed().first(where: { $0.kind == .spotlight && $0.hitTest(point) })
+    }
+
     public func nextCounterNumber() -> Int {
         (annotations.filter { $0.kind == .counter }.map(\.counterNumber).max() ?? 0) + 1
     }
@@ -69,8 +87,15 @@ public struct AnnotationDocument: Sendable {
         }
         annotations = annotations.map { annotation in
             var copy = annotation
-            copy.start = CGPoint(x: oldSize.height - annotation.start.y, y: annotation.start.x)
-            copy.end = CGPoint(x: oldSize.height - annotation.end.y, y: annotation.end.x)
+            if annotation.kind == .text {
+                let oldBounds = annotation.bounds
+                let newCenter = CGPoint(x: oldSize.height - oldBounds.midY, y: oldBounds.midX)
+                copy.start = CGPoint(x: newCenter.x - oldBounds.width / 2, y: newCenter.y - oldBounds.height / 2)
+                copy.end = CGPoint(x: newCenter.x + oldBounds.width / 2, y: newCenter.y + oldBounds.height / 2)
+            } else {
+                copy.start = CGPoint(x: oldSize.height - annotation.start.y, y: annotation.start.x)
+                copy.end = CGPoint(x: oldSize.height - annotation.end.y, y: annotation.end.x)
+            }
             copy.points = annotation.points.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) }
             return copy
         }
@@ -78,8 +103,8 @@ public struct AnnotationDocument: Sendable {
     }
 
     public mutating func crop(to rect: CGRect) throws {
-        let inset = backdrop?.padding ?? 0
-        let baseRect = rect.offsetBy(dx: -inset, dy: -inset)
+        let oldInset = backdrop?.padding ?? 0
+        let baseRect = rect.offsetBy(dx: -oldInset, dy: -oldInset)
         guard baseRect.width > 1, baseRect.height > 1,
               baseRect.minX >= 0, baseRect.minY >= 0,
               baseRect.maxX <= baseCanvasSize.width + 0.5,
@@ -98,7 +123,16 @@ public struct AnnotationDocument: Sendable {
               )) else {
             throw AnnotationDocumentError.invalidCrop
         }
-        let delta = CGVector(dx: -baseRect.minX, dy: -baseRect.minY)
+        let newBaseSize = CGSize(
+            width: Double(cropped.width) / scale,
+            height: Double(cropped.height) / scale
+        )
+        let adaptedBackdrop = backdrop?.adapted(for: newBaseSize)
+        let newInset = adaptedBackdrop?.padding ?? 0
+        let delta = CGVector(
+            dx: newInset - oldInset - Double(crop.x) / scale,
+            dy: newInset - oldInset - Double(crop.y) / scale
+        )
         annotations = annotations.flatMap { annotation -> [Annotation] in
             switch annotation.kind {
             case .freehand:
@@ -193,6 +227,7 @@ public struct AnnotationDocument: Sendable {
             }
         }
         image = cropped
+        backdrop = adaptedBackdrop
     }
 
     private static func clipSegment(_ p0: CGPoint, _ p1: CGPoint, to rect: CGRect) -> (CGPoint, CGPoint)? {

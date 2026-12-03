@@ -74,6 +74,23 @@ public struct BackdropConfig: Sendable, Equatable {
         self.outerHairlineOpacity = outerHairlineOpacity
         self.outerCornerRadius = outerCornerRadius
     }
+
+    public func adapted(for logicalSize: CGSize) -> BackdropConfig {
+        let range = BackdropPalette.paddingRange(for: logicalSize)
+        let clampedPadding = min(range.upperBound, max(range.lowerBound, padding))
+        let shortSide = Double(min(logicalSize.width, logicalSize.height))
+        let radii = BackdropPalette.radii(
+            padding: clampedPadding,
+            shortSide: shortSide,
+            outerRounded: outerCornerRadius > 0.5
+        )
+        var copy = self
+        copy.padding = clampedPadding
+        copy.cornerRadius = radii.inner
+        copy.outerCornerRadius = radii.outer
+        copy.shadowRadius = min(42, max(12, clampedPadding * 0.65))
+        return copy
+    }
 }
 
 public enum BackdropStylePreset: String, Sendable, CaseIterable, Identifiable {
@@ -280,7 +297,14 @@ public enum BackdropPalette {
         }
     }
 
-    private static func radii(padding: Double, shortSide: Double, outerRounded: Bool) -> (inner: Double, outer: Double) {
+    public static func paddingRange(for logicalSize: CGSize) -> ClosedRange<Double> {
+        let shortSide = max(1.0, Double(min(logicalSize.width, logicalSize.height)))
+        let minPad = max(6.0, min(14.0, (shortSide * 0.04).rounded()))
+        let maxPad = max(64.0, min(120.0, (shortSide * 0.24).rounded()))
+        return minPad...maxPad
+    }
+
+    public static func radii(padding: Double, shortSide: Double, outerRounded: Bool) -> (inner: Double, outer: Double) {
         let inner = min(16.0, max(4.0, min(shortSide * 0.08, padding * 0.48)))
         let outer = outerRounded ? min(24.0, inner + padding * 0.45) : 0.0
         return (inner, outer)
