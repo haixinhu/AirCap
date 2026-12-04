@@ -2,6 +2,7 @@ import AirCapCore
 import AppKit
 import CoreImage
 import Foundation
+import OutputAndCloudKit
 import TranslationKit
 import VisionIntelKit
 
@@ -10,52 +11,52 @@ extension CaptureStore {
         do {
             NSApp.activate(ignoringOtherApps: true)
             let image = try makeIntelligenceVerificationImage()
-            let quickStore = QuickOCRStore()
+            let intelStore = ImageIntelligenceStore()
 
             let start = ContinuousClock.now
-            await quickStore.runOCR(on: image)
+            let extracted = await intelStore.extractFullText(from: image)
             let ocrElapsed = start.duration(to: .now)
-            guard quickStore.errorMessage == nil,
-                  quickStore.mode == .ocr,
-                  quickStore.recognizedText.contains("PrismShot"),
-                  quickStore.recognizedText.contains("真实识别测试"),
-                  quickStore.recognizedText.contains("12345") else {
+            guard extracted.contains("PrismShot"),
+                  extracted.contains("真实识别测试"),
+                  extracted.contains("12345") else {
                 throw IntelligenceVerificationError.unexpectedOCRResult
             }
 
-            await quickStore.switchToTranslation()
-            if quickStore.downloadSource != nil, quickStore.downloadTarget != nil {
-                await quickStore.prepareTranslationDownload()
+            await intelStore.translateImage(image)
+            if intelStore.downloadSource != nil, intelStore.downloadTarget != nil {
+                await intelStore.prepareTranslationDownload(image: image)
             }
-            guard quickStore.errorMessage == nil,
-                  quickStore.mode == .translation,
-                  !quickStore.translatedText.isEmpty,
-                  quickStore.translatedText != "PrismShot OCR 真实识别测试 12345",
-                  quickStore.translatedText.contains("PrismShot"),
-                  quickStore.translatedText.contains("12345") else {
-                throw IntelligenceVerificationError.translationUnavailable(quickStore.errorMessage ?? quickStore.status)
+            guard intelStore.errorMessage == nil,
+                  !intelStore.blocks.isEmpty,
+                  !intelStore.translatedText.isEmpty,
+                  intelStore.translatedText != "PrismShot OCR 真实识别测试 12345",
+                  intelStore.translatedText.contains("PrismShot"),
+                  intelStore.translatedText.contains("12345") else {
+                throw IntelligenceVerificationError.translationUnavailable(intelStore.errorMessage ?? intelStore.status)
             }
-            let firstTranslation = quickStore.translatedText
-            quickStore.copyCurrentText()
+            let firstTranslation = intelStore.translatedText
+            intelStore.copyFullTranslatedText()
             guard NSPasteboard.general.string(forType: .string) == firstTranslation else {
                 throw IntelligenceVerificationError.clipboardMismatch
             }
 
-            // Test switching back to source, editing, and re-translating
-            quickStore.switchBackToSource()
-            guard quickStore.mode == .ocr else {
-                throw IntelligenceVerificationError.modeSwitchFailed
+            // Test in-place composite image rendering
+            let composited = try TranslationOverlayRenderer.renderCompositeImage(
+                base: image,
+                blocks: intelStore.blocks
+            )
+            guard composited.width == image.width, composited.height == image.height else {
+                throw IntelligenceVerificationError.imageCreationFailed
             }
-            quickStore.recognizedText = "截图已经准备好了。"
-            await quickStore.switchToTranslation()
-            if quickStore.downloadSource != nil, quickStore.downloadTarget != nil {
-                await quickStore.prepareTranslationDownload()
+
+            // Test direction switch (Zh -> En)
+            await intelStore.setDirection(.chineseToEnglish, image: image)
+            if intelStore.downloadSource != nil, intelStore.downloadTarget != nil {
+                await intelStore.prepareTranslationDownload(image: image)
             }
-            guard quickStore.errorMessage == nil,
-                  !quickStore.translatedText.isEmpty,
-                  quickStore.translatedText != "截图已经准备好了。",
-                  quickStore.translatedText != firstTranslation else {
-                throw IntelligenceVerificationError.translationUnavailable(quickStore.errorMessage ?? quickStore.status)
+            guard intelStore.errorMessage == nil,
+                  !intelStore.translatedText.isEmpty else {
+                throw IntelligenceVerificationError.translationUnavailable(intelStore.errorMessage ?? intelStore.status)
             }
 
             // Test barcode detection & link policy

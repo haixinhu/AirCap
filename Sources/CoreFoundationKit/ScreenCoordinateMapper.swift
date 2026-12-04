@@ -68,3 +68,102 @@ public enum ViewportCenteringGeometry {
         return min(max(proposed, minOrigin), maxOrigin)
     }
 }
+
+public enum SelectionEdgeHandle: Sendable, CaseIterable {
+    case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left
+}
+
+public struct LoupeSampleLayout: Sendable, Equatable {
+    public let cropX: Int
+    public let cropY: Int
+    public let sampleWidth: Int
+    public let sampleHeight: Int
+    public let crosshairCol: Int
+    public let crosshairRowFromBottom: Int
+}
+
+public enum SelectionRectGeometry {
+    public static func move(_ rect: CGRect, delta: CGPoint, in bounds: CGRect) -> CGRect {
+        guard bounds.width > 0, bounds.height > 0 else { return .zero }
+        let w = min(max(1, rect.width), bounds.width)
+        let h = min(max(1, rect.height), bounds.height)
+        let x = max(bounds.minX, min(bounds.maxX - w, rect.origin.x + delta.x))
+        let y = max(bounds.minY, min(bounds.maxY - h, rect.origin.y + delta.y))
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    public static func resize(
+        _ startRect: CGRect,
+        handle: SelectionEdgeHandle,
+        delta: CGPoint,
+        in bounds: CGRect,
+        minSize: CGFloat = 16
+    ) -> CGRect {
+        guard bounds.width > 0, bounds.height > 0 else { return .zero }
+        let minW = min(minSize, bounds.width)
+        let minH = min(minSize, bounds.height)
+        var minX = max(bounds.minX, min(bounds.maxX, startRect.minX))
+        var maxX = max(bounds.minX, min(bounds.maxX, startRect.maxX))
+        var minY = max(bounds.minY, min(bounds.maxY, startRect.minY))
+        var maxY = max(bounds.minY, min(bounds.maxY, startRect.maxY))
+        if maxX - minX < minW {
+            maxX = min(bounds.maxX, minX + minW)
+            minX = max(bounds.minX, maxX - minW)
+        }
+        if maxY - minY < minH {
+            maxY = min(bounds.maxY, minY + minH)
+            minY = max(bounds.minY, maxY - minH)
+        }
+
+        switch handle {
+        case .topLeft:
+            minX = min(maxX - minW, max(bounds.minX, minX + delta.x))
+            maxY = max(minY + minH, min(bounds.maxY, maxY + delta.y))
+        case .top:
+            maxY = max(minY + minH, min(bounds.maxY, maxY + delta.y))
+        case .topRight:
+            maxX = max(minX + minW, min(bounds.maxX, maxX + delta.x))
+            maxY = max(minY + minH, min(bounds.maxY, maxY + delta.y))
+        case .right:
+            maxX = max(minX + minW, min(bounds.maxX, maxX + delta.x))
+        case .bottomRight:
+            maxX = max(minX + minW, min(bounds.maxX, maxX + delta.x))
+            minY = min(maxY - minH, max(bounds.minY, minY + delta.y))
+        case .bottom:
+            minY = min(maxY - minH, max(bounds.minY, minY + delta.y))
+        case .bottomLeft:
+            minX = min(maxX - minW, max(bounds.minX, minX + delta.x))
+            minY = min(maxY - minH, max(bounds.minY, minY + delta.y))
+        case .left:
+            minX = min(maxX - minW, max(bounds.minX, minX + delta.x))
+        }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
+    public static func loupeSample(
+        pixelX: Int,
+        pixelY: Int,
+        imageWidth: Int,
+        imageHeight: Int,
+        radius: Int = 5
+    ) -> LoupeSampleLayout? {
+        guard imageWidth > 0, imageHeight > 0, radius >= 0 else { return nil }
+        let clampedX = max(0, min(imageWidth - 1, pixelX))
+        let clampedY = max(0, min(imageHeight - 1, pixelY))
+        let targetSide = radius * 2 + 1
+        let sampleW = min(imageWidth, targetSide)
+        let sampleH = min(imageHeight, targetSide)
+        let cropX = max(0, min(imageWidth - sampleW, clampedX - sampleW / 2))
+        let cropY = max(0, min(imageHeight - sampleH, clampedY - sampleH / 2))
+        let col = clampedX - cropX
+        let rowFromTop = clampedY - cropY
+        return LoupeSampleLayout(
+            cropX: cropX,
+            cropY: cropY,
+            sampleWidth: sampleW,
+            sampleHeight: sampleH,
+            crosshairCol: col,
+            crosshairRowFromBottom: (sampleH - 1) - rowFromTop
+        )
+    }
+}

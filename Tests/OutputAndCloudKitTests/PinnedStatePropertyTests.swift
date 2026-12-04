@@ -1,3 +1,5 @@
+import AppKit
+import CoreGraphics
 import Testing
 @testable import OutputAndCloudKit
 
@@ -45,4 +47,25 @@ func property10_pinnedImageStateBoundsConservation() {
         #expect(state.opacity >= 0.1 && state.opacity <= 1.0)
         #expect(state.shouldShowShadow == (state.opacity >= 0.99))
     }
+}
+
+// Property 18 (Pinned): LiveText & Translation mutual exclusion across random toggles (Counterexample H)
+@Test @MainActor
+func property18_pinnedPanelModeMutualExclusion() throws {
+    let ctx = try #require(CGContext(data: nil, width: 140, height: 90, bitsPerComponent: 8, bytesPerRow: 560, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    let img = try #require(ctx.makeImage())
+    let panel = PinnedImagePanel(image: img, scale: 1)
+    var rng = PinnedSplitMix64(seed: 0x91CC_0018)
+
+    for _ in 0..<60 {
+        switch rng.nextInt(in: 0...2) {
+        case 0: panel.toggleLiveText()
+        case 1: panel.toggleTranslation()
+        default: panel.resetOpacity()
+        }
+        #expect(!(panel.isLiveTextActive && panel.isTranslationActive))
+        if panel.isLiveTextActive { #expect(panel.contentView?.mouseDownCanMoveWindow == false) }
+        else { #expect(panel.contentView?.mouseDownCanMoveWindow == true) }
+    }
+    panel.close()
 }

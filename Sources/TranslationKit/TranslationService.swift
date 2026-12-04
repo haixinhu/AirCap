@@ -1,19 +1,16 @@
+import CoreFoundationKit
 import Foundation
 import Translation
 
 public enum TranslationDirection: Sendable, Hashable {
-    case automatic
-    case englishToChinese
-    case chineseToEnglish
+    case automatic, englishToChinese, chineseToEnglish
 
     public func languages(for text: String) -> (source: Locale.Language, target: Locale.Language) {
         switch self {
-        case .englishToChinese:
-            return (Locale.Language(identifier: "en-US"), Locale.Language(identifier: "zh-Hans"))
-        case .chineseToEnglish:
-            return (Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "en-US"))
+        case .englishToChinese: return (Locale.Language(identifier: "en-US"), Locale.Language(identifier: "zh-Hans"))
+        case .chineseToEnglish: return (Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "en-US"))
         case .automatic:
-            return text.range(of: #"\p{Han}"#, options: .regularExpression) != nil
+            return PixelColorSampler.containsHan(text)
                 ? (Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "en-US"))
                 : (Locale.Language(identifier: "en-US"), Locale.Language(identifier: "zh-Hans"))
         }
@@ -25,182 +22,169 @@ public struct TranslationPOCResult: Sendable {
     public let translatedText: String?
     public let elapsed: Duration?
     public let requiresDownload: Bool
-    public let sourceLanguage: Locale.Language?
-    public let targetLanguage: Locale.Language?
-
-    public init(
-        status: String,
-        translatedText: String?,
-        elapsed: Duration?,
-        requiresDownload: Bool = false,
-        sourceLanguage: Locale.Language? = nil,
-        targetLanguage: Locale.Language? = nil
-    ) {
-        self.status = status
-        self.translatedText = translatedText
-        self.elapsed = elapsed
-        self.requiresDownload = requiresDownload
-        self.sourceLanguage = sourceLanguage
-        self.targetLanguage = targetLanguage
+    public let sourceLanguage, targetLanguage: Locale.Language?
+    public init(status: String, translatedText: String?, elapsed: Duration?, requiresDownload: Bool = false, sourceLanguage: Locale.Language? = nil, targetLanguage: Locale.Language? = nil) {
+        self.status = status; self.translatedText = translatedText; self.elapsed = elapsed
+        self.requiresDownload = requiresDownload; self.sourceLanguage = sourceLanguage; self.targetLanguage = targetLanguage
     }
 }
 
 public enum TranslationServiceError: LocalizedError {
     case emptyText
     case unavailable(String, source: Locale.Language? = nil, target: Locale.Language? = nil)
-
     public var errorDescription: String? {
-        switch self {
-        case .emptyText: "没有可翻译的文字"
-        case .unavailable(let reason, _, _): reason
-        }
+        switch self { case .emptyText: "没有可翻译的文字"; case .unavailable(let r, _, _): r }
     }
 }
 
-private struct TranslationTextSegment {
-    let text: String
-    let containsHan: Bool
-    let containsLatin: Bool
+public struct TranslationBatchResult: Sendable {
+    public let translatedTexts: [String]
+    public let status: String
+    public let elapsed: Duration?
+    public let requiresDownload: Bool
+    public let sourceLanguage, targetLanguage: Locale.Language?
+    public init(translatedTexts: [String], status: String, elapsed: Duration?, requiresDownload: Bool = false, sourceLanguage: Locale.Language? = nil, targetLanguage: Locale.Language? = nil) {
+        self.translatedTexts = translatedTexts; self.status = status; self.elapsed = elapsed
+        self.requiresDownload = requiresDownload; self.sourceLanguage = sourceLanguage; self.targetLanguage = targetLanguage
+    }
+}
+
+public struct TranslationTextSegment: Sendable, Equatable {
+    public let text: String
+    public let containsHan, containsLatin: Bool
 }
 
 public enum TranslationService {
+    private struct CacheKey: Hashable { let sourceID, targetID, text: String }
+    private static let enUS = Locale.Language(identifier: "en-US")
+    private static let zhHans = Locale.Language(identifier: "zh-Hans")
+    private static let translationCache = LRUCache<CacheKey, String>(capacity: 256)
+
+    public static func clearCache() { translationCache.removeAll() }
+
     @concurrent
-    public static func translate(
-        _ text: String,
-        direction: TranslationDirection = .automatic
-    ) async throws -> TranslationPOCResult {
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw TranslationServiceError.emptyText
+    public static func translate(_ text: String, direction: TranslationDirection = .automatic) async throws -> TranslationPOCResult {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw TranslationServiceError.emptyText }
+        let batch = try await translateBlocks([text], direction: direction)
+        if batch.requiresDownload {
+            return TranslationPOCResult(status: batch.status, translatedText: nil, elapsed: nil, requiresDownload: true, sourceLanguage: batch.sourceLanguage, targetLanguage: batch.targetLanguage)
         }
-        let languages = direction.languages(for: text)
-        let containsHan = text.range(of: #"\p{Han}"#, options: .regularExpression) != nil
-        let containsLatin = text.range(of: #"\p{Latin}"#, options: .regularExpression) != nil
-        guard containsHan && containsLatin else {
-            return try await translateUniform(
-                text,
-                source: languages.source,
-                target: languages.target
-            )
-        }
+        let status = (PixelColorSampler.containsHan(text) && PixelColorSampler.containsLatin(text))
+            ? "已按原始语言分段翻译中英混排文本，并保留标识符与数字"
+            : "已调用本地语言包完成翻译"
+        return TranslationPOCResult(status: status, translatedText: batch.translatedTexts.first ?? text, elapsed: batch.elapsed)
+    }
+
+    @concurrent
+    public static func translateBlocks(_ texts: [String], direction: TranslationDirection = .automatic) async throws -> TranslationBatchResult {
+        let items = texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let combined = items.filter { !$0.isEmpty }.joined(separator: "\n")
+        guard !combined.isEmpty else { throw TranslationServiceError.emptyText }
 
         let start = ContinuousClock.now
-        var output = ""
-        for segment in mixedSegments(in: text) {
-            if segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                output += segment.text
-            } else if languages.target == Locale.Language(identifier: "en-US"), segment.containsHan {
-                output += try await translatedSegment(
-                    segment.text,
-                    source: Locale.Language(identifier: "zh-Hans"),
-                    target: languages.target
-                )
-            } else if languages.target == Locale.Language(identifier: "zh-Hans"), segment.containsLatin {
-                output += try await translatedSegment(
-                    segment.text,
-                    source: Locale.Language(identifier: "en-US"),
-                    target: languages.target
-                )
-            } else {
-                output += segment.text
-            }
-        }
-        return TranslationPOCResult(
-            status: "已按原始语言分段翻译中英混排文本，并保留标识符与数字",
-            translatedText: output,
-            elapsed: start.duration(to: .now)
-        )
-    }
+        var (src, dst) = direction.languages(for: combined)
+        if dst == enUS && !PixelColorSampler.containsHan(combined) { src = enUS; dst = zhHans }
+        else if dst == zhHans && !PixelColorSampler.containsLatin(combined) && PixelColorSampler.containsHan(combined) { src = zhHans; dst = enUS }
 
-    @concurrent
-    public static func translateEnglishToSimplifiedChinese(
-        _ text: String
-    ) async throws -> TranslationPOCResult {
-        try await translate(text, direction: .englishToChinese)
-    }
-
-    @concurrent
-    private static func translatedSegment(
-        _ text: String,
-        source: Locale.Language,
-        target: Locale.Language
-    ) async throws -> String {
-        let result = try await translateUniform(text, source: source, target: target)
-        guard let translated = result.translatedText else {
-            throw TranslationServiceError.unavailable(
-                result.status,
-                source: source,
-                target: target
-            )
-        }
-        return translated
-    }
-
-    @concurrent
-    private static func translateUniform(
-        _ text: String,
-        source: Locale.Language,
-        target: Locale.Language
-    ) async throws -> TranslationPOCResult {
-        let availability = await LanguageAvailability().status(from: source, to: target)
-        switch availability {
-        case .installed:
-            let start = ContinuousClock.now
-            let session = TranslationSession(installedSource: source, target: target)
-            let response = try await session.translate(text)
-            return TranslationPOCResult(
-                status: "已调用本地语言包完成翻译",
-                translatedText: response.targetText,
-                elapsed: start.duration(to: .now)
-            )
+        let selection = await resolvedStrategyAndStatus(source: src, target: dst)
+        switch selection.status {
+        case .installed: break
         case .supported:
-            return TranslationPOCResult(
-                status: "系统支持该语言对，但语言包尚未安装，请先下载语言包后重试",
-                translatedText: nil,
-                elapsed: nil,
-                requiresDownload: true,
-                sourceLanguage: source,
-                targetLanguage: target
-            )
+            return TranslationBatchResult(translatedTexts: [], status: "系统支持该语言对，但语言包尚未安装，请先下载语言包后重试", elapsed: nil, requiresDownload: true, sourceLanguage: src, targetLanguage: dst)
         case .unsupported:
-            return TranslationPOCResult(
-                status: "系统不支持该语言对",
-                translatedText: nil,
-                elapsed: nil
-            )
+            throw TranslationServiceError.unavailable("系统不支持该语言对")
         @unknown default:
-            return TranslationPOCResult(
-                status: "系统返回未知语言可用性状态",
-                translatedText: nil,
-                elapsed: nil
-            )
+            throw TranslationServiceError.unavailable("系统返回未知语言可用性状态")
         }
+
+        let session = selection.strategy.map { TranslationSession(installedSource: src, target: dst, preferredStrategy: $0) }
+            ?? TranslationSession(installedSource: src, target: dst)
+        let dstIsEn = dst == enUS
+        var outputs = Array(repeating: "", count: texts.count)
+        var reqs: [TranslationSession.Request] = []
+        var meta: [(index: Int, key: CacheKey)] = []
+        var mixedIndices: [Int] = []
+
+        for (i, item) in items.enumerated() where !item.isEmpty {
+            let hasHan = PixelColorSampler.containsHan(item), hasLatin = PixelColorSampler.containsLatin(item)
+            if hasHan && hasLatin { mixedIndices.append(i); continue }
+            if (!hasHan && !hasLatin) || (dstIsEn && !hasHan) || (!dstIsEn && !hasLatin) { outputs[i] = item; continue }
+            let key = CacheKey(sourceID: (hasHan ? zhHans : enUS).minimalIdentifier, targetID: (hasHan ? enUS : zhHans).minimalIdentifier, text: item)
+            if let hit = translationCache.value(forKey: key) { outputs[i] = hit; continue }
+            reqs.append(TranslationSession.Request(sourceText: item, clientIdentifier: String(reqs.count)))
+            meta.append((i, key))
+            outputs[i] = item
+        }
+
+        if !reqs.isEmpty {
+            let responses = try await session.translations(from: reqs)
+            let byID = Dictionary(responses.compactMap { r in r.clientIdentifier.map { ($0, r.targetText) } }, uniquingKeysWith: { $1 })
+            for (offset, entry) in meta.enumerated() {
+                let translated = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].targetText : entry.key.text)
+                outputs[entry.index] = translated
+                translationCache.insert(translated, forKey: entry.key)
+            }
+        }
+        for i in mixedIndices {
+            outputs[i] = try await translateMixedText(items[i], target: dst, session: session)
+        }
+        return TranslationBatchResult(translatedTexts: outputs, status: "已完成原图分段离线翻译", elapsed: start.duration(to: .now))
     }
 
-    private static func mixedSegments(in text: String) -> [TranslationTextSegment] {
+    public static func mixedSegments(in text: String) -> [TranslationTextSegment] {
+        let scalars = text.unicodeScalars
+        guard !scalars.isEmpty else { return [] }
         var result: [TranslationTextSegment] = []
-        var current = ""
-        var currentIsHan: Bool?
-        for character in text {
-            let value = String(character)
-            let isHan = value.range(of: #"\p{Han}"#, options: .regularExpression) != nil
-            if let currentIsHan, currentIsHan != isHan {
-                result.append(TranslationTextSegment(
-                    text: current,
-                    containsHan: currentIsHan,
-                    containsLatin: current.range(of: #"\p{Latin}"#, options: .regularExpression) != nil
-                ))
-                current = ""
+        var segStart = scalars.startIndex
+        var currentHan: Bool?
+        var currentLatin = false
+
+        var idx = scalars.startIndex
+        while idx < scalars.endIndex {
+            let s = scalars[idx]
+            let isHan = PixelColorSampler.isHanScalar(s)
+            if let cur = currentHan, cur != isHan, !s.properties.isGraphemeExtend {
+                result.append(TranslationTextSegment(text: String(scalars[segStart..<idx]), containsHan: cur, containsLatin: currentLatin))
+                segStart = idx
+                currentLatin = false
+                currentHan = isHan
+            } else if currentHan == nil {
+                currentHan = isHan
             }
-            current.append(character)
-            currentIsHan = isHan
+            if PixelColorSampler.isLatinScalar(s) { currentLatin = true }
+            idx = scalars.index(after: idx)
         }
-        if !current.isEmpty, let currentIsHan {
-            result.append(TranslationTextSegment(
-                text: current,
-                containsHan: currentIsHan,
-                containsLatin: current.range(of: #"\p{Latin}"#, options: .regularExpression) != nil
-            ))
+        if let currentHan, segStart < scalars.endIndex {
+            result.append(TranslationTextSegment(text: String(scalars[segStart..<scalars.endIndex]), containsHan: currentHan, containsLatin: currentLatin))
         }
         return result
+    }
+
+    private static func translateMixedText(_ text: String, target: Locale.Language, session: TranslationSession) async throws -> String {
+        let segs = mixedSegments(in: text), dstIsEn = target == enUS, srcID = (dstIsEn ? zhHans : enUS).minimalIdentifier, dstID = target.minimalIdentifier
+        var outs = segs.map(\.text), reqs: [TranslationSession.Request] = [], reqIndices: [Int] = []
+        for (i, seg) in segs.enumerated() where !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && ((dstIsEn && seg.containsHan) || (!dstIsEn && seg.containsLatin)) {
+            let key = CacheKey(sourceID: srcID, targetID: dstID, text: seg.text)
+            if let hit = translationCache.value(forKey: key) { outs[i] = hit }
+            else { reqs.append(TranslationSession.Request(sourceText: seg.text, clientIdentifier: String(reqs.count))); reqIndices.append(i) }
+        }
+        if !reqs.isEmpty {
+            let responses = try await session.translations(from: reqs)
+            let byID = Dictionary(responses.compactMap { r in r.clientIdentifier.map { ($0, r.targetText) } }, uniquingKeysWith: { $1 })
+            for (offset, segIdx) in reqIndices.enumerated() {
+                let original = segs[segIdx].text
+                let translated = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].targetText : original)
+                outs[segIdx] = translated
+                translationCache.insert(translated, forKey: CacheKey(sourceID: srcID, targetID: dstID, text: original))
+            }
+        }
+        return outs.joined()
+    }
+
+    private static func resolvedStrategyAndStatus(source: Locale.Language, target: Locale.Language) async -> (strategy: TranslationSession.Strategy?, status: LanguageAvailability.Status) {
+        if await LanguageAvailability(preferredStrategy: .highFidelity).status(from: source, to: target) == .installed {
+            return (.highFidelity, .installed)
+        }
+        return (nil, await LanguageAvailability().status(from: source, to: target))
     }
 }

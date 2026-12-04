@@ -142,3 +142,60 @@ func lightAndWhiteCounterRendersHighContrastDarkDigit() async throws {
     }
     #expect(hasDarkDigitPixel)
 }
+
+@Test
+func magnifierBorderlessOmitsWhiteRimWhileBorderedDrawsCrispWhiteRim() async throws {
+    let width = 120
+    let height = 120
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(red: 0.08, green: 0.1, blue: 0.14, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let darkBase = try #require(ctx.makeImage())
+
+    let bordered = Annotation(
+        kind: .magnifier,
+        start: CGPoint(x: 30, y: 30),
+        end: CGPoint(x: 90, y: 90),
+        magnification: 2.0
+    )
+    #expect(bordered.magnifierBorderless == false)
+
+    let borderless = Annotation(
+        kind: .magnifier,
+        start: CGPoint(x: 30, y: 30),
+        end: CGPoint(x: 90, y: 90),
+        magnification: 2.0,
+        magnifierBorderless: true
+    )
+    #expect(borderless.magnifierBorderless == true)
+
+    let borderedImage = try await AnnotationRenderer.renderOffscreen(
+        document: AnnotationDocument(image: darkBase, scale: 1, annotations: [bordered])
+    )
+    let borderlessImage = try await AnnotationRenderer.renderOffscreen(
+        document: AnnotationDocument(image: darkBase, scale: 1, annotations: [borderless])
+    )
+
+    let borderedBytes = try #require(CFDataGetBytePtr(#require(borderedImage.dataProvider?.data)))
+    let borderlessBytes = try #require(CFDataGetBytePtr(#require(borderlessImage.dataProvider?.data)))
+
+    // Sample perimeter point on the circle (x = 90, y = 60)
+    let rimOffset = 60 * borderedImage.bytesPerRow + 90 * 4
+    #expect(borderedBytes[rimOffset] > 200)
+    #expect(borderedBytes[rimOffset + 1] > 200)
+    #expect(borderedBytes[rimOffset + 2] > 200)
+
+    let borderlessOffset = 60 * borderlessImage.bytesPerRow + 90 * 4
+    #expect(borderlessBytes[borderlessOffset] < 80)
+    #expect(borderlessBytes[borderlessOffset + 1] < 80)
+    #expect(borderlessBytes[borderlessOffset + 2] < 80)
+}

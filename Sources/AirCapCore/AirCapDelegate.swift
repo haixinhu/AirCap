@@ -3,91 +3,63 @@ import VisionIntelKit
 
 @MainActor
 open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private var statusItem: NSStatusItem?
-    private var closeAllPinnedItem: NSMenuItem?
-
+    private var statusItem: NSStatusItem?, closeAllPinnedItem: NSMenuItem?
     public var launchSelfTestHandler: (([String]) -> Bool)?
 
-    public override init() {
-        super.init()
-    }
+    public override init() { super.init() }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
-        configureStatusItem()
-        let arguments = CommandLine.arguments
+        NSApp.setActivationPolicy(.regular); configureStatusItem()
+        let args = CommandLine.arguments
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            if self?.launchSelfTestHandler?(arguments) == true {
-                return
-            }
+            if self?.launchSelfTestHandler?(args) == true { return }
             CaptureStore.shared.registerHotKeys()
-            Task(priority: .utility) {
-                try? await Task.sleep(for: .seconds(1.5))
-                await OCRService.prewarm()
-            }
+            Task(priority: .utility) { try? await Task.sleep(for: .seconds(1.5)); await OCRService.prewarm() }
         }
     }
 
-    public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        false
-    }
+    public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if CaptureStore.shared.isEditorWindowVisible && !CaptureStore.shared.hasCompletedCurrentSession {
-            CaptureStore.shared.showMainWindow()
-        } else {
-            Task { await CaptureStore.shared.captureArea() }
-        }
+        if CaptureStore.shared.isEditorWindowVisible && !CaptureStore.shared.hasCompletedCurrentSession { CaptureStore.shared.showMainWindow() }
+        else { Task { await CaptureStore.shared.captureArea() } }
         return true
     }
 
     private func configureStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "AirCap 轻截")
-        let menu = NSMenu()
-        menu.delegate = self
-        addItem(menu, "区域截图（含取色）  ⌃⌥⌘P", "crop", #selector(captureArea))
-        addItem(menu, "截图识字 (OCR)  ⌃⌥⌘O", "text.viewfinder", #selector(captureQuickOCR))
-        addItem(menu, "截图翻译  ⌃⌥⌘T", "translate", #selector(captureQuickTranslate))
+        let menu = NSMenu(); menu.delegate = self
+        let hot: NSEvent.ModifierFlags = [.control, .option, .command]
+        addItem(menu, "区域截图（含取色）", "crop", #selector(captureArea), key: "p", modifiers: hot)
+        addItem(menu, "截图识字 (OCR)", "text.viewfinder", #selector(captureQuickOCR), key: "o", modifiers: hot)
+        addItem(menu, "截图翻译", "translate", #selector(captureQuickTranslate), key: "t", modifiers: hot)
         menu.addItem(.separator())
         addItem(menu, "全屏截图", "display", #selector(captureFullScreen))
         addItem(menu, "窗口截图", "macwindow.on.rectangle", #selector(captureWindow))
-        addItem(menu, "重复上次区域", "arrow.clockwise", #selector(repeatRegion))
 
         let delayItem = NSMenuItem(title: "延时截图", action: nil, keyEquivalent: "")
-        delayItem.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
-        delayItem.preferredImageVisibility = .visible
+        delayItem.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil); delayItem.preferredImageVisibility = .visible
         let delayMenu = NSMenu()
         for sec in [3, 5, 10] {
             let sub = NSMenuItem(title: "\(sec) 秒后截图", action: #selector(captureDelayed(_:)), keyEquivalent: "")
-            sub.target = self
-            sub.tag = sec
-            delayMenu.addItem(sub)
+            sub.target = self; sub.tag = sec; delayMenu.addItem(sub)
         }
-        delayItem.submenu = delayMenu
-        menu.addItem(delayItem)
-
-        menu.addItem(.separator())
+        delayItem.submenu = delayMenu; menu.addItem(delayItem); menu.addItem(.separator())
         addItem(menu, "打开深度编辑器", "slider.horizontal.3", #selector(openMain))
         closeAllPinnedItem = addItem(menu, "关闭全部置顶贴图", "pin.slash", #selector(closeAllPinned))
-        addItem(menu, "屏幕录制设置…", "gearshape", #selector(openScreenSettings))
-        menu.addItem(.separator())
+        addItem(menu, "屏幕录制设置…", "gearshape", #selector(openScreenSettings)); menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        quit.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
-        quit.preferredImageVisibility = .visible
-        menu.addItem(quit)
-        item.menu = menu
-        statusItem = item
+        quit.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil); quit.preferredImageVisibility = .visible
+        menu.addItem(quit); item.menu = menu; statusItem = item
     }
 
     @discardableResult
-    private func addItem(_ menu: NSMenu, _ title: String, _ symbol: String, _ action: Selector) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-        item.target = self
-        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        item.preferredImageVisibility = .visible
-        menu.addItem(item)
-        return item
+    private func addItem(_ menu: NSMenu, _ title: String, _ symbol: String, _ action: Selector, key: String = "", modifiers: NSEvent.ModifierFlags = []) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.keyEquivalentModifierMask = modifiers; item.target = self
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil); item.preferredImageVisibility = .visible
+        menu.addItem(item); return item
     }
 
     public func menuWillOpen(_ menu: NSMenu) {
@@ -103,9 +75,6 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func captureQuickTranslate() { Task { await CaptureStore.shared.captureQuickOCR(autoTranslate: true) } }
     @objc private func captureFullScreen() { Task { await CaptureStore.shared.captureFullScreen() } }
     @objc private func captureWindow() { Task { await CaptureStore.shared.captureWindow() } }
-    @objc private func repeatRegion() { Task { await CaptureStore.shared.repeatPreviousRegion() } }
-    @objc private func captureDelayed(_ sender: NSMenuItem) {
-        Task { await CaptureStore.shared.captureDelayed(seconds: sender.tag > 0 ? sender.tag : 3) }
-    }
+    @objc private func captureDelayed(_ sender: NSMenuItem) { Task { await CaptureStore.shared.captureDelayed(seconds: sender.tag > 0 ? sender.tag : 3) } }
     @objc private func openScreenSettings() { CaptureStore.shared.openScreenRecordingSettings() }
 }

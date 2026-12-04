@@ -5,32 +5,86 @@ import CoreText
 import Foundation
 import Vision
 
+public struct OCRTextObservation: Sendable, Equatable {
+    public let text: String
+    /// Top-left normalized coordinates in image space (0...1)
+    public let normalizedRect: CGRect
+    public init(text: String, normalizedRect: CGRect) { self.text = text; self.normalizedRect = normalizedRect }
+}
+
+public struct OCRTextBlock: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let sourceText: String
+    public let normalizedRect: CGRect
+    public let lineCount: Int
+    public init(id: UUID = UUID(), sourceText: String, normalizedRect: CGRect, lineCount: Int) {
+        self.id = id; self.sourceText = sourceText; self.normalizedRect = normalizedRect; self.lineCount = lineCount
+    }
+}
+
+public enum OCRTextFormatter {
+    public static func mergeNewlines(_ text: String) -> String {
+        var paragraphs: [String] = [], current = ""
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty {
+                if !current.isEmpty { paragraphs.append(current); current = "" }
+                continue
+            }
+            if isListItemStart(line) {
+                if !current.isEmpty { paragraphs.append(current) }
+                current = line; continue
+            }
+            if current.isEmpty {
+                current = line
+            } else {
+                let lastHan = current.unicodeScalars.last.map(PixelColorSampler.isHanScalar) ?? false
+                let nextHan = line.unicodeScalars.first.map(PixelColorSampler.isHanScalar) ?? false
+                current += (lastHan && nextHan) ? line : " " + line
+            }
+        }
+        if !current.isEmpty { paragraphs.append(current) }
+        return paragraphs.joined(separator: "\n\n")
+    }
+
+    public static func isListItemStart(_ line: String) -> Bool {
+        if ["•", "·", "●", "◦", "▪", "- ", "* "].contains(where: line.hasPrefix) { return true }
+        let scalars = line.unicodeScalars
+        var i = scalars.startIndex, digits = 0
+        while i < scalars.endIndex, ("0"..."9").contains(scalars[i]) { digits += 1; i = scalars.index(after: i) }
+        return digits > 0 && i < scalars.endIndex && [".", "、", ")"].contains(scalars[i])
+    }
+}
+
 public struct OCRPOCResult: Sendable {
     public let lines: [String]
+    public let observations: [OCRTextObservation]
+    public let blocks: [OCRTextBlock]
     public let elapsed: Duration
     public let usedFallback: Bool
     public let accurateTimedOut: Bool
+
+    public init(lines: [String], observations: [OCRTextObservation] = [], blocks: [OCRTextBlock] = [], elapsed: Duration, usedFallback: Bool, accurateTimedOut: Bool) {
+        self.lines = lines; self.observations = observations; self.blocks = blocks
+        self.elapsed = elapsed; self.usedFallback = usedFallback; self.accurateTimedOut = accurateTimedOut
+    }
 }
 
-private enum OCRPOCError: Error {
-    case timedOut
-}
+private enum OCRPOCError: Error { case timedOut }
 
 public enum OCRService {
-    @MainActor
-    private static var prewarmTask: Task<Void, Never>?
+    private struct CacheKey: Hashable { let imageID: ObjectIdentifier; let providerID: ObjectIdentifier?; let width, height: Int }
+    private static let resultCache = LRUCache<CacheKey, OCRPOCResult>(capacity: 12)
+    @MainActor private static var prewarmTask: Task<Void, Never>?
+
+    public static func clearCache() { resultCache.removeAll() }
 
     @MainActor
     public static func prewarm() async {
-        if let existing = prewarmTask {
-            await existing.value
-            return
-        }
+        if let existing = prewarmTask { await existing.value; return }
         let task = Task { @MainActor in
             let start = ContinuousClock.now
-            if let warmImage = makeWarmupImage() {
-                _ = try? await performAccurate(image: warmImage)
-            }
+            if let warmImage = makeWarmupImage() { _ = try? await performAccurate(image: warmImage) }
             PerfMetrics.record("ocr.prewarm", elapsed: start.duration(to: .now))
         }
         prewarmTask = task
@@ -38,116 +92,124 @@ public enum OCRService {
     }
 
     @MainActor
-    public static func recognize(
-        image: CGImage,
-        timeoutSeconds: Double = 25
-    ) async throws -> OCRPOCResult {
+    public static func recognize(image: CGImage, timeoutSeconds: Double = 25) async throws -> OCRPOCResult {
         let start = ContinuousClock.now
+        let key = CacheKey(imageID: ObjectIdentifier(image), providerID: image.dataProvider.map(ObjectIdentifier.init), width: image.width, height: image.height)
+        if let cached = resultCache.value(forKey: key) {
+            let result = OCRPOCResult(lines: cached.lines, observations: cached.observations, blocks: cached.blocks, elapsed: start.duration(to: .now), usedFallback: cached.usedFallback, accurateTimedOut: cached.accurateTimedOut)
+            PerfMetrics.record("ocr.recognize", elapsed: result.elapsed)
+            return result
+        }
         defer { PerfMetrics.record("ocr.recognize", elapsed: start.duration(to: .now)) }
-        var timedOut = false
 
+        var timedOut = false
         do {
-            let lines = try await withThrowingTaskGroup(
-                of: [String].self,
-                returning: [String].self
-            ) { group in
-                group.addTask {
-                    try await performAccurate(image: image)
-                }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(timeoutSeconds))
-                    throw OCRPOCError.timedOut
-                }
+            let obs = try await withThrowingTaskGroup(of: [OCRTextObservation].self) { group in
+                group.addTask { try await performAccurate(image: image) }
+                group.addTask { try await Task.sleep(for: .seconds(timeoutSeconds)); throw OCRPOCError.timedOut }
                 let first = try await group.next() ?? []
                 group.cancelAll()
                 return first
             }
-            if !lines.isEmpty {
-                return OCRPOCResult(
-                    lines: lines,
-                    elapsed: start.duration(to: .now),
-                    usedFallback: false,
-                    accurateTimedOut: false
-                )
+            if !obs.isEmpty {
+                let res = OCRPOCResult(lines: obs.map(\.text), observations: obs, blocks: clusterParagraphBlocks(from: obs), elapsed: start.duration(to: .now), usedFallback: false, accurateTimedOut: false)
+                resultCache.insert(res, forKey: key)
+                return res
             }
-        } catch OCRPOCError.timedOut {
-            timedOut = true
-        }
+        } catch OCRPOCError.timedOut { timedOut = true }
 
-        let languages = [
-            Locale.Language(identifier: "zh-Hans"),
-            Locale.Language(identifier: "en-US")
-        ]
+        let langs = [Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "en-US")]
         var request = RecognizeTextRequest()
         request.recognitionLevel = .fast
-        let supportsAllLanguages = languages.allSatisfy {
-            request.supportedRecognitionLanguages.contains($0)
+        guard langs.allSatisfy({ request.supportedRecognitionLanguages.contains($0) }) else {
+            return OCRPOCResult(lines: [], observations: [], blocks: [], elapsed: start.duration(to: .now), usedFallback: false, accurateTimedOut: timedOut)
         }
-        guard supportsAllLanguages else {
-            return OCRPOCResult(
-                lines: [],
-                elapsed: start.duration(to: .now),
-                usedFallback: false,
-                accurateTimedOut: timedOut
-            )
+        request.recognitionLanguages = langs
+        let mapped = mapObservations(try await request.perform(on: image))
+        let res = OCRPOCResult(lines: mapped.map(\.text), observations: mapped, blocks: clusterParagraphBlocks(from: mapped), elapsed: start.duration(to: .now), usedFallback: true, accurateTimedOut: timedOut)
+        resultCache.insert(res, forKey: key)
+        return res
+    }
+
+    public static func clusterParagraphBlocks(from observations: [OCRTextObservation]) -> [OCRTextBlock] {
+        let valid = observations.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !valid.isEmpty else { return [] }
+
+        let byY = valid.sorted { a, b in
+            if a.normalizedRect.minY != b.normalizedRect.minY { return a.normalizedRect.minY < b.normalizedRect.minY }
+            if a.normalizedRect.minX != b.normalizedRect.minX { return a.normalizedRect.minX < b.normalizedRect.minX }
+            if a.normalizedRect.height != b.normalizedRect.height { return a.normalizedRect.height < b.normalizedRect.height }
+            return a.normalizedRect.width != b.normalizedRect.width ? (a.normalizedRect.width < b.normalizedRect.width) : (a.text < b.text)
         }
 
-        request.recognitionLanguages = languages
-        let observations = try await request.perform(on: image)
-        return OCRPOCResult(
-            lines: observations.compactMap { $0.topCandidates(1).first?.string },
-            elapsed: start.duration(to: .now),
-            usedFallback: true,
-            accurateTimedOut: timedOut
-        )
+        var sorted: [OCRTextObservation] = []
+        sorted.reserveCapacity(byY.count)
+        var row: [OCRTextObservation] = [byY[0]], anchorMinY = byY[0].normalizedRect.minY, anchorH = byY[0].normalizedRect.height
+        for obs in byY.dropFirst() {
+            if obs.normalizedRect.minY - anchorMinY <= min(obs.normalizedRect.height, anchorH) * 0.5 {
+                row.append(obs)
+            } else {
+                sorted.append(contentsOf: row.sorted { $0.normalizedRect.minX < $1.normalizedRect.minX })
+                row = [obs]; anchorMinY = obs.normalizedRect.minY; anchorH = obs.normalizedRect.height
+            }
+        }
+        sorted.append(contentsOf: row.sorted { $0.normalizedRect.minX < $1.normalizedRect.minX })
+
+        var groups: [(items: [OCRTextObservation], rect: CGRect)] = []
+        for obs in sorted {
+            if let idx = groups.indices.reversed().first(where: { shouldMerge(obs, into: groups[$0].items, groupRect: groups[$0].rect) }) {
+                groups[idx].items.append(obs)
+                groups[idx].rect = groups[idx].rect.union(obs.normalizedRect)
+            } else {
+                groups.append(([obs], obs.normalizedRect))
+            }
+        }
+        return groups.map { OCRTextBlock(sourceText: OCRTextFormatter.mergeNewlines($0.items.map(\.text).joined(separator: "\n")), normalizedRect: $0.rect, lineCount: $0.items.count) }
+    }
+
+    private static func shouldMerge(_ c: OCRTextObservation, into group: [OCRTextObservation], groupRect: CGRect) -> Bool {
+        guard let prev = group.last else { return false }
+        let cr = c.normalizedRect, pr = prev.normalizedRect
+        if OCRTextFormatter.isListItemStart(c.text.trimmingCharacters(in: .whitespaces)) { return false }
+        let minH = max(0.0001, min(cr.height, pr.height)), maxH = max(cr.height, pr.height)
+        guard maxH / minH <= 1.28 else { return false }
+        if min(cr.maxY, pr.maxY) - max(cr.minY, pr.minY) > minH * 0.5 {
+            let gap = cr.minX - pr.maxX
+            return gap >= -minH * 0.5 && gap <= maxH * 1.6
+        }
+        if group.count == 1 && pr.width < cr.width * 0.72 { return false }
+        if let last = prev.text.trimmingCharacters(in: .whitespaces).last, "。.!?！？".contains(last), pr.width < groupRect.width * 0.72 { return false }
+        let vGap = cr.minY - pr.maxY
+        return vGap >= -minH * 0.48 && vGap <= maxH * 0.78 && min(cr.maxX, groupRect.maxX) > max(cr.minX, groupRect.minX) && abs(cr.minX - pr.minX) <= maxH * 0.9
+    }
+
+    private static func mapObservations(_ raw: [RecognizedTextObservation]) -> [OCRTextObservation] {
+        raw.compactMap { item in
+            guard let text = item.topCandidates(1).first?.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            let box = item.boundingBox.cgRect
+            return OCRTextObservation(text: text, normalizedRect: CGRect(x: max(0, min(1, box.minX)), y: max(0, min(1, 1.0 - box.maxY)), width: max(0.001, min(1, box.width)), height: max(0.001, min(1, box.height))))
+        }
     }
 
     @MainActor
-    private static func performAccurate(image: CGImage) async throws -> [String] {
-        var request = RecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.recognitionLanguages = [
-            Locale.Language(identifier: "zh-Hans"),
-            Locale.Language(identifier: "en-US")
-        ]
-        if let devices = request.supportedComputeStageDevices[.main],
-           let gpu = devices.first(where: {
-               if case .gpu = $0 { return true }
-               return false
-           }) {
-            request.setComputeDevice(gpu, for: .main)
+    private static func performAccurate(image: CGImage) async throws -> [OCRTextObservation] {
+        var req = RecognizeTextRequest()
+        req.recognitionLevel = .accurate
+        req.recognitionLanguages = [Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "en-US")]
+        if let gpu = req.supportedComputeStageDevices[.main]?.first(where: { if case .gpu = $0 { return true }; return false }) {
+            req.setComputeDevice(gpu, for: .main)
         }
-        let observations = try await request.perform(on: image)
+        let obs = try await req.perform(on: image)
         try Task.checkCancellation()
-        return observations.compactMap { $0.topCandidates(1).first?.string }
+        return mapObservations(obs)
     }
 
     private static func makeWarmupImage() -> CGImage? {
-        let width = 160
-        let height = 48
-        guard let ctx = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
-        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-
-        let font = CTFontCreateWithName("Helvetica" as CFString, 18, nil)
-        let attrs: [CFString: Any] = [
-            kCTFontAttributeName: font,
-            kCTForegroundColorAttributeName: CGColor(red: 0, green: 0, blue: 0, alpha: 1)
-        ]
-        let attrString = CFAttributedStringCreate(nil, "AirCap 轻截 123" as CFString, attrs as CFDictionary)!
-        let line = CTLineCreateWithAttributedString(attrString)
+        guard let ctx = CGContext(data: nil, width: 160, height: 48, bitsPerComponent: 8, bytesPerRow: 640, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 160, height: 48))
+        let attr = CFAttributedStringCreate(nil, "AirCap 轻截 123" as CFString, [kCTFontAttributeName: CTFontCreateWithName("Helvetica" as CFString, 18, nil), kCTForegroundColorAttributeName: CGColor(red: 0, green: 0, blue: 0, alpha: 1)] as CFDictionary)!
         ctx.textPosition = CGPoint(x: 10, y: 16)
-        CTLineDraw(line, ctx)
+        CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
         return ctx.makeImage()
     }
 }

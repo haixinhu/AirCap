@@ -5,15 +5,8 @@ import Foundation
 import ImageProcessingKit
 
 public enum AnnotationDocumentError: LocalizedError {
-    case invalidCrop
-    case renderingFailed
-
-    public var errorDescription: String? {
-        switch self {
-        case .invalidCrop: "裁剪区域无效"
-        case .renderingFailed: "图像变换失败"
-        }
-    }
+    case invalidCrop, renderingFailed
+    public var errorDescription: String? { self == .invalidCrop ? "裁剪区域无效" : "图像变换失败" }
 }
 
 public struct AnnotationDocument: Sendable {
@@ -22,49 +15,25 @@ public struct AnnotationDocument: Sendable {
     public var annotations: [Annotation]
     public var backdrop: BackdropConfig?
 
-    public init(
-        image: CGImage,
-        scale: Double,
-        annotations: [Annotation] = [],
-        backdrop: BackdropConfig? = nil
-    ) {
-        self.image = image
-        self.scale = scale
-        self.annotations = annotations
-        self.backdrop = backdrop
+    public init(image: CGImage, scale: Double, annotations: [Annotation] = [], backdrop: BackdropConfig? = nil) {
+        self.image = image; self.scale = scale; self.annotations = annotations; self.backdrop = backdrop
     }
 
-    public var baseCanvasSize: CGSize {
-        CGSize(
-            width: Double(image.width) / scale,
-            height: Double(image.height) / scale
-        )
-    }
-
+    public var baseCanvasSize: CGSize { CGSize(width: Double(image.width) / scale, height: Double(image.height) / scale) }
     public var canvasSize: CGSize {
-        let padding = backdrop?.padding ?? 0
-        return CGSize(
-            width: baseCanvasSize.width + padding * 2,
-            height: baseCanvasSize.height + padding * 2
-        )
+        let pad = backdrop?.padding ?? 0
+        return CGSize(width: baseCanvasSize.width + pad * 2, height: baseCanvasSize.height + pad * 2)
     }
-
     public var contentBounds: CGRect {
         let inset = backdrop?.padding ?? 0
         return CGRect(origin: CGPoint(x: inset, y: inset), size: baseCanvasSize)
     }
 
     public func hitTestAnnotation(at point: CGPoint, matching kind: AnnotationKind? = nil) -> Annotation? {
-        if backdrop != nil, !contentBounds.contains(point) {
-            return nil
-        }
-        if let kind {
-            return annotations.reversed().first { $0.kind == kind && $0.hitTest(point) }
-        }
-        if let foreground = annotations.reversed().first(where: { $0.kind != .spotlight && $0.hitTest(point) }) {
-            return foreground
-        }
-        return annotations.reversed().first(where: { $0.kind == .spotlight && $0.hitTest(point) })
+        if backdrop != nil, !contentBounds.contains(point) { return nil }
+        if let kind { return annotations.reversed().first { $0.kind == kind && $0.hitTest(point) } }
+        return annotations.reversed().first { $0.kind != .spotlight && $0.hitTest(point) }
+            ?? annotations.reversed().first { $0.kind == .spotlight && $0.hitTest(point) }
     }
 
     public func nextCounterNumber() -> Int {
@@ -74,29 +43,21 @@ public struct AnnotationDocument: Sendable {
     public mutating func rotateClockwise() throws {
         let oldSize = canvasSize
         let oriented = CIImage(cgImage: image).oriented(forExifOrientation: 6)
-        let extent = oriented.extent
-        let normalized = oriented.transformed(by: CGAffineTransform(
-            translationX: -extent.origin.x,
-            y: -extent.origin.y
-        ))
-        guard let rotated = SharedRenderResources.ciContext.createCGImage(
-            normalized,
-            from: normalized.extent
-        ) else {
+        let normalized = oriented.transformed(by: CGAffineTransform(translationX: -oriented.extent.origin.x, y: -oriented.extent.origin.y))
+        guard let rotated = SharedRenderResources.ciContext.createCGImage(normalized, from: normalized.extent) else {
             throw AnnotationDocumentError.renderingFailed
         }
-        annotations = annotations.map { annotation in
-            var copy = annotation
-            if annotation.kind == .text {
-                let oldBounds = annotation.bounds
-                let newCenter = CGPoint(x: oldSize.height - oldBounds.midY, y: oldBounds.midX)
-                copy.start = CGPoint(x: newCenter.x - oldBounds.width / 2, y: newCenter.y - oldBounds.height / 2)
-                copy.end = CGPoint(x: newCenter.x + oldBounds.width / 2, y: newCenter.y + oldBounds.height / 2)
+        annotations = annotations.map { ann in
+            var copy = ann
+            if ann.kind == .text {
+                let b = ann.bounds, nc = CGPoint(x: oldSize.height - b.midY, y: b.midX)
+                copy.start = CGPoint(x: nc.x - b.width / 2, y: nc.y - b.height / 2)
+                copy.end = CGPoint(x: nc.x + b.width / 2, y: nc.y + b.height / 2)
             } else {
-                copy.start = CGPoint(x: oldSize.height - annotation.start.y, y: annotation.start.x)
-                copy.end = CGPoint(x: oldSize.height - annotation.end.y, y: annotation.end.x)
+                copy.start = CGPoint(x: oldSize.height - ann.start.y, y: ann.start.x)
+                copy.end = CGPoint(x: oldSize.height - ann.end.y, y: ann.end.x)
             }
-            copy.points = annotation.points.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) }
+            copy.points = ann.points.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) }
             return copy
         }
         image = rotated
@@ -105,166 +66,80 @@ public struct AnnotationDocument: Sendable {
     public mutating func crop(to rect: CGRect) throws {
         let oldInset = backdrop?.padding ?? 0
         let baseRect = rect.offsetBy(dx: -oldInset, dy: -oldInset)
-        guard baseRect.width > 1, baseRect.height > 1,
-              baseRect.minX >= 0, baseRect.minY >= 0,
-              baseRect.maxX <= baseCanvasSize.width + 0.5,
-              baseRect.maxY <= baseCanvasSize.height + 0.5,
-              let crop = PixelCropper.cropRect(
-                localRect: ScreenRect(x: baseRect.minX, y: baseRect.minY, width: baseRect.width, height: baseRect.height),
-                scale: scale,
-                imageWidth: image.width,
-                imageHeight: image.height
-              ),
-              let cropped = image.cropping(to: CGRect(
-                x: crop.x,
-                y: crop.y,
-                width: crop.width,
-                height: crop.height
-              )) else {
+        guard baseRect.width > 1, baseRect.height > 1, baseRect.minX >= 0, baseRect.minY >= 0,
+              baseRect.maxX <= baseCanvasSize.width + 0.5, baseRect.maxY <= baseCanvasSize.height + 0.5,
+              let crop = PixelCropper.cropRect(localRect: ScreenRect(x: baseRect.minX, y: baseRect.minY, width: baseRect.width, height: baseRect.height), scale: scale, imageWidth: image.width, imageHeight: image.height),
+              let cropped = image.cropping(to: CGRect(x: crop.x, y: crop.y, width: crop.width, height: crop.height)) else {
             throw AnnotationDocumentError.invalidCrop
         }
-        let newBaseSize = CGSize(
-            width: Double(cropped.width) / scale,
-            height: Double(cropped.height) / scale
-        )
-        let adaptedBackdrop = backdrop?.adapted(for: newBaseSize)
-        let newInset = adaptedBackdrop?.padding ?? 0
-        let delta = CGVector(
-            dx: newInset - oldInset - Double(crop.x) / scale,
-            dy: newInset - oldInset - Double(crop.y) / scale
-        )
-        annotations = annotations.flatMap { annotation -> [Annotation] in
-            switch annotation.kind {
+        let newBase = CGSize(width: Double(cropped.width) / scale, height: Double(cropped.height) / scale)
+        let adaptedBackdrop = backdrop?.adapted(for: newBase)
+        let delta = CGVector(dx: (adaptedBackdrop?.padding ?? 0) - oldInset - Double(crop.x) / scale, dy: (adaptedBackdrop?.padding ?? 0) - oldInset - Double(crop.y) / scale)
+
+        annotations = annotations.flatMap { ann -> [Annotation] in
+            switch ann.kind {
             case .freehand:
-                guard !annotation.points.isEmpty else { return [] }
-                if annotation.points.count == 1 {
-                    guard rect.contains(annotation.points[0]) else { return [] }
-                    var copy = annotation
-                    copy.translate(by: delta)
-                    return [copy]
+                guard !ann.points.isEmpty else { return [] }
+                if ann.points.count == 1 {
+                    guard rect.contains(ann.points[0]) else { return [] }
+                    var c = ann; c.translate(by: delta); return [c]
                 }
-                var segments: [[CGPoint]] = []
-                var currentRun: [CGPoint] = []
-                for idx in 0..<(annotation.points.count - 1) {
-                    let p0 = annotation.points[idx]
-                    let p1 = annotation.points[idx + 1]
-                    if let clipped = Self.clipSegment(p0, p1, to: rect) {
-                        if let last = currentRun.last,
-                           hypot(last.x - clipped.0.x, last.y - clipped.0.y) < 0.001 {
-                            currentRun.append(clipped.1)
+                var segments: [[CGPoint]] = [], run: [CGPoint] = []
+                for idx in 0..<(ann.points.count - 1) {
+                    if let clipped = Self.clipSegment(ann.points[idx], ann.points[idx + 1], to: rect) {
+                        if let last = run.last, hypot(last.x - clipped.0.x, last.y - clipped.0.y) < 0.001 {
+                            run.append(clipped.1)
                         } else {
-                            if currentRun.count >= 2 {
-                                segments.append(currentRun)
-                            }
-                            currentRun = [clipped.0, clipped.1]
+                            if run.count >= 2 { segments.append(run) }
+                            run = [clipped.0, clipped.1]
                         }
-                    } else if currentRun.count >= 2 {
-                        segments.append(currentRun)
-                        currentRun = []
                     } else {
-                        currentRun = []
+                        if run.count >= 2 { segments.append(run) }
+                        run = []
                     }
                 }
-                if currentRun.count >= 2 {
-                    segments.append(currentRun)
-                }
+                if run.count >= 2 { segments.append(run) }
                 return segments.enumerated().map { idx, pts in
-                    let translated = pts.map { CGPoint(x: $0.x + delta.dx, y: $0.y + delta.dy) }
-                    return Annotation(
-                        id: idx == 0 ? annotation.id : UUID(),
-                        kind: .freehand,
-                        start: translated[0],
-                        end: translated[translated.count - 1],
-                        color: annotation.color,
-                        lineWidth: annotation.lineWidth,
-                        text: annotation.text,
-                        textSize: annotation.textSize,
-                        points: translated,
-                        dimOpacity: annotation.dimOpacity,
-                        counterNumber: annotation.counterNumber,
-                        blurIntensity: annotation.blurIntensity,
-                        magnification: annotation.magnification,
-                        textBackground: annotation.textBackground
-                    )
+                    let t = pts.map { CGPoint(x: $0.x + delta.dx, y: $0.y + delta.dy) }
+                    return Annotation(id: idx == 0 ? ann.id : UUID(), kind: .freehand, start: t[0], end: t[t.count - 1], color: ann.color, lineWidth: ann.lineWidth, text: ann.text, textSize: ann.textSize, points: t, dimOpacity: ann.dimOpacity, counterNumber: ann.counterNumber, blurIntensity: ann.blurIntensity, magnification: ann.magnification, magnifierBorderless: ann.magnifierBorderless, textBackground: ann.textBackground)
                 }
-
             case .arrow:
-                guard let clipped = Self.clipSegment(annotation.start, annotation.end, to: rect),
-                      hypot(clipped.1.x - clipped.0.x, clipped.1.y - clipped.0.y) >= 1.0 else {
-                    return []
-                }
-                var copy = annotation
-                copy.start = CGPoint(x: clipped.0.x + delta.dx, y: clipped.0.y + delta.dy)
-                copy.end = CGPoint(x: clipped.1.x + delta.dx, y: clipped.1.y + delta.dy)
-                return [copy]
-
+                guard let clipped = Self.clipSegment(ann.start, ann.end, to: rect), hypot(clipped.1.x - clipped.0.x, clipped.1.y - clipped.0.y) >= 1.0 else { return [] }
+                var c = ann
+                c.start = CGPoint(x: clipped.0.x + delta.dx, y: clipped.0.y + delta.dy)
+                c.end = CGPoint(x: clipped.1.x + delta.dx, y: clipped.1.y + delta.dy)
+                return [c]
             case .blur, .spotlight:
-                let clipped = annotation.bounds.intersection(rect)
-                guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else {
-                    return []
-                }
-                var copy = annotation
-                copy.start = CGPoint(x: clipped.minX + delta.dx, y: clipped.minY + delta.dy)
-                copy.end = CGPoint(x: clipped.maxX + delta.dx, y: clipped.maxY + delta.dy)
-                return [copy]
-
+                let clipped = ann.bounds.intersection(rect)
+                guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else { return [] }
+                var c = ann
+                c.start = CGPoint(x: clipped.minX + delta.dx, y: clipped.minY + delta.dy)
+                c.end = CGPoint(x: clipped.maxX + delta.dx, y: clipped.maxY + delta.dy)
+                return [c]
             case .counter, .magnifier:
-                let bounds = annotation.bounds
-                let center = CGPoint(x: bounds.midX, y: bounds.midY)
-                let radius = min(bounds.width, bounds.height) / 2
-                guard Self.circleIntersectsRect(center: center, radius: radius, rect: rect) else {
-                    return []
-                }
-                var copy = annotation
-                copy.translate(by: delta)
-                return [copy]
-
+                let b = ann.bounds, r = min(b.width, b.height) / 2
+                let cx = max(rect.minX, min(b.midX, rect.maxX)), cy = max(rect.minY, min(b.midY, rect.maxY))
+                guard ((b.midX - cx) * (b.midX - cx) + (b.midY - cy) * (b.midY - cy)) <= r * r else { return [] }
+                var c = ann; c.translate(by: delta); return [c]
             case .rectangle, .ellipse, .text:
-                guard annotation.bounds.intersects(rect) else { return [] }
-                var copy = annotation
-                copy.translate(by: delta)
-                return [copy]
+                guard ann.bounds.intersects(rect) else { return [] }
+                var c = ann; c.translate(by: delta); return [c]
             }
         }
-        image = cropped
-        backdrop = adaptedBackdrop
+        image = cropped; backdrop = adaptedBackdrop
     }
 
     private static func clipSegment(_ p0: CGPoint, _ p1: CGPoint, to rect: CGRect) -> (CGPoint, CGPoint)? {
-        let dx = p1.x - p0.x
-        let dy = p1.y - p0.y
-        var t0 = 0.0
-        var t1 = 1.0
-        let checks: [(Double, Double)] = [
-            (-dx, p0.x - rect.minX),
-            (dx, rect.maxX - p0.x),
-            (-dy, p0.y - rect.minY),
-            (dy, rect.maxY - p0.y)
-        ]
-        for (p, q) in checks {
-            if abs(p) < 1e-12 {
-                if q < 0 { return nil }
-            } else {
+        let dx = p1.x - p0.x, dy = p1.y - p0.y
+        var t0 = 0.0, t1 = 1.0
+        for (p, q) in [(-dx, p0.x - rect.minX), (dx, rect.maxX - p0.x), (-dy, p0.y - rect.minY), (dy, rect.maxY - p0.y)] {
+            if abs(p) < 1e-12 { if q < 0 { return nil } }
+            else {
                 let r = q / p
-                if p < 0 {
-                    if r > t1 { return nil }
-                    if r > t0 { t0 = r }
-                } else {
-                    if r < t0 { return nil }
-                    if r < t1 { t1 = r }
-                }
+                if p < 0 { if r > t1 { return nil }; if r > t0 { t0 = r } }
+                else { if r < t0 { return nil }; if r < t1 { t1 = r } }
             }
         }
-        let c0 = CGPoint(x: p0.x + t0 * dx, y: p0.y + t0 * dy)
-        let c1 = CGPoint(x: p0.x + t1 * dx, y: p0.y + t1 * dy)
-        return (c0, c1)
-    }
-
-    private static func circleIntersectsRect(center: CGPoint, radius: Double, rect: CGRect) -> Bool {
-        let closestX = max(rect.minX, min(center.x, rect.maxX))
-        let closestY = max(rect.minY, min(center.y, rect.maxY))
-        let dx = center.x - closestX
-        let dy = center.y - closestY
-        return (dx * dx + dy * dy) <= (radius * radius)
+        return (CGPoint(x: p0.x + t0 * dx, y: p0.y + t0 * dy), CGPoint(x: p0.x + t1 * dx, y: p0.y + t1 * dy))
     }
 }

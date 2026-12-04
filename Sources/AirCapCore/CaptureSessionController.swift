@@ -4,907 +4,547 @@ import CaptureKitEngine
 import Combine
 import CoreFoundationKit
 import Foundation
+import OutputAndCloudKit
 import SwiftUI
 import VisionIntelKit
+import VisionKit
 
 enum InteractiveCaptureOutcome {
-    case copy(CapturedImage, EditorStore)
-    case save(CapturedImage, EditorStore)
-    case pin(CapturedImage, EditorStore)
-    case quickOCR(CapturedImage, NSRect, Bool)
-    case deepEdit(CapturedImage, EditorStore, [BarcodeResult])
-    case copiedColor(String)
-    case cancelled
+    case copy(CapturedImage, EditorStore), save(CapturedImage, EditorStore), pin(CapturedImage, EditorStore)
+    case deepEdit(CapturedImage, EditorStore, [BarcodeResult]), copiedColor(String), cancelled
 }
 
-struct QuickRegionResult {
-    let captured: CapturedImage
-    let screenRect: NSRect
-}
+struct QuickRegionResult { let captured: CapturedImage; let screenRect: NSRect }
 
 @MainActor
 final class CaptureSessionController {
-    private var panels: [NSPanel] = []
-    private var snapshots: [DisplaySnapshot] = []
-    private var windows: [CaptureWindowDescriptor] = []
-    private var hoveredWindow: CaptureWindowDescriptor?
-    private var keyMonitor: Any?
-    private var quickContinuation: CheckedContinuation<QuickRegionResult, Error>?
-    private var interactiveContinuation: CheckedContinuation<InteractiveCaptureOutcome, Error>?
-    private var areaViews: [AreaSelectionView] = []
-    private var activeAnnotatingView: AreaSelectionView?
-    private var useRGBColorFormat = false
+    private var panels: [NSPanel] = [], areaViews: [AreaSelectionView] = []
+    private var snapshots: [DisplaySnapshot] = [], windows: [CaptureWindowDescriptor] = []
+    private var hoveredWindow: CaptureWindowDescriptor?, activeAnnotatingView: AreaSelectionView?
+    private var keyMonitor: Any?, useRGBColorFormat = false
+    private var quickCont: CheckedContinuation<QuickRegionResult, Error>?
+    private var interactiveCont: CheckedContinuation<InteractiveCaptureOutcome, Error>?
 
-    private func ensureNoActiveSession() throws {
-        guard quickContinuation == nil && interactiveContinuation == nil else {
-            throw CaptureError.sessionAlreadyActive
-        }
-    }
+    private func ensureIdle() throws { guard quickCont == nil && interactiveCont == nil else { throw CaptureError.sessionAlreadyActive } }
 
     func captureInteractiveSession() async throws -> InteractiveCaptureOutcome {
-        try ensureNoActiveSession()
-        async let snapshotsTask = CaptureService.captureAllDisplays()
-        async let windowsTask = CaptureService.availableWindows()
-        (snapshots, windows) = try await (snapshotsTask, windowsTask)
-        return try await withCheckedThrowingContinuation { continuation in
-            self.interactiveContinuation = continuation
-            showPanels(mode: .interactiveArea)
-        }
+        try ensureIdle()
+        async let s = CaptureService.captureAllDisplays(); async let w = CaptureService.availableWindows()
+        (snapshots, windows) = try await (s, w)
+        return try await withCheckedThrowingContinuation { interactiveCont = $0; showPanels(mode: .interactiveArea) }
     }
 
     func captureQuickRegion() async throws -> QuickRegionResult {
-        try ensureNoActiveSession()
-        snapshots = try await CaptureService.captureAllDisplays()
-        windows = []
-        return try await withCheckedThrowingContinuation { continuation in
-            self.quickContinuation = continuation
-            showPanels(mode: .quickArea)
-        }
+        try ensureIdle(); snapshots = try await CaptureService.captureAllDisplays(); windows = []
+        return try await withCheckedThrowingContinuation { quickCont = $0; showPanels(mode: .quickArea) }
     }
 
     func captureWindowSelection() async throws -> CapturedImage {
-        try ensureNoActiveSession()
-        async let snapshotsTask = CaptureService.captureAllDisplays()
-        async let windowsTask = CaptureService.availableWindows()
-        (snapshots, windows) = try await (snapshotsTask, windowsTask)
-        let result = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<QuickRegionResult, Error>) in
-            self.quickContinuation = continuation
-            showPanels(mode: .window)
-        }
-        return result.captured
+        try ensureIdle()
+        async let s = CaptureService.captureAllDisplays(); async let w = CaptureService.availableWindows()
+        (snapshots, windows) = try await (s, w)
+        return try await withCheckedThrowingContinuation { quickCont = $0; showPanels(mode: .window) }.captured
     }
 
     func cancel() {
-        if quickContinuation != nil {
-            resumeQuick(.failure(CaptureError.cancelled))
-        } else if interactiveContinuation != nil {
-            resumeInteractive(.success(.cancelled))
-        }
+        if quickCont != nil { resumeQuick(.failure(CaptureError.cancelled)) }
+        else if interactiveCont != nil { resumeInteractive(.success(.cancelled)) }
     }
 
     private func showPanels(mode: AreaSelectionView.Mode) {
-        var views: [AreaSelectionView] = []
-        for snapshot in snapshots {
-            guard let screen = screen(for: snapshot.displayID) else { continue }
-            let view = AreaSelectionView(snapshot: snapshot, mode: mode)
+        areaViews = snapshots.compactMap { snap in
+            guard let scr = NSScreen.screens.first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == snap.displayID }) else { return nil }
+            let view = AreaSelectionView(snapshot: snap, mode: mode)
             view.onHoverSelecting = { [weak self] in self?.updateHoveredWindow() }
-            view.onQuickFinish = { [weak self] localRect in
-                self?.finishQuickRegion(snapshot: snapshot, screen: screen, viewRect: localRect)
-            }
-            view.onEnterInlineEdit = { [weak self, weak view] localRect in
-                guard let self, let view else { return }
-                self.enterInlineEdit(view: view, snapshot: snapshot, viewRect: localRect)
-            }
-            view.onCompleteOutcome = { [weak self] outcome in
-                self?.resumeInteractive(.success(outcome))
-            }
-            view.onWindowSelect = { [weak self] in
-                guard let window = self?.hoveredWindow else { return }
-                self?.finishWindow(window)
-            }
+            view.onQuickFinish = { [weak self] in self?.finishQuickRegion(snapshot: snap, screen: scr, viewRect: $0) }
+            view.onEnterInlineEdit = { [weak self, weak view] r in guard let self, let view else { return }; self.enterInlineEdit(view: view, snapshot: snap, viewRect: r) }
+            view.onCompleteOutcome = { [weak self] in self?.resumeInteractive(.success($0)) }
+            view.onWindowSelect = { [weak self] in if let win = self?.hoveredWindow { self?.finishWindow(win) } }
             view.onCancel = { [weak self] in self?.cancel() }
-            views.append(view)
-            let panel = CapturePanel(screen: screen, contentView: view)
-            panels.append(panel)
-            panel.orderFrontRegardless()
+            let panel = CapturePanel(screen: scr, contentView: view)
+            panels.append(panel); panel.orderFrontRegardless()
+            return view
         }
-        guard !views.isEmpty else {
-            if mode == .interactiveArea {
-                resumeInteractive(.failure(CaptureError.noDisplay))
-            } else {
-                resumeQuick(.failure(CaptureError.noDisplay))
-            }
+        guard !areaViews.isEmpty else {
+            if mode == .interactiveArea { resumeInteractive(.failure(CaptureError.noDisplay)) } else { resumeQuick(.failure(CaptureError.noDisplay)) }
             return
         }
-        areaViews = views
-        beginOverlaySession()
-        if mode != .quickArea {
-            updateHoveredWindow()
-        }
-    }
-
-    private func beginOverlaySession() {
         NSApp.presentationOptions = [.disableScreenCornerInteractions]
         panels.first?.makeKeyAndOrderFront(nil)
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             if event.keyCode == 53 {
-                if let active = self.activeAnnotatingView, active.isInlineTextActive || active.isEditingHexField {
-                    return event
+                if let a = self.activeAnnotatingView {
+                    if a.isInlineTextActive || a.isEditingHexField { return event }
+                    if a.exitIntelligenceModeIfActive() { return nil }
                 }
-                self.cancel()
-                return nil
+                self.cancel(); return nil
             }
-            if let active = self.activeAnnotatingView {
-                if active.isEditingHexField {
-                    return event
-                }
-                if active.handleKeyboardShortcut(event: event) {
-                    return nil
-                }
-                return event
-            }
-            // Selecting phase shortcuts: C = copy pixel color, Tab = toggle HEX/RGB
-            if event.keyCode == 8, event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
-                if self.copyHoveredPixelColor() {
-                    return nil
-                }
-            } else if event.keyCode == 48 {
-                self.useRGBColorFormat.toggle()
-                for view in self.areaViews {
-                    view.useRGBFormat = self.useRGBColorFormat
-                    view.needsDisplay = true
-                }
-                return nil
-            } else if self.handleWASDNudge(event: event) {
-                return nil
-            }
-            return event
+            if let a = self.activeAnnotatingView { return a.isEditingHexField ? event : (a.handleKeyboardShortcut(event: event) ? nil : event) }
+            if event.keyCode == 8, event.modifierFlags.intersection([.command, .control, .option]).isEmpty, self.copyHoveredPixelColor() { return nil }
+            if event.keyCode == 48 { self.useRGBColorFormat.toggle(); self.areaViews.forEach { $0.useRGBFormat = self.useRGBColorFormat; $0.needsDisplay = true }; return nil }
+            let delta: CGPoint? = switch event.keyCode { case 13: CGPoint(x: 0, y: 1); case 1: CGPoint(x: 0, y: -1); case 0: CGPoint(x: -1, y: 0); case 2: CGPoint(x: 1, y: 0); default: nil }
+            return delta.map { d in self.areaViews.contains { $0.nudgeSelection(dx: d.x, dy: d.y) } } == true ? nil : event
         }
-    }
-
-    private func handleWASDNudge(event: NSEvent) -> Bool {
-        let delta: CGPoint? = switch event.keyCode {
-        case 13: CGPoint(x: 0, y: 1)   // W up
-        case 1: CGPoint(x: 0, y: -1)   // S down
-        case 0: CGPoint(x: -1, y: 0)   // A left
-        case 2: CGPoint(x: 1, y: 0)    // D right
-        default: nil
-        }
-        guard let delta else { return false }
-        for view in areaViews where view.nudgeSelection(dx: delta.x, dy: delta.y) {
-            return true
-        }
-        return false
+        if mode != .quickArea { updateHoveredWindow() }
     }
 
     private func copyHoveredPixelColor() -> Bool {
         let mouse = NSEvent.mouseLocation
-        guard let view = areaViews.first(where: { view in
-            view.window?.frame.contains(mouse) == true
-        }), let color = view.sampleColorAtCursor() else {
-            return false
-        }
-        let text = useRGBColorFormat ? color.rgbString : color.hexString
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        if interactiveContinuation != nil {
-            resumeInteractive(.success(.copiedColor(text)))
-        }
+        guard let view = areaViews.first(where: { $0.window?.frame.contains(mouse) == true }), let c = view.sampleColorAtCursor() else { return false }
+        let text = useRGBColorFormat ? c.rgbString : c.hexString
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string)
+        if interactiveCont != nil { resumeInteractive(.success(.copiedColor(text))) }
         return true
     }
 
     private func updateHoveredWindow() {
-        let mouse = NSEvent.mouseLocation
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        let point = CGPoint(x: mouse.x, y: primaryHeight - mouse.y)
-        hoveredWindow = windows.first { descriptor in
-            CGRect(
-                x: descriptor.frame.x,
-                y: descriptor.frame.y,
-                width: descriptor.frame.width,
-                height: descriptor.frame.height
-            ).contains(point)
-        }
+        let mouse = NSEvent.mouseLocation, ph = NSScreen.screens.first?.frame.height ?? 0, pt = CGPoint(x: mouse.x, y: ph - mouse.y)
+        hoveredWindow = windows.first { CGRect(x: $0.frame.x, y: $0.frame.y, width: $0.frame.width, height: $0.frame.height).contains(pt) }
         for view in areaViews {
-            view.hoveredWindowRect = highlightRect(for: hoveredWindow, snapshot: view.snapshot)
-            view.useRGBFormat = useRGBColorFormat
-            view.needsDisplay = true
+            view.hoveredWindowRect = hoveredWindow.map { NSRect(x: $0.frame.x - view.snapshot.cgFrame.x, y: view.snapshot.cgFrame.height - ($0.frame.y - view.snapshot.cgFrame.y) - $0.frame.height, width: $0.frame.width, height: $0.frame.height) }
+            view.useRGBFormat = useRGBColorFormat; view.needsDisplay = true
         }
     }
 
     private func localCGRect(from viewRect: NSRect, in snapshot: DisplaySnapshot) -> ScreenRect {
-        ScreenRect(
-            x: viewRect.origin.x,
-            y: snapshot.cgFrame.height - viewRect.origin.y - viewRect.height,
-            width: viewRect.width,
-            height: viewRect.height
-        )
+        ScreenRect(x: viewRect.origin.x, y: snapshot.cgFrame.height - viewRect.origin.y - viewRect.height, width: viewRect.width, height: viewRect.height)
     }
 
     private func enterInlineEdit(view: AreaSelectionView, snapshot: DisplaySnapshot, viewRect: NSRect) {
-        let localCG = localCGRect(from: viewRect, in: snapshot)
         do {
-            let captured = try CaptureService.crop(snapshot: snapshot, localRect: localCG)
+            let captured = try CaptureService.crop(snapshot: snapshot, localRect: localCGRect(from: viewRect, in: snapshot))
             activeAnnotatingView = view
-            // Hide other panels so focus stays cleanly on the edited region
-            for other in panels where other !== view.window {
-                other.orderOut(nil)
-            }
-            view.window?.makeKeyAndOrderFront(nil)
-            view.beginInlineAnnotation(captured: captured, rect: viewRect)
-        } catch {
-            resumeInteractive(.failure(error))
-        }
+            panels.filter { $0 !== view.window }.forEach { $0.orderOut(nil) }
+            view.window?.makeKeyAndOrderFront(nil); view.beginInlineAnnotation(captured: captured, rect: viewRect)
+        } catch { resumeInteractive(.failure(error)) }
     }
 
     private func finishQuickRegion(snapshot: DisplaySnapshot, screen: NSScreen, viewRect: NSRect) {
-        let localCG = localCGRect(from: viewRect, in: snapshot)
-        let globalRect = NSRect(
-            x: screen.frame.origin.x + viewRect.origin.x,
-            y: screen.frame.origin.y + viewRect.origin.y,
-            width: viewRect.width,
-            height: viewRect.height
-        )
-        do {
-            let captured = try CaptureService.crop(snapshot: snapshot, localRect: localCG)
-            resumeQuick(.success(QuickRegionResult(captured: captured, screenRect: globalRect)))
-        } catch {
-            resumeQuick(.failure(error))
-        }
+        let global = NSRect(x: screen.frame.origin.x + viewRect.origin.x, y: screen.frame.origin.y + viewRect.origin.y, width: viewRect.width, height: viewRect.height)
+        do { resumeQuick(.success(QuickRegionResult(captured: try CaptureService.crop(snapshot: snapshot, localRect: localCGRect(from: viewRect, in: snapshot)), screenRect: global))) }
+        catch { resumeQuick(.failure(error)) }
     }
 
     private func finishWindow(_ window: CaptureWindowDescriptor) {
         clearPanels()
         Task { @MainActor in
-            do {
-                let captured = try await CaptureService.captureWindow(id: window.id)
-                resumeQuick(.success(QuickRegionResult(captured: captured, screenRect: .zero)))
-            } catch {
-                resumeQuick(.failure(error))
-            }
-        }
-    }
-
-    private func screen(for displayID: CGDirectDisplayID) -> NSScreen? {
-        NSScreen.screens.first { screen in
-            (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
+            do { resumeQuick(.success(QuickRegionResult(captured: try await CaptureService.captureWindow(id: window.id), screenRect: .zero))) }
+            catch { resumeQuick(.failure(error)) }
         }
     }
 
     private func resumeQuick(_ result: Result<QuickRegionResult, Error>) {
-        guard let continuation = quickContinuation else { return }
-        quickContinuation = nil
-        cleanupSession()
-        switch result {
-        case .success(let value): continuation.resume(returning: value)
-        case .failure(let error): continuation.resume(throwing: error)
-        }
+        guard let c = quickCont else { return }; quickCont = nil; cleanupSession(); c.resume(with: result)
     }
-
     private func resumeInteractive(_ result: Result<InteractiveCaptureOutcome, Error>) {
-        guard let continuation = interactiveContinuation else { return }
-        interactiveContinuation = nil
-        cleanupSession()
-        switch result {
-        case .success(let value): continuation.resume(returning: value)
-        case .failure(let error): continuation.resume(throwing: error)
-        }
+        guard let c = interactiveCont else { return }; interactiveCont = nil; cleanupSession(); c.resume(with: result)
     }
-
     private func cleanupSession() {
-        activeAnnotatingView?.teardownInlineAnnotation()
-        activeAnnotatingView = nil
-        clearPanels()
-        snapshots = []
-        windows = []
-        hoveredWindow = nil
+        activeAnnotatingView?.teardownInlineAnnotation(); activeAnnotatingView = nil
+        clearPanels(); snapshots = []; windows = []; hoveredWindow = nil
     }
-
-    private func highlightRect(
-        for window: CaptureWindowDescriptor?,
-        snapshot: DisplaySnapshot
-    ) -> NSRect? {
-        guard let window else { return nil }
-        let localX = window.frame.x - snapshot.cgFrame.x
-        let localY = window.frame.y - snapshot.cgFrame.y
-        return NSRect(
-            x: localX,
-            y: snapshot.cgFrame.height - localY - window.frame.height,
-            width: window.frame.width,
-            height: window.frame.height
-        )
-    }
-
     private func clearPanels() {
-        panels.forEach { $0.close() }
-        panels = []
-        areaViews = []
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
-        }
+        panels.forEach { $0.close() }; panels = []; areaViews = []
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
         NSApp.presentationOptions = []
     }
 }
 
 private final class CapturePanel: NSPanel {
     init(screen: NSScreen, contentView: NSView) {
-        super.init(
-            contentRect: screen.frame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        self.contentView = contentView
-        level = .screenSaver
+        super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        self.contentView = contentView; level = .screenSaver
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        isOpaque = false
-        backgroundColor = .clear
-        acceptsMouseMovedEvents = true
+        isOpaque = false; backgroundColor = .clear; acceptsMouseMovedEvents = true
     }
-
     override var canBecomeKey: Bool { true }
 }
 
 @MainActor
-private final class AreaSelectionView: NSView {
+private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     enum Mode { case quickArea, interactiveArea, window }
 
     let snapshot: DisplaySnapshot
     private let mode: Mode
-
-    var onQuickFinish: ((NSRect) -> Void)?
-    var onHoverSelecting: (() -> Void)?
-    var onEnterInlineEdit: ((NSRect) -> Void)?
-    var onCompleteOutcome: ((InteractiveCaptureOutcome) -> Void)?
-    var onWindowSelect: (() -> Void)?
-    var onCancel: (() -> Void)?
-
+    var onQuickFinish: ((NSRect) -> Void)?, onHoverSelecting: (() -> Void)?, onEnterInlineEdit: ((NSRect) -> Void)?
+    var onCompleteOutcome: ((InteractiveCaptureOutcome) -> Void)?, onWindowSelect: (() -> Void)?, onCancel: (() -> Void)?
     var hoveredWindowRect: NSRect?
     var useRGBFormat = false
 
     private var tracking: NSTrackingArea?
     private var start: NSPoint?
-    private var selection: NSRect?
     private var cursorPoint: NSPoint?
-
-    // Inline editing state
+    private var selection: NSRect?
     private var isAnnotating = false
-    private var capturedResult: CapturedImage?
-    private var editor: EditorStore?
-    private var toolbarModel = InlineSelectionToolbarModel()
-    private var toolbarHost: NSHostingView<InlineSelectionToolbar>?
-    private var qrTask: Task<Void, Never>?
-    private var cancellables: Set<AnyCancellable> = []
+    private var capturedResult: CapturedImage?, editor: EditorStore?, toolbarModel = InlineSelectionToolbarModel()
+    private var toolbarHost: NSHostingView<InlineSelectionToolbar>?, qrTask: Task<Void, Never>?, cancellables: Set<AnyCancellable> = []
+    private let liveTextController = LiveTextOverlayController()
+    private var hoveredTranslationBlockID: UUID?
+    private enum DragMode { case none, move(NSPoint, NSRect), resize(SelectionEdgeHandle, NSPoint, NSRect) }
+    private var dragMode: DragMode = .none
+    private var hoveredHandle: SelectionEdgeHandle?
+    private var isInsideSelection = false
 
+    private var canAdjustSelection: Bool { isAnnotating && editor?.isIntelligenceActive == false && editor?.tool == .select && editor?.document.annotations.isEmpty == true && !textSession.isActive }
     private lazy var interactionEngine = CanvasInteractionEngine(
         supportsCropAndEffects: false,
-        docToView: { [weak self] point in
-            guard let self, let selection = self.selection else { return .zero }
-            return self.viewPoint(forDocPoint: point, selection: selection)
-        },
-        docRectToView: { [weak self] rect in
-            guard let self, let selection = self.selection else { return .zero }
-            return NSRect(
-                x: selection.minX + rect.minX,
-                y: selection.maxY - rect.maxY,
-                width: rect.width,
-                height: rect.height
-            )
-        },
+        docToView: { [weak self] p in guard let self, let s = self.selection else { return .zero }; return NSPoint(x: s.minX + p.x, y: s.maxY - p.y) },
+        docRectToView: { [weak self] r in guard let self, let s = self.selection else { return .zero }; return NSRect(x: s.minX + r.minX, y: s.maxY - r.maxY, width: r.width, height: r.height) },
         zoomProvider: { 1.0 }
     )
     private lazy var textSession = InlineTextSession(
-        hostView: self,
-        storeProvider: { [weak self] in self?.editor },
-        docToView: { [weak self] point in
-            guard let self, let selection = self.selection else { return .zero }
-            return self.viewPoint(forDocPoint: point, selection: selection)
-        },
-        containerBounds: { [weak self] in self?.selection ?? .zero },
-        zoomProvider: { 1.0 },
+        hostView: self, storeProvider: { [weak self] in self?.editor },
+        docToView: { [weak self] p in guard let self, let s = self.selection else { return .zero }; return NSPoint(x: s.minX + p.x, y: s.maxY - p.y) },
+        containerBounds: { [weak self] in self?.selection ?? .zero }, zoomProvider: { 1.0 },
         onNeedsDisplay: { [weak self] in self?.needsDisplay = true }
     )
 
     var isInlineTextActive: Bool { textSession.isActive }
-
-    init(snapshot: DisplaySnapshot, mode: Mode) {
-        self.snapshot = snapshot
-        self.mode = mode
-        super.init(frame: .zero)
-    }
-
+    var isEditingHexField: Bool { editor?.isEditingHexField == true }
+    init(snapshot: DisplaySnapshot, mode: Mode) { self.snapshot = snapshot; self.mode = mode; super.init(frame: .zero) }
     required init?(coder: NSCoder) { nil }
 
     override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.activeAlways, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        tracking = area
+        super.updateTrackingAreas(); if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.activeAlways, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect], owner: self)
+        addTrackingArea(area); tracking = area
     }
 
     override func resetCursorRects() {
+        if editor?.isTranslationActive == true && hoveredTranslationBlockID != nil { addCursorRect(bounds, cursor: .pointingHand); return }
+        if canAdjustSelection {
+            let cur: NSCursor = hoveredHandle.map { ($0 == .left || $0 == .right) ? .resizeLeftRight : (($0 == .top || $0 == .bottom) ? .resizeUpDown : .crosshair) } ?? (isInsideSelection ? .openHand : .arrow)
+            addCursorRect(bounds, cursor: cur); return
+        }
         addCursorRect(bounds, cursor: (isAnnotating || mode == .window) ? .arrow : .crosshair)
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if let cgContext = NSGraphicsContext.current?.cgContext {
-            cgContext.draw(snapshot.image, in: bounds)
-        }
+        NSGraphicsContext.current?.cgContext.draw(snapshot.image, in: bounds)
         if mode == .window {
-            NSColor.black.withAlphaComponent(0.12).setFill()
-            bounds.fill()
-            if let hovered = hoveredWindowRect?.intersection(bounds) {
-                NSColor.systemBlue.withAlphaComponent(0.18).setFill()
-                hovered.fill()
-                NSColor.systemBlue.setStroke()
-                let border = NSBezierPath(rect: hovered)
-                border.lineWidth = 3
-                border.stroke()
+            NSColor.black.withAlphaComponent(0.12).setFill(); bounds.fill()
+            if let h = hoveredWindowRect?.intersection(bounds) {
+                NSColor.systemBlue.withAlphaComponent(0.18).setFill(); h.fill()
+                NSColor.systemBlue.setStroke(); let b = NSBezierPath(rect: h); b.lineWidth = 3; b.stroke()
             }
             return
         }
-
         let shade = NSBezierPath(rect: bounds)
-        if let activeRect = selection ?? (start == nil && mode == .interactiveArea ? hoveredWindowRect?.intersection(bounds) : nil) {
-            shade.append(NSBezierPath(rect: activeRect))
-        }
-        shade.windingRule = .evenOdd
-        NSColor.black.withAlphaComponent(isAnnotating ? 0.42 : 0.28).setFill()
-        shade.fill()
+        if let active = selection ?? (start == nil && mode == .interactiveArea ? hoveredWindowRect?.intersection(bounds) : nil) { shade.append(NSBezierPath(rect: active)) }
+        shade.windingRule = .evenOdd; NSColor.black.withAlphaComponent(isAnnotating ? 0.42 : 0.28).setFill(); shade.fill()
 
         if isAnnotating, let selection, let editor {
-            NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(rect: selection).addClip()
-            AnnotationRenderer.draw(
-                document: editor.document,
-                in: selection,
-                zoom: 1.0,
-                selectedID: editor.selectedID,
-                hiddenID: textSession.activeAnnotationID
-            )
-            if !textSession.isActive {
+            NSGraphicsContext.saveGraphicsState(); NSBezierPath(rect: selection).addClip()
+            AnnotationRenderer.draw(document: editor.document, in: selection, zoom: 1.0, selectedID: editor.selectedID, hiddenID: textSession.activeAnnotationID)
+            if editor.isTranslationActive && !editor.translationStore.showingOriginal && !editor.translationStore.blocks.isEmpty {
+                TranslationOverlayRenderer.draw(blocks: editor.translationStore.blocks, in: selection, hoveredID: hoveredTranslationBlockID)
+            } else if !textSession.isActive && !editor.isIntelligenceActive {
                 interactionEngine.drawHandles(for: editor)
             }
             NSGraphicsContext.restoreGraphicsState()
-
-            NSColor.white.withAlphaComponent(0.9).setStroke()
-            let border = NSBezierPath(rect: selection)
-            border.lineWidth = 1.5
-            border.stroke()
+            (editor.isIntelligenceActive ? NSColor.controlAccentColor.withAlphaComponent(0.9) : NSColor.white.withAlphaComponent(0.9)).setStroke()
+            let b = NSBezierPath(rect: selection); b.lineWidth = editor.isIntelligenceActive ? 2 : 1.5; b.stroke()
+            if canAdjustSelection {
+                for (_, c) in selectionHandlePoints(for: selection) {
+                    let dot = NSBezierPath(ovalIn: NSRect(x: c.x - 3.5, y: c.y - 3.5, width: 7, height: 7))
+                    NSColor.white.setFill(); dot.fill(); NSColor.black.withAlphaComponent(0.35).setStroke(); dot.lineWidth = 0.8; dot.stroke()
+                }
+                if case .none = dragMode {} else { drawSelectionSizeBadge(for: selection) }
+            }
             return
         }
-
-        if let selection {
-            NSColor.systemBlue.setStroke()
-            let border = NSBezierPath(rect: selection)
-            border.lineWidth = 2
-            border.stroke()
-        } else if mode == .interactiveArea, start == nil, let hovered = hoveredWindowRect?.intersection(bounds) {
-            NSColor.systemBlue.setStroke()
-            let border = NSBezierPath(rect: hovered)
-            border.lineWidth = 2.5
-            border.stroke()
-        }
-
-        if let cursorPoint, window?.frame.contains(NSEvent.mouseLocation) == true {
-            drawLoupe(at: cursorPoint)
-        }
+        if let selection { NSColor.systemBlue.setStroke(); let b = NSBezierPath(rect: selection); b.lineWidth = 2; b.stroke() }
+        else if mode == .interactiveArea, start == nil, let h = hoveredWindowRect?.intersection(bounds) { NSColor.systemBlue.setStroke(); let b = NSBezierPath(rect: h); b.lineWidth = 2.5; b.stroke() }
+        if let cursorPoint, window?.frame.contains(NSEvent.mouseLocation) == true { drawLoupe(at: cursorPoint) }
     }
 
-    override func mouseMoved(with event: NSEvent) { handleHoverEvent(event) }
-    override func mouseEntered(with event: NSEvent) { handleHoverEvent(event) }
-
-    private func handleHoverEvent(_ event: NSEvent) {
-        guard !isAnnotating else { return }
-        cursorPoint = convert(event.locationInWindow, from: nil)
-        onHoverSelecting?()
-        needsDisplay = true
+    override func mouseMoved(with event: NSEvent) { handleHover(event) }
+    override func mouseEntered(with event: NSEvent) { handleHover(event) }
+    private func handleHover(_ event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if isAnnotating {
+            if let editor, let selection, editor.isTranslationActive, !editor.translationStore.showingOriginal, !editor.translationStore.blocks.isEmpty {
+                let hit = TranslationOverlayRenderer.hitTest(at: local, blocks: editor.translationStore.blocks, in: selection)
+                if hit?.id != hoveredTranslationBlockID { hoveredTranslationBlockID = hit?.id; window?.invalidateCursorRects(for: self); needsDisplay = true }
+                return
+            }
+            if hoveredTranslationBlockID != nil { hoveredTranslationBlockID = nil; window?.invalidateCursorRects(for: self); needsDisplay = true }
+            guard canAdjustSelection, let selection else {
+                if hoveredHandle != nil || isInsideSelection { hoveredHandle = nil; isInsideSelection = false; window?.invalidateCursorRects(for: self) }
+                return
+            }
+            let h = selectionHandlePoints(for: selection).first { hypot(local.x - $0.1.x, local.y - $0.1.y) <= 8.0 }?.0
+            let inside = h == nil && selection.contains(local)
+            if h != hoveredHandle || inside != isInsideSelection { hoveredHandle = h; isInsideSelection = inside; window?.invalidateCursorRects(for: self) }
+            return
+        }
+        cursorPoint = local; onHoverSelecting?(); needsDisplay = true
     }
 
     override func mouseDown(with event: NSEvent) {
-        if mode == .window {
-            onWindowSelect?()
-            return
-        }
-        if isAnnotating {
-            handleAnnotatingMouseDown(event)
-            return
-        }
-        start = convert(event.locationInWindow, from: nil)
-        cursorPoint = start
-        selection = nil
-        needsDisplay = true
+        if mode == .window { onWindowSelect?(); return }
+        if isAnnotating { handleAnnotatingMouseDown(event); return }
+        start = convert(event.locationInWindow, from: nil); cursorPoint = start; selection = nil; needsDisplay = true
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard mode != .window else { return }
-        if isAnnotating {
-            handleAnnotatingMouseDragged(event)
-            return
-        }
+        if isAnnotating { handleAnnotatingMouseDragged(event); return }
         guard let start else { return }
-        let current = convert(event.locationInWindow, from: nil)
-        cursorPoint = current
-        selection = normalizedRect(from: start, to: current, square: event.modifierFlags.contains(.shift))
+        let cur = convert(event.locationInWindow, from: nil); cursorPoint = cur
+        var w = abs(cur.x - start.x), h = abs(cur.y - start.y)
+        if event.modifierFlags.contains(.shift) { w = max(w, h); h = w }
+        selection = NSRect(x: cur.x >= start.x ? start.x : start.x - w, y: cur.y >= start.y ? start.y : start.y - h, width: w, height: h).intersection(bounds)
         needsDisplay = true
     }
 
     override func mouseUp(with event: NSEvent) {
         guard mode != .window else { return }
-        if isAnnotating {
-            handleAnnotatingMouseUp()
-            return
-        }
+        if isAnnotating { handleAnnotatingMouseUp(); return }
         if let selection, selection.width >= 4, selection.height >= 4 {
-            if mode == .interactiveArea {
-                self.selection = selection
-                onEnterInlineEdit?(selection)
-            } else {
-                onQuickFinish?(selection)
-            }
-            return
+            self.selection = selection; if mode == .interactiveArea { onEnterInlineEdit?(selection) } else { onQuickFinish?(selection) }; return
         }
-        if mode == .interactiveArea, let hovered = hoveredWindowRect?.intersection(bounds), hovered.width >= 8, hovered.height >= 8 {
-            self.selection = hovered
-            onEnterInlineEdit?(hovered)
-            return
+        if mode == .interactiveArea, let h = hoveredWindowRect?.intersection(bounds), h.width >= 8, h.height >= 8 {
+            selection = h; onEnterInlineEdit?(h); return
         }
-        start = nil
-        selection = nil
-        needsDisplay = true
+        start = nil; selection = nil; needsDisplay = true
     }
 
     func nudgeSelection(dx: CGFloat, dy: CGFloat) -> Bool {
-        guard !isAnnotating, var rect = selection else { return false }
-        rect.origin.x = max(0, min(bounds.width - rect.width, rect.origin.x + dx))
-        rect.origin.y = max(0, min(bounds.height - rect.height, rect.origin.y + dy))
-        selection = rect
-        needsDisplay = true
-        return true
+        guard !isAnnotating, let rect = selection else { return false }
+        selection = SelectionRectGeometry.move(rect, delta: CGPoint(x: dx, y: dy), in: bounds); needsDisplay = true; return true
     }
 
     func sampleColorAtCursor() -> SampledPixelColor? {
-        guard let point = cursorPoint ?? (window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) }) else {
-            return nil
-        }
-        let px = Int((point.x * snapshot.scale).rounded(.down))
-        let py = Int(((snapshot.cgFrame.height - point.y) * snapshot.scale).rounded(.down))
-        return PixelColorSampler.sample(from: snapshot.image, pixelX: px, pixelY: py)
+        guard let pt = cursorPoint ?? (window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) }) else { return nil }
+        return PixelColorSampler.sample(from: snapshot.image, pixelX: Int((pt.x * snapshot.scale).rounded(.down)), pixelY: Int(((snapshot.cgFrame.height - pt.y) * snapshot.scale).rounded(.down)))
     }
 
     func beginInlineAnnotation(captured: CapturedImage, rect: NSRect) {
-        self.isAnnotating = true
-        self.capturedResult = captured
-        self.selection = rect
+        isAnnotating = true; capturedResult = captured; selection = rect
         let store = EditorStore(document: AnnotationDocument(image: captured.image, scale: captured.scale))
-        store.zoom = 1.0
-        store.onCommitInlineText = { [weak self] in self?.commitInlineText() }
-        store.onCancelInlineText = { [weak self] in self?.cancelInlineText() }
-        self.editor = store
-
+        store.zoom = 1.0; store.onCommitInlineText = { [weak self] in self?.textSession.commit() }; store.onCancelInlineText = { [weak self] in self?.textSession.cancel() }
+        editor = store
         let toolbar = InlineSelectionToolbar(
-            editor: store,
-            model: toolbarModel,
-            onPin: { [weak self] in self?.finishInline { .pin($0, $1) } },
-            onSave: { [weak self] in self?.finishInline { .save($0, $1) } },
-            onQuickOCR: { [weak self] in self?.finishQuickOCR(autoTranslate: false) },
-            onQuickTranslate: { [weak self] in self?.finishQuickOCR(autoTranslate: true) },
-            onOpenDeepEditor: { [weak self] in
-                guard let self else { return }
-                self.finishInline { .deepEdit($0, $1, self.toolbarModel.qrResults) }
-            },
-            onCopyAndClose: { [weak self] in self?.finishInline { .copy($0, $1) } },
-            onCancel: { [weak self] in
-                self?.cancelInlineText()
-                self?.onCancel?()
-            },
-            onCopyQR: { result in
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(result.payload, forType: .string)
-            },
-            onOpenQR: { [weak self] result in
-                guard let url = BarcodeLinkPolicy.validatedWebURL(from: result.payload) else { return }
-                NSWorkspace.shared.open(url)
-                self?.onCancel?()
-            }
+            editor: store, model: toolbarModel,
+            onPin: { [weak self] in self?.finishInline { .pin($0, $1) } }, onSave: { [weak self] in self?.finishInline { .save($0, $1) } },
+            onOpenDeepEditor: { [weak self] in guard let self else { return }; self.finishInline { .deepEdit($0, $1, self.toolbarModel.qrResults) } },
+            onCopyAndClose: { [weak self] in self?.finishInline { .copy($0, $1) } }, onCancel: { [weak self] in self?.textSession.cancel(); self?.onCancel?() },
+            onCopyQR: { NSPasteboard.general.clearContents(); NSPasteboard.general.setString($0.payload, forType: .string) },
+            onOpenQR: { [weak self] r in guard let url = BarcodeLinkPolicy.validatedWebURL(from: r.payload) else { return }; NSWorkspace.shared.open(url); self?.onCancel?() }
         )
-        let host = NSHostingView(rootView: toolbar)
-        host.wantsLayer = true
-        host.layer?.backgroundColor = NSColor.clear.cgColor
-        addSubview(host)
-        toolbarHost = host
-        layoutToolbar(for: rect)
-        window?.invalidateCursorRects(for: self)
-        needsDisplay = true
+        let host = NSHostingView(rootView: toolbar); host.wantsLayer = true; host.layer?.backgroundColor = NSColor.clear.cgColor
+        addSubview(host); toolbarHost = host; layoutToolbar(for: rect); window?.invalidateCursorRects(for: self); needsDisplay = true
 
         cancellables.removeAll()
-        store.$renderRevision
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.syncInlineEditorLifecycle()
-                self?.needsDisplay = true
-            }
-            .store(in: &cancellables)
-        Publishers.Merge(store.$tool.map { _ in () }, store.$selectedID.map { _ in () })
-            .receive(on: RunLoop.main)
-            .sink { [weak self] in
+        store.$renderRevision.receive(on: RunLoop.main).sink { [weak self] _ in
+            self?.textSession.syncLifecycle(); self?.syncLiveTextOverlay(); self?.needsDisplay = true
+        }.store(in: &cancellables)
+        Publishers.Merge4(store.$tool.map { _ in () }, store.$selectedID.map { _ in () }, store.$isLiveTextActive.map { _ in () }, store.$isTranslationActive.map { _ in () })
+            .receive(on: RunLoop.main).sink { [weak self] in
                 guard let self else { return }
-                self.syncInlineEditorLifecycle()
-                self.needsDisplay = true
-                if let selection = self.selection {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.layoutToolbar(for: selection)
-                    }
-                }
-            }
-            .store(in: &cancellables)
+                if self.editor?.isTranslationActive != true { self.hoveredTranslationBlockID = nil }
+                self.textSession.syncLifecycle(); self.syncLiveTextOverlay(); self.window?.invalidateCursorRects(for: self); self.needsDisplay = true
+                if let sel = self.selection { DispatchQueue.main.async { [weak self] in self?.layoutToolbar(for: sel) } }
+            }.store(in: &cancellables)
+        scheduleQRScan(for: captured.image)
+    }
 
-        // Silent background QR scan
-        qrTask?.cancel()
-        let imageToScan = captured.image
-        qrTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled else { return }
-            let results = (try? await BarcodeService.detect(image: imageToScan)) ?? []
-            guard !Task.isCancelled, let self else { return }
-            self.toolbarModel.qrResults = results
-            if let selection = self.selection {
-                self.layoutToolbar(for: selection)
-            }
+    func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect { CGRect(x: 0, y: 0, width: 1, height: 1) }
+
+    func exitIntelligenceModeIfActive() -> Bool {
+        guard let editor, editor.isIntelligenceActive else { return false }
+        editor.setIntelligenceActive(false); syncLiveTextOverlay(); window?.invalidateCursorRects(for: self); needsDisplay = true; return true
+    }
+
+    private func syncLiveTextOverlay() {
+        guard let editor, let selection else { return }
+        liveTextController.sync(in: self, below: toolbarHost, frame: selection, active: editor.isLiveTextActive, image: editor.document.image, delegate: self) { [weak self] analyzing in
+            self?.toolbarModel.isAnalyzingLiveText = analyzing
         }
     }
 
-    private func finishInline(_ makeOutcome: (CapturedImage, EditorStore) -> InteractiveCaptureOutcome) {
-        guard let captured = capturedResult, let editor else { return }
-        commitInlineText()
-        onCompleteOutcome?(makeOutcome(captured, editor))
-    }
-
-    private func finishQuickOCR(autoTranslate: Bool) {
-        guard let captured = capturedResult, let selection else { return }
-        commitInlineText()
-        let screenRect = window?.convertToScreen(convert(selection, to: nil)) ?? selection
-        onCompleteOutcome?(.quickOCR(captured, screenRect, autoTranslate))
-    }
-
-    func teardownInlineAnnotation() {
-        cancellables.removeAll()
+    private func scheduleQRScan(for image: CGImage) {
         qrTask?.cancel()
-        qrTask = nil
-        textSession.close()
-        interactionEngine.reset()
-        editor?.onCommitInlineText = nil
-        editor?.onCancelInlineText = nil
-        toolbarHost?.removeFromSuperview()
-        toolbarHost = nil
+        qrTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120)); guard !Task.isCancelled else { return }
+            let results = (try? await BarcodeService.detect(image: image)) ?? []
+            guard !Task.isCancelled, let self else { return }
+            self.toolbarModel.qrResults = results; if let cur = self.selection { self.layoutToolbar(for: cur) }
+        }
     }
 
-    private func syncInlineEditorLifecycle() {
-        textSession.syncLifecycle()
+    private func finishInline(_ make: (CapturedImage, EditorStore) -> InteractiveCaptureOutcome) {
+        guard let captured = capturedResult, let editor else { return }; textSession.commit(); onCompleteOutcome?(make(captured, editor))
     }
-
-    var isEditingHexField: Bool { editor?.isEditingHexField == true }
+    func teardownInlineAnnotation() {
+        cancellables.removeAll(); qrTask?.cancel(); qrTask = nil; liveTextController.tearDown(); textSession.close(); interactionEngine.reset()
+        editor?.onCommitInlineText = nil; editor?.onCancelInlineText = nil; toolbarHost?.removeFromSuperview(); toolbarHost = nil
+    }
 
     func handleKeyboardShortcut(event: NSEvent) -> Bool {
-        if textSession.isActive || isEditingHexField {
-            // Let NSTextField + NSTextFieldDelegate handle all keys (IME-safe Enter/Esc/Delete)
-            return false
-        }
+        if textSession.isActive || isEditingHexField { return false }
         guard let editor, let capturedResult else { return false }
-        if event.keyCode == 36 || event.keyCode == 76 {
-            onCompleteOutcome?(.copy(capturedResult, editor))
-            return true
+        if event.keyCode == 36 || event.keyCode == 76 { onCompleteOutcome?(.copy(capturedResult, editor)); return true }
+        if event.modifierFlags.contains(.command), let chars = event.charactersIgnoringModifiers?.lowercased() {
+            if chars == "z" { if event.modifierFlags.contains(.shift) { editor.redo() } else { editor.undo() }; needsDisplay = true; return true }
+            if chars == "s" { onCompleteOutcome?(.save(capturedResult, editor)); return true }
         }
-        if event.modifierFlags.contains(.command),
-           let chars = event.charactersIgnoringModifiers?.lowercased() {
-            if chars == "z" {
-                if event.modifierFlags.contains(.shift) { editor.redo() } else { editor.undo() }
-                needsDisplay = true
-                return true
+        if event.keyCode == 51 || event.keyCode == 117 { editor.deleteSelected(); needsDisplay = true; return true }
+        if canAdjustSelection, let selection {
+            let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
+            let delta: CGPoint? = switch event.keyCode { case 123, 0: CGPoint(x: -step, y: 0); case 124, 2: CGPoint(x: step, y: 0); case 125, 1: CGPoint(x: 0, y: -step); case 126, 13: CGPoint(x: 0, y: step); default: nil }
+            if let delta {
+                let moved = SelectionRectGeometry.move(selection, delta: delta, in: bounds)
+                self.selection = moved; applyRecroppedSelection(moved); layoutToolbar(for: moved); needsDisplay = true; return true
             }
-            if chars == "s" {
-                onCompleteOutcome?(.save(capturedResult, editor))
-                return true
-            }
-        }
-        if event.keyCode == 51 || event.keyCode == 117 {
-            editor.deleteSelected()
-            needsDisplay = true
-            return true
         }
         return false
     }
 
     private func layoutToolbar(for rect: NSRect) {
-        guard let toolbarHost else { return }
-        toolbarHost.layoutSubtreeIfNeeded()
-        let fitting = toolbarHost.fittingSize
-        let width = max(480, fitting.width)
-        let height = max(56, fitting.height)
-        var x = rect.midX - width / 2
-        x = max(12, min(bounds.width - width - 12, x))
-        var y = rect.minY - height - 10
-        if y < 12 {
-            y = rect.maxY + 10
-            if y + height > bounds.height - 12 {
-                y = max(12, rect.minY + 12)
-            }
-        }
-        toolbarHost.frame = NSRect(x: x, y: y, width: width, height: height)
+        guard let toolbarHost else { return }; toolbarHost.layoutSubtreeIfNeeded()
+        let f = toolbarHost.fittingSize, w = max(480, f.width), h = max(56, f.height)
+        let x = max(12, min(bounds.width - w - 12, rect.midX - w / 2))
+        var y = rect.minY - h - 10; if y < 12 { y = rect.maxY + 10; if y + h > bounds.height - 12 { y = max(12, rect.minY + 12) } }
+        toolbarHost.frame = NSRect(x: x, y: y, width: w, height: h)
     }
 
-    // MARK: - Inline Annotation Canvas Mouse Handling
-
     private func handleAnnotatingMouseDown(_ event: NSEvent) {
-        if textSession.isActive { commitInlineText() }
+        if textSession.isActive { textSession.commit() }
         guard let selection, let editor, let capturedResult else { return }
-        let localInView = convert(event.locationInWindow, from: nil)
-        guard selection.contains(localInView) else { return }
-        let point = docPoint(fromViewPoint: localInView, selection: selection, docSize: editor.document.canvasSize)
-
+        if editor.isLiveTextActive { return }
+        let local = convert(event.locationInWindow, from: nil)
+        if editor.isTranslationActive {
+            if !editor.translationStore.showingOriginal, !editor.translationStore.blocks.isEmpty,
+               let hit = TranslationOverlayRenderer.hitTest(at: local, blocks: editor.translationStore.blocks, in: selection) {
+                editor.translationStore.copyBlock(hit)
+            }
+            return
+        }
+        if canAdjustSelection {
+            if let h = selectionHandlePoints(for: selection).first(where: { hypot(local.x - $0.1.x, local.y - $0.1.y) <= 8.0 })?.0 { dragMode = .resize(h, local, selection); return }
+            if selection.contains(local) { if event.clickCount == 2 { onCompleteOutcome?(.copy(capturedResult, editor)); return }; dragMode = .move(local, selection); return }
+        }
+        guard selection.contains(local) else { return }
+        let pt = docPoint(local, in: selection, docSize: editor.document.canvasSize)
         if event.clickCount == 2 {
-            if let textAnn = editor.document.hitTestAnnotation(at: point, matching: .text) {
-                editor.selectAnnotation(id: textAnn.id)
-                textSession.begin(textAnn, isDraft: false)
-                return
-            }
-            if editor.tool == .select {
-                // Double-click empty area in select mode copies & finishes
-                onCompleteOutcome?(.copy(capturedResult, editor))
-                return
-            }
+            if let textAnn = editor.document.hitTestAnnotation(at: pt, matching: .text) { editor.selectAnnotation(id: textAnn.id); textSession.begin(textAnn, isDraft: false); return }
+            if editor.tool == .select { onCompleteOutcome?(.copy(capturedResult, editor)); return }
         }
-
-        interactionEngine.begin(at: point, in: editor) { [weak self] draft in
-            self?.textSession.begin(draft, isDraft: true)
-        }
-        layoutToolbar(for: selection)
-        needsDisplay = true
+        interactionEngine.begin(at: pt, in: editor) { [weak self] in self?.textSession.begin($0, isDraft: true) }
+        layoutToolbar(for: selection); needsDisplay = true
     }
 
     private func handleAnnotatingMouseDragged(_ event: NSEvent) {
-        guard let selection, let editor else { return }
+        guard let selection, let editor, !editor.isIntelligenceActive else { return }
         let local = convert(event.locationInWindow, from: nil)
-        let point = docPoint(fromViewPoint: local, selection: selection, docSize: editor.document.canvasSize)
-        interactionEngine.update(to: point, square: event.modifierFlags.contains(.shift), in: editor)
+        switch dragMode {
+        case .move(let sm, let sr): let next = SelectionRectGeometry.move(sr, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds); self.selection = next; layoutToolbar(for: next); needsDisplay = true; return
+        case .resize(let h, let sm, let sr): let next = SelectionRectGeometry.resize(sr, handle: h, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds); self.selection = next; layoutToolbar(for: next); needsDisplay = true; return
+        case .none: break
+        }
+        interactionEngine.update(to: docPoint(local, in: selection, docSize: editor.document.canvasSize), square: event.modifierFlags.contains(.shift), in: editor)
         needsDisplay = true
     }
 
     private func handleAnnotatingMouseUp() {
-        guard let editor, let selection else { return }
-        interactionEngine.finish(in: editor, isInlineTextActive: textSession.isActive)
-        layoutToolbar(for: selection)
-        needsDisplay = true
+        guard let editor, let selection, !editor.isIntelligenceActive else { return }
+        if case .none = dragMode { interactionEngine.finish(in: editor, isInlineTextActive: textSession.isActive); layoutToolbar(for: selection); needsDisplay = true; return }
+        dragMode = .none; applyRecroppedSelection(selection); layoutToolbar(for: selection); window?.invalidateCursorRects(for: self); needsDisplay = true
     }
 
-    private func commitInlineText() {
-        textSession.commit()
+    private func applyRecroppedSelection(_ rect: NSRect) {
+        guard let editor else { return }
+        let localCG = ScreenRect(x: rect.origin.x, y: snapshot.cgFrame.height - rect.origin.y - rect.height, width: rect.width, height: rect.height)
+        guard let recropped = try? CaptureService.crop(snapshot: snapshot, localRect: localCG) else { return }
+        capturedResult = recropped; editor.replaceBaseImage(recropped.image, scale: recropped.scale); scheduleQRScan(for: recropped.image)
     }
 
-    private func cancelInlineText() {
-        textSession.cancel()
+    private func selectionHandlePoints(for r: NSRect) -> [(SelectionEdgeHandle, NSPoint)] {
+        [(.topLeft, .init(x: r.minX, y: r.maxY)), (.top, .init(x: r.midX, y: r.maxY)), (.topRight, .init(x: r.maxX, y: r.maxY)), (.right, .init(x: r.maxX, y: r.midY)),
+         (.bottomRight, .init(x: r.maxX, y: r.minY)), (.bottom, .init(x: r.midX, y: r.minY)), (.bottomLeft, .init(x: r.minX, y: r.minY)), (.left, .init(x: r.minX, y: r.midY))]
     }
 
-    // MARK: - Loupe & Helpers
+    private func drawSelectionSizeBadge(for rect: NSRect) {
+        let label = "\(Int((rect.width * snapshot.scale).rounded())) × \(Int((rect.height * snapshot.scale).rounded())) px" as NSString
+        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.white]
+        let sz = label.size(withAttributes: attrs), bw = sz.width + 14, bh = sz.height + 6
+        var y = rect.maxY + 6; if y + bh > bounds.height - 6 { y = max(6, rect.maxY - bh - 6) }
+        let badge = NSRect(x: max(6, min(bounds.width - bw - 6, rect.minX)), y: y, width: bw, height: bh)
+        NSColor.black.withAlphaComponent(0.72).setFill(); NSBezierPath(roundedRect: badge, xRadius: 5, yRadius: 5).fill()
+        label.draw(at: NSPoint(x: badge.minX + 7, y: badge.minY + 3), withAttributes: attrs)
+    }
 
     private func drawLoupe(at point: NSPoint) {
-        let loupeSize: CGFloat = 120
-        let infoHeight: CGFloat = 38
-        let totalHeight = loupeSize + infoHeight
-        var originX = point.x + 18
-        var originY = point.y - totalHeight - 18
-        if originX + loupeSize > bounds.width - 8 {
-            originX = point.x - loupeSize - 18
-        }
-        if originY < 8 {
-            originY = point.y + 18
-        }
-        let loupeRect = NSRect(x: originX, y: originY + infoHeight, width: loupeSize, height: loupeSize)
-        let infoRect = NSRect(x: originX, y: originY, width: loupeSize, height: infoHeight)
-        let cardRect = NSRect(x: originX, y: originY, width: loupeSize, height: totalHeight)
-
-        let px = Int((point.x * snapshot.scale).rounded(.down))
-        let py = Int(((snapshot.cgFrame.height - point.y) * snapshot.scale).rounded(.down))
-        let gridRadius = 5 // 11x11 pixels
-        let sampleSide = gridRadius * 2 + 1
-        let cell = loupeSize / CGFloat(sampleSide)
-
-        NSGraphicsContext.saveGraphicsState()
-        let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: 8, yRadius: 8)
-        cardPath.addClip()
-
-        NSColor(white: 0.12, alpha: 0.92).setFill()
-        cardRect.fill()
-
-        let srcX = max(0, min(snapshot.image.width - sampleSide, px - gridRadius))
-        let srcY = max(0, min(snapshot.image.height - sampleSide, py - gridRadius))
-        if let patch = snapshot.image.cropping(to: CGRect(x: srcX, y: srcY, width: sampleSide, height: sampleSide)),
-           let cgContext = NSGraphicsContext.current?.cgContext {
-            cgContext.saveGState()
-            cgContext.interpolationQuality = .none
-            cgContext.draw(patch, in: loupeRect)
-            cgContext.restoreGState()
-        }
-
-        // Crosshair on center pixel
-        let centerRect = NSRect(
-            x: loupeRect.minX + CGFloat(gridRadius) * cell,
-            y: loupeRect.minY + CGFloat(gridRadius) * cell,
-            width: cell,
-            height: cell
-        )
-        NSColor.white.setStroke()
-        let cross = NSBezierPath(rect: centerRect)
-        cross.lineWidth = 1.5
-        cross.stroke()
-
-        // Info panel
         let sampled = sampleColorAtCursor() ?? SampledPixelColor(red: 0, green: 0, blue: 0)
-        let swatchRect = NSRect(x: infoRect.minX + 7, y: infoRect.maxY - 17, width: 11, height: 11)
-        NSColor(
-            calibratedRed: Double(sampled.red) / 255,
-            green: Double(sampled.green) / 255,
-            blue: Double(sampled.blue) / 255,
-            alpha: 1
-        ).setFill()
-        NSBezierPath(roundedRect: swatchRect, xRadius: 2, yRadius: 2).fill()
+        let label = selection.map { "\(Int(($0.width * snapshot.scale).rounded())) × \(Int(($0.height * snapshot.scale).rounded())) px" }
+            ?? (useRGBFormat ? sampled.rgbString : sampled.hexString)
+        let labelAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.white]
+        let labelSize = (label as NSString).size(withAttributes: labelAttrs)
 
-        let colorLabel = useRGBFormat ? sampled.rgbString : sampled.hexString
-        (colorLabel as NSString).draw(
-            at: NSPoint(x: swatchRect.maxX + 5, y: infoRect.maxY - 18),
-            withAttributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
-                .foregroundColor: NSColor.white
-            ]
-        )
+        let lensSide: CGFloat = 112, gap: CGFloat = 6, pillH: CGFloat = 26
+        let pillW = max(112, ceil(labelSize.width) + 36), boxW = max(lensSide, pillW), totalH = lensSide + gap + pillH
+        var ox = point.x + 18, oy = point.y - totalH - 18
+        if ox + boxW > bounds.width - 8 { ox = point.x - boxW - 18 }
+        if oy < 8 { oy = point.y + 18 }
 
-        let subText: String
-        if let selection {
-            let pw = Int((selection.width * snapshot.scale).rounded())
-            let ph = Int((selection.height * snapshot.scale).rounded())
-            subText = "\(pw)×\(ph) px"
-        } else {
-            subText = "C 复制 · Tab 切换"
-        }
-        (subText as NSString).draw(
-            at: NSPoint(x: infoRect.minX + 7, y: infoRect.minY + 5),
-            withAttributes: [
-                .font: NSFont.systemFont(ofSize: 9.5),
-                .foregroundColor: NSColor.white.withAlphaComponent(0.75)
-            ]
-        )
+        let pillRect = NSRect(x: ox + (boxW - pillW) / 2, y: oy, width: pillW, height: pillH)
+        let lensRect = NSRect(x: ox + (boxW - lensSide) / 2, y: oy + pillH + gap, width: lensSide, height: lensSide)
+        let px = Int((point.x * snapshot.scale).rounded(.down)), py = Int(((snapshot.cgFrame.height - point.y) * snapshot.scale).rounded(.down))
+
+        // 1. Circular pixel lens with soft drop shadow & double ring (matches magnifier style)
+        let lensPath = NSBezierPath(ovalIn: lensRect)
+        let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(0.32); shadow.shadowBlurRadius = 10; shadow.shadowOffset = NSSize(width: 0, height: -2)
+        NSGraphicsContext.saveGraphicsState()
+        shadow.set(); NSColor(white: 0.10, alpha: 0.94).setFill(); lensPath.fill()
         NSGraphicsContext.restoreGraphicsState()
 
-        NSColor.white.withAlphaComponent(0.35).setStroke()
-        cardPath.lineWidth = 1
-        cardPath.stroke()
+        NSGraphicsContext.saveGraphicsState()
+        lensPath.addClip()
+        if let loupe = SelectionRectGeometry.loupeSample(pixelX: px, pixelY: py, imageWidth: snapshot.image.width, imageHeight: snapshot.image.height, radius: 5) {
+            if let patch = snapshot.image.cropping(to: CGRect(x: loupe.cropX, y: loupe.cropY, width: loupe.sampleWidth, height: loupe.sampleHeight)), let cg = NSGraphicsContext.current?.cgContext {
+                cg.saveGState(); cg.interpolationQuality = .none; cg.draw(patch, in: lensRect); cg.restoreGState()
+            }
+            let cw = lensSide / CGFloat(loupe.sampleWidth), ch = lensSide / CGFloat(loupe.sampleHeight)
+            let grid = NSBezierPath()
+            for col in 1..<loupe.sampleWidth {
+                let x = lensRect.minX + CGFloat(col) * cw
+                grid.move(to: NSPoint(x: x, y: lensRect.minY)); grid.line(to: NSPoint(x: x, y: lensRect.maxY))
+            }
+            for row in 1..<loupe.sampleHeight {
+                let y = lensRect.minY + CGFloat(row) * ch
+                grid.move(to: NSPoint(x: lensRect.minX, y: y)); grid.line(to: NSPoint(x: lensRect.maxX, y: y))
+            }
+            NSColor.white.withAlphaComponent(0.14).setStroke(); grid.lineWidth = 0.5; grid.stroke()
+
+            let crossRect = NSRect(x: lensRect.minX + CGFloat(loupe.crosshairCol) * cw, y: lensRect.minY + CGFloat(loupe.crosshairRowFromBottom) * ch, width: cw, height: ch)
+            let cross = NSBezierPath(rect: crossRect)
+            NSColor.black.withAlphaComponent(0.65).setStroke(); cross.lineWidth = 2.4; cross.stroke()
+            NSColor.white.setStroke(); cross.lineWidth = 1.4; cross.stroke()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        NSColor.black.withAlphaComponent(0.28).setStroke(); let outerRim = NSBezierPath(ovalIn: lensRect.insetBy(dx: -0.4, dy: -0.4)); outerRim.lineWidth = 0.8; outerRim.stroke()
+        NSColor.white.withAlphaComponent(0.95).setStroke(); let innerRim = NSBezierPath(ovalIn: lensRect.insetBy(dx: 0.6, dy: 0.6)); innerRim.lineWidth = 2.0; innerRim.stroke()
+
+        // 2. Capsule info pill with circular color swatch + monospaced value
+        let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: pillH / 2, yRadius: pillH / 2)
+        NSGraphicsContext.saveGraphicsState()
+        shadow.set(); NSColor(white: 0.10, alpha: 0.86).setFill(); pillPath.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        NSColor.white.withAlphaComponent(0.22).setStroke(); pillPath.lineWidth = 0.75; pillPath.stroke()
+
+        let swatchRect = NSRect(x: pillRect.minX + 8, y: pillRect.midY - 6, width: 12, height: 12)
+        let swatchPath = NSBezierPath(ovalIn: swatchRect)
+        NSColor(srgbRed: Double(sampled.red) / 255, green: Double(sampled.green) / 255, blue: Double(sampled.blue) / 255, alpha: 1).setFill()
+        swatchPath.fill()
+        NSColor.white.withAlphaComponent(0.35).setStroke(); swatchPath.lineWidth = 0.75; swatchPath.stroke()
+        (label as NSString).draw(at: NSPoint(x: swatchRect.maxX + 6, y: pillRect.midY - labelSize.height / 2), withAttributes: labelAttrs)
     }
 
-    private func docPoint(fromViewPoint point: NSPoint, selection: NSRect, docSize: CGSize) -> CGPoint {
-        CGPoint(
-            x: max(0, min(docSize.width, point.x - selection.minX)),
-            y: max(0, min(docSize.height, selection.maxY - point.y))
-        )
-    }
-
-    private func viewPoint(forDocPoint point: CGPoint, selection: NSRect) -> NSPoint {
-        NSPoint(x: selection.minX + point.x, y: selection.maxY - point.y)
-    }
-
-    private func normalizedRect(from start: NSPoint, to end: NSPoint, square: Bool) -> NSRect {
-        var width = abs(end.x - start.x)
-        var height = abs(end.y - start.y)
-        if square { width = max(width, height); height = width }
-        let x = end.x >= start.x ? start.x : start.x - width
-        let y = end.y >= start.y ? start.y : start.y - height
-        return NSRect(x: x, y: y, width: width, height: height).intersection(bounds)
+    private func docPoint(_ pt: NSPoint, in selection: NSRect, docSize: CGSize) -> CGPoint {
+        CGPoint(x: max(0, min(docSize.width, pt.x - selection.minX)), y: max(0, min(docSize.height, selection.maxY - pt.y)))
     }
 }

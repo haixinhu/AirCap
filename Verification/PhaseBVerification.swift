@@ -75,12 +75,59 @@ extension CaptureStore {
                 throw PhaseBError.unexpectedQR
             }
 
-            // 4. QuickOCRStore newline merge & state machine
-            let ocrStore = QuickOCRStore()
-            ocrStore.recognizedText = "第一行中文\n第二行中文\n\nHello\nworld"
-            ocrStore.mergeNewlines()
-            guard ocrStore.recognizedText == "第一行中文第二行中文\n\nHello world" else {
+            // 4. OCRTextFormatter newline merge
+            let merged = OCRTextFormatter.mergeNewlines("第一行中文\n第二行中文\n\nHello\nworld")
+            guard merged == "第一行中文第二行中文\n\nHello world" else {
                 throw PhaseBError.mergeNewlinesFailed
+            }
+
+            // 5. Property 18 (EditorStore): mode mutual exclusion, geometry resets & replaceBaseImage history clear
+            activeEditor.setBackdropEnabled(false)
+            for step in 0..<200 {
+                switch step % 6 {
+                case 0: activeEditor.setLiveTextActive(true)
+                case 1: activeEditor.setTranslationActive(true)
+                case 2: activeEditor.toggleBackdropPanel()
+                case 3: activeEditor.selectTool(.rectangle)
+                case 4: activeEditor.selectTool(.select)
+                default: activeEditor.setLiveTextActive(false)
+                }
+                let activeModes = (activeEditor.isBackdropPanelActive ? 1 : 0)
+                    + (activeEditor.isLiveTextActive ? 1 : 0)
+                    + (activeEditor.isTranslationActive ? 1 : 0)
+                guard activeModes <= 1 else { throw PhaseBError.modeInvariantFailed }
+            }
+            activeEditor.setLiveTextActive(true)
+            activeEditor.rotate()
+            guard !activeEditor.isLiveTextActive && !activeEditor.isTranslationActive else {
+                throw PhaseBError.modeInvariantFailed
+            }
+            activeEditor.setTranslationActive(true)
+            activeEditor.pendingCrop = CGRect(x: 10, y: 10, width: 120, height: 100)
+            activeEditor.applyCrop()
+            guard !activeEditor.isLiveTextActive && !activeEditor.isTranslationActive else {
+                throw PhaseBError.modeInvariantFailed
+            }
+            // Unified intelligence toggle defaults to Original (Live Text) and flips cleanly between Live Text and Translation
+            activeEditor.setIntelligenceActive(true)
+            guard activeEditor.isLiveTextActive && !activeEditor.isTranslationActive && activeEditor.isIntelligenceActive else {
+                throw PhaseBError.modeInvariantFailed
+            }
+            activeEditor.toggleTranslationInIntelligenceMode()
+            guard !activeEditor.isLiveTextActive && activeEditor.isTranslationActive && activeEditor.isIntelligenceActive else {
+                throw PhaseBError.modeInvariantFailed
+            }
+            activeEditor.toggleTranslationInIntelligenceMode()
+            guard activeEditor.isLiveTextActive && !activeEditor.isTranslationActive else {
+                throw PhaseBError.modeInvariantFailed
+            }
+            activeEditor.setIntelligenceActive(false)
+            guard !activeEditor.isIntelligenceActive else {
+                throw PhaseBError.modeInvariantFailed
+            }
+            activeEditor.replaceBaseImage(base, scale: 1)
+            guard !activeEditor.canUndo && !activeEditor.canRedo else {
+                throw PhaseBError.modeInvariantFailed
             }
 
             try "阶段 B 自动化验收通过：像素取色、选区标注无损移交深度编辑器、静默二维码检测与识字合并换行均通过\n".write(
@@ -139,6 +186,7 @@ private enum PhaseBError: LocalizedError {
     case handoffFailed
     case unexpectedQR
     case mergeNewlinesFailed
+    case modeInvariantFailed
 
     var errorDescription: String? {
         switch self {
@@ -149,6 +197,7 @@ private enum PhaseBError: LocalizedError {
         case .handoffFailed: "无损移交深度编辑器失败"
         case .unexpectedQR: "纯色测试图误检出二维码"
         case .mergeNewlinesFailed: "识字合并换行结果不符合预期"
+        case .modeInvariantFailed: "编辑器模式互斥或状态清理不变量失败"
         }
     }
 }

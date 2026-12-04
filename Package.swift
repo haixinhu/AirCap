@@ -20,7 +20,7 @@ let package = Package(
         .target(name: "CaptureKitEngine", dependencies: ["CoreFoundationKit"]),
         .target(name: "VisionIntelKit", dependencies: ["CoreFoundationKit"]),
         .target(name: "TranslationKit", dependencies: ["CoreFoundationKit"]),
-        .target(name: "OutputAndCloudKit", dependencies: ["CoreFoundationKit", "VisionIntelKit"]),
+        .target(name: "OutputAndCloudKit", dependencies: ["CoreFoundationKit", "VisionIntelKit", "TranslationKit"]),
         .target(name: "ImageProcessingKit", dependencies: ["CoreFoundationKit"]),
         .target(name: "AnnotationEditorKit", dependencies: ["CoreFoundationKit", "ImageProcessingKit"]),
         .target(

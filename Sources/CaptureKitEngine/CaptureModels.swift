@@ -38,23 +38,3 @@ public struct CaptureWindowDescriptor: Sendable {
     public let title: String
     public let ownerName: String
 }
-
-public struct LastCaptureRegion: Codable, Sendable {
-    public let displayID: CGDirectDisplayID
-    public let localRect: ScreenRect
-}
-
-public enum LastRegionStore {
-    private static let key = "lastCaptureRegion"
-
-    public static func save(_ region: LastCaptureRegion) {
-        if let data = try? JSONEncoder().encode(region) {
-            UserDefaults.standard.set(data, forKey: key)
-        }
-    }
-
-    public static func load() -> LastCaptureRegion? {
-        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
-        return try? JSONDecoder().decode(LastCaptureRegion.self, from: data)
-    }
-}

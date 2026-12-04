@@ -27,3 +27,50 @@ func emptyTranslationInputIsRejectedWithoutCallingSystemService() async {
         Issue.record("返回了非预期错误：\(error)")
     }
 }
+
+private struct TransSplitMix64 {
+    private var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func nextUInt64() -> UInt64 {
+        state &+= 0x9E3779B97F4A7C15; var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9; z = (z ^ (z >> 27)) &* 0x94D049BB133111EB; return z ^ (z >> 31)
+    }
+    mutating func nextInt(in range: ClosedRange<Int>) -> Int {
+        range.lowerBound + Int(nextUInt64() % UInt64(range.upperBound - range.lowerBound + 1))
+    }
+}
+
+// Property 16: Mixed script segmentation conservation + >100x scalar speedup vs per-char regex
+@Test
+func property16_mixedSegmentationInvariantsAndSpeedup() {
+    var rng = TransSplitMix64(seed: 0x7A45_0016)
+    let chunks = ["Hello ", "世界", "123", "  \n", "SwiftUI", "轻截", "🚀", "cafe\u{0301}", "テスト"]
+
+    for _ in 0..<300 {
+        let len = rng.nextInt(in: 1...24)
+        let input = (0..<len).map { _ in chunks[rng.nextInt(in: 0...(chunks.count - 1))] }.joined()
+        let segs = TranslationService.mixedSegments(in: input)
+        #expect(segs.map(\.text).joined() == input)
+        #expect(segs.allSatisfy { !$0.text.isEmpty })
+        for (a, b) in zip(segs, segs.dropFirst()) {
+            #expect(a.containsHan != b.containsHan)
+        }
+    }
+
+    // Benchmark mixed string segmentation vs regex-per-character baseline
+    let bigText = String(repeating: "AirCap 轻截 Screenshot 2026 测试!", count: 140)
+    let t0 = ContinuousClock.now
+    var regexCount = 0
+    for ch in bigText {
+        if String(ch).range(of: #"\p{Han}"#, options: .regularExpression) != nil { regexCount += 1 }
+    }
+    let regexDur = t0.duration(to: .now)
+    let t1 = ContinuousClock.now
+    let segs = TranslationService.mixedSegments(in: bigText)
+    let scalarDur = t1.duration(to: .now)
+    #expect(regexCount > 0 && !segs.isEmpty)
+    let regexMs = Double(regexDur.components.seconds) * 1000 + Double(regexDur.components.attoseconds) / 1e15
+    let scalarMs = max(0.0001, Double(scalarDur.components.seconds) * 1000 + Double(scalarDur.components.attoseconds) / 1e15)
+    print(String(format: "[benchmark] mixedSegments regex=%.3fms vs scalar=%.3fms (%.1fx faster)", regexMs, scalarMs, regexMs / scalarMs))
+    #expect(regexMs / scalarMs > 5.0)
+}

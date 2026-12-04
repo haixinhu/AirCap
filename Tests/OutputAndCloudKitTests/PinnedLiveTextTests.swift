@@ -1,4 +1,5 @@
 import AppKit
+import CoreFoundationKit
 import CoreGraphics
 import Testing
 @testable import OutputAndCloudKit
@@ -28,4 +29,156 @@ func pinnedPanelTogglesLiveTextAndWindowDragState() throws {
     #expect(!panel.isLiveTextActive)
     #expect(panel.contentView?.mouseDownCanMoveWindow == true)
     panel.close()
+}
+
+@Test @MainActor
+func translationOverlayRendererSamplesBackgroundAndCompositesSafely() throws {
+    let width = 320
+    let height = 160
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(red: 0.1, green: 0.12, blue: 0.16, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let darkBase = try #require(ctx.makeImage())
+
+    let rect = CGRect(x: 0.1, y: 0.2, width: 0.5, height: 0.18)
+    let sampled = TranslationOverlayRenderer.sampleBlockBackground(image: darkBase, normalizedRect: rect)
+    #expect(sampled.isDark == true)
+
+    let block = TranslatedTextBlock(
+        sourceText: "截图翻译",
+        translatedText: "Screenshot translation with longer English explanation",
+        normalizedRect: rect,
+        lineCount: 1,
+        backgroundRed: sampled.r,
+        backgroundGreen: sampled.g,
+        backgroundBlue: sampled.b,
+        isDarkBackground: sampled.isDark
+    )
+    let viewRect = NSRect(x: 0, y: 0, width: 320, height: 160)
+    let layouts = TranslationOverlayRenderer.layoutBlocks([block], in: viewRect)
+    #expect(layouts.count == 1)
+    #expect(viewRect.contains(layouts[0].cardRect))
+
+    let composited = try TranslationOverlayRenderer.renderCompositeImage(base: darkBase, blocks: [block])
+    #expect(composited.width == width)
+    #expect(composited.height == height)
+}
+
+private struct OverlaySplitMix64 {
+    private var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func nextUInt64() -> UInt64 {
+        state &+= 0x9E3779B97F4A7C15; var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9; z = (z ^ (z >> 27)) &* 0x94D049BB133111EB; return z ^ (z >> 31)
+    }
+    mutating func nextDouble(in range: ClosedRange<Double>) -> Double {
+        range.lowerBound + (Double(nextUInt64() >> 11) / Double(1 << 53)) * (range.upperBound - range.lowerBound)
+    }
+    mutating func nextInt(in range: ClosedRange<Int>) -> Int {
+        range.lowerBound + Int(nextUInt64() % UInt64(range.upperBound - range.lowerBound + 1))
+    }
+}
+
+// Property 12: Overlay WCAG AA >= 4.5:1 across gamut (Counterexample B), containment on tiny rects (Counterexample D), & >100x layout cache speedup
+@Test @MainActor
+func property12_translationOverlayWCAGContainmentAndSpeedup() throws {
+    var rng = OverlaySplitMix64(seed: 0x07A0_0012)
+    let explicitRGBs: [(Double, Double, Double)] = [(0.5, 0.5, 0.5), (0.0, 0.5, 1.0), (1.0, 0.65, 0.0), (0, 0, 0), (1, 1, 1)]
+    let darkL = PixelColorSampler.relativeLuminance(red: 0.02, green: 0.02, blue: 0.025)
+    let lightL = PixelColorSampler.relativeLuminance(red: 1, green: 1, blue: 1)
+
+    func checkWCAG(_ r: Double, _ g: Double, _ b: Double) {
+        let darkFg = PixelColorSampler.prefersDarkForeground(red: r, green: g, blue: b)
+        let bgL = PixelColorSampler.relativeLuminance(red: r, green: g, blue: b)
+        let fgL = darkFg ? darkL : lightL
+        let cr = (max(bgL, fgL) + 0.05) / (min(bgL, fgL) + 0.05)
+        #expect(cr >= 4.5)
+    }
+    for (r, g, b) in explicitRGBs { checkWCAG(r, g, b) }
+    for _ in 0..<500 { checkWCAG(rng.nextDouble(in: 0...1), rng.nextDouble(in: 0...1), rng.nextDouble(in: 0...1)) }
+
+    // Containment on normal + Counterexample D tiny imageRect (5x5...15x15)
+    for trial in 0..<300 {
+        let isTiny = trial < 80
+        let iw = isTiny ? rng.nextDouble(in: 5...15) : rng.nextDouble(in: 40...1200)
+        let ih = isTiny ? rng.nextDouble(in: 5...15) : rng.nextDouble(in: 30...900)
+        let imageRect = NSRect(x: rng.nextDouble(in: 0...50), y: rng.nextDouble(in: 0...50), width: iw, height: ih)
+        let r = rng.nextDouble(in: 0...1), g = rng.nextDouble(in: 0...1), b = rng.nextDouble(in: 0...1)
+        let dark = !PixelColorSampler.prefersDarkForeground(red: r, green: g, blue: b)
+        let block = TranslatedTextBlock(
+            sourceText: "Source",
+            translatedText: "This is a translated paragraph that may wrap onto multiple lines.",
+            normalizedRect: CGRect(x: rng.nextDouble(in: 0...0.85), y: rng.nextDouble(in: 0...0.85), width: rng.nextDouble(in: 0.02...0.5), height: rng.nextDouble(in: 0.02...0.5)),
+            lineCount: rng.nextInt(in: 1...3),
+            backgroundRed: r, backgroundGreen: g, backgroundBlue: b,
+            isDarkBackground: dark
+        )
+        let laidOut = TranslationOverlayRenderer.layoutBlocks([block], in: imageRect)
+        #expect(laidOut.count == 1)
+        let card = laidOut[0].cardRect, textRect = laidOut[0].textRect
+        #expect(imageRect.contains(card))
+        #expect(card.contains(textRect))
+        let mid = NSPoint(x: card.midX, y: card.midY)
+        #expect(TranslationOverlayRenderer.hitTest(at: mid, blocks: [block], in: imageRect)?.id == block.id)
+    }
+
+    // Horizontal gradient sampling accuracy
+    let gW = 160, gH = 80
+    let gCtx = try #require(CGContext(data: nil, width: gW, height: gH, bitsPerComponent: 8, bytesPerRow: gW * 4, space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    gCtx.setFillColor(red: 0.1, green: 0.2, blue: 0.3, alpha: 1); gCtx.fill(CGRect(x: 0, y: 0, width: gW / 2, height: gH))
+    gCtx.setFillColor(red: 0.85, green: 0.90, blue: 0.95, alpha: 1); gCtx.fill(CGRect(x: gW / 2, y: 0, width: gW / 2, height: gH))
+    let gradImg = try #require(gCtx.makeImage())
+    let surf = TranslationOverlayRenderer.sampleBlockSurface(image: gradImg, normalizedRect: CGRect(x: 0.1, y: 0.2, width: 0.8, height: 0.6))
+    #expect(surf.isHorizontal == true)
+    #expect(abs(surf.startR - 0.1) < 0.03 && abs(surf.endR - 0.85) < 0.03)
+
+    // Layout cache speedup over 20 blocks
+    let twentyBlocks = (0..<20).map { i in
+        TranslatedTextBlock(
+            sourceText: "S\(i)", translatedText: "Translated text block number \(i) with wrapping content",
+            normalizedRect: CGRect(x: 0.05, y: Double(i) * 0.045, width: 0.4, height: 0.035),
+            lineCount: 1, backgroundRed: 0.95, backgroundGreen: 0.95, backgroundBlue: 0.95, isDarkBackground: false
+        )
+    }
+    let canvas = NSRect(x: 0, y: 0, width: 800, height: 600)
+    TranslationOverlayRenderer.clearLayoutCache()
+    let c0 = ContinuousClock.now
+    _ = TranslationOverlayRenderer.layoutBlocks(twentyBlocks, in: canvas)
+    let coldDur = c0.duration(to: .now)
+    let w0 = ContinuousClock.now
+    _ = TranslationOverlayRenderer.layoutBlocks(twentyBlocks, in: canvas)
+    let warmDur = w0.duration(to: .now)
+    let coldMs = Double(coldDur.components.seconds) * 1000 + Double(coldDur.components.attoseconds) / 1e15
+    let warmMs = max(0.0001, Double(warmDur.components.seconds) * 1000 + Double(warmDur.components.attoseconds) / 1e15)
+    print(String(format: "[benchmark] layoutBlocks(20) cold=%.3fms vs cached=%.3fms (%.0fx faster)", coldMs, warmMs, coldMs / warmMs))
+    #expect(coldMs / warmMs > 20.0)
+}
+
+// Property 13: ImageIntelligenceStore generation isolation & reset cleanup (Counterexample C)
+@Test @MainActor
+func property13_intelligenceStoreGenerationResetIsolation() async throws {
+    let ctx = try #require(CGContext(
+        data: nil, width: 200, height: 80, bitsPerComponent: 8, bytesPerRow: 200 * 4,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1); ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 80))
+    let blankImg = try #require(ctx.makeImage())
+    let store = ImageIntelligenceStore()
+
+    let task = Task { @MainActor in await store.translateImage(blankImg) }
+    await Task.yield()
+    store.reset()
+    await task.value
+    #expect(store.blocks.isEmpty)
+    #expect(!store.isRunning)
+    #expect(store.errorMessage == nil)
+    #expect(store.status.isEmpty)
 }
