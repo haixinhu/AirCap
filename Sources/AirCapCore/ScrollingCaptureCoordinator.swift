@@ -7,8 +7,9 @@ import ImageProcessingKit
 import SwiftUI
 
 public enum ScrollingCaptureOutcome: Sendable {
-    case finish(CapturedImage)
+    case copy(CapturedImage)
     case save(CapturedImage)
+    case edit(CapturedImage)
 }
 
 public struct ScrollingCaptureTarget: Sendable, Equatable {
@@ -136,7 +137,7 @@ final class ScrollingHUDModel: ObservableObject {
         case .initialized, .appended, .prepended, .stationary:
             if !progress.isPaused {
                 phase = .capturing
-                statusHint = "上下滚动即可延展，完成后点 ✓ 或保存"
+                statusHint = "上下滚动即可延展，点 ✓ 直接复制"
             }
         }
     }
@@ -208,6 +209,7 @@ private struct ScrollingFinishButton: View {
 private struct ScrollingCaptureHUDView: View {
     @ObservedObject var model: ScrollingHUDModel
     let onCancel: () -> Void
+    let onEdit: () -> Void
     let onSave: () -> Void
     let onFinish: () -> Void
 
@@ -259,10 +261,10 @@ private struct ScrollingCaptureHUDView: View {
                             Image(nsImage: thumbnail)
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)
-                                .frame(maxWidth: 164, maxHeight: 356)
+                                .frame(maxWidth: 180, maxHeight: 356)
                                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         }
-                        .frame(width: 168)
+                        .frame(width: 184)
                         .frame(maxHeight: 360)
                         .fixedSize(horizontal: true, vertical: true)
                         .overlay(
@@ -273,7 +275,7 @@ private struct ScrollingCaptureHUDView: View {
                     } else {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(Color.primary.opacity(0.05))
-                            .frame(width: 168, height: 120)
+                            .frame(width: 184, height: 120)
                             .overlay {
                                 ProgressView()
                                     .controlSize(.small)
@@ -282,23 +284,32 @@ private struct ScrollingCaptureHUDView: View {
                     }
                 }
 
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     LiquidGlassIconButton(
                         symbol: "xmark",
                         help: "取消 (Esc)",
                         isDisabled: model.phase == .finalizing,
-                        size: 30,
-                        height: 30,
-                        iconSize: 13,
+                        size: 28,
+                        height: 28,
+                        iconSize: 12.5,
                         action: onCancel
                     )
                     LiquidGlassIconButton(
-                        symbol: "square.and.arrow.down",
-                        help: "保存为 PNG 图片",
+                        symbol: "slider.horizontal.3",
+                        help: "在编辑器中标注",
                         isDisabled: !model.canComplete,
-                        size: 30,
-                        height: 30,
-                        iconSize: 13.5,
+                        size: 28,
+                        height: 28,
+                        iconSize: 12.5,
+                        action: onEdit
+                    )
+                    LiquidGlassIconButton(
+                        symbol: "square.and.arrow.down",
+                        help: "保存图片",
+                        isDisabled: !model.canComplete,
+                        size: 28,
+                        height: 28,
+                        iconSize: 13,
                         action: onSave
                     )
                     Spacer(minLength: 4)
@@ -307,11 +318,11 @@ private struct ScrollingCaptureHUDView: View {
                         isDisabled: !model.canComplete,
                         action: onFinish
                     )
-                    .help(model.hasExtendedContent ? "完成长截图并进入编辑" : "滚动页面以延展内容，也可直接完成")
+                    .help(model.hasExtendedContent ? "完成并复制到剪贴板" : "滚动页面延展内容后点此复制，也可直接复制")
                 }
             }
             .padding(12)
-            .frame(width: 196)
+            .frame(width: 214)
             .glassEffect(.regular, in: .rect(cornerRadius: 16))
         }
         .padding(8)
@@ -414,12 +425,13 @@ public final class ScrollingCaptureCoordinator {
         let hudView = ScrollingCaptureHUDView(
             model: model,
             onCancel: { [weak self] in self?.cancel() },
+            onEdit: { [weak self] in self?.edit() },
             onSave: { [weak self] in self?.save() },
             onFinish: { [weak self] in self?.finish() }
         )
         let screenVisible = (NSScreen.screens.first(where: { $0.frame.intersects(target.screenRect) }) ?? NSScreen.main)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let initialSize = NSSize(width: 212, height: 480)
+        let initialSize = NSSize(width: 230, height: 480)
         let initialFrame = Self.hudFrame(forSelection: target.screenRect, hudSize: initialSize, inVisibleFrame: screenVisible)
         let panel = ScrollingFloatingHUDPanel(contentRect: initialFrame, rootView: hudView)
         hudPanel = panel
@@ -586,15 +598,25 @@ public final class ScrollingCaptureCoordinator {
         }
     }
 
+    private enum CompletionMode {
+        case copy
+        case save
+        case edit
+    }
+
     func finish() {
-        complete(saveDirectly: false)
+        complete(mode: .copy)
     }
 
     func save() {
-        complete(saveDirectly: true)
+        complete(mode: .save)
     }
 
-    private func complete(saveDirectly: Bool) {
+    func edit() {
+        complete(mode: .edit)
+    }
+
+    private func complete(mode: CompletionMode) {
         guard let stitcher, hudModel?.phase != .finalizing else { return }
         hudModel?.phase = .finalizing
         hudModel?.statusHint = "正在合成长截图…"
@@ -623,7 +645,14 @@ public final class ScrollingCaptureCoordinator {
                 let cont = self.continuation
                 self.continuation = nil
                 self.teardownUIAndState(cancelStitcher: false)
-                cont?.resume(returning: saveDirectly ? .save(result) : .finish(result))
+                switch mode {
+                case .copy:
+                    cont?.resume(returning: .copy(result))
+                case .save:
+                    cont?.resume(returning: .save(result))
+                case .edit:
+                    cont?.resume(returning: .edit(result))
+                }
             } catch {
                 self.failAndCleanup(error: error)
             }

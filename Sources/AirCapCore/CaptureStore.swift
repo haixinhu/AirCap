@@ -151,15 +151,21 @@ public final class CaptureStore: ObservableObject {
 
     private func handleScrollingOutcome(_ outcome: ScrollingCaptureOutcome) async {
         switch outcome {
-        case .finish(let result):
+        case .copy(let result):
             present(result)
-            showMainWindow()
+            await copyImage()
+            if !isEditorWindowVisible && !hasCompletedCurrentSession {
+                handleEditorSessionEnded()
+            }
         case .save(let result):
             present(result)
             await saveImage()
             if !isEditorWindowVisible && !hasCompletedCurrentSession {
                 handleEditorSessionEnded()
             }
+        case .edit(let result):
+            present(result)
+            showMainWindow()
         }
     }
 
