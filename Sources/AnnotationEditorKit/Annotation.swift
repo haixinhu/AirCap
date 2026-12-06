@@ -13,6 +13,7 @@ public enum AnnotationKind: String, Sendable, CaseIterable {
     case arrow, rectangle, ellipse, text, counter, blur, freehand, magnifier, spotlight
 
     public var isBackgroundEffect: Bool { self == .blur || self == .spotlight }
+    public var supportsFill: Bool { self == .rectangle || self == .ellipse }
 }
 
 public enum EffectShape: String, Sendable, Equatable {
@@ -29,6 +30,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
     public var points: [CGPoint]
     public var counterNumber: Int
     public var effectShape: EffectShape
+    public var isFilled: Bool
     public var textBackground: RGBAColor?
 
     public init(
@@ -36,13 +38,14 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         color: RGBAColor = .red, lineWidth: Double = 4, text: String = "", textSize: Double = 24,
         points: [CGPoint] = [], dimOpacity: Double = 0.55, counterNumber: Int = 1,
         blurIntensity: Double = 1.0, magnification: Double = 2.0, effectShape: EffectShape? = nil,
-        textBackground: RGBAColor? = nil
+        isFilled: Bool = false, textBackground: RGBAColor? = nil
     ) {
         self.id = id; self.kind = kind; self.start = start; self.end = end; self.color = color
         self.lineWidth = lineWidth; self.text = text; self.textSize = textSize; self.points = points
         self.dimOpacity = dimOpacity; self.counterNumber = counterNumber; self.blurIntensity = blurIntensity
         self.magnification = magnification
         self.effectShape = effectShape ?? (kind == .magnifier ? .oval : .roundedRect)
+        self.isFilled = isFilled
         self.textBackground = textBackground
     }
 
@@ -72,6 +75,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         case .arrow:
             return Self.segmentDistance(point, start, end) <= max(8, lineWidth + 4)
         case .rectangle:
+            if isFilled { return bounds.insetBy(dx: -6, dy: -6).contains(point) }
             let tol = max(8.0, lineWidth / 2 + 5), outer = bounds.insetBy(dx: -tol, dy: -tol), inner = bounds.insetBy(dx: tol, dy: tol)
             return inner.width > 0 && inner.height > 0 ? (outer.contains(point) && !inner.contains(point)) : outer.contains(point)
         case .ellipse:
@@ -79,6 +83,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
             guard rx > 2, ry > 2 else { return bounds.insetBy(dx: -8, dy: -8).contains(point) }
             let dx = point.x - bounds.midX, dy = point.y - bounds.midY, tol = max(8.0, lineWidth / 2 + 5)
             let outer = (dx * dx) / ((rx + tol) * (rx + tol)) + (dy * dy) / ((ry + tol) * (ry + tol))
+            if isFilled { return outer <= 1.0 }
             let irx = max(1.0, rx - tol), iry = max(1.0, ry - tol)
             let inner = (dx * dx) / (irx * irx) + (dy * dy) / (iry * iry)
             return outer <= 1.0 && (rx <= tol || ry <= tol || inner >= 1.0)

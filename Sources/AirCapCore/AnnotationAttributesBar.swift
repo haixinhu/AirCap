@@ -113,6 +113,18 @@ struct AnnotationAttributesBar: View {
             case .shape:
                 LiquidGlassDivider()
                 LiquidGlassOptionStrip(selection: $store.lineWidth, presets: Self.strokeSizes, tolerance: 1.3) { store.applyLiveLineWidth(isEditing: false) }
+                if store.isFillableShapeContext {
+                    LiquidGlassDivider()
+                    GlassActionPillButton(
+                        symbol: "square.fill",
+                        title: "填充",
+                        help: store.shapeFillEnabled ? "切换为空心描边" : "切换为实心填充",
+                        isLit: store.shapeFillEnabled
+                    ) {
+                        store.shapeFillEnabled.toggle()
+                        store.applyLiveShapeFill()
+                    }
+                }
             }
 
             if store.selectedID != nil {

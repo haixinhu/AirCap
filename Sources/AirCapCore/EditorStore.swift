@@ -45,6 +45,7 @@ public final class EditorStore: ObservableObject {
     @Published public var magnification = 2.0
     @Published public var magnifierShape: EffectShape = .oval
     @Published public var spotlightShape: EffectShape = .roundedRect
+    @Published public var shapeFillEnabled = false
     @Published public var spotlightDimOpacity = 0.55
     @Published public private(set) var renderRevision = 0
     @Published public var textBackgroundEnabled = false
@@ -68,6 +69,7 @@ public final class EditorStore: ObservableObject {
     private var pendingNextCounterValue = 1
     private var pendingMagnifierShape: EffectShape = .oval
     private var pendingSpotlightShape: EffectShape = .roundedRect
+    private var pendingShapeFillEnabled = false
     private var gestureStart, styleEditStart, backdropEditStart, draftTextStart: AnnotationDocument?
     private var draftTextID: UUID?
     private var isSyncingSelection = false
@@ -80,6 +82,10 @@ public final class EditorStore: ObservableObject {
     public var canUndo: Bool { history.canUndo }
     public var canRedo: Bool { history.canRedo }
     var selectedAnnotation: Annotation? { selectedID.flatMap { id in document.annotations.first { $0.id == id } } }
+    public var isFillableShapeContext: Bool {
+        if let sel = selectedAnnotation { return sel.kind.supportsFill }
+        return tool == .rectangle || tool == .ellipse
+    }
 
     public init(document: AnnotationDocument) {
         self.document = document
@@ -139,6 +145,7 @@ public final class EditorStore: ObservableObject {
         nextCounterValue = pendingNextCounterValue
         magnifierShape = pendingMagnifierShape
         spotlightShape = pendingSpotlightShape
+        shapeFillEnabled = pendingShapeFillEnabled
     }
 
     func deselectAfterCancelledDraft() {
@@ -201,7 +208,7 @@ public final class EditorStore: ObservableObject {
         history.clear(); styleEditStart = nil; backdropEditStart = nil; draftTextStart = nil; draftTextID = nil; gestureStart = nil
         document = AnnotationDocument(image: image, scale: scale)
         selectedID = nil; pendingCrop = nil; nextCounterValue = 1; pendingNextCounterValue = 1
-        pendingMagnifierShape = magnifierShape; pendingSpotlightShape = spotlightShape
+        pendingMagnifierShape = magnifierShape; pendingSpotlightShape = spotlightShape; pendingShapeFillEnabled = shapeFillEnabled
         deactivateModes(); translationStore.reset(); bumpRevision()
     }
 
@@ -212,6 +219,7 @@ public final class EditorStore: ObservableObject {
         let wasCounter = prevKind == .counter
         let wasMagnifier = prevKind == .magnifier
         let wasSpotlight = prevKind == .spotlight
+        let wasFillable = prevKind?.supportsFill == true
         if id != nil { isBackdropPanelActive = false }
         styleEditStart = nil; selectedID = id
         if let id, let ann = document.annotations.first(where: { $0.id == id }) {
@@ -219,6 +227,12 @@ public final class EditorStore: ObservableObject {
             color = Color(.sRGB, red: ann.color.red, green: ann.color.green, blue: ann.color.blue, opacity: ann.color.alpha)
             lineWidth = ann.lineWidth; blurIntensity = ann.blurIntensity; magnification = ann.magnification
             spotlightDimOpacity = ann.dimOpacity; textBackgroundEnabled = ann.textBackground != nil
+            if ann.kind.supportsFill {
+                if !wasFillable { pendingShapeFillEnabled = shapeFillEnabled }
+                shapeFillEnabled = ann.isFilled
+            } else if wasFillable {
+                shapeFillEnabled = pendingShapeFillEnabled
+            }
             if ann.kind == .magnifier {
                 if !wasMagnifier { pendingMagnifierShape = magnifierShape }
                 magnifierShape = ann.effectShape
@@ -286,6 +300,7 @@ public final class EditorStore: ObservableObject {
         let wasCounter = prevKind == .counter
         let wasMagnifier = prevKind == .magnifier
         let wasSpotlight = prevKind == .spotlight
+        let wasFillable = prevKind?.supportsFill == true
         commit { document.annotations.removeAll { $0.id == selectedID }; self.selectedID = nil }
         if wasCounter {
             let next = min(99, max(1, document.nextCounterNumber()))
@@ -294,6 +309,7 @@ public final class EditorStore: ObservableObject {
         }
         if wasMagnifier { magnifierShape = pendingMagnifierShape }
         if wasSpotlight { spotlightShape = pendingSpotlightShape }
+        if wasFillable { shapeFillEnabled = pendingShapeFillEnabled }
     }
 
     private func mutateSelectedStyle(matching predicate: (Annotation) -> Bool = { _ in true }, allowDraft: Bool = false, isEditing: Bool = false, _ mutation: (inout Annotation) -> Bool) {
@@ -322,6 +338,16 @@ public final class EditorStore: ObservableObject {
         }
     }
     func applyLiveLineWidth(isEditing: Bool) { let v = lineWidth; mutateSelectedStyle(isEditing: isEditing) { guard $0.lineWidth != v else { return false }; $0.lineWidth = v; return true } }
+    public func applyLiveShapeFill() {
+        let filled = shapeFillEnabled
+        guard selectedAnnotation?.kind.supportsFill == true else {
+            pendingShapeFillEnabled = filled
+            return
+        }
+        mutateSelectedStyle(matching: { $0.kind.supportsFill }) {
+            guard $0.isFilled != filled else { return false }; $0.isFilled = filled; return true
+        }
+    }
     func applyLiveBlurIntensity(isEditing: Bool) {
         let v = blurIntensity
         mutateSelectedStyle(matching: { $0.kind == .blur }, isEditing: isEditing) {

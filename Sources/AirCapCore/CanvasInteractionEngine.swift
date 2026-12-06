@@ -73,7 +73,7 @@ final class CanvasInteractionEngine {
             let kind: AnnotationKind = switch store.tool {
             case .arrow: .arrow; case .rectangle: .rectangle; default: .ellipse
             }
-            let ann = Annotation(kind: kind, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, dimOpacity: store.spotlightDimOpacity, blurIntensity: store.blurIntensity, magnification: store.magnification, effectShape: nil)
+            let ann = Annotation(kind: kind, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, dimOpacity: store.spotlightDimOpacity, blurIntensity: store.blurIntensity, magnification: store.magnification, effectShape: nil, isFilled: kind.supportsFill ? store.shapeFillEnabled : false)
             store.document.annotations.append(ann); store.selectedID = ann.id; draggingID = ann.id; creating = true
         case .blur, .magnifier, .spotlight:
             guard supportsCropAndEffects || (store.tool != .magnifier && store.tool != .spotlight) else { break }

@@ -223,11 +223,16 @@ public enum AnnotationRenderer {
             path.stroke()
 
         case .rectangle, .ellipse:
-            color.setStroke()
             let r = appRect(annotation.bounds, canvasRect: canvasRect, zoom: zoom)
             let path = annotation.kind == .rectangle ? NSBezierPath(rect: r) : NSBezierPath(ovalIn: r)
-            path.lineWidth = annotation.lineWidth * zoom
-            path.stroke()
+            if annotation.isFilled {
+                color.setFill()
+                path.fill()
+            } else {
+                color.setStroke()
+                path.lineWidth = annotation.lineWidth * zoom
+                path.stroke()
+            }
 
         case .text:
             let rect = appRect(annotation.bounds, canvasRect: canvasRect, zoom: zoom)

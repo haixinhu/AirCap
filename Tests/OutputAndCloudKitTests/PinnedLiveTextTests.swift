@@ -2,6 +2,7 @@ import AppKit
 import CoreFoundationKit
 import CoreGraphics
 import Testing
+import VisionIntelKit
 @testable import OutputAndCloudKit
 
 @Test @MainActor
@@ -58,6 +59,59 @@ func pinnedPanelClosesWhenHandingOffToEditor() throws {
 
     #expect(handedOff)
     #expect(!panel.isVisible)
+}
+
+@Test @MainActor
+func translationComplexBackgroundUsesFrostedScrimDenseLayoutAvoidsOverlapAndFiltersNoise() throws {
+    // 1. Complex noisy background detection + frosted scrim contrast
+    let w = 200, h = 100
+    let ctx = try #require(CGContext(
+        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(red: 0.05, green: 0.05, blue: 0.08, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: w / 2, height: h))
+    ctx.setFillColor(red: 0.95, green: 0.92, blue: 0.88, alpha: 1)
+    ctx.fill(CGRect(x: w / 2, y: 0, width: w / 2, height: h))
+    let noisyImg = try #require(ctx.makeImage())
+    let profile = TranslationOverlayRenderer.sampleBlockSurfaceProfile(image: noisyImg, normalizedRect: CGRect(x: 0.1, y: 0.2, width: 0.8, height: 0.6))
+    #expect(profile.isComplex)
+
+    let complexBlock = TranslatedTextBlock(
+        sourceText: "Complex UI",
+        translatedText: "复杂背景可读性验证",
+        normalizedRect: CGRect(x: 0.1, y: 0.2, width: 0.8, height: 0.6),
+        lineCount: 1,
+        backgroundRed: profile.startR, backgroundGreen: profile.startG, backgroundBlue: profile.startB,
+        gradientEndRed: profile.endR, gradientEndGreen: profile.endG, gradientEndBlue: profile.endB,
+        gradientIsHorizontal: profile.isHorizontal, isDarkBackground: profile.isDark, isComplexBackground: profile.isComplex
+    )
+    let laidOutComplex = TranslationOverlayRenderer.layoutBlocks([complexBlock], in: NSRect(x: 0, y: 0, width: 300, height: 150))
+    #expect(laidOutComplex.count == 1)
+    #expect(laidOutComplex[0].isFrosted)
+
+    // 2. Dense stacked blocks do not overlap each other after 2D collision resolution
+    let topBlock = TranslatedTextBlock(
+        sourceText: "Top",
+        translatedText: "This is a much longer translated line that would normally expand downward over the row below",
+        normalizedRect: CGRect(x: 0.05, y: 0.10, width: 0.35, height: 0.06),
+        lineCount: 1, backgroundRed: 0.96, backgroundGreen: 0.96, backgroundBlue: 0.96, isDarkBackground: false
+    )
+    let bottomBlock = TranslatedTextBlock(
+        sourceText: "Bottom",
+        translatedText: "Second row",
+        normalizedRect: CGRect(x: 0.05, y: 0.18, width: 0.35, height: 0.06),
+        lineCount: 1, backgroundRed: 0.96, backgroundGreen: 0.96, backgroundBlue: 0.96, isDarkBackground: false
+    )
+    let denseLayout = TranslationOverlayRenderer.layoutBlocks([topBlock, bottomBlock], in: NSRect(x: 0, y: 0, width: 600, height: 400))
+    #expect(denseLayout.count == 2)
+    #expect(!denseLayout[0].cardRect.intersects(denseLayout[1].cardRect))
+
+    // 3. Pure numeric / timestamp noise is filtered out, letters are kept
+    #expect(!OCRTextFormatter.containsTranslatableText("12:45:09"))
+    #expect(!OCRTextFormatter.containsTranslatableText("99.5%"))
+    #expect(OCRTextFormatter.containsTranslatableText("Settings"))
+    #expect(OCRTextFormatter.containsTranslatableText("系统设置"))
 }
 
 @Test @MainActor

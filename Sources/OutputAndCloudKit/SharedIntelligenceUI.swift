@@ -175,6 +175,17 @@ public struct ImageIntelligenceActionBar: View {
                         directionOption("英 → 中", dir: .englishToChinese)
                         directionOption("中 → 英", dir: .chineseToEnglish)
                     }
+                    if !store.blocks.isEmpty {
+                        barDivider
+                        GlassActionPillButton(
+                            symbol: "eye",
+                            title: "原图",
+                            help: store.showingOriginal ? "切回译文叠加" : "对比原图",
+                            isLit: store.showingOriginal
+                        ) {
+                            store.showingOriginal.toggle()
+                        }
+                    }
                     barDivider
                     let copiedText = store.lastCopiedKind == .fullTranslation || store.lastCopiedKind == .block
                     GlassActionPillButton(

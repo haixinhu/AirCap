@@ -36,9 +36,12 @@ func property10_pinnedImageStateBoundsConservation() {
         case 2:
             state.applyOpacityKey(rng.nextInt(in: 0...11))
         case 3:
+            state.setZoom(rng.nextDouble(in: 0.05...6.0))
+        case 4:
+            state.applyMagnification(rng.nextDouble(in: -0.6...0.8))
+        default:
             state.resetZoom()
             #expect(state.zoom == 1.0)
-        default:
             state.resetOpacity()
             #expect(state.opacity == 1.0)
             #expect(state.shouldShowShadow)

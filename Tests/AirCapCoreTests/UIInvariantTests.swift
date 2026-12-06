@@ -422,4 +422,37 @@ struct UIInvariantTests {
         #expect(store.document.annotations.count == beforeCount + 1)
         engine.reset()
     }
+
+    @Test
+    func shapeFillPresetIsDecoupledAndFilledShapeHitsInterior() throws {
+        let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 400, height: 300), scale: 1))
+        store.selectTool(.arrow)
+        #expect(!store.isFillableShapeContext)
+        store.selectTool(.rectangle)
+        #expect(store.isFillableShapeContext)
+
+        let hollow = Annotation(kind: .rectangle, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 120, y: 100), isFilled: false)
+        store.addAnnotation(hollow)
+        #expect(!hollow.hitTest(CGPoint(x: 70, y: 60)))
+
+        store.selectAnnotation(id: nil)
+        store.shapeFillEnabled = true
+        store.applyLiveShapeFill()
+        #expect(store.document.annotations.first(where: { $0.id == hollow.id })?.isFilled == false)
+
+        let filled = Annotation(kind: .ellipse, start: CGPoint(x: 150, y: 20), end: CGPoint(x: 250, y: 100), isFilled: store.shapeFillEnabled)
+        store.addAnnotation(filled)
+        #expect(filled.isFilled)
+        #expect(filled.hitTest(CGPoint(x: 200, y: 60)))
+
+        store.selectAnnotation(id: hollow.id)
+        #expect(!store.shapeFillEnabled)
+        store.selectAnnotation(id: nil)
+        #expect(store.shapeFillEnabled)
+
+        store.selectAnnotation(id: hollow.id)
+        store.shapeFillEnabled = true
+        store.applyLiveShapeFill()
+        #expect(store.document.annotations.first(where: { $0.id == hollow.id })?.isFilled == true)
+    }
 }

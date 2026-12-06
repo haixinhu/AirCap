@@ -54,6 +54,10 @@ public enum OCRTextFormatter {
         while i < scalars.endIndex, ("0"..."9").contains(scalars[i]) { digits += 1; i = scalars.index(after: i) }
         return digits > 0 && i < scalars.endIndex && [".", "、", ")"].contains(scalars[i])
     }
+
+    public static func containsTranslatableText(_ text: String) -> Bool {
+        text.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) })
+    }
 }
 
 public struct OCRPOCResult: Sendable {
@@ -175,12 +179,13 @@ public enum OCRService {
         guard maxH / minH <= 1.28 else { return false }
         if min(cr.maxY, pr.maxY) - max(cr.minY, pr.minY) > minH * 0.5 {
             let gap = cr.minX - pr.maxX
-            return gap >= -minH * 0.5 && gap <= maxH * 1.6
+            return gap >= -minH * 0.5 && gap <= maxH * 1.35
         }
         if group.count == 1 && pr.width < cr.width * 0.72 { return false }
         if let last = prev.text.trimmingCharacters(in: .whitespaces).last, "。.!?！？".contains(last), pr.width < groupRect.width * 0.72 { return false }
         let vGap = cr.minY - pr.maxY
-        return vGap >= -minH * 0.48 && vGap <= maxH * 0.78 && min(cr.maxX, groupRect.maxX) > max(cr.minX, groupRect.minX) && abs(cr.minX - pr.minX) <= maxH * 0.9
+        let alignedX = abs(cr.minX - pr.minX) <= maxH * 0.9 || abs(cr.midX - pr.midX) <= maxH * 0.9 || abs(cr.maxX - pr.maxX) <= maxH * 0.9
+        return vGap >= -minH * 0.48 && vGap <= maxH * 0.78 && min(cr.maxX, groupRect.maxX) > max(cr.minX, groupRect.minX) && alignedX
     }
 
     private static func mapObservations(_ raw: [RecognizedTextObservation]) -> [OCRTextObservation] {

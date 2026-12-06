@@ -12,6 +12,8 @@ public struct PinnedImageState: Sendable, Equatable {
     public private(set) var zoom = 1.0, opacity = 1.0
     public init() {}
     public mutating func applyScrollZoom(delta: Double) { zoom = min(4, max(0.2, zoom * (1 - delta * 0.08))) }
+    public mutating func setZoom(_ value: Double) { zoom = min(4.0, max(0.2, value)) }
+    public mutating func applyMagnification(_ magnification: Double) { zoom = min(4.0, max(0.2, zoom * (1.0 + magnification))) }
     public mutating func applyOpacityKey(_ key: Int) { if (1...9).contains(key) { opacity = Double(key) / 10.0 } }
     public mutating func resetZoom() { zoom = 1.0 }
     public mutating func resetOpacity() { opacity = 1.0 }
@@ -73,16 +75,22 @@ private struct PinnedOverlayHUDView: View {
 
 private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDelegate {
     enum Action { case copy, save, resetZoom, resetOpacity, toggleIntelligence, toggleLiveText, toggleTranslation, openEditor, close, closeAll }
+    enum ResizeEdge { case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left }
 
     private let image: NSImage
     private let cgImage: CGImage
     private let intelligenceStore: ImageIntelligenceStore
     private let hasOpenEditor: () -> Bool
     private let onAction: (Action) -> Void
+    var onResizeDrag: ((ResizeEdge, NSPoint, NSPoint, NSRect) -> Void)?
+    var onPinchZoom: ((Double) -> Void)?
     private let hudModel = PinnedHUDModel()
     private let overlayHUDHost: NSHostingView<PinnedOverlayHUDView>
     private let liveTextController = LiveTextOverlayController()
     private var hoverTrackingArea: NSTrackingArea?, hoveredBlockID: UUID?
+    private var hoveredResizeEdge: ResizeEdge?, activeResizeEdge: ResizeEdge?
+    private var resizeStartMouse: NSPoint = .zero, resizeStartFrame: NSRect = .zero
+    private var isPointerInside = false
     private(set) var isLiveTextActive = false, isTranslationActive = false
 
     init(image: NSImage, cgImage: CGImage, intelligenceStore: ImageIntelligenceStore, hasOpenEditor: @escaping () -> Bool, onAction: @escaping (Action) -> Void) {
@@ -111,8 +119,31 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
-    override var mouseDownCanMoveWindow: Bool { !isLiveTextActive }
+    override var mouseDownCanMoveWindow: Bool { !isLiveTextActive && hoveredResizeEdge == nil && activeResizeEdge == nil }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func hitTestResizeEdge(at pt: NSPoint) -> ResizeEdge? {
+        guard !isLiveTextActive else { return nil }
+        if overlayHUDHost.alphaValue > 0.1 && overlayHUDHost.frame.insetBy(dx: -2, dy: -2).contains(pt) {
+            return nil
+        }
+        let margin: CGFloat = 8.0
+        let nearL = pt.x <= bounds.minX + margin
+        let nearR = pt.x >= bounds.maxX - margin
+        let nearB = pt.y <= bounds.minY + margin
+        let nearT = pt.y >= bounds.maxY - margin
+        switch (nearL, nearR, nearT, nearB) {
+        case (true, _, true, _): return .topLeft
+        case (_, true, true, _): return .topRight
+        case (true, _, _, true): return .bottomLeft
+        case (_, true, _, true): return .bottomRight
+        case (true, _, _, _): return .left
+        case (_, true, _, _): return .right
+        case (_, _, true, _): return .top
+        case (_, _, _, true): return .bottom
+        default: return nil
+        }
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas(); if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
@@ -121,20 +152,31 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     }
 
     override func mouseEntered(with event: NSEvent) {
+        isPointerInside = true
+        needsDisplay = true
         guard bounds.width >= 96, bounds.height >= 40 else { return }
         NSAnimationContext.runAnimationGroup { $0.duration = 0.14; overlayHUDHost.animator().alphaValue = 1 }
     }
 
     override func mouseMoved(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        let nextEdge = hitTestResizeEdge(at: local)
+        if nextEdge != hoveredResizeEdge {
+            hoveredResizeEdge = nextEdge
+            window?.invalidateCursorRects(for: self)
+        }
         guard isTranslationActive, !intelligenceStore.showingOriginal, !intelligenceStore.blocks.isEmpty else {
             if hoveredBlockID != nil { hoveredBlockID = nil; window?.invalidateCursorRects(for: self); needsDisplay = true }; return
         }
-        let hit = TranslationOverlayRenderer.hitTest(at: convert(event.locationInWindow, from: nil), blocks: intelligenceStore.blocks, in: bounds)
+        let hit = TranslationOverlayRenderer.hitTest(at: local, blocks: intelligenceStore.blocks, in: bounds)
         if hit?.id != hoveredBlockID { hoveredBlockID = hit?.id; window?.invalidateCursorRects(for: self); needsDisplay = true }
     }
 
     override func mouseExited(with event: NSEvent) {
-        if hoveredBlockID != nil { hoveredBlockID = nil; needsDisplay = true }
+        isPointerInside = false
+        if hoveredResizeEdge != nil { hoveredResizeEdge = nil; window?.invalidateCursorRects(for: self) }
+        if hoveredBlockID != nil { hoveredBlockID = nil }
+        needsDisplay = true
         guard !isLiveTextActive && !isTranslationActive else { return }
         NSAnimationContext.runAnimationGroup { $0.duration = 0.16; overlayHUDHost.animator().alphaValue = 0 }
     }
@@ -148,19 +190,79 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
             NSColor.controlAccentColor.withAlphaComponent(0.9).setStroke()
             let b = NSBezierPath(rect: bounds.insetBy(dx: 1, dy: 1)); b.lineWidth = 2; b.stroke()
         }
+        if isPointerInside && !isLiveTextActive && bounds.width >= 60 && bounds.height >= 40 {
+            for (passColor, widthOffset) in [(NSColor.black.withAlphaComponent(0.28), CGFloat(2.2)), (NSColor.white.withAlphaComponent(0.85), CGFloat(1.2))] {
+                passColor.setStroke()
+                let grip = NSBezierPath()
+                grip.lineCapStyle = .round
+                grip.lineWidth = widthOffset
+                grip.move(to: NSPoint(x: bounds.maxX - 11, y: bounds.minY + 4))
+                grip.line(to: NSPoint(x: bounds.maxX - 4, y: bounds.minY + 11))
+                grip.move(to: NSPoint(x: bounds.maxX - 7, y: bounds.minY + 4))
+                grip.line(to: NSPoint(x: bounds.maxX - 4, y: bounds.minY + 7))
+                grip.stroke()
+            }
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
         guard !isLiveTextActive else { return }
+        let local = convert(event.locationInWindow, from: nil)
+        if let edge = hitTestResizeEdge(at: local), let win = window {
+            activeResizeEdge = edge
+            resizeStartMouse = NSEvent.mouseLocation
+            resizeStartFrame = win.frame
+            win.makeKeyAndOrderFront(nil)
+            return
+        }
         if isTranslationActive, !intelligenceStore.showingOriginal, !intelligenceStore.blocks.isEmpty,
-           let hit = TranslationOverlayRenderer.hitTest(at: convert(event.locationInWindow, from: nil), blocks: intelligenceStore.blocks, in: bounds) {
+           let hit = TranslationOverlayRenderer.hitTest(at: local, blocks: intelligenceStore.blocks, in: bounds) {
             intelligenceStore.copyBlock(hit); return
         }
         if event.clickCount == 2 { onAction(.close); return }
         window?.makeKeyAndOrderFront(nil); window?.performDrag(with: event)
     }
 
+    override func mouseDragged(with event: NSEvent) {
+        if let edge = activeResizeEdge {
+            onResizeDrag?(edge, resizeStartMouse, NSEvent.mouseLocation, resizeStartFrame)
+            return
+        }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if activeResizeEdge != nil {
+            activeResizeEdge = nil
+            hoveredResizeEdge = hitTestResizeEdge(at: convert(event.locationInWindow, from: nil))
+            window?.invalidateCursorRects(for: self)
+            return
+        }
+        super.mouseUp(with: event)
+    }
+
+    override func magnify(with event: NSEvent) {
+        onPinchZoom?(Double(event.magnification))
+    }
+
     override func resetCursorRects() {
+        if let edge = hoveredResizeEdge {
+            let cur: NSCursor
+            switch edge {
+            case .left, .right: cur = .resizeLeftRight
+            case .top, .bottom: cur = .resizeUpDown
+            case .topLeft:
+                if #available(macOS 15.0, *) { cur = .frameResize(position: .topLeft, directions: .all) } else { cur = .crosshair }
+            case .topRight:
+                if #available(macOS 15.0, *) { cur = .frameResize(position: .topRight, directions: .all) } else { cur = .crosshair }
+            case .bottomLeft:
+                if #available(macOS 15.0, *) { cur = .frameResize(position: .bottomLeft, directions: .all) } else { cur = .crosshair }
+            case .bottomRight:
+                if #available(macOS 15.0, *) { cur = .frameResize(position: .bottomRight, directions: .all) } else { cur = .crosshair }
+            }
+            addCursorRect(bounds, cursor: cur)
+            return
+        }
         if isTranslationActive && hoveredBlockID != nil { addCursorRect(bounds, cursor: .pointingHand) }
         else if !isLiveTextActive { addCursorRect(bounds, cursor: .openHand) }
     }
@@ -243,7 +345,7 @@ public final class PinnedImagePanel: NSPanel {
         level = .floating; collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]; hidesOnDeactivate = false
         isMovable = true; isMovableByWindowBackground = true; acceptsMouseMovedEvents = true; hasShadow = true
 
-        contentView = PinnedImageContentView(image: NSImage(cgImage: image, size: logical), cgImage: image, intelligenceStore: intelligenceStore, hasOpenEditor: { [weak self] in self?.onOpenEditor != nil }) { [weak self] in
+        let content = PinnedImageContentView(image: NSImage(cgImage: image, size: logical), cgImage: image, intelligenceStore: intelligenceStore, hasOpenEditor: { [weak self] in self?.onOpenEditor != nil }) { [weak self] in
             switch $0 {
             case .copy: self?.copyImage(); case .save: self?.saveImage(); case .resetZoom: self?.resetZoom(); case .resetOpacity: self?.resetOpacity()
             case .toggleIntelligence: self?.toggleIntelligence()
@@ -252,6 +354,13 @@ public final class PinnedImagePanel: NSPanel {
             case .close: self?.close(); case .closeAll: self?.onCloseAll?()
             }
         }
+        content.onResizeDrag = { [weak self] edge, startMouse, curMouse, startFrame in
+            self?.applyInteractiveResize(edge: edge, startMouse: startMouse, currentMouse: curMouse, startFrame: startFrame)
+        }
+        content.onPinchZoom = { [weak self] mag in
+            self?.applyPinchZoom(magnification: mag)
+        }
+        contentView = content
         if let anchorRect, !anchorRect.isEmpty {
             setFrameOrigin(NSPoint(x: max(sv.minX + 12, min(sv.maxX - baseContentSize.width - 12, anchorRect.midX - baseContentSize.width / 2)),
                                    y: max(sv.minY + 56, min(sv.maxY - baseContentSize.height - 12, anchorRect.midY - baseContentSize.height / 2))))
@@ -289,10 +398,62 @@ public final class PinnedImagePanel: NSPanel {
     public override func scrollWheel(with event: NSEvent) { applyScrollZoom(delta: event.scrollingDeltaY) }
 
     public func applyScrollZoom(delta: Double) { state.applyScrollZoom(delta: delta); applyZoomFrame() }
+    public func applyPinchZoom(magnification: Double) { state.applyMagnification(magnification); applyCenteredZoomFrame() }
     public func resetZoom() { state.resetZoom(); applyZoomFrame() }
+    public override func magnify(with event: NSEvent) { applyPinchZoom(magnification: Double(event.magnification)) }
+
     private func applyZoomFrame() {
         let size = NSSize(width: baseContentSize.width * state.zoom, height: baseContentSize.height * state.zoom)
         setFrame(NSRect(origin: NSPoint(x: frame.origin.x, y: frame.maxY - size.height), size: size), display: true, animate: false)
+    }
+
+    private func applyCenteredZoomFrame() {
+        let size = NSSize(width: baseContentSize.width * state.zoom, height: baseContentSize.height * state.zoom)
+        setFrame(NSRect(origin: NSPoint(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2), size: size), display: true, animate: false)
+    }
+
+    private func applyInteractiveResize(edge: PinnedImageContentView.ResizeEdge, startMouse: NSPoint, currentMouse: NSPoint, startFrame: NSRect) {
+        let dx = currentMouse.x - startMouse.x
+        let dy = currentMouse.y - startMouse.y
+        let baseW = max(1.0, baseContentSize.width)
+        let baseH = max(1.0, baseContentSize.height)
+        let startZoom = Double(startFrame.width / baseW)
+
+        var proposedW = startFrame.width
+        var proposedH = startFrame.height
+        switch edge {
+        case .left, .topLeft, .bottomLeft: proposedW = startFrame.width - dx
+        case .right, .topRight, .bottomRight: proposedW = startFrame.width + dx
+        case .top, .bottom: break
+        }
+        switch edge {
+        case .bottom, .bottomLeft, .bottomRight: proposedH = startFrame.height - dy
+        case .top, .topLeft, .topRight: proposedH = startFrame.height + dy
+        case .left, .right: break
+        }
+
+        let targetZoom: Double
+        switch edge {
+        case .left, .right: targetZoom = Double(proposedW / baseW)
+        case .top, .bottom: targetZoom = Double(proposedH / baseH)
+        case .topLeft, .topRight, .bottomLeft, .bottomRight:
+            let zW = Double(proposedW / baseW), zH = Double(proposedH / baseH)
+            targetZoom = abs(zW - startZoom) >= abs(zH - startZoom) ? zW : zH
+        }
+        state.setZoom(targetZoom)
+        let newSize = NSSize(width: baseW * state.zoom, height: baseH * state.zoom)
+
+        let newX: CGFloat = switch edge {
+        case .left, .topLeft, .bottomLeft: startFrame.maxX - newSize.width
+        case .right, .topRight, .bottomRight: startFrame.minX
+        case .top, .bottom: startFrame.midX - newSize.width / 2
+        }
+        let newY: CGFloat = switch edge {
+        case .bottom, .bottomLeft, .bottomRight: startFrame.maxY - newSize.height
+        case .top, .topLeft, .topRight: startFrame.minY
+        case .left, .right: startFrame.midY - newSize.height / 2
+        }
+        setFrame(NSRect(origin: NSPoint(x: newX, y: newY), size: newSize), display: true, animate: false)
     }
 
     public func resetOpacity() { state.resetOpacity(); alphaValue = state.opacity; hasShadow = state.shouldShowShadow }
@@ -323,7 +484,11 @@ public final class PinnedImagePanel: NSPanel {
         }
         guard !flags.contains(.command) else {
             switch event.charactersIgnoringModifiers?.lowercased() {
-            case "w": close(); case "c": copyImage(); case "s": saveImage(); default: break
+            case "w": close(); case "c": copyImage(); case "s": saveImage()
+            case "=", "+": state.setZoom(state.zoom * 1.15); applyCenteredZoomFrame()
+            case "-": state.setZoom(state.zoom / 1.15); applyCenteredZoomFrame()
+            case "0": resetZoom()
+            default: break
             }
             return
         }
