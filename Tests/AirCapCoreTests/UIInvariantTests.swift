@@ -161,4 +161,24 @@ struct UIInvariantTests {
         let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         #expect(proc.terminationStatus == 0, "\(out)")
     }
+
+    @Test
+    func closingEditorWindowClearsSessionAndSensitiveCaches() throws {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+
+        let editor = EditorStore(document: AnnotationDocument(image: try makeTestImage(), scale: 1))
+        CaptureStore.shared.editor = editor
+        CaptureStore.shared.canCopyOrSave = true
+        CaptureStore.shared.detectedBarcodes = []
+        CaptureStore.shared.showMainWindow()
+
+        let win = try #require(NSApp.windows.first(where: { !($0 is NSPanel) }))
+        win.close()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+
+        #expect(CaptureStore.shared.editor == nil)
+        #expect(!CaptureStore.shared.canCopyOrSave)
+        #expect(CaptureStore.shared.detectedBarcodes.isEmpty)
+    }
 }

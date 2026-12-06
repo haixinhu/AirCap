@@ -8,7 +8,18 @@ import Metal
 internal enum SharedRenderResources {
     private struct BlurCacheKey: Hashable {
         let imageID: ObjectIdentifier
+        let x, y, width, height, quantizedScale, quantizedIntensity: Int
+    }
+
+    private struct BlurSpecKey: Hashable {
         let x, y, width, height, quantizedIntensity: Int
+    }
+
+    private struct SanitizedBaseKey: Hashable {
+        let imageID: ObjectIdentifier
+        let paddingTenths: Int
+        let scaleTenths: Int
+        let blurs: [BlurSpecKey]
     }
 
     static let ciContext: CIContext = MTLCreateSystemDefaultDevice().map {
@@ -16,18 +27,79 @@ internal enum SharedRenderResources {
     } ?? CIContext(options: nil)
 
     private static let blurCache = LRUCache<BlurCacheKey, CGImage>(capacity: 32)
+    private static let sanitizedBaseCache = LRUCache<SanitizedBaseKey, CGImage>(capacity: 8)
 
-    static func cachedBlurImage(for image: CGImage, pixelRect: CGRect, intensity: Double, produce: () -> CGImage?) -> CGImage? {
+    static func cachedBlurImage(for image: CGImage, pixelRect: CGRect, scale: Double, intensity: Double, produce: () -> CGImage?) -> CGImage? {
         let key = BlurCacheKey(
             imageID: ObjectIdentifier(image),
             x: Int(pixelRect.minX.rounded()), y: Int(pixelRect.minY.rounded()),
             width: Int(pixelRect.width.rounded()), height: Int(pixelRect.height.rounded()),
+            quantizedScale: Int((max(1.0, scale) * 10).rounded()),
             quantizedIntensity: Int((intensity * 20).rounded())
         )
         return blurCache.getOrInsert(key, produce: produce)
     }
 
-    static func clear() { blurCache.removeAll() }
+    static func sanitizedBaseImage(
+        for document: AnnotationDocument,
+        blurs: [Annotation],
+        produceBlur: (Annotation) -> (CGRect, CGImage)?
+    ) -> CGImage? {
+        let padding = document.backdrop?.padding ?? 0
+        let scale = document.scale
+        let imgW = document.image.width
+        let imgH = document.image.height
+        let blurSpecs: [BlurSpecKey] = blurs.compactMap { ann in
+            let baseBounds = ann.bounds.offsetBy(dx: -padding, dy: -padding)
+            let minX = max(0, floor(baseBounds.minX * scale))
+            let minY = max(0, floor(baseBounds.minY * scale))
+            let maxX = min(Double(imgW), ceil(baseBounds.maxX * scale))
+            let maxY = min(Double(imgH), ceil(baseBounds.maxY * scale))
+            guard maxX > minX, maxY > minY else { return nil }
+            let clampedIntensity = min(2.5, max(0.25, ann.blurIntensity))
+            return BlurSpecKey(
+                x: Int(minX.rounded()), y: Int(minY.rounded()),
+                width: Int((maxX - minX).rounded()), height: Int((maxY - minY).rounded()),
+                quantizedIntensity: Int((clampedIntensity * 20).rounded())
+            )
+        }
+        let key = SanitizedBaseKey(
+            imageID: ObjectIdentifier(document.image),
+            paddingTenths: Int((padding * 10).rounded()),
+            scaleTenths: Int((scale * 10).rounded()),
+            blurs: blurSpecs
+        )
+        return sanitizedBaseCache.getOrInsert(key) {
+            let colorSpace = (document.image.colorSpace?.model == .rgb ? document.image.colorSpace : nil) ?? CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: nil,
+                width: imgW,
+                height: imgH,
+                bitsPerComponent: 8,
+                bytesPerRow: imgW * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            ctx.interpolationQuality = .high
+            ctx.draw(document.image, in: CGRect(x: 0, y: 0, width: imgW, height: imgH))
+            for ann in blurs {
+                guard let (pixelRect, blurImage) = produceBlur(ann) else { continue }
+                let flippedRect = CGRect(
+                    x: pixelRect.minX,
+                    y: Double(imgH) - pixelRect.maxY,
+                    width: pixelRect.width,
+                    height: pixelRect.height
+                )
+                ctx.draw(blurImage, in: flippedRect)
+            }
+            return ctx.makeImage()
+        }
+    }
+
+    static func clear() {
+        blurCache.removeAll()
+        sanitizedBaseCache.removeAll()
+    }
 }
 
 public enum AnnotationRenderError: LocalizedError {
@@ -115,8 +187,18 @@ public enum AnnotationRenderer {
             NSColor.black.withAlphaComponent(spotlights.map(\.dimOpacity).max() ?? 0.55).setFill()
             path.fill()
         }
-        for annotation in document.annotations where annotation.kind != .spotlight && annotation.id != hiddenID {
-            draw(annotation, document: document, canvasRect: rect, zoom: zoom)
+        let activeBlurs = document.annotations.filter { $0.kind == .blur && $0.id != hiddenID }
+        let hasMagnifier = document.annotations.contains { $0.kind == .magnifier && $0.id != hiddenID }
+        let magnifierSource: CGImage = (hasMagnifier && !activeBlurs.isEmpty)
+            ? (SharedRenderResources.sanitizedBaseImage(for: document, blurs: activeBlurs) {
+                blurPixelRectAndImage(for: $0, document: document)
+            } ?? document.image)
+            : document.image
+        for blurAnnotation in activeBlurs {
+            drawBlur(blurAnnotation, document: document, canvasRect: rect, zoom: zoom)
+        }
+        for annotation in document.annotations where annotation.kind != .spotlight && annotation.kind != .blur && annotation.id != hiddenID {
+            draw(annotation, document: document, magnifierSource: magnifierSource, canvasRect: rect, zoom: zoom)
         }
         NSGraphicsContext.restoreGraphicsState()
 
@@ -132,7 +214,7 @@ public enum AnnotationRenderer {
         }
     }
 
-    private static func draw(_ annotation: Annotation, document: AnnotationDocument, canvasRect: NSRect, zoom: Double) {
+    private static func draw(_ annotation: Annotation, document: AnnotationDocument, magnifierSource: CGImage, canvasRect: NSRect, zoom: Double) {
         let color = nsColor(from: annotation.color)
         switch annotation.kind {
         case .arrow:
@@ -202,7 +284,7 @@ public enum AnnotationRenderer {
             annotation.points.dropFirst().forEach { path.line(to: appPoint($0, canvasRect: canvasRect, zoom: zoom)) }
             path.stroke()
         case .magnifier:
-            drawMagnifier(annotation, document: document, canvasRect: canvasRect, zoom: zoom)
+            drawMagnifier(annotation, document: document, sourceImage: magnifierSource, canvasRect: canvasRect, zoom: zoom)
         case .spotlight:
             break
         }
@@ -235,7 +317,7 @@ public enum AnnotationRenderer {
         label.draw(in: NSRect(x: circleRect.minX, y: circleRect.midY - textSize.height / 2, width: circleRect.width, height: textSize.height), withAttributes: attrs)
     }
 
-    private static func drawBlur(_ annotation: Annotation, document: AnnotationDocument, canvasRect: NSRect, zoom: Double) {
+    private static func blurPixelRectAndImage(for annotation: Annotation, document: AnnotationDocument) -> (CGRect, CGImage)? {
         let padding = document.backdrop?.padding ?? 0
         let baseBounds = annotation.bounds.offsetBy(dx: -padding, dy: -padding)
         let scale = document.scale
@@ -243,24 +325,82 @@ public enum AnnotationRenderer {
         let maxX = min(Double(document.image.width), ceil(baseBounds.maxX * scale))
         let maxY = min(Double(document.image.height), ceil(baseBounds.maxY * scale))
         let pixelRect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
-        guard pixelRect.width > 0, pixelRect.height > 0 else { return }
+        guard pixelRect.width > 0, pixelRect.height > 0 else { return nil }
         let clampedIntensity = min(2.5, max(0.25, annotation.blurIntensity))
-        guard let outputImage = SharedRenderResources.cachedBlurImage(for: document.image, pixelRect: pixelRect, intensity: clampedIntensity, produce: {
-            guard let crop = document.image.cropping(to: pixelRect) else { return nil }
-            let ciInput = CIImage(cgImage: crop)
-            let radius = max(2.0, min(72.0, max(10.0, min(26.0, min(pixelRect.width, pixelRect.height) * 0.18)) * pow(clampedIntensity, 1.65)))
-            guard let filter = CIFilter(name: "CIGaussianBlur") else { return nil }
-            filter.setValue(ciInput.clampedToExtent(), forKey: kCIInputImageKey)
-            filter.setValue(radius, forKey: kCIInputRadiusKey)
-            guard let blurred = filter.outputImage?.cropped(to: ciInput.extent) else { return nil }
-            return SharedRenderResources.ciContext.createCGImage(blurred, from: ciInput.extent)
-        }) else { return }
+        guard let outputImage = SharedRenderResources.cachedBlurImage(for: document.image, pixelRect: pixelRect, scale: scale, intensity: clampedIntensity, produce: {
+            makeIrreversibleBlurImage(for: document.image, pixelRect: pixelRect, scale: scale, intensity: clampedIntensity)
+        }) else { return nil }
+        return (pixelRect, outputImage)
+    }
 
+    private static func makeIrreversibleBlurImage(for image: CGImage, pixelRect: CGRect, scale: Double, intensity: Double) -> CGImage? {
+        guard let crop = image.cropping(to: pixelRect) else { return nil }
+        let effectiveScale = max(1.0, scale)
+        let clampedIntensity = min(2.5, max(0.25, intensity))
+        let normalized = (clampedIntensity - 0.25) / 1.95
+        let blockSize = max(8.0, 8.0 + normalized * 14.0) * effectiveScale
+        let downW = max(1, Int((pixelRect.width / blockSize).rounded(.down)))
+        let downH = max(1, Int((pixelRect.height / blockSize).rounded(.down)))
+
+        var downPixels = [UInt8](repeating: 0, count: downW * downH * 4)
+        let colorSpace = (image.colorSpace?.model == .rgb ? image.colorSpace : nil) ?? CGColorSpaceCreateDeviceRGB()
+        guard let downCtx = CGContext(
+            data: &downPixels,
+            width: downW,
+            height: downH,
+            bitsPerComponent: 8,
+            bytesPerRow: downW * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        downCtx.interpolationQuality = .high
+        downCtx.draw(crop, in: CGRect(x: 0, y: 0, width: downW, height: downH))
+
+        let regionSeed: UInt64 =
+            UInt64(bitPattern: Int64(Int(pixelRect.minX.rounded()))) &* 0x9E3779B97F4A7C15 ^
+            UInt64(bitPattern: Int64(Int(pixelRect.minY.rounded()))) &* 0xBF58476D1CE4E5B9 ^
+            UInt64(downW &<< 16 | downH) &* 0x94D049BB133111EB ^
+            UInt64(Int((clampedIntensity * 20).rounded()))
+
+        for y in 0..<downH {
+            for x in 0..<downW {
+                var z = regionSeed ^ (UInt64(y &* downW &+ x) &* 0x9E3779B97F4A7C15)
+                z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+                z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+                z = z ^ (z >> 31)
+                let baseIdx = (y * downW + x) * 4
+                let a = Int(downPixels[baseIdx + 3])
+                for c in 0..<3 {
+                    let delta = Int((z >> (c * 8)) % 21) - 10
+                    let v = Int(downPixels[baseIdx + c]) + delta
+                    downPixels[baseIdx + c] = UInt8(min(a, max(0, v)))
+                }
+            }
+        }
+        guard let downImage = downCtx.makeImage() else { return nil }
+
+        let targetExtent = CGRect(origin: .zero, size: pixelRect.size)
+        let scaledInput = CIImage(cgImage: downImage).transformed(by: CGAffineTransform(
+            scaleX: pixelRect.width / Double(downW),
+            y: pixelRect.height / Double(downH)
+        ))
+        let radius = max(12.0 * effectiveScale, min(72.0 * effectiveScale, (12.0 + pow(clampedIntensity, 1.7) * 16.0) * effectiveScale))
+        guard let filter = CIFilter(name: "CIGaussianBlur") else { return nil }
+        filter.setValue(scaledInput.clampedToExtent(), forKey: kCIInputImageKey)
+        filter.setValue(radius, forKey: kCIInputRadiusKey)
+        guard let blurred = filter.outputImage?.cropped(to: targetExtent) else { return nil }
+        return SharedRenderResources.ciContext.createCGImage(blurred, from: targetExtent)
+    }
+
+    private static func drawBlur(_ annotation: Annotation, document: AnnotationDocument, canvasRect: NSRect, zoom: Double) {
+        let padding = document.backdrop?.padding ?? 0
+        let scale = document.scale
+        guard let (pixelRect, outputImage) = blurPixelRectAndImage(for: annotation, document: document) else { return }
         let drawRect = CGRect(x: pixelRect.minX / scale + padding, y: pixelRect.minY / scale + padding, width: pixelRect.width / scale, height: pixelRect.height / scale)
         drawCGImage(outputImage, in: appRect(drawRect, canvasRect: canvasRect, zoom: zoom), fallbackSize: drawRect.size)
     }
 
-    private static func drawMagnifier(_ annotation: Annotation, document: AnnotationDocument, canvasRect: NSRect, zoom: Double) {
+    private static func drawMagnifier(_ annotation: Annotation, document: AnnotationDocument, sourceImage: CGImage, canvasRect: NSRect, zoom: Double) {
         let rect = appRect(annotation.bounds, canvasRect: canvasRect, zoom: zoom)
         let side = min(rect.width, rect.height)
         guard side >= 8 else { return }
@@ -290,7 +430,7 @@ public enum AnnotationRenderer {
             NSColor(white: 0.5, alpha: 0.15).setFill()
             circleRect.fill()
         }
-        drawCGImage(document.image, in: magRect, fallbackSize: document.baseCanvasSize)
+        drawCGImage(sourceImage, in: magRect, fallbackSize: document.baseCanvasSize)
         NSGraphicsContext.restoreGraphicsState()
 
         if !annotation.magnifierBorderless {

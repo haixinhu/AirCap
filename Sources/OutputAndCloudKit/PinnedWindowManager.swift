@@ -312,6 +312,7 @@ public final class PinnedImagePanel: NSPanel {
 public final class PinnedWindowManager: NSObject, NSWindowDelegate {
     private var panels: [PinnedImagePanel] = []
     public var onOpenInEditor: ((CGImage, Double) -> Void)?
+    public var onAllPanelsClosed: (() -> Void)?
     public override init() {}
     @discardableResult public func pin(image: CGImage, scale: Double) -> PinnedImagePanel { present(image: image, scale: scale, anchorRect: nil, mode: .standard) }
     @discardableResult public func present(image: CGImage, scale: Double, anchorRect: NSRect? = nil, mode: PinnedInitialMode = .standard) -> PinnedImagePanel {
@@ -322,8 +323,17 @@ public final class PinnedWindowManager: NSObject, NSWindowDelegate {
         panel.makeKeyAndOrderFront(nil); panel.orderFrontRegardless(); panels.append(panel); return panel
     }
     public var panelCount: Int { panels.count }
-    public func closeAll() { panels.forEach { $0.close() }; panels.removeAll() }
+    public func closeAll() {
+        let hadPanels = !panels.isEmpty
+        let current = panels
+        panels.removeAll()
+        current.forEach { $0.close() }
+        if hadPanels { onAllPanelsClosed?() }
+    }
     public func windowWillClose(_ notification: Notification) {
-        let closing = notification.object as? PinnedImagePanel; panels.removeAll { $0 === closing || !$0.isVisible }
+        let hadPanels = !panels.isEmpty
+        let closing = notification.object as? PinnedImagePanel
+        panels.removeAll { $0 === closing || !$0.isVisible }
+        if hadPanels && panels.isEmpty { onAllPanelsClosed?() }
     }
 }

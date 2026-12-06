@@ -6,6 +6,7 @@ import CoreFoundationKit
 import Foundation
 import OutputAndCloudKit
 import SwiftUI
+import TranslationKit
 import VisionIntelKit
 
 @MainActor
@@ -33,6 +34,8 @@ public final class CaptureStore: ObservableObject {
             self.present(CapturedImage(image: image, scale: scale, displayID: nil, sourceName: "贴图编辑", elapsed: nil))
             self.showMainWindow()
         }
+        editorWindow.onWindowWillClose = { [weak self] in self?.handleEditorSessionEnded() }
+        pinnedManager.onAllPanelsClosed = { [weak self] in self?.handleAllPinnedClosed() }
     }
     var isEditorWindowVisible: Bool { editorWindow.allNonPanelWindow?.isVisible == true }
     var pinnedCount: Int { pinnedManager.panelCount }
@@ -102,8 +105,12 @@ public final class CaptureStore: ObservableObject {
 
     private func handleInteractiveOutcome(_ outcome: InteractiveCaptureOutcome) async {
         switch outcome {
-        case .cancelled: status = "已取消截图"
-        case .copiedColor(let text): status = "已复制色值 \(text) 到剪贴板"
+        case .cancelled:
+            status = "已取消截图"
+            if !isEditorWindowVisible && pinnedCount == 0 { PixelColorSampler.clearCache() }
+        case .copiedColor(let text):
+            status = "已复制色值 \(text) 到剪贴板"
+            if !isEditorWindowVisible && pinnedCount == 0 { PixelColorSampler.clearCache() }
         case .copy(let img, let ed): present(img, existingEditor: ed); await copyImage()
         case .save(let img, let ed): present(img, existingEditor: ed); await saveImage()
         case .pin(let img, let ed): present(img, existingEditor: ed); await pinCurrentImage()
@@ -120,7 +127,7 @@ public final class CaptureStore: ObservableObject {
         do {
             status = "正在准备保存图片"; guard let out = try await outputImage() else { return }
             let url = try await ImageOutputService.saveWithPanel(image: out.image, scale: out.scale)
-            hasCompletedCurrentSession = true; hideMainWindow(); status = "已保存：\(url.lastPathComponent)"
+            hasCompletedCurrentSession = true; hideMainWindow(); handleEditorSessionEnded(); status = "已保存：\(url.lastPathComponent)"
         } catch ImageOutputError.saveCancelled { status = "已取消保存" }
         catch { status = "保存失败：\(error.localizedDescription)" }
     }
@@ -134,7 +141,7 @@ public final class CaptureStore: ObservableObject {
         status = prepareStatus
         do {
             guard let out = try await outputImage() else { return }
-            let done = try await deliver(out.image, out.scale); hasCompletedCurrentSession = true; hideMainWindow(); status = done
+            let done = try await deliver(out.image, out.scale); hasCompletedCurrentSession = true; hideMainWindow(); handleEditorSessionEnded(); status = done
         } catch { status = "\(errorPrefix)：\(error.localizedDescription)" }
     }
 
@@ -160,6 +167,39 @@ public final class CaptureStore: ObservableObject {
         guard CaptureService.preflight() else { _ = CaptureService.requestPermission(); showMainWindow(); status = "请在系统设置中允许 AirCap 屏幕录制，授权后重新启动再截图"; throw CaptureError.screenRecordingPermissionMissing }
     }
     private func hideMainWindow() { editorWindow.hide(); NSApp.windows.filter { !($0 is NSPanel) }.forEach { $0.orderOut(nil) } }
+
+    func handleEditorSessionEnded() {
+        editor = nil
+        captured = nil
+        detectedBarcodes = []
+        canCopyOrSave = false
+        if pinnedCount == 0 {
+            purgeAllSensitiveCaches()
+        } else {
+            purgeRenderAndSamplingCaches()
+        }
+    }
+
+    private func handleAllPinnedClosed() {
+        guard !isEditorWindowVisible else { return }
+        editor = nil
+        captured = nil
+        detectedBarcodes = []
+        canCopyOrSave = false
+        purgeAllSensitiveCaches()
+    }
+
+    private func purgeRenderAndSamplingCaches() {
+        AnnotationRenderer.clearRenderCaches()
+        PixelColorSampler.clearCache()
+    }
+
+    private func purgeAllSensitiveCaches() {
+        purgeRenderAndSamplingCaches()
+        OCRService.clearCache()
+        TranslationService.clearCache()
+        LiveTextService.clearCache()
+    }
 
     private func outputImage() async throws -> (image: CGImage, scale: Double)? {
         if let editor {

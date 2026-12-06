@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 final class EditorWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
+    var onWindowWillClose: (() -> Void)?
 
     func show(store: CaptureStore) {
         if window == nil {
@@ -34,6 +35,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
 
     func hide() { window?.orderOut(nil) }
     var allNonPanelWindow: NSWindow? { window }
+    func windowWillClose(_ notification: Notification) { onWindowWillClose?() }
 }
 
 private struct DeepEditorRootView: View {

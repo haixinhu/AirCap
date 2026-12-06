@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 pkill -x AirCap 2>/dev/null || true
-trap 'pkill -x AirCap 2>/dev/null || true' EXIT
+trap 'pkill -x AirCap 2>/dev/null || true; rm -f /tmp/prismshot-advanced-editor-verification.log /tmp/prismshot-advanced-editor.png' EXIT
 
 Scripts/build-app.sh --verify
 : > /tmp/prismshot-advanced-editor-verification.log

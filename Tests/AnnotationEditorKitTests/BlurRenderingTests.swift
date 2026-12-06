@@ -148,3 +148,65 @@ func blurIntensityChangesStrengthVisibly() async throws {
     let offset = 40 * bpr + 25 * 4
     #expect(strongBytes[offset] > lightBytes[offset] + 20)
 }
+
+@Test
+func blurIrreversiblyDestroysHighFrequencyStripesAtMinimumIntensityAndPreservesOrientation() async throws {
+    let width = 160
+    let height = 120
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    // Top half (in CGContext Y-up: y = height/2 .. height) blue, bottom half red
+    ctx.setFillColor(red: 0.1, green: 0.25, blue: 0.85, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: height / 2, width: width, height: height / 2))
+    ctx.setFillColor(red: 0.85, green: 0.2, blue: 0.15, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height / 2))
+    // High-frequency alternating black/white 2px vertical stripes in the middle
+    for x in stride(from: 20, to: 140, by: 4) {
+        ctx.setFillColor(.black)
+        ctx.fill(CGRect(x: x, y: 20, width: 2, height: 80))
+        ctx.setFillColor(.white)
+        ctx.fill(CGRect(x: x + 2, y: 20, width: 2, height: 80))
+    }
+    let base = try #require(ctx.makeImage())
+    let doc = AnnotationDocument(
+        image: base,
+        scale: 2,
+        annotations: [
+            Annotation(kind: .blur, start: CGPoint(x: 8, y: 8), end: CGPoint(x: 72, y: 52), blurIntensity: 0.25)
+        ]
+    )
+
+    AnnotationRenderer.clearRenderCaches()
+    let coldA = try await AnnotationRenderer.renderOffscreen(document: doc)
+    AnnotationRenderer.clearRenderCaches()
+    let coldB = try await AnnotationRenderer.renderOffscreen(document: doc)
+
+    let dataA = try #require(coldA.dataProvider?.data) as Data
+    let dataB = try #require(coldB.dataProvider?.data) as Data
+    #expect(dataA == dataB)
+
+    let bytes = try #require(CFDataGetBytePtr(try #require(coldA.dataProvider?.data)))
+    let bpr = coldA.bytesPerRow
+    // Verify high-frequency stripe contrast across adjacent 2px columns is collapsed
+    var maxAdjacentDiff = 0
+    for x in stride(from: 30, to: 130, by: 2) {
+        let off1 = 60 * bpr + x * 4
+        let off2 = 60 * bpr + (x + 2) * 4
+        let diff = abs(Int(bytes[off1]) - Int(bytes[off2]))
+        maxAdjacentDiff = max(maxAdjacentDiff, diff)
+    }
+    #expect(maxAdjacentDiff < 25)
+
+    // Verify vertical orientation is preserved (top-left blurred edge remains bluish, bottom-left remains reddish)
+    let topOffset = 20 * bpr + 20 * 4
+    let bottomOffset = 100 * bpr + 20 * 4
+    #expect(bytes[topOffset + 2] > bytes[topOffset] + 20)
+    #expect(bytes[bottomOffset] > bytes[bottomOffset + 2] + 20)
+}

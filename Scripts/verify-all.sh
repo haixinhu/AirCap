@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+trap 'rm -f /tmp/prismshot-*.log /tmp/prismshot-*.png' EXIT
 
 Scripts/lint-ui-invariants.sh
 Scripts/test.sh
