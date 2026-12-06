@@ -111,7 +111,7 @@ public enum BackdropPalette {
 
     public static func paddingRange(for logicalSize: CGSize) -> ClosedRange<Double> {
         let s = max(1.0, Double(min(logicalSize.width, logicalSize.height)))
-        return max(6.0, min(14.0, (s * 0.04).rounded()))...max(64.0, min(120.0, (s * 0.24).rounded()))
+        return max(4.0, min(8.0, (s * 0.015).rounded()))...max(32.0, min(72.0, (s * 0.14).rounded()))
     }
 
     public static func radii(padding: Double, shortSide: Double, outerRounded: Bool) -> (inner: Double, outer: Double) {
@@ -148,7 +148,7 @@ public enum BackdropPalette {
 
     private static func makeConfig(spec: PresetSpec, padding: Double, shortSide: Double, outerRounded: Bool) -> BackdropConfig {
         let r = radii(padding: padding, shortSide: shortSide, outerRounded: outerRounded)
-        return BackdropConfig(padding: padding, cornerRadius: r.inner, shadowRadius: min(42, max(12, padding * 0.65)), shadowOpacity: spec.shadowOpacity, topColor: spec.top, bottomColor: spec.bottom, glows: spec.glows, gradientAngle: spec.gradientAngle, borderOpacity: spec.borderOpacity, outerHairlineOpacity: spec.outerHairlineOpacity, outerCornerRadius: r.outer)
+        return BackdropConfig(padding: padding, cornerRadius: r.inner, shadowRadius: min(32, max(4, padding * 0.55)), shadowOpacity: spec.shadowOpacity, topColor: spec.top, bottomColor: spec.bottom, glows: spec.glows, gradientAngle: spec.gradientAngle, borderOpacity: spec.borderOpacity, outerHairlineOpacity: spec.outerHairlineOpacity, outerCornerRadius: r.outer)
     }
 
     private static func shortSide(_ logicalSize: CGSize?, _ image: CGImage?) -> Double {

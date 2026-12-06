@@ -310,4 +310,84 @@ struct UIInvariantTests {
         #expect(!store.isBackdropPanelActive)
         #expect(store.document.backdrop == nil)
     }
+
+    @Test
+    func magnifierAndSpotlightShapePresetsAreDecoupledFromUnselectedAnnotations() throws {
+        let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 400, height: 300), scale: 1))
+
+        // 1. Magnifier: toggling shape with no selection updates preset without mutating existing magnifiers
+        store.selectTool(.magnifier)
+        let m1 = Annotation(kind: .magnifier, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 80, y: 80), effectShape: store.magnifierShape)
+        store.addAnnotation(m1)
+        #expect(m1.effectShape == .oval)
+
+        store.selectAnnotation(id: nil)
+        store.magnifierShape = .roundedRect
+        store.applyLiveMagnifierShape()
+        #expect(store.document.annotations.first(where: { $0.id == m1.id })?.effectShape == .oval)
+
+        let m2 = Annotation(kind: .magnifier, start: CGPoint(x: 100, y: 20), end: CGPoint(x: 160, y: 80), effectShape: store.magnifierShape)
+        store.addAnnotation(m2)
+        #expect(m2.effectShape == .roundedRect)
+
+        // Selecting m1 syncs bar to .oval, deselecting restores preset .roundedRect
+        store.selectAnnotation(id: m1.id)
+        #expect(store.magnifierShape == .oval)
+        store.selectAnnotation(id: nil)
+        #expect(store.magnifierShape == .roundedRect)
+
+        // Selecting m1 and toggling edits m1
+        store.selectAnnotation(id: m1.id)
+        store.magnifierShape = .roundedRect
+        store.applyLiveMagnifierShape()
+        #expect(store.document.annotations.first(where: { $0.id == m1.id })?.effectShape == .roundedRect)
+
+        // 2. Spotlight: toggling shape with no selection updates preset without mutating existing spotlights
+        store.selectTool(.spotlight)
+        let s1 = Annotation(kind: .spotlight, start: CGPoint(x: 20, y: 120), end: CGPoint(x: 100, y: 180), effectShape: store.spotlightShape)
+        store.addAnnotation(s1)
+        #expect(s1.effectShape == .roundedRect)
+
+        store.selectAnnotation(id: nil)
+        store.spotlightShape = .oval
+        store.applyLiveSpotlightShape()
+        #expect(store.document.annotations.first(where: { $0.id == s1.id })?.effectShape == .roundedRect)
+
+        let s2 = Annotation(kind: .spotlight, start: CGPoint(x: 120, y: 120), end: CGPoint(x: 200, y: 180), effectShape: store.spotlightShape)
+        store.addAnnotation(s2)
+        #expect(s2.effectShape == .oval)
+
+        store.selectAnnotation(id: s1.id)
+        #expect(store.spotlightShape == .roundedRect)
+        store.selectAnnotation(id: nil)
+        #expect(store.spotlightShape == .oval)
+
+        store.selectAnnotation(id: s1.id)
+        store.spotlightShape = .oval
+        store.applyLiveSpotlightShape()
+        #expect(store.document.annotations.first(where: { $0.id == s1.id })?.effectShape == .oval)
+
+        // 3. Unselected blur/magnifier sliders do not mutate existing annotations
+        let blur = Annotation(kind: .blur, start: CGPoint(x: 220, y: 20), end: CGPoint(x: 280, y: 80), blurIntensity: 0.7)
+        store.addAnnotation(blur)
+        store.selectTool(.blur)
+        #expect(store.selectedID == nil)
+        store.blurIntensity = 1.9
+        store.applyLiveBlurIntensity(isEditing: false)
+        #expect(abs((store.document.annotations.first(where: { $0.id == blur.id })?.blurIntensity ?? 0) - 0.7) < 0.001)
+
+        store.selectTool(.magnifier)
+        #expect(store.selectedID == nil)
+        store.magnification = 3.5
+        store.applyLiveMagnification(isEditing: false)
+        #expect(abs((store.document.annotations.first(where: { $0.id == m1.id })?.magnification ?? 0) - 2.0) < 0.001)
+
+        // 4. Practical Backdrop padding range bounds
+        let smallRange = BackdropPalette.paddingRange(for: CGSize(width: 160, height: 120))
+        let medRange = BackdropPalette.paddingRange(for: CGSize(width: 400, height: 300))
+        let largeRange = BackdropPalette.paddingRange(for: CGSize(width: 1200, height: 750))
+        #expect(smallRange.lowerBound >= 4 && smallRange.upperBound <= 32)
+        #expect(medRange.lowerBound >= 4 && medRange.lowerBound <= 8 && medRange.upperBound <= 48)
+        #expect(largeRange.lowerBound == 8 && largeRange.upperBound == 72)
+    }
 }

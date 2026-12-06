@@ -32,7 +32,8 @@ func property6_backdropConcentricCornersAndProportionalPadding() {
         let h = rng.nextDouble(in: 32...2160)
         let size = CGSize(width: w, height: h)
         let range = BackdropPalette.paddingRange(for: size)
-        #expect(range.lowerBound >= 6.0)
+        #expect(range.lowerBound >= 4.0)
+        #expect(range.upperBound <= 72.0)
         #expect(range.lowerBound <= range.upperBound)
 
         let rawPad = rng.nextDouble(in: 2...160)

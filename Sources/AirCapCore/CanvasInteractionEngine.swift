@@ -137,7 +137,7 @@ final class CanvasInteractionEngine {
             let tooSmall = ann.kind != .arrow && ann.kind != .counter && (ann.kind == .magnifier
                 ? (ann.bounds.width < 16 || ann.bounds.height < 16)
                 : (ann.bounds.width < 2 && ann.bounds.height < 2))
-            if tooSmall { store.document.annotations.removeAll { $0.id == draggingID }; store.selectedID = nil }
+            if tooSmall { store.document.annotations.removeAll { $0.id == draggingID }; store.deselectAfterCancelledDraft() }
             else if ann.kind == .counter { changed = false }
             else { changed = true }
         }

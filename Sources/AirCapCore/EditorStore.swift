@@ -66,6 +66,8 @@ public final class EditorStore: ObservableObject {
 
     private var history = AnnotationHistory()
     private var pendingNextCounterValue = 1
+    private var pendingMagnifierShape: EffectShape = .oval
+    private var pendingSpotlightShape: EffectShape = .roundedRect
     private var gestureStart, styleEditStart, backdropEditStart, draftTextStart: AnnotationDocument?
     private var draftTextID: UUID?
     private var isSyncingSelection = false
@@ -133,10 +135,25 @@ public final class EditorStore: ObservableObject {
         if keeper != .translation { isTranslationActive = false }
     }
 
+    private func restoreToolPresets() {
+        nextCounterValue = pendingNextCounterValue
+        magnifierShape = pendingMagnifierShape
+        spotlightShape = pendingSpotlightShape
+    }
+
+    func deselectAfterCancelledDraft() {
+        selectedID = nil
+        restoreToolPresets()
+        bumpRevision()
+    }
+
     public func selectTool(_ newTool: EditorTool) {
         if isEditingInlineText && newTool != .text { commitPendingInlineTextIfNeeded() }
         deactivateModes(); tool = newTool
-        if newTool != .select, !(newTool == .text && isEditingInlineText) { selectedID = nil }
+        if newTool != .select, !(newTool == .text && isEditingInlineText), selectedID != nil {
+            selectedID = nil
+            restoreToolPresets()
+        }
         if newTool != .crop { pendingCrop = nil }
         bumpRevision()
     }
@@ -184,13 +201,17 @@ public final class EditorStore: ObservableObject {
         history.clear(); styleEditStart = nil; backdropEditStart = nil; draftTextStart = nil; draftTextID = nil; gestureStart = nil
         document = AnnotationDocument(image: image, scale: scale)
         selectedID = nil; pendingCrop = nil; nextCounterValue = 1; pendingNextCounterValue = 1
+        pendingMagnifierShape = magnifierShape; pendingSpotlightShape = spotlightShape
         deactivateModes(); translationStore.reset(); bumpRevision()
     }
 
     public func removeBackdrop() { setBackdropEnabled(false); isBackdropPanelActive = false }
 
     public func selectAnnotation(id: UUID?) {
-        let wasCounter = selectedAnnotation?.kind == .counter
+        let prevKind = selectedAnnotation?.kind
+        let wasCounter = prevKind == .counter
+        let wasMagnifier = prevKind == .magnifier
+        let wasSpotlight = prevKind == .spotlight
         if id != nil { isBackdropPanelActive = false }
         styleEditStart = nil; selectedID = id
         if let id, let ann = document.annotations.first(where: { $0.id == id }) {
@@ -198,8 +219,18 @@ public final class EditorStore: ObservableObject {
             color = Color(.sRGB, red: ann.color.red, green: ann.color.green, blue: ann.color.blue, opacity: ann.color.alpha)
             lineWidth = ann.lineWidth; blurIntensity = ann.blurIntensity; magnification = ann.magnification
             spotlightDimOpacity = ann.dimOpacity; textBackgroundEnabled = ann.textBackground != nil
-            if ann.kind == .magnifier { magnifierShape = ann.effectShape }
-            if ann.kind == .spotlight { spotlightShape = ann.effectShape }
+            if ann.kind == .magnifier {
+                if !wasMagnifier { pendingMagnifierShape = magnifierShape }
+                magnifierShape = ann.effectShape
+            } else if wasMagnifier {
+                magnifierShape = pendingMagnifierShape
+            }
+            if ann.kind == .spotlight {
+                if !wasSpotlight { pendingSpotlightShape = spotlightShape }
+                spotlightShape = ann.effectShape
+            } else if wasSpotlight {
+                spotlightShape = pendingSpotlightShape
+            }
             if ann.kind == .text { textSize = ann.textSize; text = ann.text }
             if ann.kind == .counter {
                 if !wasCounter { pendingNextCounterValue = nextCounterValue }
@@ -207,7 +238,11 @@ public final class EditorStore: ObservableObject {
                 counterDiameter = max(24, min(64, min(ann.bounds.width, ann.bounds.height)))
             } else if wasCounter { nextCounterValue = pendingNextCounterValue }
             isSyncingSelection = false
-        } else if wasCounter { nextCounterValue = pendingNextCounterValue }
+        } else {
+            isSyncingSelection = true
+            restoreToolPresets()
+            isSyncingSelection = false
+        }
         bumpRevision()
     }
 
@@ -247,13 +282,18 @@ public final class EditorStore: ObservableObject {
         guard let selectedID else { return }
         if draftTextStart != nil && draftTextID == selectedID { cancelPendingInlineTextIfNeeded(); discardDraftTextAnnotation(id: selectedID); return }
         if isEditingInlineText { cancelPendingInlineTextIfNeeded() }
-        let wasCounter = selectedAnnotation?.kind == .counter
+        let prevKind = selectedAnnotation?.kind
+        let wasCounter = prevKind == .counter
+        let wasMagnifier = prevKind == .magnifier
+        let wasSpotlight = prevKind == .spotlight
         commit { document.annotations.removeAll { $0.id == selectedID }; self.selectedID = nil }
         if wasCounter {
             let next = min(99, max(1, document.nextCounterNumber()))
             pendingNextCounterValue = next
             nextCounterValue = next
         }
+        if wasMagnifier { magnifierShape = pendingMagnifierShape }
+        if wasSpotlight { spotlightShape = pendingSpotlightShape }
     }
 
     private func mutateSelectedStyle(matching predicate: (Annotation) -> Bool = { _ in true }, allowDraft: Bool = false, isEditing: Bool = false, _ mutation: (inout Annotation) -> Bool) {
@@ -283,30 +323,39 @@ public final class EditorStore: ObservableObject {
     }
     func applyLiveLineWidth(isEditing: Bool) { let v = lineWidth; mutateSelectedStyle(isEditing: isEditing) { guard $0.lineWidth != v else { return false }; $0.lineWidth = v; return true } }
     func applyLiveBlurIntensity(isEditing: Bool) {
-        let indices = selectedID.flatMap { id in document.annotations.firstIndex { $0.id == id && $0.kind == .blur }.map { [$0] } }
-            ?? (tool == .blur ? document.annotations.lastIndex { $0.kind == .blur }.map { [$0] } ?? [] : [])
-        guard !indices.isEmpty else { return }
         let v = blurIntensity
-        mutateStyleIndices(indices, isEditing: isEditing) { guard $0.blurIntensity != v else { return false }; $0.blurIntensity = v; return true }
+        mutateSelectedStyle(matching: { $0.kind == .blur }, isEditing: isEditing) {
+            guard $0.blurIntensity != v else { return false }; $0.blurIntensity = v; return true
+        }
     }
 
-    private func magnifierTargetIndex() -> Int? {
-        selectedID.flatMap { id in document.annotations.firstIndex { $0.id == id && $0.kind == .magnifier } }
-            ?? (tool == .magnifier ? document.annotations.lastIndex { $0.kind == .magnifier } : nil)
-    }
     func applyLiveMagnification(isEditing: Bool = false) {
-        guard let i = magnifierTargetIndex() else { return }; let v = magnification
-        mutateStyleIndices([i], isEditing: isEditing) { guard $0.magnification != v else { return false }; $0.magnification = v; return true }
+        let v = magnification
+        mutateSelectedStyle(matching: { $0.kind == .magnifier }, isEditing: isEditing) {
+            guard $0.magnification != v else { return false }; $0.magnification = v; return true
+        }
     }
+
     public func applyLiveMagnifierShape() {
-        guard let i = magnifierTargetIndex() else { return }; let shape = magnifierShape
-        mutateStyleIndices([i], isEditing: false) { guard $0.effectShape != shape else { return false }; $0.effectShape = shape; return true }
+        let shape = magnifierShape
+        guard selectedAnnotation?.kind == .magnifier else {
+            pendingMagnifierShape = shape
+            return
+        }
+        mutateSelectedStyle(matching: { $0.kind == .magnifier }) {
+            guard $0.effectShape != shape else { return false }; $0.effectShape = shape; return true
+        }
     }
+
     public func applyLiveSpotlightShape() {
-        let indices = selectedID.flatMap { id in document.annotations.firstIndex { $0.id == id && $0.kind == .spotlight }.map { [$0] } }
-            ?? (tool == .spotlight ? document.annotations.lastIndex { $0.kind == .spotlight }.map { [$0] } ?? [] : [])
-        guard !indices.isEmpty else { return }; let shape = spotlightShape
-        mutateStyleIndices(indices, isEditing: false) { guard $0.effectShape != shape else { return false }; $0.effectShape = shape; return true }
+        let shape = spotlightShape
+        guard selectedAnnotation?.kind == .spotlight else {
+            pendingSpotlightShape = shape
+            return
+        }
+        mutateSelectedStyle(matching: { $0.kind == .spotlight }) {
+            guard $0.effectShape != shape else { return false }; $0.effectShape = shape; return true
+        }
     }
     func applyLiveSpotlightOpacity(isEditing: Bool) {
         let indices = selectedID.flatMap { id in document.annotations.firstIndex { $0.id == id && $0.kind == .spotlight }.map { [$0] } } ?? document.annotations.indices.filter { document.annotations[$0].kind == .spotlight }
