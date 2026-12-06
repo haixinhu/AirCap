@@ -23,6 +23,7 @@ public final class CaptureStore: ObservableObject {
     private var captured: CapturedImage?
     private let session = CaptureSessionController()
     public let delayedCapture = DelayedCaptureCoordinator()
+    public let scrollingCoordinator = ScrollingCaptureCoordinator()
     public let pinnedManager = PinnedWindowManager()
     private let editorWindow = EditorWindowController()
     private let hotKeys = HotKeyManager()
@@ -81,6 +82,15 @@ public final class CaptureStore: ObservableObject {
 
     func captureWindow() async { await performCapture { [session] in try await session.captureWindowSelection() } }
 
+    func captureScrolling() async {
+        await runCaptureSession(prepareStatus: "请框选需要滚动长截图的区域…", cancelStatus: "已取消滚动长截图", showMainWindowAfter: false) {
+            let target = try await session.captureScrollingRegion()
+            let result = try await scrollingCoordinator.capture(target: target, hotKeyManager: hotKeys)
+            present(result)
+            showMainWindow()
+        }
+    }
+
     private func activeCursorScreen() -> NSScreen? {
         let mouse = NSEvent.mouseLocation
         return NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main
@@ -115,6 +125,16 @@ public final class CaptureStore: ObservableObject {
         case .save(let img, let ed): present(img, existingEditor: ed); await saveImage()
         case .pin(let img, let ed): present(img, existingEditor: ed); await pinCurrentImage()
         case .deepEdit(let img, let ed, let qr): present(img, existingEditor: ed, barcodes: qr); showMainWindow()
+        case .startScrolling(let target):
+            do {
+                let result = try await scrollingCoordinator.capture(target: target, hotKeyManager: hotKeys)
+                present(result)
+                showMainWindow()
+            } catch CaptureError.cancelled {
+                status = "已取消滚动长截图"
+            } catch {
+                status = error.localizedDescription
+            }
         }
     }
 

@@ -14,6 +14,7 @@ struct InlineSelectionToolbar: View {
     @ObservedObject var model: InlineSelectionToolbarModel
 
     var onPin, onSave, onOpenDeepEditor, onCopyAndClose, onCancel: () -> Void
+    var onStartScrolling: (() -> Void)? = nil
     var onCopyQR, onOpenQR: (BarcodeResult) -> Void
 
     @Namespace private var inlineNamespace
@@ -40,6 +41,9 @@ struct InlineSelectionToolbar: View {
                             withAnimation(.spring(duration: 0.22, bounce: 0.2)) {
                                 editor.setIntelligenceActive(!editor.isIntelligenceActive)
                             }
+                        }
+                        if let onStartScrolling {
+                            LiquidGlassIconButton(symbol: "arrow.up.and.down.text.horizontal", help: "滚动长截图", size: 32, height: 32, iconSize: 14.5, action: onStartScrolling)
                         }
                         LiquidGlassDivider()
                         LiquidGlassIconButton(symbol: "pin", help: "置顶贴图", size: 32, height: 32, iconSize: 14.5, action: onPin)

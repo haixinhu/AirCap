@@ -2,6 +2,7 @@ import AppKit
 import AnnotationEditorKit
 import CoreGraphics
 import Foundation
+import ImageProcessingKit
 import Testing
 @testable import AirCapCore
 
@@ -180,5 +181,70 @@ struct UIInvariantTests {
         #expect(CaptureStore.shared.editor == nil)
         #expect(!CaptureStore.shared.canCopyOrSave)
         #expect(CaptureStore.shared.detectedBarcodes.isEmpty)
+    }
+
+    @Test
+    func scrollingHUDStateMachineAndPlacementGeometry() {
+        let model = ScrollingHUDModel()
+        #expect(model.phase == .idle)
+
+        let initProg = ScrollingStitchProgress(
+            status: .initialized, totalHeight: 800, width: 600, confidence: 1.0,
+            stripCount: 1, safeBand: 0...799, spilledToDisk: false, isPaused: false
+        )
+        model.applyProgress(initProg, thumbnailImage: nil)
+        #expect(model.phase == .capturing)
+        #expect(!model.isWarning)
+        #expect(!model.canUndoSegment)
+
+        let appendedProg = ScrollingStitchProgress(
+            status: .appended(deltaY: 200, confidence: 0.96, totalHeight: 1000),
+            totalHeight: 1000, width: 600, confidence: 0.96,
+            stripCount: 2, safeBand: 0...799, spilledToDisk: false, isPaused: false
+        )
+        model.applyProgress(appendedProg, thumbnailImage: nil)
+        #expect(model.phase == .capturing)
+        #expect(model.canUndoSegment)
+        #expect(model.confidencePercent == 96)
+
+        let tooFastProg = ScrollingStitchProgress(
+            status: .tooFast(confidence: 0.42), totalHeight: 1000, width: 600, confidence: 0.42,
+            stripCount: 2, safeBand: 0...799, spilledToDisk: false, isPaused: true
+        )
+        model.applyProgress(tooFastProg, thumbnailImage: nil)
+        #expect(model.phase == .pausedTooFast)
+        #expect(model.isWarning)
+        #expect(model.statusHint.contains("缓慢向下滚动"))
+
+        let rollbackProg = ScrollingStitchProgress(
+            status: .rolledBack(deltaY: -60), totalHeight: 1000, width: 600, confidence: 0.94,
+            stripCount: 2, safeBand: 0...799, spilledToDisk: false, isPaused: true
+        )
+        model.applyProgress(rollbackProg, thumbnailImage: nil)
+        #expect(model.phase == .pausedRollback)
+        #expect(model.isWarning)
+        #expect(model.statusHint.contains("回滚"))
+
+        model.applyProgress(appendedProg, thumbnailImage: nil)
+        #expect(model.phase == .capturing)
+        #expect(!model.isWarning)
+
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let hudSize = NSSize(width: 212, height: 480)
+        let rightFrame = ScrollingCaptureCoordinator.hudFrame(
+            forSelection: NSRect(x: 100, y: 200, width: 400, height: 500),
+            hudSize: hudSize,
+            inVisibleFrame: visible
+        )
+        #expect(rightFrame.minX > 500)
+        #expect(visible.contains(rightFrame))
+
+        let flippedLeft = ScrollingCaptureCoordinator.hudFrame(
+            forSelection: NSRect(x: 1000, y: 200, width: 400, height: 500),
+            hudSize: hudSize,
+            inVisibleFrame: visible
+        )
+        #expect(flippedLeft.maxX < 1000)
+        #expect(visible.contains(flippedLeft))
     }
 }

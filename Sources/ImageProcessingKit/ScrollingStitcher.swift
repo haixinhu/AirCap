@@ -50,6 +50,26 @@ public struct ScrollingStitchProgress: Sendable, Equatable {
     public let safeBand: ClosedRange<Int>
     public let spilledToDisk: Bool
     public let isPaused: Bool
+
+    public init(
+        status: ScrollingStitchStatus,
+        totalHeight: Int,
+        width: Int,
+        confidence: Double,
+        stripCount: Int,
+        safeBand: ClosedRange<Int>,
+        spilledToDisk: Bool,
+        isPaused: Bool
+    ) {
+        self.status = status
+        self.totalHeight = totalHeight
+        self.width = width
+        self.confidence = confidence
+        self.stripCount = stripCount
+        self.safeBand = safeBand
+        self.spilledToDisk = spilledToDisk
+        self.isPaused = isPaused
+    }
 }
 
 public enum ScrollingStitchError: LocalizedError {

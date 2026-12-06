@@ -1,7 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 
-enum HotKeyAction: UInt32, Sendable, CaseIterable { case captureArea = 1, quickOCR = 2, quickTranslate = 3 }
+enum HotKeyAction: UInt32, Sendable, CaseIterable { case captureArea = 1, quickOCR = 2, quickTranslate = 3, cancelScrolling = 4 }
 
 @MainActor
 final class HotKeyManager {
@@ -27,6 +27,11 @@ final class HotKeyManager {
         let status = RegisterEventHotKey(keyCode, modifiers, EventHotKeyID(signature: OSType(0x50534854), id: action.rawValue), GetApplicationEventTarget(), 0, &ref)
         if status == noErr, let ref { hotKeys[action.rawValue] = ref }
         return status
+    }
+
+    func unregister(action: HotKeyAction) {
+        if let existing = hotKeys.removeValue(forKey: action.rawValue) { UnregisterEventHotKey(existing) }
+        handlers.removeValue(forKey: action.rawValue)
     }
 
     func unregisterAll() {

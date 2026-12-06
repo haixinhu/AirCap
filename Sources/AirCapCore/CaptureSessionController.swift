@@ -11,7 +11,7 @@ import VisionKit
 
 enum InteractiveCaptureOutcome {
     case copy(CapturedImage, EditorStore), save(CapturedImage, EditorStore), pin(CapturedImage, EditorStore)
-    case deepEdit(CapturedImage, EditorStore, [BarcodeResult]), copiedColor(String), cancelled
+    case deepEdit(CapturedImage, EditorStore, [BarcodeResult]), startScrolling(ScrollingCaptureTarget), copiedColor(String), cancelled
 }
 
 struct QuickRegionResult { let captured: CapturedImage; let screenRect: NSRect }
@@ -23,9 +23,10 @@ final class CaptureSessionController {
     private var hoveredWindow: CaptureWindowDescriptor?, activeAnnotatingView: AreaSelectionView?
     private var keyMonitor: Any?, useRGBColorFormat = false
     private var quickCont: CheckedContinuation<QuickRegionResult, Error>?
+    private var scrollingCont: CheckedContinuation<ScrollingCaptureTarget, Error>?
     private var interactiveCont: CheckedContinuation<InteractiveCaptureOutcome, Error>?
 
-    private func ensureIdle() throws { guard quickCont == nil && interactiveCont == nil else { throw CaptureError.sessionAlreadyActive } }
+    private func ensureIdle() throws { guard quickCont == nil && scrollingCont == nil && interactiveCont == nil else { throw CaptureError.sessionAlreadyActive } }
 
     func captureInteractiveSession() async throws -> InteractiveCaptureOutcome {
         try ensureIdle()
@@ -46,8 +47,14 @@ final class CaptureSessionController {
         return try await withCheckedThrowingContinuation { quickCont = $0; showPanels(mode: .window) }.captured
     }
 
+    func captureScrollingRegion() async throws -> ScrollingCaptureTarget {
+        try ensureIdle(); snapshots = try await CaptureService.captureAllDisplays(); windows = []
+        return try await withCheckedThrowingContinuation { scrollingCont = $0; showPanels(mode: .quickArea) }
+    }
+
     func cancel() {
         if quickCont != nil { resumeQuick(.failure(CaptureError.cancelled)) }
+        else if scrollingCont != nil { resumeScrolling(.failure(CaptureError.cancelled)) }
         else if interactiveCont != nil { resumeInteractive(.success(.cancelled)) }
     }
 
@@ -121,8 +128,13 @@ final class CaptureSessionController {
     }
 
     private func finishQuickRegion(snapshot: DisplaySnapshot, screen: NSScreen, viewRect: NSRect) {
+        let local = localCGRect(from: viewRect, in: snapshot)
         let global = NSRect(x: screen.frame.origin.x + viewRect.origin.x, y: screen.frame.origin.y + viewRect.origin.y, width: viewRect.width, height: viewRect.height)
-        do { resumeQuick(.success(QuickRegionResult(captured: try CaptureService.crop(snapshot: snapshot, localRect: localCGRect(from: viewRect, in: snapshot)), screenRect: global))) }
+        if scrollingCont != nil {
+            resumeScrolling(.success(ScrollingCaptureTarget(displayID: snapshot.displayID, localCGRect: local, screenRect: global, scale: snapshot.scale)))
+            return
+        }
+        do { resumeQuick(.success(QuickRegionResult(captured: try CaptureService.crop(snapshot: snapshot, localRect: local), screenRect: global))) }
         catch { resumeQuick(.failure(error)) }
     }
 
@@ -136,6 +148,9 @@ final class CaptureSessionController {
 
     private func resumeQuick(_ result: Result<QuickRegionResult, Error>) {
         guard let c = quickCont else { return }; quickCont = nil; cleanupSession(); c.resume(with: result)
+    }
+    private func resumeScrolling(_ result: Result<ScrollingCaptureTarget, Error>) {
+        guard let c = scrollingCont else { return }; scrollingCont = nil; cleanupSession(); c.resume(with: result)
     }
     private func resumeInteractive(_ result: Result<InteractiveCaptureOutcome, Error>) {
         guard let c = interactiveCont else { return }; interactiveCont = nil; cleanupSession(); c.resume(with: result)
@@ -331,6 +346,12 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             onPin: { [weak self] in self?.finishInline { .pin($0, $1) } }, onSave: { [weak self] in self?.finishInline { .save($0, $1) } },
             onOpenDeepEditor: { [weak self] in guard let self else { return }; self.finishInline { .deepEdit($0, $1, self.toolbarModel.qrResults) } },
             onCopyAndClose: { [weak self] in self?.finishInline { .copy($0, $1) } }, onCancel: { [weak self] in self?.textSession.cancel(); self?.onCancel?() },
+            onStartScrolling: { [weak self] in
+                guard let self, let rect = self.selection, let scr = self.window?.screen ?? NSScreen.main else { return }
+                let local = ScreenRect(x: rect.origin.x, y: self.snapshot.cgFrame.height - rect.origin.y - rect.height, width: rect.width, height: rect.height)
+                let global = NSRect(x: scr.frame.origin.x + rect.origin.x, y: scr.frame.origin.y + rect.origin.y, width: rect.width, height: rect.height)
+                self.onCompleteOutcome?(.startScrolling(ScrollingCaptureTarget(displayID: self.snapshot.displayID, localCGRect: local, screenRect: global, scale: self.snapshot.scale)))
+            },
             onCopyQR: { NSPasteboard.general.clearContents(); NSPasteboard.general.setString($0.payload, forType: .string) },
             onOpenQR: { [weak self] r in guard let url = BarcodeLinkPolicy.validatedWebURL(from: r.payload) else { return }; NSWorkspace.shared.open(url); self?.onCancel?() }
         )

@@ -1,0 +1,468 @@
+import AppKit
+import CaptureKitEngine
+import Carbon.HIToolbox
+import CoreFoundationKit
+import Foundation
+import ImageProcessingKit
+import SwiftUI
+
+public struct ScrollingCaptureTarget: Sendable, Equatable {
+    public let displayID: CGDirectDisplayID
+    public let localCGRect: ScreenRect
+    public let screenRect: NSRect
+    public let scale: Double
+
+    public init(displayID: CGDirectDisplayID, localCGRect: ScreenRect, screenRect: NSRect, scale: Double) {
+        self.displayID = displayID
+        self.localCGRect = localCGRect
+        self.screenRect = screenRect
+        self.scale = scale
+    }
+}
+
+public enum ScrollingCapturePhase: Sendable, Equatable {
+    case idle
+    case capturing
+    case pausedTooFast
+    case pausedRollback
+    case lowTexture
+    case heightLimitReached
+    case finalizing
+}
+
+@MainActor
+final class ScrollingHUDModel: ObservableObject {
+    @Published var phase: ScrollingCapturePhase = .idle
+    @Published var totalHeight: Int = 0
+    @Published var pixelWidth: Int = 0
+    @Published var confidence: Double = 1.0
+    @Published var stripCount: Int = 0
+    @Published var canUndoSegment: Bool = false
+    @Published var spilledToDisk: Bool = false
+    @Published var thumbnail: NSImage?
+    @Published var statusHint: String = "请缓慢向下滚动目标区域"
+
+    var confidencePercent: Int {
+        Int((min(1.0, max(0.0, confidence)) * 100.0).rounded())
+    }
+
+    var isWarning: Bool {
+        phase == .pausedTooFast || phase == .pausedRollback || phase == .lowTexture || phase == .heightLimitReached
+    }
+
+    func applyProgress(_ progress: ScrollingStitchProgress, thumbnailImage: CGImage?) {
+        totalHeight = progress.totalHeight
+        pixelWidth = progress.width
+        confidence = progress.confidence
+        stripCount = progress.stripCount
+        canUndoSegment = progress.stripCount > 1
+        spilledToDisk = progress.spilledToDisk
+
+        if let thumbnailImage {
+            thumbnail = NSImage(
+                cgImage: thumbnailImage,
+                size: NSSize(width: thumbnailImage.width, height: thumbnailImage.height)
+            )
+        }
+
+        switch progress.status {
+        case .tooFast:
+            phase = .pausedTooFast
+            statusHint = "滚得太快，请缓慢向下滚动"
+        case .rolledBack:
+            phase = .pausedRollback
+            statusHint = "请勿回滚，向下滚动继续"
+        case .lowTexture:
+            phase = .lowTexture
+            statusHint = "内容较单一，继续缓慢向下滚动"
+        case .heightLimitReached:
+            phase = .heightLimitReached
+            statusHint = "已达最大高度，请点击完成"
+        case .initialized, .appended, .stationary:
+            if !progress.isPaused {
+                phase = .capturing
+                statusHint = "缓慢向下滚动，完成后点击 ✓"
+            }
+        }
+    }
+}
+
+private struct ScrollingCaptureHUDView: View {
+    @ObservedObject var model: ScrollingHUDModel
+    let onUndo: () -> Void
+    let onCancel: () -> Void
+    let onFinish: () -> Void
+
+    var body: some View {
+        GlassEffectContainer(spacing: 10) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.up.and.down.text.horizontal")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("长截图")
+                        .font(.system(size: 13, weight: .semibold))
+                    Spacer(minLength: 6)
+                    Text("\(model.confidencePercent)%")
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(model.isWarning ? .orange : .green)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background((model.isWarning ? Color.orange : Color.green).opacity(0.14), in: Capsule())
+                }
+
+                Text("\(model.pixelWidth) × \(model.totalHeight) px")
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+
+                Text(model.statusHint)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(model.isWarning ? .orange : .secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        (model.isWarning ? Color.orange.opacity(0.14) : Color.primary.opacity(0.06)),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+
+                Group {
+                    if let thumbnail = model.thumbnail {
+                        Image(nsImage: thumbnail)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: 168, maxHeight: 340)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                            )
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    } else {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.primary.opacity(0.05))
+                            .frame(width: 168, height: 120)
+                            .overlay {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    LiquidGlassIconButton(
+                        symbol: "arrow.uturn.backward",
+                        help: "撤回上一段",
+                        isDisabled: !model.canUndoSegment || model.phase == .finalizing,
+                        size: 32,
+                        height: 30,
+                        iconSize: 13.5,
+                        action: onUndo
+                    )
+                    LiquidGlassIconButton(
+                        symbol: "xmark",
+                        help: "取消 (Esc)",
+                        isDisabled: model.phase == .finalizing,
+                        size: 32,
+                        height: 30,
+                        iconSize: 13.5,
+                        action: onCancel
+                    )
+                    Spacer(minLength: 4)
+                    Button(action: onFinish) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 13, weight: .bold))
+                            Text("完成")
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .frame(height: 32)
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.phase == .finalizing || model.totalHeight <= 0)
+                    .glassEffect(.regular.tint(.accentColor).interactive(), in: .capsule)
+                    .help("完成长截图")
+                }
+            }
+            .padding(12)
+            .frame(width: 196)
+            .glassEffect(.regular, in: .rect(cornerRadius: 16))
+        }
+        .padding(8)
+    }
+}
+
+private final class ScrollingBorderView: NSView {
+    var isWarning = false {
+        didSet {
+            if oldValue != isWarning { needsDisplay = true }
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let insetRect = bounds.insetBy(dx: 2, dy: 2)
+        guard insetRect.width > 2, insetRect.height > 2 else { return }
+        let path = NSBezierPath(roundedRect: insetRect, xRadius: 6, yRadius: 6)
+        (isWarning ? NSColor.systemOrange : NSColor.controlAccentColor).withAlphaComponent(0.92).setStroke()
+        path.lineWidth = 2.5
+        path.stroke()
+    }
+}
+
+private final class ScrollingBorderOverlayPanel: NSPanel {
+    let borderView = ScrollingBorderView()
+
+    init(selectionScreenRect: NSRect) {
+        let frame = selectionScreenRect.insetBy(dx: -4, dy: -4)
+        super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        level = .statusBar
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        ignoresMouseEvents = true
+        contentView = borderView
+    }
+}
+
+private final class ScrollingFloatingHUDPanel: NSPanel {
+    init(contentRect: NSRect, rootView: ScrollingCaptureHUDView) {
+        super.init(contentRect: contentRect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        level = .statusBar
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        let host = NSHostingView(rootView: rootView)
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor.clear.cgColor
+        contentView = host
+    }
+}
+
+@MainActor
+public final class ScrollingCaptureCoordinator {
+    private let streamEngine = ScrollingFrameStreamEngine()
+    private var stitcher: ScrollingStitcher?
+    private var consumerTask: Task<Void, Never>?
+    private var continuation: CheckedContinuation<CapturedImage, Error>?
+    private var borderPanel: ScrollingBorderOverlayPanel?
+    private var hudPanel: ScrollingFloatingHUDPanel?
+    private var hudModel: ScrollingHUDModel?
+    private var activeTarget: ScrollingCaptureTarget?
+    private var activeHotKeyManager: HotKeyManager?
+    private var startClock: ContinuousClock.Instant?
+
+    public init() {}
+
+    static func hudFrame(forSelection selection: NSRect, hudSize: NSSize, inVisibleFrame visibleFrame: NSRect) -> NSRect {
+        let gap: CGFloat = 14
+        var x = selection.maxX + gap
+        if x + hudSize.width > visibleFrame.maxX - 8 {
+            x = selection.minX - hudSize.width - gap
+        }
+        x = max(visibleFrame.minX + 8, min(visibleFrame.maxX - hudSize.width - 8, x))
+        let proposedY = selection.maxY - hudSize.height
+        let y = max(visibleFrame.minY + 8, min(visibleFrame.maxY - hudSize.height - 8, proposedY))
+        return NSRect(x: x, y: y, width: hudSize.width, height: hudSize.height)
+    }
+
+    func capture(target: ScrollingCaptureTarget, hotKeyManager: HotKeyManager) async throws -> CapturedImage {
+        guard continuation == nil else {
+            throw CaptureError.sessionAlreadyActive
+        }
+
+        activeTarget = target
+        activeHotKeyManager = hotKeyManager
+        startClock = .now
+
+        let model = ScrollingHUDModel()
+        model.phase = .capturing
+        hudModel = model
+
+        let border = ScrollingBorderOverlayPanel(selectionScreenRect: target.screenRect)
+        borderPanel = border
+        border.orderFrontRegardless()
+
+        let hudView = ScrollingCaptureHUDView(
+            model: model,
+            onUndo: { [weak self] in self?.undoLastSegment() },
+            onCancel: { [weak self] in self?.cancel() },
+            onFinish: { [weak self] in self?.finish() }
+        )
+        let screenVisible = (NSScreen.screens.first(where: { $0.frame.intersects(target.screenRect) }) ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let initialSize = NSSize(width: 212, height: 480)
+        let initialFrame = Self.hudFrame(forSelection: target.screenRect, hudSize: initialSize, inVisibleFrame: screenVisible)
+        let panel = ScrollingFloatingHUDPanel(contentRect: initialFrame, rootView: hudView)
+        hudPanel = panel
+        panel.orderFrontRegardless()
+
+        _ = hotKeyManager.register(action: .cancelScrolling, keyCode: UInt32(kVK_Escape), modifiers: 0) { [weak self] in
+            self?.cancel()
+        }
+
+        return try await withCheckedThrowingContinuation { cont in
+            self.continuation = cont
+            Task { @MainActor [weak self] in
+                await self?.startStreamAndStitcher(target: target, model: model)
+            }
+        }
+    }
+
+    private func startStreamAndStitcher(target: ScrollingCaptureTarget, model: ScrollingHUDModel) async {
+        do {
+            let streamConfig = ScrollingStreamConfig(
+                displayID: target.displayID,
+                sourceRect: target.localCGRect,
+                fps: 30,
+                queueDepth: 4,
+                ringCapacity: 4
+            )
+            let startInfo = try await streamEngine.start(config: streamConfig)
+            let stitch = ScrollingStitcher(config: ScrollingStitchConfig(scale: startInfo.scale))
+            self.stitcher = stitch
+
+            model.pixelWidth = startInfo.pixelWidth
+            model.totalHeight = startInfo.pixelHeight
+
+            streamEngine.onStreamStopped = { [weak self] error in
+                guard error != nil else { return }
+                Task { @MainActor [weak self] in
+                    self?.cancel()
+                }
+            }
+
+            consumerTask = Task.detached(priority: .userInitiated) { [weak self] in
+                while !Task.isCancelled {
+                    guard let frame = await startInfo.ring.nextFrame() else { break }
+                    let latest = startInfo.ring.popLatest() ?? frame
+                    do {
+                        let progress: ScrollingStitchProgress = try latest.bgraPixels.withUnsafeBytes { raw in
+                            guard let base = raw.baseAddress else { throw ScrollingStitchError.invalidImage }
+                            return try stitch.appendBGRA(base, width: latest.width, height: latest.height, bytesPerRow: latest.bytesPerRow)
+                        }
+                        let shouldRefreshThumb: Bool
+                        switch progress.status {
+                        case .initialized, .appended: shouldRefreshThumb = true
+                        default: shouldRefreshThumb = false
+                        }
+                        let thumb = shouldRefreshThumb ? stitch.previewThumbnail() : nil
+                        await MainActor.run { [weak self] in
+                            self?.applyUIUpdate(progress: progress, thumbnail: thumb)
+                        }
+                    } catch {
+                        // Ignore isolated invalid frame; stream continues
+                    }
+                }
+            }
+        } catch {
+            failAndCleanup(error: error)
+        }
+    }
+
+    private func applyUIUpdate(progress: ScrollingStitchProgress, thumbnail: CGImage?) {
+        hudModel?.applyProgress(progress, thumbnailImage: thumbnail)
+        borderPanel?.borderView.isWarning = hudModel?.isWarning ?? false
+        repositionHUDIfNeeded()
+    }
+
+    private func repositionHUDIfNeeded() {
+        guard let hudPanel, let target = activeTarget, let hosting = hudPanel.contentView else { return }
+        hosting.layoutSubtreeIfNeeded()
+        let fitSize = hosting.fittingSize
+        guard fitSize.width > 10, fitSize.height > 10 else { return }
+        let visible = (NSScreen.screens.first(where: { $0.frame.intersects(target.screenRect) }) ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let frame = Self.hudFrame(forSelection: target.screenRect, hudSize: fitSize, inVisibleFrame: visible)
+        if abs(hudPanel.frame.height - frame.height) > 2 || abs(hudPanel.frame.origin.y - frame.origin.y) > 2 {
+            hudPanel.setFrame(frame, display: true)
+        }
+    }
+
+    func undoLastSegment() {
+        guard let stitcher, hudModel?.phase != .finalizing else { return }
+        if let progress = stitcher.undoLastSegment() {
+            let thumb = stitcher.previewThumbnail()
+            applyUIUpdate(progress: progress, thumbnail: thumb)
+        }
+    }
+
+    func finish() {
+        guard let stitcher, hudModel?.phase != .finalizing else { return }
+        hudModel?.phase = .finalizing
+        hudModel?.statusHint = "正在合成长截图…"
+
+        let consumer = consumerTask
+        consumerTask = nil
+        let target = activeTarget
+        let startedAt = startClock
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.streamEngine.stop()
+            await consumer?.value
+            do {
+                let finalImage = try await Task.detached(priority: .userInitiated) {
+                    try stitcher.finalize()
+                }.value
+                let elapsed = startedAt?.duration(to: .now)
+                let result = CapturedImage(
+                    image: finalImage,
+                    scale: target?.scale ?? 2.0,
+                    displayID: target?.displayID,
+                    sourceName: "滚动长截图",
+                    elapsed: elapsed
+                )
+                let cont = self.continuation
+                self.continuation = nil
+                self.teardownUIAndState(cancelStitcher: false)
+                cont?.resume(returning: result)
+            } catch {
+                self.failAndCleanup(error: error)
+            }
+        }
+    }
+
+    func cancel() {
+        guard continuation != nil else { return }
+        let consumer = consumerTask
+        consumerTask = nil
+        consumer?.cancel()
+        Task { @MainActor [weak self] in
+            await self?.streamEngine.stop()
+        }
+        failAndCleanup(error: CaptureError.cancelled)
+    }
+
+    private func failAndCleanup(error: Error) {
+        let cont = continuation
+        continuation = nil
+        teardownUIAndState(cancelStitcher: true)
+        cont?.resume(throwing: error)
+    }
+
+    private func teardownUIAndState(cancelStitcher: Bool) {
+        activeHotKeyManager?.unregister(action: .cancelScrolling)
+        activeHotKeyManager = nil
+        consumerTask?.cancel()
+        consumerTask = nil
+        if cancelStitcher {
+            stitcher?.cancel()
+        }
+        stitcher = nil
+        borderPanel?.close()
+        borderPanel = nil
+        hudPanel?.close()
+        hudPanel = nil
+        hudModel = nil
+        activeTarget = nil
+        startClock = nil
+    }
+}

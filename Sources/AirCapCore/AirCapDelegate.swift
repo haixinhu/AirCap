@@ -37,6 +37,7 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         addItem(menu, "全屏截图", "display", #selector(captureFullScreen))
         addItem(menu, "窗口截图", "macwindow.on.rectangle", #selector(captureWindow))
+        addItem(menu, "滚动长截图", "arrow.up.and.down.text.horizontal", #selector(captureScrolling))
 
         let delayItem = NSMenuItem(title: "延时截图", action: nil, keyEquivalent: "")
         delayItem.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil); delayItem.preferredImageVisibility = .visible
@@ -75,6 +76,7 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func captureQuickTranslate() { Task { await CaptureStore.shared.captureQuickOCR(autoTranslate: true) } }
     @objc private func captureFullScreen() { Task { await CaptureStore.shared.captureFullScreen() } }
     @objc private func captureWindow() { Task { await CaptureStore.shared.captureWindow() } }
+    @objc private func captureScrolling() { Task { await CaptureStore.shared.captureScrolling() } }
     @objc private func captureDelayed(_ sender: NSMenuItem) { Task { await CaptureStore.shared.captureDelayed(seconds: sender.tag > 0 ? sender.tag : 3) } }
     @objc private func openScreenSettings() { CaptureStore.shared.openScreenRecordingSettings() }
 }
