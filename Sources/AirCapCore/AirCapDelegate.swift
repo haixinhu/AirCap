@@ -1,9 +1,11 @@
 import AppKit
+import CaptureKitEngine
 import VisionIntelKit
 
 @MainActor
 open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?, closeAllPinnedItem: NSMenuItem?
+    private var permissionWarningItem: NSMenuItem?, permissionWarningSeparator: NSMenuItem?
     private var hotKeyMenuItems: [HotKeyAction: NSMenuItem] = [:]
     private var appearanceObservation: NSKeyValueObservation?
     public var launchSelfTestHandler: (([String]) -> Bool)?
@@ -74,6 +76,22 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = loadMenuBarIcon()
         let menu = NSMenu(); menu.delegate = self
+
+        let warn = NSMenuItem(title: "需要开启屏幕录制权限…", action: #selector(openPermissionGuide), keyEquivalent: "")
+        warn.target = self
+        let warnConfig = NSImage.SymbolConfiguration(paletteColors: [.systemOrange])
+        warn.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(warnConfig)
+        warn.preferredImageVisibility = .visible
+        warn.isHidden = CaptureService.preflight()
+        menu.addItem(warn)
+        permissionWarningItem = warn
+
+        let warnSep = NSMenuItem.separator()
+        warnSep.isHidden = warn.isHidden
+        menu.addItem(warnSep)
+        permissionWarningSeparator = warnSep
+
         hotKeyMenuItems[.captureArea] = addItem(menu, "区域截图（含取色）", "crop", #selector(captureArea))
         hotKeyMenuItems[.quickOCR] = addItem(menu, "截图识字 / 翻译", "text.viewfinder", #selector(captureQuickOCR))
         menu.addItem(.separator())
@@ -91,10 +109,10 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         delayItem.submenu = delayMenu; menu.addItem(delayItem); menu.addItem(.separator())
         addItem(menu, "打开深度编辑器", "slider.horizontal.3", #selector(openMain))
         closeAllPinnedItem = addItem(menu, "关闭全部置顶贴图", "pin.slash", #selector(closeAllPinned))
+        closeAllPinnedItem?.isHidden = true
         addItem(menu, "偏好设置…", "gearshape", #selector(openPreferences), key: ",", modifiers: [.command])
-        addItem(menu, "屏幕录制设置…", "hand.raised", #selector(openScreenSettings)); menu.addItem(.separator())
+        menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        quit.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil); quit.preferredImageVisibility = .visible
         menu.addItem(quit); item.menu = menu; statusItem = item
     }
 
@@ -120,9 +138,15 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     public func menuWillOpen(_ menu: NSMenu) {
+        let hasPermission = CaptureService.preflight()
+        permissionWarningItem?.isHidden = hasPermission
+        permissionWarningSeparator?.isHidden = hasPermission
+
         let count = CaptureStore.shared.pinnedCount
-        closeAllPinnedItem?.title = count > 0 ? "关闭全部置顶贴图 (\(count))" : "关闭全部置顶贴图"
-        closeAllPinnedItem?.isEnabled = count > 0
+        closeAllPinnedItem?.isHidden = (count == 0)
+        if count > 0 {
+            closeAllPinnedItem?.title = "关闭全部置顶贴图 (\(count))"
+        }
     }
 
     @objc private func openMain() { CaptureStore.shared.showMainWindow() }
@@ -134,5 +158,5 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func captureScrolling() { Task { await CaptureStore.shared.captureScrolling() } }
     @objc private func captureDelayed(_ sender: NSMenuItem) { Task { await CaptureStore.shared.captureDelayed(seconds: sender.tag > 0 ? sender.tag : 3) } }
     @objc private func openPreferences() { PreferencesWindowController.shared.show() }
-    @objc private func openScreenSettings() { CaptureStore.shared.openScreenRecordingSettings() }
+    @objc private func openPermissionGuide() { PermissionOnboardingWindowController.shared.show() }
 }

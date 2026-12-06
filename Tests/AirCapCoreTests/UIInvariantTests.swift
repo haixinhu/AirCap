@@ -9,6 +9,7 @@ import OutputAndCloudKit
 import Testing
 @testable import AirCapCore
 
+@Suite(.serialized)
 @MainActor
 struct UIInvariantTests {
     private func makeTestImage(width: Int = 640, height: Int = 360) throws -> CGImage {
