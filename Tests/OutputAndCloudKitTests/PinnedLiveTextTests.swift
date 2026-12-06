@@ -298,26 +298,29 @@ func translationInspectorPlacesOutsideSmallPinnedWindowWithoutClipping() {
     let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
     let cardSize = NSSize(width: 280, height: 180)
 
-    // Small pinned window on left side -> card opens to its right without overlapping it
+    // Small pinned window in middle of screen -> card opens snugly above blockAnchor and extends beyond smallPinned
     let smallPinned = NSRect(x: 120, y: 360, width: 200, height: 80)
     let blockAnchor = NSRect(x: 130, y: 380, width: 180, height: 40)
-    let rightOrigin = TranslationInspectorPanelController.inspectorOrigin(
+    let aboveOrigin = TranslationInspectorPanelController.inspectorOrigin(
         cardSize: cardSize,
         anchorScreenRect: blockAnchor,
         avoidScreenRect: smallPinned,
         visibleFrame: visible
     )
-    #expect(rightOrigin.x >= smallPinned.maxX)
-    #expect(rightOrigin.x + cardSize.width <= visible.maxX)
+    #expect(aboveOrigin.y >= blockAnchor.maxY)
+    #expect(aboveOrigin.y - blockAnchor.maxY <= 8)
+    #expect(aboveOrigin.y + cardSize.height > smallPinned.maxY)
+    #expect(aboveOrigin.y + cardSize.height <= visible.maxY)
 
-    // Small pinned window near right edge -> card falls back to its left cleanly
-    let rightEdgePinned = NSRect(x: 1200, y: 360, width: 200, height: 80)
-    let leftOrigin = TranslationInspectorPanelController.inspectorOrigin(
+    // Paragraph near top edge of screen -> card falls back snugly below blockAnchor
+    let topAnchor = NSRect(x: 130, y: 800, width: 180, height: 40)
+    let belowOrigin = TranslationInspectorPanelController.inspectorOrigin(
         cardSize: cardSize,
-        anchorScreenRect: NSRect(x: 1210, y: 380, width: 180, height: 40),
-        avoidScreenRect: rightEdgePinned,
+        anchorScreenRect: topAnchor,
+        avoidScreenRect: NSRect(x: 120, y: 780, width: 200, height: 80),
         visibleFrame: visible
     )
-    #expect(leftOrigin.x + cardSize.width <= rightEdgePinned.minX)
-    #expect(leftOrigin.x >= visible.minX)
+    #expect(belowOrigin.y + cardSize.height <= topAnchor.minY)
+    #expect(topAnchor.minY - (belowOrigin.y + cardSize.height) <= 8)
+    #expect(belowOrigin.y >= visible.minY)
 }

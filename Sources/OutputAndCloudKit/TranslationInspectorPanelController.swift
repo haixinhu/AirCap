@@ -18,55 +18,50 @@ public final class TranslationInspectorPanelController {
     public static func inspectorOrigin(
         cardSize: NSSize,
         anchorScreenRect: NSRect,
-        avoidScreenRect: NSRect,
+        avoidScreenRect: NSRect = .zero,
         visibleFrame: NSRect
     ) -> NSPoint {
+        _ = avoidScreenRect
         let margin: CGFloat = 8
-        let gap: CGFloat = 12
+        let gap: CGFloat = 2
         let minX = visibleFrame.minX + margin
         let maxX = max(minX, visibleFrame.maxX - cardSize.width - margin)
         let minY = visibleFrame.minY + margin
         let maxY = max(minY, visibleFrame.maxY - cardSize.height - margin)
 
-        // 1. Right of avoidScreenRect
-        let rightX = avoidScreenRect.maxX + gap
-        if rightX + cardSize.width <= visibleFrame.maxX - margin {
-            let y = max(minY, min(maxY, anchorScreenRect.midY - cardSize.height / 2))
-            return NSPoint(x: rightX, y: y)
-        }
-
-        // 2. Left of avoidScreenRect
-        let leftX = avoidScreenRect.minX - cardSize.width - gap
-        if leftX >= visibleFrame.minX + margin {
-            let y = max(minY, min(maxY, anchorScreenRect.midY - cardSize.height / 2))
-            return NSPoint(x: leftX, y: y)
-        }
-
-        // 3. Above avoidScreenRect
-        let aboveY = avoidScreenRect.maxY + gap
+        // 1. Snugly above anchorScreenRect
+        let aboveY = anchorScreenRect.maxY + gap
         if aboveY + cardSize.height <= visibleFrame.maxY - margin {
             let x = max(minX, min(maxX, anchorScreenRect.midX - cardSize.width / 2))
             return NSPoint(x: x, y: aboveY)
         }
 
-        // 4. Below avoidScreenRect
-        let belowY = avoidScreenRect.minY - cardSize.height - gap
+        // 2. Snugly below anchorScreenRect
+        let belowY = anchorScreenRect.minY - cardSize.height - gap
         if belowY >= visibleFrame.minY + margin {
             let x = max(minX, min(maxX, anchorScreenRect.midX - cardSize.width / 2))
             return NSPoint(x: x, y: belowY)
         }
 
-        // 5. Fallback when avoidScreenRect fills the screen: anchor above or below the hovered paragraph
-        let x = max(minX, min(maxX, anchorScreenRect.midX - cardSize.width / 2))
-        let anchorAboveY = anchorScreenRect.maxY + 10
-        if anchorAboveY + cardSize.height <= visibleFrame.maxY - margin {
-            return NSPoint(x: x, y: anchorAboveY)
+        // 3. Snugly to the right of anchorScreenRect
+        let rightX = anchorScreenRect.maxX + gap
+        if rightX + cardSize.width <= visibleFrame.maxX - margin {
+            let y = max(minY, min(maxY, anchorScreenRect.midY - cardSize.height / 2))
+            return NSPoint(x: rightX, y: y)
         }
-        let anchorBelowY = anchorScreenRect.minY - cardSize.height - 10
-        if anchorBelowY >= visibleFrame.minY + margin {
-            return NSPoint(x: x, y: anchorBelowY)
+
+        // 4. Snugly to the left of anchorScreenRect
+        let leftX = anchorScreenRect.minX - cardSize.width - gap
+        if leftX >= visibleFrame.minX + margin {
+            let y = max(minY, min(maxY, anchorScreenRect.midY - cardSize.height / 2))
+            return NSPoint(x: leftX, y: y)
         }
-        return NSPoint(x: x, y: max(minY, min(maxY, anchorScreenRect.maxY + 10)))
+
+        // 5. Fallback clamped inside visibleFrame
+        return NSPoint(
+            x: max(minX, min(maxX, anchorScreenRect.midX - cardSize.width / 2)),
+            y: max(minY, min(maxY, anchorScreenRect.midY - cardSize.height / 2))
+        )
     }
 
     public func update(
