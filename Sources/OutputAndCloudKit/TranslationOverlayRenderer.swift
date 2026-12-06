@@ -326,9 +326,6 @@ public enum TranslationOverlayRenderer {
         }
         if let hoveredItem {
             drawSingleBlock(hoveredItem, hovered: true)
-            if imageRect.width >= 140, imageRect.height >= 90 {
-                drawBilingualHoverPopover(for: hoveredItem, in: imageRect)
-            }
         }
     }
 
@@ -372,62 +369,12 @@ public enum TranslationOverlayRenderer {
         (item.block.translatedText as NSString).draw(with: item.textRect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs)
     }
 
-    private static func drawBilingualHoverPopover(for item: RenderedTranslationBlock, in imageRect: NSRect) {
-        let maxW = min(280.0, imageRect.width - 16)
-        let transFont = NSFont.systemFont(ofSize: 13.0, weight: .medium)
-        let srcFont = NSFont.systemFont(ofSize: 10.5, weight: .regular)
-        let contentMaxW = max(60, maxW - 20)
-        let transSize = measureText(item.block.translatedText, font: transFont, maxWidth: contentMaxW)
-        let srcSize = measureText(item.block.sourceText, font: srcFont, maxWidth: contentMaxW)
-        let popW = max(120, min(maxW, ceil(max(transSize.width, srcSize.width)) + 20))
-        let transH = ceil(transSize.height) + 2
-        let srcH = min(64, ceil(srcSize.height) + 2)
-        let popH = transH + srcH + 22
-
-        var popX = max(imageRect.minX + 8, min(imageRect.maxX - popW - 8, item.cardRect.midX - popW / 2))
-        var popY = item.cardRect.maxY + 8
-        if popY + popH > imageRect.maxY - 8 {
-            popY = max(imageRect.minY + 8, item.cardRect.minY - popH - 8)
-        }
-        popX = max(imageRect.minX + 6, min(imageRect.maxX - popW - 6, popX))
-        let popRect = NSRect(x: popX, y: popY, width: popW, height: popH)
-        let path = NSBezierPath(roundedRect: popRect, xRadius: 10, yRadius: 10)
-
-        NSGraphicsContext.saveGraphicsState()
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.28)
-        shadow.shadowBlurRadius = 12
-        shadow.shadowOffset = NSSize(width: 0, height: -3)
-        shadow.set()
-        NSColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 0.94).setFill()
-        path.fill()
-        NSGraphicsContext.restoreGraphicsState()
-
-        NSColor.white.withAlphaComponent(0.18).setStroke()
-        path.lineWidth = 0.75
-        path.stroke()
-
-        let transRect = NSRect(x: popRect.minX + 10, y: popRect.maxY - 8 - transH, width: popW - 20, height: transH)
-        (item.block.translatedText as NSString).draw(
-            with: transRect,
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: transFont, .foregroundColor: NSColor.white, .paragraphStyle: makeParagraphStyle(fontSize: 13.0)]
-        )
-
-        let divY = transRect.minY - 5
-        NSColor.white.withAlphaComponent(0.14).setFill()
-        NSRect(x: popRect.minX + 10, y: divY, width: popW - 20, height: 0.75).fill()
-
-        let srcRect = NSRect(x: popRect.minX + 10, y: popRect.minY + 6, width: popW - 20, height: srcH)
-        (item.block.sourceText as NSString).draw(
-            with: srcRect,
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: srcFont, .foregroundColor: NSColor.white.withAlphaComponent(0.68), .paragraphStyle: makeParagraphStyle(fontSize: 10.5)]
-        )
+    public static func hitTestRendered(at viewPoint: NSPoint, blocks: [TranslatedTextBlock], in imageRect: NSRect) -> RenderedTranslationBlock? {
+        layoutBlocks(blocks, in: imageRect).reversed().first(where: { $0.cardRect.contains(viewPoint) })
     }
 
     public static func hitTest(at viewPoint: NSPoint, blocks: [TranslatedTextBlock], in imageRect: NSRect) -> TranslatedTextBlock? {
-        layoutBlocks(blocks, in: imageRect).reversed().first(where: { $0.cardRect.contains(viewPoint) })?.block
+        hitTestRendered(at: viewPoint, blocks: blocks, in: imageRect)?.block
     }
 
     public static func renderCompositeImage(base: CGImage, blocks: [TranslatedTextBlock], imageInset: CGFloat = 0, scale: Double = 1.0) throws -> CGImage {

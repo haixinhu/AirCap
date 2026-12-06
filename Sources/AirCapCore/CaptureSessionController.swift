@@ -280,6 +280,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     private var windowShadowBadgeHost: PassthroughWindowShadowBadgeHost?
     private var delayedHintHost: PassthroughDelayedHintHost?
     private let liveTextController = LiveTextOverlayController()
+    private let translationInspector = TranslationInspectorPanelController()
     private var hoveredTranslationBlockID: UUID?
     private enum DragMode { case none, move(NSPoint, NSRect), resize(SelectionEdgeHandle, NSPoint, NSRect) }
     private var dragMode: DragMode = .none
@@ -474,10 +475,18 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         let local = convert(event.locationInWindow, from: nil)
         if isAnnotating {
             if let editor, let selection, editor.isTranslationActive, !editor.translationStore.showingOriginal, !editor.translationStore.blocks.isEmpty {
-                let hit = TranslationOverlayRenderer.hitTest(at: local, blocks: editor.translationStore.blocks, in: selection)
-                if hit?.id != hoveredTranslationBlockID { hoveredTranslationBlockID = hit?.id; window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay() }
+                let hit = TranslationOverlayRenderer.hitTestRendered(at: local, blocks: editor.translationStore.blocks, in: selection)
+                if hit?.block.id != hoveredTranslationBlockID { hoveredTranslationBlockID = hit?.block.id; window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay() }
+                if let hit, let window {
+                    let blockScreenRect = window.convertToScreen(convert(hit.cardRect, to: nil))
+                    let selectionScreenRect = window.convertToScreen(convert(selection, to: nil))
+                    translationInspector.update(block: hit.block, anchorScreenRect: blockScreenRect, avoidScreenRect: selectionScreenRect, level: .screenSaver)
+                } else {
+                    translationInspector.hide()
+                }
                 return
             }
+            translationInspector.hide()
             if hoveredTranslationBlockID != nil { hoveredTranslationBlockID = nil; window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay() }
             guard canAdjustSelection, let selection else {
                 if hoveredHandle != nil || isInsideSelection { hoveredHandle = nil; isInsideSelection = false; window?.invalidateCursorRects(for: self) }
@@ -584,6 +593,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
 
     func exitIntelligenceModeIfActive() -> Bool {
         guard let editor, editor.isIntelligenceActive else { return false }
+        translationInspector.hide()
         editor.setIntelligenceActive(false); syncLiveTextOverlay(); window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay(); return true
     }
 
@@ -608,7 +618,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         guard let captured = capturedResult, let editor else { return }; textSession.commit(); onCompleteOutcome?(make(captured, editor))
     }
     func teardownInlineAnnotation() {
-        cancellables.removeAll(); qrTask?.cancel(); qrTask = nil; liveTextController.tearDown(); textSession.close(); interactionEngine.reset()
+        cancellables.removeAll(); qrTask?.cancel(); qrTask = nil; liveTextController.tearDown(); translationInspector.close(); textSession.close(); interactionEngine.reset()
         editor?.onCommitInlineText = nil; editor?.onCancelInlineText = nil; toolbarHost?.removeFromSuperview(); toolbarHost = nil
         sizeBadgeHost?.removeFromSuperview(); sizeBadgeHost = nil
     }

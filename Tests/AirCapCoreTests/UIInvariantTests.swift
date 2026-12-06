@@ -682,4 +682,23 @@ struct UIInvariantTests {
         let belowOrigin = DelayedCaptureCoordinator.hudOrigin(hudSize: hudSize, selectionRect: topSel, visibleFrame: visible)
         #expect(belowOrigin.y + hudSize.height <= topSel.minY)
     }
+
+    @Test
+    func editorStoreResetCropIsAtomicAndUndoable() throws {
+        let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 400, height: 300), scale: 1))
+        #expect(!store.canResetCrop)
+
+        store.pendingCrop = CGRect(x: 50, y: 40, width: 200, height: 150)
+        store.applyCrop()
+        #expect(store.canResetCrop)
+        #expect(store.document.baseCanvasSize == CGSize(width: 200, height: 150))
+
+        store.resetCrop()
+        #expect(!store.canResetCrop)
+        #expect(store.document.baseCanvasSize == CGSize(width: 400, height: 300))
+
+        store.undo()
+        #expect(store.canResetCrop)
+        #expect(store.document.baseCanvasSize == CGSize(width: 200, height: 150))
+    }
 }

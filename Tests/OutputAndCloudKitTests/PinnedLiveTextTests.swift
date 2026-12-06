@@ -292,3 +292,32 @@ func property13_intelligenceStoreGenerationResetIsolation() async throws {
     #expect(store.errorMessage == nil)
     #expect(store.status.isEmpty)
 }
+
+@Test @MainActor
+func translationInspectorPlacesOutsideSmallPinnedWindowWithoutClipping() {
+    let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+    let cardSize = NSSize(width: 280, height: 180)
+
+    // Small pinned window on left side -> card opens to its right without overlapping it
+    let smallPinned = NSRect(x: 120, y: 360, width: 200, height: 80)
+    let blockAnchor = NSRect(x: 130, y: 380, width: 180, height: 40)
+    let rightOrigin = TranslationInspectorPanelController.inspectorOrigin(
+        cardSize: cardSize,
+        anchorScreenRect: blockAnchor,
+        avoidScreenRect: smallPinned,
+        visibleFrame: visible
+    )
+    #expect(rightOrigin.x >= smallPinned.maxX)
+    #expect(rightOrigin.x + cardSize.width <= visible.maxX)
+
+    // Small pinned window near right edge -> card falls back to its left cleanly
+    let rightEdgePinned = NSRect(x: 1200, y: 360, width: 200, height: 80)
+    let leftOrigin = TranslationInspectorPanelController.inspectorOrigin(
+        cardSize: cardSize,
+        anchorScreenRect: NSRect(x: 1210, y: 380, width: 180, height: 40),
+        avoidScreenRect: rightEdgePinned,
+        visibleFrame: visible
+    )
+    #expect(leftOrigin.x + cardSize.width <= rightEdgePinned.minX)
+    #expect(leftOrigin.x >= visible.minX)
+}

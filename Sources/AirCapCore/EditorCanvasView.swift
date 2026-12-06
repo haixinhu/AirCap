@@ -90,6 +90,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     public static weak var verificationCanvas: EditorCanvasView?
     var store: EditorStore!
     private let liveTextController = LiveTextOverlayController()
+    private let translationInspector = TranslationInspectorPanelController()
     private var hoveredTranslationBlockID: UUID?, hoverTrackingArea: NSTrackingArea?
     private var tiledBaseView: TiledBaseImageView?
     private var vectorOverlayView: ViewportVectorOverlayView?
@@ -98,6 +99,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     private lazy var textSession = InlineTextSession(hostView: self, storeProvider: { [weak self] in self?.store }, docToView: { [weak self] in self?.viewPoint($0) ?? .zero }, containerBounds: { [weak self] in self?.bounds ?? .zero }, zoomProvider: { [weak self] in self?.store?.zoom ?? 1.0 }, onNeedsDisplay: { [weak self] in self?.invalidateCanvas() })
 
     isolated deinit {
+        translationInspector.close()
         if let boundsObserver {
             NotificationCenter.default.removeObserver(boundsObserver)
         }
@@ -236,11 +238,20 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
 
     public override func mouseMoved(with event: NSEvent) {
         guard store?.isTranslationActive == true, !store.translationStore.showingOriginal, !store.translationStore.blocks.isEmpty else { clearHoveredTranslationBlock(); return }
-        let hit = TranslationOverlayRenderer.hitTest(at: convert(event.locationInWindow, from: nil), blocks: store.translationStore.blocks, in: baseImageViewRect())
-        if hit?.id != hoveredTranslationBlockID { hoveredTranslationBlockID = hit?.id; window?.invalidateCursorRects(for: self); needsDisplay = true }
+        let hit = TranslationOverlayRenderer.hitTestRendered(at: convert(event.locationInWindow, from: nil), blocks: store.translationStore.blocks, in: baseImageViewRect())
+        if hit?.block.id != hoveredTranslationBlockID { hoveredTranslationBlockID = hit?.block.id; window?.invalidateCursorRects(for: self); needsDisplay = true }
+        if let hit, let window {
+            let blockScreenRect = window.convertToScreen(convert(hit.cardRect, to: nil))
+            translationInspector.update(block: hit.block, anchorScreenRect: blockScreenRect, avoidScreenRect: blockScreenRect, level: .floating)
+        } else {
+            translationInspector.hide()
+        }
     }
     public override func mouseExited(with event: NSEvent) { clearHoveredTranslationBlock() }
-    private func clearHoveredTranslationBlock() { guard hoveredTranslationBlockID != nil else { return }; hoveredTranslationBlockID = nil; window?.invalidateCursorRects(for: self); needsDisplay = true }
+    private func clearHoveredTranslationBlock() {
+        translationInspector.hide()
+        guard hoveredTranslationBlockID != nil else { return }; hoveredTranslationBlockID = nil; window?.invalidateCursorRects(for: self); needsDisplay = true
+    }
     public override func resetCursorRects() { if store?.isTranslationActive == true && hoveredTranslationBlockID != nil { addCursorRect(bounds, cursor: .pointingHand) } }
 
     public override func mouseDown(with event: NSEvent) {

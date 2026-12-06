@@ -112,6 +112,16 @@ struct EditorView: View {
                             Image(systemName: "crop").foregroundStyle(Color.accentColor); Text("已框选裁剪区域").font(.caption.weight(.medium))
                             Button("取消") { store.pendingCrop = nil }.buttonStyle(.glass).controlSize(.small)
                             Button("应用裁剪") { store.applyCrop() }.buttonStyle(.glassProminent).controlSize(.small)
+                            if store.canResetCrop {
+                                Button("恢复原图") { store.resetCrop() }.buttonStyle(.glass).controlSize(.small)
+                            }
+                        }
+                    }
+                } else if store.tool == .crop && store.canResetCrop {
+                    glassPill {
+                        HStack(spacing: 10) {
+                            Image(systemName: "crop").foregroundStyle(Color.accentColor); Text("已裁剪图像").font(.caption.weight(.medium))
+                            Button("恢复原图") { store.resetCrop() }.buttonStyle(.glass).controlSize(.small)
                         }
                     }
                 }

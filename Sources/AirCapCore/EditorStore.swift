@@ -469,11 +469,20 @@ public final class EditorStore: ObservableObject {
 
     func defaultTextBackground() -> RGBAColor? { textBackgroundEnabled ? rgbaColor() : nil }
 
+    public var canResetCrop: Bool { document.canResetCrop }
+
     public func rotate() { performGeometryMutation { try document.rotateClockwise() } }
     public func applyCrop() {
         guard let rect = pendingCrop else { return }
         performGeometryMutation {
             try document.crop(to: rect); tool = .select
+            if let backdrop = document.backdrop { backdropPadding = backdrop.padding }
+        }
+    }
+    public func resetCrop() {
+        guard document.canResetCrop else { return }
+        performGeometryMutation {
+            document.resetCrop()
             if let backdrop = document.backdrop { backdropPadding = backdrop.padding }
         }
     }

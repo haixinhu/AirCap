@@ -10,10 +10,19 @@ public enum AnnotationDocumentError: LocalizedError {
 }
 
 public struct AnnotationDocument: Sendable {
+    public struct UncroppedSourceState: Sendable {
+        public let image: CGImage
+        public let scale: Double
+        public let cropOriginInSource: CGPoint
+    }
+
     public var image: CGImage
     public let scale: Double
     public var annotations: [Annotation]
     public var backdrop: BackdropConfig?
+    public private(set) var uncroppedSource: UncroppedSourceState?
+
+    public var canResetCrop: Bool { uncroppedSource != nil }
 
     public init(image: CGImage, scale: Double, annotations: [Annotation] = [], backdrop: BackdropConfig? = nil) {
         self.image = image; self.scale = scale; self.annotations = annotations; self.backdrop = backdrop
@@ -68,10 +77,23 @@ public struct AnnotationDocument: Sendable {
 
     public mutating func rotateClockwise() throws {
         let oldSize = canvasSize
+        let oldCroppedH = Double(image.height) / scale
         let oriented = CIImage(cgImage: image).oriented(forExifOrientation: 6)
         let normalized = oriented.transformed(by: CGAffineTransform(translationX: -oriented.extent.origin.x, y: -oriented.extent.origin.y))
         guard let rotated = SharedRenderResources.ciContext.createCGImage(normalized, from: normalized.extent) else {
             throw AnnotationDocumentError.renderingFailed
+        }
+        if let src = uncroppedSource {
+            let orientedSrc = CIImage(cgImage: src.image).oriented(forExifOrientation: 6)
+            let normalizedSrc = orientedSrc.transformed(by: CGAffineTransform(translationX: -orientedSrc.extent.origin.x, y: -orientedSrc.extent.origin.y))
+            if let rotatedSrc = SharedRenderResources.ciContext.createCGImage(normalizedSrc, from: normalizedSrc.extent) {
+                let oldUncroppedH = Double(src.image.height) / src.scale
+                let rotatedOrigin = CGPoint(
+                    x: max(0, oldUncroppedH - (src.cropOriginInSource.y + oldCroppedH)),
+                    y: max(0, src.cropOriginInSource.x)
+                )
+                uncroppedSource = UncroppedSourceState(image: rotatedSrc, scale: src.scale, cropOriginInSource: rotatedOrigin)
+            }
         }
         annotations = annotations.map { ann in
             var copy = ann
@@ -152,7 +174,40 @@ public struct AnnotationDocument: Sendable {
                 var c = ann; c.translate(by: delta); return [c]
             }
         }
+        let stepOrigin = CGPoint(x: Double(crop.x) / scale, y: Double(crop.y) / scale)
+        if let existing = uncroppedSource {
+            uncroppedSource = UncroppedSourceState(
+                image: existing.image,
+                scale: existing.scale,
+                cropOriginInSource: CGPoint(
+                    x: existing.cropOriginInSource.x + stepOrigin.x,
+                    y: existing.cropOriginInSource.y + stepOrigin.y
+                )
+            )
+        } else {
+            uncroppedSource = UncroppedSourceState(image: image, scale: scale, cropOriginInSource: stepOrigin)
+        }
         image = cropped; backdrop = adaptedBackdrop
+    }
+
+    public mutating func resetCrop() {
+        guard let src = uncroppedSource else { return }
+        let oldInset = backdrop?.padding ?? 0
+        let restoredBase = CGSize(width: Double(src.image.width) / scale, height: Double(src.image.height) / scale)
+        let adaptedBackdrop = backdrop?.adapted(for: restoredBase)
+        let newInset = adaptedBackdrop?.padding ?? 0
+        let delta = CGVector(
+            dx: src.cropOriginInSource.x + (newInset - oldInset),
+            dy: src.cropOriginInSource.y + (newInset - oldInset)
+        )
+        annotations = annotations.map { ann in
+            var c = ann
+            c.translate(by: delta)
+            return c
+        }
+        image = src.image
+        backdrop = adaptedBackdrop
+        uncroppedSource = nil
     }
 
     private static func clipSegment(_ p0: CGPoint, _ p1: CGPoint, to rect: CGRect) -> (CGPoint, CGPoint)? {

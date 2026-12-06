@@ -87,6 +87,7 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     private let hudModel = PinnedHUDModel()
     private let overlayHUDHost: NSHostingView<PinnedOverlayHUDView>
     private let liveTextController = LiveTextOverlayController()
+    private let translationInspector = TranslationInspectorPanelController()
     private var hoverTrackingArea: NSTrackingArea?, hoveredBlockID: UUID?
     private var hoveredResizeEdge: ResizeEdge?, activeResizeEdge: ResizeEdge?
     private var resizeStartMouse: NSPoint = .zero, resizeStartFrame: NSRect = .zero
@@ -166,16 +167,25 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
             window?.invalidateCursorRects(for: self)
         }
         guard isTranslationActive, !intelligenceStore.showingOriginal, !intelligenceStore.blocks.isEmpty else {
-            if hoveredBlockID != nil { hoveredBlockID = nil; window?.invalidateCursorRects(for: self); needsDisplay = true }; return
+            if hoveredBlockID != nil { hoveredBlockID = nil; window?.invalidateCursorRects(for: self); needsDisplay = true }
+            translationInspector.hide()
+            return
         }
-        let hit = TranslationOverlayRenderer.hitTest(at: local, blocks: intelligenceStore.blocks, in: bounds)
-        if hit?.id != hoveredBlockID { hoveredBlockID = hit?.id; window?.invalidateCursorRects(for: self); needsDisplay = true }
+        let hit = TranslationOverlayRenderer.hitTestRendered(at: local, blocks: intelligenceStore.blocks, in: bounds)
+        if hit?.block.id != hoveredBlockID { hoveredBlockID = hit?.block.id; window?.invalidateCursorRects(for: self); needsDisplay = true }
+        if let hit, let window {
+            let blockScreenRect = window.convertToScreen(convert(hit.cardRect, to: nil))
+            translationInspector.update(block: hit.block, anchorScreenRect: blockScreenRect, avoidScreenRect: window.frame, level: .floating)
+        } else {
+            translationInspector.hide()
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
         isPointerInside = false
         if hoveredResizeEdge != nil { hoveredResizeEdge = nil; window?.invalidateCursorRects(for: self) }
         if hoveredBlockID != nil { hoveredBlockID = nil }
+        translationInspector.hide()
         needsDisplay = true
         guard !isLiveTextActive && !isTranslationActive else { return }
         NSAnimationContext.runAnimationGroup { $0.duration = 0.16; overlayHUDHost.animator().alphaValue = 0 }
@@ -269,12 +279,16 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
 
     func setMode(liveText: Bool, translation: Bool) {
         isLiveTextActive = liveText; isTranslationActive = translation
-        if !translation { hoveredBlockID = nil }
+        if !translation { hoveredBlockID = nil; translationInspector.hide() }
         let intelActive = liveText || translation
         hudModel.isIntelligenceActive = intelActive
         if intelActive { overlayHUDHost.alphaValue = (bounds.width >= 96 && bounds.height >= 40) ? 1 : 0 }
         liveTextController.sync(in: self, below: overlayHUDHost, active: liveText, image: cgImage, delegate: self)
         window?.invalidateCursorRects(for: self); needsDisplay = true
+    }
+
+    func hideTranslationInspector() {
+        translationInspector.close()
     }
 
     func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect { CGRect(x: 0, y: 0, width: 1, height: 1) }
@@ -374,7 +388,13 @@ public final class PinnedImagePanel: NSPanel {
         } else { center() }
 
         Publishers.Merge3(intelligenceStore.$blocks.map { _ in () }, intelligenceStore.$showingOriginal.map { _ in () }, intelligenceStore.$isRunning.map { _ in () })
-            .receive(on: RunLoop.main).sink { [weak self] in self?.contentView?.needsDisplay = true; self?.repositionChildBar() }.store(in: &cancellables)
+            .receive(on: RunLoop.main).sink { [weak self] in
+                self?.contentView?.needsDisplay = true
+                self?.repositionChildBar()
+                if self?.intelligenceStore.showingOriginal == true {
+                    (self?.contentView as? PinnedImageContentView)?.hideTranslationInspector()
+                }
+            }.store(in: &cancellables)
         if mode == .liveText { setMode(liveText: true, translation: false) }
         else if mode == .translation { setMode(liveText: false, translation: true) }
     }
@@ -399,6 +419,7 @@ public final class PinnedImagePanel: NSPanel {
     public override var canBecomeKey: Bool { true }
     public override func setFrame(_ frameRect: NSRect, display flag: Bool, animate animateFlag: Bool) { super.setFrame(frameRect, display: flag, animate: animateFlag); repositionChildBar() }
     public override func close() {
+        (contentView as? PinnedImageContentView)?.hideTranslationInspector()
         if let child = childBarPanel { removeChildWindow(child); child.close(); childBarPanel = nil }
         super.close()
     }
