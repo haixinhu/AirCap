@@ -39,3 +39,25 @@ func snapTranslationSnapsToSiblingEdgesAndRespectsDisabledThreshold() {
     #expect(bypassed.delta == .zero)
     #expect(bypassed.guides.isEmpty)
 }
+
+@Test
+func snapTranslationConvergesToNearestTwoSiblingsAndSupportsVelocityGating() {
+    let contentRect = CGRect(x: 0, y: 0, width: 1200, height: 1200)
+    let moving = CGRect(x: 104, y: 100, width: 60, height: 40) // mid (134, 120)
+    let close1 = CGRect(x: 200, y: 110, width: 50, height: 40) // mid (225, 130) -> close, not aligned
+    let close2 = CGRect(x: 20, y: 200, width: 50, height: 40)  // mid (45, 220) -> close, not aligned
+    let farAligned = CGRect(x: 100, y: 900, width: 60, height: 40) // mid (130, 920) -> far, minX=100 aligned!
+
+    let converged = CanvasSnapGeometry.snapTranslation(
+        for: moving,
+        contentRect: contentRect,
+        otherBounds: [close1, close2, farAligned],
+        threshold: 6.0,
+        maxSiblingCandidates: 2
+    )
+    #expect(converged.delta == .zero)
+    #expect(converged.guides.isEmpty)
+
+    #expect(CanvasSnapGeometry.shouldSuppressSnap(speedPointsPerSecond: 300))
+    #expect(!CanvasSnapGeometry.shouldSuppressSnap(speedPointsPerSecond: 120))
+}

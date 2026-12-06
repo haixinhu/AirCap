@@ -20,6 +20,8 @@ final class CanvasInteractionEngine {
     private(set) var activeSnapGuides: [SnapGuideLine] = []
     private var lastSnappedX: Double?
     private var lastSnappedY: Double?
+    private var lastDragTimestamp: ContinuousClock.Instant?
+    private var smoothedDragSpeed: Double = 0
 
     init(supportsCropAndEffects: Bool, docToView: @escaping (CGPoint) -> NSPoint, docRectToView: @escaping (CGRect) -> NSRect, zoomProvider: @escaping () -> Double) {
         self.supportsCropAndEffects = supportsCropAndEffects
@@ -31,6 +33,7 @@ final class CanvasInteractionEngine {
         resizeOriginAnnotation = nil; dragOriginAnnotation = nil; draggingArrowEndpoint = nil
         creating = false; changed = false; dragRect = nil
         activeSnapGuides = []; lastSnappedX = nil; lastSnappedY = nil
+        lastDragTimestamp = nil; smoothedDragSpeed = 0
     }
 
     private func selectOrOptionClone(_ hit: Annotation, optionClone: Bool, in store: EditorStore) {
@@ -42,7 +45,6 @@ final class CanvasInteractionEngine {
             draggingID = clone.id
             dragOriginAnnotation = clone
             changed = true
-            HapticFeedback.levelChange()
         } else {
             store.selectAnnotation(id: hit.id)
             draggingID = hit.id
@@ -53,6 +55,7 @@ final class CanvasInteractionEngine {
     func begin(at point: CGPoint, in store: EditorStore, optionClone: Bool = false, onStartDraftText: (Annotation) -> Void) {
         guard !store.isBackdropPanelActive else { return }
         store.beginGesture(); changed = false; dragStart = point; dragLast = point
+        lastDragTimestamp = .now; smoothedDragSpeed = 0
 
         if store.tool != .crop, let sel = store.document.annotations.first(where: { $0.id == store.selectedID }) {
             let vpt = docToView(point)
@@ -168,12 +171,28 @@ final class CanvasInteractionEngine {
         } else if let origin = dragOriginAnnotation, let dragStart {
             var moved = origin
             moved.translate(by: CGVector(dx: point.x - dragStart.x, dy: point.y - dragStart.y))
-            if !bypassSnap {
+            if let prevPt = dragLast, let prevTime = lastDragTimestamp {
+                let now = ContinuousClock.now
+                let comps = prevTime.duration(to: now).components
+                let dt = Double(comps.seconds) + Double(comps.attoseconds) / 1e18
+                if dt >= 0.004 {
+                    let distViewPts = hypot(point.x - prevPt.x, point.y - prevPt.y) * max(0.25, zoomProvider())
+                    let instantSpeed = distViewPts / dt
+                    if dt > 0.12 {
+                        smoothedDragSpeed = min(smoothedDragSpeed, instantSpeed)
+                    } else {
+                        smoothedDragSpeed = smoothedDragSpeed * 0.45 + instantSpeed * 0.55
+                    }
+                    lastDragTimestamp = now
+                }
+            }
+            let snapSuppressed = bypassSnap || CanvasSnapGeometry.shouldSuppressSnap(speedPointsPerSecond: smoothedDragSpeed)
+            if !snapSuppressed {
                 let inset = store.document.backdrop?.padding ?? 0
                 let contentRect = CGRect(origin: CGPoint(x: inset, y: inset), size: store.document.baseCanvasSize)
                 let otherBounds = store.document.annotations.compactMap { $0.id == draggingID ? nil : $0.visualBounds }
                 let threshold = 6.0 / max(0.25, zoomProvider())
-                let snap = CanvasSnapGeometry.snapTranslation(for: moved.visualBounds, contentRect: contentRect, otherBounds: otherBounds, threshold: threshold)
+                let snap = CanvasSnapGeometry.snapTranslation(for: moved.visualBounds, contentRect: contentRect, otherBounds: otherBounds, threshold: threshold, maxSiblingCandidates: 2)
                 moved.translate(by: snap.delta)
                 activeSnapGuides = snap.guides
                 let snapX = snap.guides.first(where: { $0.axis == .vertical })?.position

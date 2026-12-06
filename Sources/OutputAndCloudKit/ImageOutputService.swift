@@ -66,7 +66,7 @@ public enum ImageFilenameFormatter {
         stem = stem.trimmingCharacters(in: .whitespacesAndNewlines)
         while stem.hasPrefix(".") { stem.removeFirst() }
         if stem.trimmingCharacters(in: CharacterSet(charactersIn: "-_. ")).isEmpty {
-            stem = "AirCap_\(dateStr)_\(timeStr)"
+            stem = "截图 \(dateStr) \(timeStr)"
         }
 
         let knownExts = [".png", ".jpg", ".jpeg", ".heic", ".webp"]
@@ -75,7 +75,7 @@ public enum ImageFilenameFormatter {
             stem = String(stem.dropLast(ext.count))
             break
         }
-        if stem.isEmpty { stem = "AirCap_\(dateStr)_\(timeStr)" }
+        if stem.isEmpty { stem = "截图 \(dateStr) \(timeStr)" }
         return "\(stem).\(format.fileExtension)"
     }
 }
@@ -229,7 +229,7 @@ public enum ImageOutputService {
         scale: Double,
         format: ImageExportFormat = .png,
         quality: Double = 0.9,
-        filenameTemplate: String = "AirCap_{date}_{time}",
+        filenameTemplate: String = "截图 {date} {time}",
         initialDirectory: URL? = nil
     ) async throws -> URL {
         let route = ImageExportRoutingPolicy.resolve(
@@ -260,7 +260,7 @@ public enum ImageOutputService {
         scale: Double,
         format: ImageExportFormat = .png,
         quality: Double = 0.9,
-        filenameTemplate: String = "AirCap_{date}_{time}",
+        filenameTemplate: String = "截图 {date} {time}",
         directory: URL
     ) async throws -> URL {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

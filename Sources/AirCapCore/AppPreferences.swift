@@ -4,6 +4,65 @@ import Foundation
 import OutputAndCloudKit
 import ServiceManagement
 
+public enum ExportQualityPreset: String, CaseIterable, Identifiable, Sendable {
+    case losslessPNG
+    case highQualityHEIC
+    case highQualityJPEG
+    case webOptimizedJPEG
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .losslessPNG: "无损（原始像素 · PNG）"
+        case .highQualityHEIC: "高质量（小体积 · HEIC）"
+        case .highQualityJPEG: "高质量（通用兼容 · JPEG）"
+        case .webOptimizedJPEG: "优化（网络分享 · JPEG）"
+        }
+    }
+
+    public var format: ImageExportFormat {
+        switch self {
+        case .losslessPNG: .png
+        case .highQualityHEIC: .heic
+        case .highQualityJPEG, .webOptimizedJPEG: .jpeg
+        }
+    }
+
+    public var quality: Double {
+        switch self {
+        case .losslessPNG: 1.0
+        case .highQualityHEIC: 0.90
+        case .highQualityJPEG: 0.92
+        case .webOptimizedJPEG: 0.75
+        }
+    }
+}
+
+public enum FilenameNamingPreset: String, CaseIterable, Identifiable, Sendable {
+    case dateTime
+    case dateTimeDimensions
+    case custom
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .dateTime: "日期与时间"
+        case .dateTimeDimensions: "日期、时间与尺寸"
+        case .custom: "自定义模板…"
+        }
+    }
+
+    public var template: String? {
+        switch self {
+        case .dateTime: "截图 {date} {time}"
+        case .dateTimeDimensions: "截图 {date} {time} {width}x{height}"
+        case .custom: nil
+        }
+    }
+}
+
 public struct HotKeyBinding: Codable, Sendable, Equatable {
     public let keyCode: UInt32
     public let carbonModifiers: UInt32
@@ -188,7 +247,8 @@ public final class AppPreferences: ObservableObject {
         return [
             .captureArea: HotKeyBinding(keyCode: UInt32(kVK_ANSI_P), carbonModifiers: mods),
             .quickOCR: HotKeyBinding(keyCode: UInt32(kVK_ANSI_O), carbonModifiers: mods),
-            .quickTranslate: HotKeyBinding(keyCode: UInt32(kVK_ANSI_T), carbonModifiers: mods)
+            .quickTranslate: HotKeyBinding(keyCode: UInt32(kVK_ANSI_T), carbonModifiers: mods),
+            .captureScrolling: HotKeyBinding(keyCode: UInt32(kVK_ANSI_L), carbonModifiers: mods)
         ]
     }
 
@@ -217,7 +277,7 @@ public final class AppPreferences: ObservableObject {
         self.exportQuality = min(1.0, max(0.5, storedQ))
         self.autoSaveEnabled = defaults.bool(forKey: Keys.autoSaveEnabled)
         self.autoSaveDirectoryPath = defaults.string(forKey: Keys.autoSaveDirectoryPath) ?? desktopPath
-        self.filenameTemplate = defaults.string(forKey: Keys.filenameTemplate) ?? "AirCap_{date}_{time}"
+        self.filenameTemplate = defaults.string(forKey: Keys.filenameTemplate) ?? "截图 {date} {time}"
 
         if let data = defaults.data(forKey: Keys.hotKeys),
            let decoded = try? JSONDecoder().decode([UInt32: HotKeyBinding].self, from: data) {
@@ -239,6 +299,33 @@ public final class AppPreferences: ObservableObject {
         let trimmed = autoSaveDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         return URL(fileURLWithPath: trimmed, isDirectory: true)
+    }
+
+    public var exportQualityPreset: ExportQualityPreset {
+        get {
+            switch exportFormat {
+            case .png, .webp:
+                return .losslessPNG
+            case .heic:
+                return .highQualityHEIC
+            case .jpeg:
+                return exportQuality <= 0.82 ? .webOptimizedJPEG : .highQualityJPEG
+            }
+        }
+        set {
+            exportFormat = newValue.format
+            exportQuality = newValue.quality
+        }
+    }
+
+    public var filenameNamingPreset: FilenameNamingPreset {
+        if filenameTemplate == FilenameNamingPreset.dateTime.template {
+            return .dateTime
+        }
+        if filenameTemplate == FilenameNamingPreset.dateTimeDimensions.template {
+            return .dateTimeDimensions
+        }
+        return .custom
     }
 
     public func conflictingAction(for binding: HotKeyBinding, excluding action: HotKeyAction) -> HotKeyAction? {

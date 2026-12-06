@@ -33,13 +33,39 @@ public struct SnapResult: Sendable, Equatable {
 }
 
 public enum CanvasSnapGeometry {
+    public static let defaultMaxSnapSpeed: Double = 220.0
+
+    public static func shouldSuppressSnap(
+        speedPointsPerSecond: Double,
+        maxSnapSpeed: Double = defaultMaxSnapSpeed
+    ) -> Bool {
+        speedPointsPerSecond > maxSnapSpeed
+    }
+
     public static func snapTranslation(
         for movingBounds: CGRect,
         contentRect: CGRect,
         otherBounds: [CGRect],
-        threshold: Double
+        threshold: Double,
+        maxSiblingCandidates: Int = 2
     ) -> SnapResult {
         guard threshold > 0 else { return SnapResult(delta: .zero, guides: []) }
+
+        let candidateBounds: [CGRect]
+        if maxSiblingCandidates <= 0 {
+            candidateBounds = []
+        } else if otherBounds.count <= maxSiblingCandidates {
+            candidateBounds = otherBounds
+        } else {
+            let mx = movingBounds.midX
+            let my = movingBounds.midY
+            candidateBounds = otherBounds.enumerated().sorted { a, b in
+                let da = (a.element.midX - mx) * (a.element.midX - mx) + (a.element.midY - my) * (a.element.midY - my)
+                let db = (b.element.midX - mx) * (b.element.midX - mx) + (b.element.midY - my) * (b.element.midY - my)
+                if abs(da - db) > 1e-6 { return da < db }
+                return a.offset < b.offset
+            }.prefix(maxSiblingCandidates).map(\.element)
+        }
 
         var bestDX = 0.0
         var bestXDist = threshold + 0.0001
@@ -60,7 +86,7 @@ public enum CanvasSnapGeometry {
         }
 
         let movingXs = [movingBounds.minX, movingBounds.midX, movingBounds.maxX]
-        for other in otherBounds {
+        for other in candidateBounds {
             let targetXs = [other.minX, other.midX, other.maxX]
             for mX in movingXs {
                 for tX in targetXs {
@@ -103,7 +129,7 @@ public enum CanvasSnapGeometry {
         }
 
         let movingYs = [movingBounds.minY, movingBounds.midY, movingBounds.maxY]
-        for other in otherBounds {
+        for other in candidateBounds {
             let targetYs = [other.minY, other.midY, other.maxY]
             for mY in movingYs {
                 for tY in targetYs {

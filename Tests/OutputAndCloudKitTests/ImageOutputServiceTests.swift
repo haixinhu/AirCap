@@ -94,7 +94,7 @@ func encodedDataSupportsPNGJPEGHEICAndFilenameTemplatesAndDirectSave() async thr
     #expect(!formatted.contains(".png"))
 
     let fallback = ImageFilenameFormatter.format(template: "   /// ", width: 100, height: 100, format: .png, date: fixedDate)
-    #expect(fallback.hasPrefix("AirCap_") && fallback.hasSuffix(".png"))
+    #expect(fallback.hasPrefix("截图 ") && fallback.hasSuffix(".png"))
 
     let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("aircap-save-test-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }

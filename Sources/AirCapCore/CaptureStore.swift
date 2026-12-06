@@ -239,7 +239,11 @@ public final class CaptureStore: ObservableObject {
     }
 
     private func ensurePermission() throws {
-        guard CaptureService.preflight() else { _ = CaptureService.requestPermission(); showMainWindow(); status = "请在系统设置中允许 AirCap 屏幕录制，授权后重新启动再截图"; throw CaptureError.screenRecordingPermissionMissing }
+        guard CaptureService.preflight() else {
+            PermissionOnboardingWindowController.shared.show()
+            status = "请在引导窗口中开启屏幕录制权限"
+            throw CaptureError.screenRecordingPermissionMissing
+        }
     }
     private func hideMainWindow() { editorWindow.hide(); NSApp.windows.filter { !($0 is NSPanel) }.forEach { $0.orderOut(nil) } }
 

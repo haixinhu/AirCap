@@ -575,4 +575,85 @@ struct UIInvariantTests {
         #expect(reloaded.hotKeys[.captureFullScreen] == nil)
         #expect(reloaded.hotKeys[.captureArea]?.displayString == "⌃⌥⌘P")
     }
+
+    @Test
+    func counterDeletionAutoCompactsContiguousSequenceAndUndoesAtomically() throws {
+        let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 500, height: 400), scale: 1))
+        store.selectTool(.counter)
+        let c1 = store.addCounter(at: CGPoint(x: 60, y: 60))
+        let c2 = store.addCounter(at: CGPoint(x: 120, y: 60))
+        let c3 = store.addCounter(at: CGPoint(x: 180, y: 60))
+        let c4 = store.addCounter(at: CGPoint(x: 240, y: 60))
+        #expect([c1, c2, c3, c4].map(\.counterNumber) == [1, 2, 3, 4])
+
+        store.selectAnnotation(id: c2.id)
+        store.deleteSelected()
+        let compacted = store.document.annotations.filter { $0.kind == .counter }.map(\.counterNumber)
+        #expect(compacted == [1, 2, 3])
+        #expect(store.nextCounterValue == 4)
+
+        // Single ⌘Z restores deleted counter AND original sequence [1, 2, 3, 4]
+        store.undo()
+        let restored = store.document.annotations.filter { $0.kind == .counter }.map(\.counterNumber)
+        #expect(restored == [1, 2, 3, 4])
+
+        // Non-contiguous manual numbers are preserved when deleting one
+        let gapStore = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 500, height: 400), scale: 1))
+        let g1 = Annotation(kind: .counter, start: CGPoint(x: 40, y: 40), end: CGPoint(x: 72, y: 72), counterNumber: 1)
+        let g5 = Annotation(kind: .counter, start: CGPoint(x: 100, y: 40), end: CGPoint(x: 132, y: 72), counterNumber: 5)
+        let g9 = Annotation(kind: .counter, start: CGPoint(x: 160, y: 40), end: CGPoint(x: 192, y: 72), counterNumber: 9)
+        gapStore.addAnnotation(g1)
+        gapStore.addAnnotation(g5)
+        gapStore.addAnnotation(g9)
+        gapStore.selectAnnotation(id: g5.id)
+        gapStore.deleteSelected()
+        let nonContiguous = gapStore.document.annotations.filter { $0.kind == .counter }.map(\.counterNumber)
+        #expect(nonContiguous == [1, 9])
+    }
+
+    @Test
+    func preferencesExportPresetsNamingPresetsDefaultScrollingHotKeyAndNativeToolbar() throws {
+        let suiteName = "com.aircap.tests.presets.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = AppPreferences(defaults: defaults, manageSystemServices: false)
+        #expect(prefs.hotKeys[.captureScrolling]?.displayString == "⌃⌥⌘L")
+        #expect(prefs.filenameTemplate == "截图 {date} {time}")
+        #expect(prefs.filenameNamingPreset == .dateTime)
+
+        prefs.exportQualityPreset = .webOptimizedJPEG
+        #expect(prefs.exportFormat == .jpeg)
+        #expect(abs(prefs.exportQuality - 0.75) < 1e-6)
+        #expect(prefs.exportQualityPreset == .webOptimizedJPEG)
+
+        prefs.exportQualityPreset = .highQualityHEIC
+        #expect(prefs.exportFormat == .heic)
+        #expect(prefs.exportQualityPreset == .highQualityHEIC)
+
+        prefs.exportQualityPreset = .highQualityJPEG
+        #expect(prefs.exportFormat == .jpeg)
+        #expect(prefs.exportQualityPreset == .highQualityJPEG)
+
+        prefs.exportQualityPreset = .losslessPNG
+        #expect(prefs.exportFormat == .png)
+        #expect(prefs.exportQualityPreset == .losslessPNG)
+
+        prefs.filenameTemplate = FilenameNamingPreset.dateTimeDimensions.template ?? ""
+        #expect(prefs.filenameNamingPreset == .dateTimeDimensions)
+        prefs.filenameTemplate = "Custom_{width}"
+        #expect(prefs.filenameNamingPreset == .custom)
+
+        let controller = PreferencesWindowController.shared
+        let win = controller.configureWindowIfNeeded()
+        #expect(win.toolbarStyle == .preference)
+        #expect(win.toolbar?.items.count == 3)
+
+        controller.selectTab(.hotKeys, animated: false)
+        #expect(win.title == "快捷键")
+        controller.selectTab(.captureAndExport, animated: false)
+        #expect(win.title == "截图与导出")
+        controller.selectTab(.general, animated: false)
+        #expect(win.title == "通用")
+    }
 }

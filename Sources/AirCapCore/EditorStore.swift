@@ -315,7 +315,7 @@ public final class EditorStore: ObservableObject {
         let wasMagnifier = prevKind == .magnifier
         let wasSpotlight = prevKind == .spotlight
         let wasFillable = prevKind?.supportsFill == true
-        commit { document.annotations.removeAll { $0.id == selectedID }; self.selectedID = nil }
+        commit { document.removeAnnotationAndCompactCounters(id: selectedID); self.selectedID = nil }
         if wasCounter {
             let next = min(99, max(1, document.nextCounterNumber()))
             pendingNextCounterValue = next
@@ -522,7 +522,6 @@ public final class EditorStore: ObservableObject {
             }
         }
         selectAnnotation(id: clone.id)
-        HapticFeedback.levelChange()
         return clone
     }
 

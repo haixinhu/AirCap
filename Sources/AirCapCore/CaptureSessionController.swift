@@ -22,8 +22,12 @@ final class CaptureSessionController {
     private var panels: [NSPanel] = [], areaViews: [AreaSelectionView] = []
     private var snapshots: [DisplaySnapshot] = [], windows: [CaptureWindowDescriptor] = []
     private var hoveredWindow: CaptureWindowDescriptor?, activeAnnotatingView: AreaSelectionView?
-    private var keyMonitor: Any?, useRGBColorFormat = false
-    private var windowCaptureIgnoreShadows = false
+    private var keyMonitor: Any?, flagsMonitor: Any?, useRGBColorFormat = false
+    private var baseWindowIgnoreShadows = false
+    private var optionInvertedShadows = false
+    private var effectiveWindowIgnoreShadows: Bool {
+        optionInvertedShadows ? !baseWindowIgnoreShadows : baseWindowIgnoreShadows
+    }
     private var quickCont: CheckedContinuation<QuickRegionResult, Error>?
     private var scrollingCont: CheckedContinuation<ScrollingCaptureTarget, Error>?
     private var interactiveCont: CheckedContinuation<InteractiveCaptureOutcome, Error>?
@@ -43,7 +47,9 @@ final class CaptureSessionController {
     }
 
     func captureWindowSelection(ignoreShadows: Bool = false) async throws -> CapturedImage {
-        try ensureIdle(); windowCaptureIgnoreShadows = ignoreShadows
+        try ensureIdle()
+        baseWindowIgnoreShadows = ignoreShadows
+        optionInvertedShadows = NSEvent.modifierFlags.contains(.option)
         async let s = CaptureService.captureAllDisplays(); async let w = CaptureService.availableWindows()
         (snapshots, windows) = try await (s, w)
         return try await withCheckedThrowingContinuation { quickCont = $0; showPanels(mode: .window) }.captured
@@ -64,6 +70,7 @@ final class CaptureSessionController {
         areaViews = snapshots.compactMap { snap in
             guard let scr = NSScreen.screens.first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == snap.displayID }) else { return nil }
             let view = AreaSelectionView(snapshot: snap, mode: mode)
+            view.windowShadowRemoved = effectiveWindowIgnoreShadows
             view.onHoverSelecting = { [weak self] in self?.updateHoveredWindow() }
             view.onQuickFinish = { [weak self] in self?.finishQuickRegion(snapshot: snap, screen: scr, viewRect: $0) }
             view.onEnterInlineEdit = { [weak self, weak view] r in guard let self, let view else { return }; self.enterInlineEdit(view: view, snapshot: snap, viewRect: r) }
@@ -95,6 +102,20 @@ final class CaptureSessionController {
             let delta: CGPoint? = switch event.keyCode { case 13: CGPoint(x: 0, y: 1); case 1: CGPoint(x: 0, y: -1); case 0: CGPoint(x: -1, y: 0); case 2: CGPoint(x: 1, y: 0); default: nil }
             return delta.map { d in self.areaViews.contains { $0.nudgeSelection(dx: d.x, dy: d.y) } } == true ? nil : event
         }
+        if mode == .window {
+            flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+                guard let self else { return event }
+                let nextOpt = event.modifierFlags.contains(.option)
+                if nextOpt != self.optionInvertedShadows {
+                    self.optionInvertedShadows = nextOpt
+                    let removed = self.effectiveWindowIgnoreShadows
+                    for view in self.areaViews {
+                        view.windowShadowRemoved = removed
+                    }
+                }
+                return event
+            }
+        }
         if mode != .quickArea { updateHoveredWindow() }
     }
 
@@ -108,14 +129,11 @@ final class CaptureSessionController {
     }
 
     private func updateHoveredWindow() {
-        let prevID = hoveredWindow?.id
         let mouse = NSEvent.mouseLocation, ph = NSScreen.screens.first?.frame.height ?? 0, pt = CGPoint(x: mouse.x, y: ph - mouse.y)
         hoveredWindow = windows.first { CGRect(x: $0.frame.x, y: $0.frame.y, width: $0.frame.width, height: $0.frame.height).contains(pt) }
-        if let nextID = hoveredWindow?.id, nextID != prevID {
-            HapticFeedback.alignment()
-        }
         for view in areaViews {
             view.hoveredWindowRect = hoveredWindow.map { NSRect(x: $0.frame.x - view.snapshot.cgFrame.x, y: view.snapshot.cgFrame.height - ($0.frame.y - view.snapshot.cgFrame.y) - $0.frame.height, width: $0.frame.width, height: $0.frame.height) }
+            view.windowShadowRemoved = effectiveWindowIgnoreShadows
             view.useRGBFormat = useRGBColorFormat; view.needsDisplay = true
         }
     }
@@ -145,7 +163,7 @@ final class CaptureSessionController {
     }
 
     private func finishWindow(_ window: CaptureWindowDescriptor) {
-        let ignoreShadows = windowCaptureIgnoreShadows
+        let ignoreShadows = effectiveWindowIgnoreShadows
         clearPanels()
         Task { @MainActor in
             do { resumeQuick(.success(QuickRegionResult(captured: try await CaptureService.captureWindow(id: window.id, ignoreShadows: ignoreShadows), screenRect: .zero))) }
@@ -169,6 +187,7 @@ final class CaptureSessionController {
     private func clearPanels() {
         panels.forEach { $0.close() }; panels = []; areaViews = []
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
+        if let flagsMonitor { NSEvent.removeMonitor(flagsMonitor); self.flagsMonitor = nil }
         NSApp.presentationOptions = []
     }
 }
@@ -191,7 +210,19 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     private let mode: Mode
     var onQuickFinish: ((NSRect) -> Void)?, onHoverSelecting: (() -> Void)?, onEnterInlineEdit: ((NSRect) -> Void)?
     var onCompleteOutcome: ((InteractiveCaptureOutcome) -> Void)?, onWindowSelect: (() -> Void)?, onCancel: (() -> Void)?
-    var hoveredWindowRect: NSRect?
+    var hoveredWindowRect: NSRect? {
+        didSet {
+            if oldValue != hoveredWindowRect { updateWindowShadowBadge() }
+        }
+    }
+    var windowShadowRemoved = false {
+        didSet {
+            if oldValue != windowShadowRemoved {
+                updateWindowShadowBadge()
+                syncSelectionLayers()
+            }
+        }
+    }
     var useRGBFormat = false {
         didSet {
             if oldValue != useRGBFormat { updateLoupeOverlay() }
@@ -209,6 +240,8 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     private var loupeHost: PassthroughLoupeHost?
     private let sizeBadgeModel = SizeBadgeModel()
     private var sizeBadgeHost: PassthroughSizeBadgeHost?
+    private let windowShadowBadgeModel = WindowShadowBadgeModel()
+    private var windowShadowBadgeHost: PassthroughWindowShadowBadgeHost?
     private let liveTextController = LiveTextOverlayController()
     private var hoveredTranslationBlockID: UUID?
     private enum DragMode { case none, move(NSPoint, NSRect), resize(SelectionEdgeHandle, NSPoint, NSRect) }
@@ -318,9 +351,14 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
                 selectionBorderLayer.fillColor = NSColor.systemBlue.withAlphaComponent(0.18).cgColor
                 selectionBorderLayer.strokeColor = NSColor.systemBlue.cgColor
                 selectionBorderLayer.lineWidth = 3
+                selectionBorderLayer.shadowColor = NSColor.black.cgColor
+                selectionBorderLayer.shadowOpacity = windowShadowRemoved ? 0 : 0.45
+                selectionBorderLayer.shadowRadius = 12
+                selectionBorderLayer.shadowOffset = CGSize(width: 0, height: -4)
             } else {
                 selectionBorderLayer.path = nil
                 selectionBorderLayer.fillColor = nil
+                selectionBorderLayer.shadowOpacity = 0
             }
             handlesLayer.path = nil
             annotationOverlayView.isHidden = true
@@ -724,6 +762,33 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     private func docPoint(_ pt: NSPoint, in selection: NSRect, docSize: CGSize) -> CGPoint {
         CGPoint(x: max(0, min(docSize.width, pt.x - selection.minX)), y: max(0, min(docSize.height, selection.maxY - pt.y)))
     }
+
+    private func updateWindowShadowBadge() {
+        guard mode == .window, let rect = hoveredWindowRect?.intersection(bounds), !rect.isNull else {
+            windowShadowBadgeHost?.isHidden = true
+            return
+        }
+        windowShadowBadgeModel.shadowRemoved = windowShadowRemoved
+        let host: PassthroughWindowShadowBadgeHost
+        if let existing = windowShadowBadgeHost {
+            host = existing
+        } else {
+            let created = PassthroughWindowShadowBadgeHost(rootView: WindowShadowBadgeGlassView(model: windowShadowBadgeModel))
+            created.wantsLayer = true
+            created.layer?.backgroundColor = NSColor.clear.cgColor
+            addSubview(created)
+            windowShadowBadgeHost = created
+            host = created
+        }
+        host.layoutSubtreeIfNeeded()
+        let fit = host.fittingSize
+        let bw = max(140, fit.width), bh = max(28, fit.height)
+        let x = max(8, min(bounds.width - bw - 8, rect.midX - bw / 2))
+        var y = rect.maxY - bh - 14
+        if y < 8 { y = min(bounds.height - bh - 8, rect.minY + 14) }
+        host.frame = NSRect(x: x, y: y, width: bw, height: bh)
+        host.isHidden = false
+    }
 }
 
 @MainActor
@@ -856,5 +921,32 @@ private struct SelectionSizeBadgeGlassView: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
             .glassEffect(.regular, in: .capsule)
+    }
+}
+
+@MainActor
+private final class WindowShadowBadgeModel: ObservableObject {
+    @Published var shadowRemoved = false
+}
+
+private final class PassthroughWindowShadowBadgeHost: NSHostingView<WindowShadowBadgeGlassView> {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private struct WindowShadowBadgeGlassView: View {
+    @ObservedObject var model: WindowShadowBadgeModel
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: model.shadowRemoved ? "rectangle.dashed" : "square.on.square")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(model.shadowRemoved ? Color.orange : Color.accentColor)
+            Text(model.shadowRemoved ? "无阴影 · 按住 ⌥ 保留" : "含阴影 · 按住 ⌥ 去除")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.primary)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 5)
+        .glassEffect(.regular, in: .capsule)
     }
 }

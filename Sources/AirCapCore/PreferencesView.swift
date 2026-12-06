@@ -1,12 +1,47 @@
 import AppKit
+import CaptureKitEngine
 import Carbon.HIToolbox
 import OutputAndCloudKit
 import SwiftUI
 
+public enum PreferencesTab: String, CaseIterable, Identifiable, Sendable {
+    case general
+    case hotKeys
+    case captureAndExport
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .general: "通用"
+        case .hotKeys: "快捷键"
+        case .captureAndExport: "截图与导出"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .general: "gearshape"
+        case .hotKeys: "keyboard"
+        case .captureAndExport: "photo"
+        }
+    }
+
+    public var toolbarIdentifier: NSToolbarItem.Identifier {
+        NSToolbarItem.Identifier("aircap.prefs.\(rawValue)")
+    }
+
+    public var contentSize: NSSize {
+        switch self {
+        case .general: NSSize(width: 520, height: 270)
+        case .hotKeys: NSSize(width: 520, height: 420)
+        case .captureAndExport: NSSize(width: 520, height: 410)
+        }
+    }
+}
+
 public struct PreferencesView: View {
     @ObservedObject var preferences: AppPreferences
-    @State private var recordingAction: HotKeyAction?
-    @State private var conflictMessage: String?
 
     public init(preferences: AppPreferences) {
         self.preferences = preferences
@@ -14,19 +49,28 @@ public struct PreferencesView: View {
 
     public var body: some View {
         TabView {
-            generalTab
-                .tabItem { Label("通用", systemImage: "gearshape") }
+            GeneralSettingsView(preferences: preferences)
+                .tabItem { Label(PreferencesTab.general.title, systemImage: PreferencesTab.general.symbolName) }
 
-            hotKeysTab
-                .tabItem { Label("快捷键", systemImage: "command") }
+            HotKeysSettingsView(preferences: preferences)
+                .tabItem { Label(PreferencesTab.hotKeys.title, systemImage: PreferencesTab.hotKeys.symbolName) }
 
-            captureAndExportTab
-                .tabItem { Label("截图与导出", systemImage: "square.and.arrow.down") }
+            CaptureExportSettingsView(preferences: preferences)
+                .tabItem { Label(PreferencesTab.captureAndExport.title, systemImage: PreferencesTab.captureAndExport.symbolName) }
         }
-        .frame(width: 500, height: 390)
+        .frame(width: 520)
+    }
+}
+
+public struct GeneralSettingsView: View {
+    @ObservedObject var preferences: AppPreferences
+    @State private var hasScreenPermission = CaptureService.preflight()
+
+    public init(preferences: AppPreferences) {
+        self.preferences = preferences
     }
 
-    private var generalTab: some View {
+    public var body: some View {
         Form {
             Section("外观与启动") {
                 Toggle("纯菜单栏模式（隐藏 Dock 图标）", isOn: $preferences.hideDockIcon)
@@ -39,11 +83,19 @@ public struct PreferencesView: View {
             }
 
             Section("系统权限") {
-                HStack {
-                    Text("需要“屏幕与系统音频录制”权限以截取窗口与桌面内容")
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(hasScreenPermission ? Color.green : Color.orange)
+                        .frame(width: 8, height: 8)
+                    Text(hasScreenPermission ? "屏幕录制权限已开启" : "尚未开启屏幕录制权限")
                         .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(hasScreenPermission ? Color.primary : Color.orange)
                     Spacer()
+                    if !hasScreenPermission {
+                        Button("查看引导…") {
+                            PermissionOnboardingWindowController.shared.show()
+                        }
+                    }
                     Button("打开系统设置…") {
                         CaptureStore.shared.openScreenRecordingSettings()
                     }
@@ -51,56 +103,83 @@ public struct PreferencesView: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear {
+            hasScreenPermission = CaptureService.preflight()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            hasScreenPermission = CaptureService.preflight()
+        }
+    }
+}
+
+public struct HotKeysSettingsView: View {
+    @ObservedObject var preferences: AppPreferences
+    @State private var recordingAction: HotKeyAction?
+    @State private var errorAction: HotKeyAction?
+    @State private var errorMessage: String?
+    @State private var shakeTrigger = 0
+
+    public init(preferences: AppPreferences) {
+        self.preferences = preferences
     }
 
-    private var hotKeysTab: some View {
+    public var body: some View {
         Form {
             Section {
                 ForEach(HotKeyAction.configurableActions) { action in
-                    HStack(spacing: 8) {
-                        Text(action.displayTitle)
-                        Spacer()
-                        if let st = preferences.hotKeyStatuses[action], st != noErr {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                                .help("系统热键注册冲突 (OSStatus \(st))，可能已被其他应用占用")
-                        }
-                        HotKeyRecorderControl(
-                            binding: preferences.hotKeys[action],
-                            isRecording: recordingAction == action,
-                            onStartRecording: {
-                                conflictMessage = nil
-                                recordingAction = action
-                            },
-                            onCancelRecording: {
-                                recordingAction = nil
-                            },
-                            onRecorded: { binding in
-                                if let err = preferences.setHotKey(binding, for: action) {
-                                    conflictMessage = err
-                                } else {
-                                    conflictMessage = nil
-                                }
-                                recordingAction = nil
-                            },
-                            onClear: {
-                                _ = preferences.setHotKey(nil, for: action)
-                                conflictMessage = nil
-                                recordingAction = nil
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text(action.displayTitle)
+                            Spacer()
+                            if let st = preferences.hotKeyStatuses[action], st != noErr {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                    .help("系统热键注册冲突 (OSStatus \(st))，可能已被其他应用占用")
                             }
-                        )
+                            HotKeyRecorderControl(
+                                binding: preferences.hotKeys[action],
+                                isRecording: recordingAction == action,
+                                hasError: errorAction == action,
+                                shakeTrigger: errorAction == action ? shakeTrigger : 0,
+                                onStartRecording: {
+                                    errorAction = nil
+                                    errorMessage = nil
+                                    recordingAction = action
+                                },
+                                onCancelRecording: {
+                                    recordingAction = nil
+                                },
+                                onRecorded: { binding in
+                                    if let err = preferences.setHotKey(binding, for: action) {
+                                        errorAction = action
+                                        errorMessage = err
+                                        withAnimation(.easeInOut(duration: 0.28)) {
+                                            shakeTrigger += 1
+                                        }
+                                    } else {
+                                        errorAction = nil
+                                        errorMessage = nil
+                                    }
+                                    recordingAction = nil
+                                },
+                                onClear: {
+                                    _ = preferences.setHotKey(nil, for: action)
+                                    errorAction = nil
+                                    errorMessage = nil
+                                    recordingAction = nil
+                                }
+                            )
+                        }
+
+                        if errorAction == action, let errorMessage {
+                            Text(errorMessage)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
                     }
                 }
             } header: {
                 Text("全局快捷键（点击右侧胶囊后直接按下组合键）")
-            }
-
-            if let conflictMessage {
-                Section {
-                    Label(conflictMessage, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                        .font(.callout)
-                }
             }
 
             Section {
@@ -108,7 +187,8 @@ public struct PreferencesView: View {
                     Spacer()
                     Button("恢复默认快捷键") {
                         recordingAction = nil
-                        conflictMessage = nil
+                        errorAction = nil
+                        errorMessage = nil
                         preferences.resetHotKeysToDefaults()
                     }
                 }
@@ -119,38 +199,59 @@ public struct PreferencesView: View {
             recordingAction = nil
         }
     }
+}
 
-    private var captureAndExportTab: some View {
+public struct CaptureExportSettingsView: View {
+    @ObservedObject var preferences: AppPreferences
+    @State private var showCustomTemplate: Bool
+
+    public init(preferences: AppPreferences) {
+        self.preferences = preferences
+        _showCustomTemplate = State(initialValue: preferences.filenameNamingPreset == .custom)
+    }
+
+    private var namingPresetBinding: Binding<FilenameNamingPreset> {
+        Binding(
+            get: {
+                showCustomTemplate ? .custom : preferences.filenameNamingPreset
+            },
+            set: { newValue in
+                switch newValue {
+                case .dateTime, .dateTimeDimensions:
+                    showCustomTemplate = false
+                    if let template = newValue.template {
+                        preferences.filenameTemplate = template
+                    }
+                case .custom:
+                    showCustomTemplate = true
+                }
+            }
+        )
+    }
+
+    public var body: some View {
         Form {
             Section("窗口截图") {
-                Toggle("窗口截图去除阴影", isOn: $preferences.removeWindowShadow)
+                Toggle("默认去除窗口阴影", isOn: $preferences.removeWindowShadow)
+                Text("窗口截图悬停时按住 ⌥ Option 可临时反转阴影状态")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
-            Section("默认导出格式") {
-                Picker("文件格式", selection: $preferences.exportFormat) {
-                    Text(ImageExportFormat.png.displayName).tag(ImageExportFormat.png)
-                    Text(ImageExportFormat.jpeg.displayName).tag(ImageExportFormat.jpeg)
-                    Text(ImageExportFormat.heic.displayName).tag(ImageExportFormat.heic)
+            Section("导出画质与格式") {
+                Picker("画质预设", selection: $preferences.exportQualityPreset) {
+                    ForEach(ExportQualityPreset.allCases) { preset in
+                        Text(preset.displayName).tag(preset)
+                    }
                 }
                 .pickerStyle(.menu)
 
-                if preferences.exportFormat != .png {
-                    HStack {
-                        Text("压缩质量")
-                        Spacer()
-                        LiquidGlassCompactSlider(
-                            value: $preferences.exportQuality,
-                            range: 0.5...1.0,
-                            symbol: "dial.medium",
-                            sliderWidth: 140,
-                            help: "调整 JPEG / HEIC 压缩质量",
-                            readoutText: "\(Int((preferences.exportQuality * 100).rounded()))%"
-                        ) { _ in }
-                    }
-                }
+                Text("超长滚动截图将自动安全降级为无损 PNG")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
-            Section("自动保存与命名") {
+            Section("保存与命名") {
                 Toggle("保存时直接写入目录（跳过保存弹窗）", isOn: $preferences.autoSaveEnabled)
 
                 HStack {
@@ -166,14 +267,27 @@ public struct PreferencesView: View {
                     }
                 }
 
-                TextField("文件命名模板", text: $preferences.filenameTemplate)
+                Picker("文件命名", selection: namingPresetBinding) {
+                    ForEach(FilenameNamingPreset.allCases) { preset in
+                        Text(preset.displayName).tag(preset)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                if showCustomTemplate {
+                    TextField("自定义模板", text: $preferences.filenameTemplate)
+                    Text("可用变量：{date} {time} {width} {height}")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 let preview = ImageFilenameFormatter.format(
                     template: preferences.filenameTemplate,
                     width: 1920,
                     height: 1080,
                     format: preferences.exportFormat
                 )
-                Text("预览：\(preview)（支持变量 {date} {time} {width} {height}）")
+                Text("预览：\(preview)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -196,15 +310,38 @@ public struct PreferencesView: View {
     }
 }
 
+private struct ShakeGeometryEffect: GeometryEffect {
+    var animatableData: CGFloat
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        let offset = sin(animatableData * .pi * 3) * 6
+        return ProjectionTransform(CGAffineTransform(translationX: offset, y: 0))
+    }
+}
+
 private struct HotKeyRecorderControl: View {
     let binding: HotKeyBinding?
     let isRecording: Bool
+    let hasError: Bool
+    let shakeTrigger: Int
     let onStartRecording: () -> Void
     let onCancelRecording: () -> Void
     let onRecorded: (HotKeyBinding) -> Void
     let onClear: () -> Void
 
     @State private var monitor: Any?
+
+    private var borderColor: Color {
+        if hasError { return .red }
+        if isRecording { return .accentColor }
+        return Color.primary.opacity(0.14)
+    }
+
+    private var fillColor: Color {
+        if hasError { return Color.red.opacity(0.12) }
+        if isRecording { return Color.accentColor.opacity(0.14) }
+        return Color.primary.opacity(0.06)
+    }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -213,20 +350,21 @@ private struct HotKeyRecorderControl: View {
             } label: {
                 Text(isRecording ? "请按下快捷键…" : (binding?.displayString ?? "未设置"))
                     .font(.system(size: 12, weight: .medium).monospaced())
-                    .foregroundStyle(isRecording ? Color.accentColor : (binding == nil ? .secondary : .primary))
+                    .foregroundStyle(hasError ? Color.red : (isRecording ? Color.accentColor : (binding == nil ? .secondary : .primary)))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .frame(minWidth: 112)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isRecording ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06))
+                            .fill(fillColor)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(isRecording ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: 1)
+                            .strokeBorder(borderColor, lineWidth: 1)
                     )
             }
             .buttonStyle(.plain)
+            .modifier(ShakeGeometryEffect(animatableData: CGFloat(shakeTrigger)))
 
             if binding != nil && !isRecording {
                 Button(action: onClear) {

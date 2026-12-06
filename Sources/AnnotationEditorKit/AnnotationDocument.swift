@@ -45,6 +45,27 @@ public struct AnnotationDocument: Sendable {
         (annotations.filter { $0.kind == .counter }.map(\.counterNumber).max() ?? 0) + 1
     }
 
+    @discardableResult
+    public mutating func removeAnnotationAndCompactCounters(id: UUID) -> Annotation? {
+        guard let idx = annotations.firstIndex(where: { $0.id == id }) else { return nil }
+        let removed = annotations[idx]
+        var shouldCompact = false
+        if removed.kind == .counter {
+            let nums = annotations.filter { $0.kind == .counter }.map(\.counterNumber)
+            if let minVal = nums.min(), let maxVal = nums.max() {
+                let unique = Set(nums)
+                shouldCompact = unique.count == nums.count && (maxVal - minVal + 1 == nums.count)
+            }
+        }
+        annotations.remove(at: idx)
+        if shouldCompact {
+            for i in annotations.indices where annotations[i].kind == .counter && annotations[i].counterNumber > removed.counterNumber {
+                annotations[i].counterNumber = max(1, annotations[i].counterNumber - 1)
+            }
+        }
+        return removed
+    }
+
     public mutating func rotateClockwise() throws {
         let oldSize = canvasSize
         let oriented = CIImage(cgImage: image).oriented(forExifOrientation: 6)
