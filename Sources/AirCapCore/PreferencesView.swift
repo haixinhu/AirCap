@@ -33,8 +33,8 @@ public enum PreferencesTab: String, CaseIterable, Identifiable, Sendable {
 
     public var contentSize: NSSize {
         switch self {
-        case .general: NSSize(width: 520, height: 270)
-        case .hotKeys: NSSize(width: 520, height: 420)
+        case .general: NSSize(width: 520, height: 265)
+        case .hotKeys: NSSize(width: 520, height: 375)
         case .captureAndExport: NSSize(width: 520, height: 410)
         }
     }
@@ -95,10 +95,12 @@ public struct GeneralSettingsView: View {
                         Button("查看引导…") {
                             PermissionOnboardingWindowController.shared.show()
                         }
+                        .buttonStyle(.glass)
                     }
                     Button("打开系统设置…") {
                         CaptureStore.shared.openScreenRecordingSettings()
                     }
+                    .buttonStyle(.glass)
                 }
             }
         }
@@ -124,77 +126,85 @@ public struct HotKeysSettingsView: View {
     }
 
     public var body: some View {
-        Form {
-            Section {
-                ForEach(HotKeyAction.configurableActions) { action in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
-                            Text(action.displayTitle)
-                            Spacer()
-                            if let st = preferences.hotKeyStatuses[action], st != noErr {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.orange)
-                                    .help("系统热键注册冲突 (OSStatus \(st))，可能已被其他应用占用")
-                            }
-                            HotKeyRecorderControl(
-                                binding: preferences.hotKeys[action],
-                                isRecording: recordingAction == action,
-                                hasError: errorAction == action,
-                                shakeTrigger: errorAction == action ? shakeTrigger : 0,
-                                onStartRecording: {
-                                    errorAction = nil
-                                    errorMessage = nil
-                                    recordingAction = action
-                                },
-                                onCancelRecording: {
-                                    recordingAction = nil
-                                },
-                                onRecorded: { binding in
-                                    if let err = preferences.setHotKey(binding, for: action) {
-                                        errorAction = action
-                                        errorMessage = err
-                                        withAnimation(.easeInOut(duration: 0.28)) {
-                                            shakeTrigger += 1
-                                        }
-                                    } else {
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    ForEach(HotKeyAction.configurableActions) { action in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                Text(action.displayTitle)
+                                Spacer()
+                                if let st = preferences.hotKeyStatuses[action], st != noErr {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                        .help("系统热键注册冲突 (OSStatus \(st))，可能已被其他应用占用")
+                                }
+                                HotKeyRecorderControl(
+                                    binding: preferences.hotKeys[action],
+                                    isRecording: recordingAction == action,
+                                    hasError: errorAction == action,
+                                    shakeTrigger: errorAction == action ? shakeTrigger : 0,
+                                    onStartRecording: {
                                         errorAction = nil
                                         errorMessage = nil
+                                        recordingAction = action
+                                    },
+                                    onCancelRecording: {
+                                        recordingAction = nil
+                                    },
+                                    onRecorded: { binding in
+                                        if let err = preferences.setHotKey(binding, for: action) {
+                                            errorAction = action
+                                            errorMessage = err
+                                            withAnimation(.easeInOut(duration: 0.28)) {
+                                                shakeTrigger += 1
+                                            }
+                                        } else {
+                                            errorAction = nil
+                                            errorMessage = nil
+                                        }
+                                        recordingAction = nil
+                                    },
+                                    onClear: {
+                                        _ = preferences.setHotKey(nil, for: action)
+                                        errorAction = nil
+                                        errorMessage = nil
+                                        recordingAction = nil
                                     }
-                                    recordingAction = nil
-                                },
-                                onClear: {
-                                    _ = preferences.setHotKey(nil, for: action)
-                                    errorAction = nil
-                                    errorMessage = nil
-                                    recordingAction = nil
-                                }
-                            )
-                        }
+                                )
+                            }
 
-                        if errorAction == action, let errorMessage {
-                            Text(errorMessage)
-                                .font(.caption)
-                                .foregroundStyle(.red)
+                            if errorAction == action, let errorMessage {
+                                Text(errorMessage)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
                         }
                     }
+                } header: {
+                    Text("全局快捷键")
                 }
-            } header: {
-                Text("全局快捷键（点击右侧胶囊后直接按下组合键）")
             }
+            .formStyle(.grouped)
 
-            Section {
-                HStack {
-                    Spacer()
-                    Button("恢复默认快捷键") {
-                        recordingAction = nil
-                        errorAction = nil
-                        errorMessage = nil
-                        preferences.resetHotKeysToDefaults()
-                    }
+            HStack {
+                Text("点按右侧胶囊录入 · Esc 取消 · Delete 清除")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("恢复默认快捷键") {
+                    recordingAction = nil
+                    errorAction = nil
+                    errorMessage = nil
+                    preferences.resetHotKeysToDefaults()
                 }
+                .buttonStyle(.glass)
+                .disabled(preferences.hotKeys == AppPreferences.defaultHotKeys)
             }
+            .padding(.horizontal, 20)
+            .padding(.top, 2)
+            .padding(.bottom, 16)
         }
-        .formStyle(.grouped)
         .onDisappear {
             recordingAction = nil
         }
@@ -265,6 +275,7 @@ public struct CaptureExportSettingsView: View {
                     Button("选择目录…") {
                         chooseSaveDirectory()
                     }
+                    .buttonStyle(.glass)
                 }
 
                 Picker("文件命名", selection: namingPresetBinding) {
@@ -331,50 +342,22 @@ private struct HotKeyRecorderControl: View {
 
     @State private var monitor: Any?
 
-    private var borderColor: Color {
-        if hasError { return .red }
-        if isRecording { return .accentColor }
-        return Color.primary.opacity(0.14)
-    }
-
-    private var fillColor: Color {
-        if hasError { return Color.red.opacity(0.12) }
-        if isRecording { return Color.accentColor.opacity(0.14) }
-        return Color.primary.opacity(0.06)
-    }
-
     var body: some View {
         HStack(spacing: 6) {
-            Button {
-                if isRecording { onCancelRecording() } else { onStartRecording() }
-            } label: {
-                Text(isRecording ? "请按下快捷键…" : (binding?.displayString ?? "未设置"))
-                    .font(.system(size: 12, weight: .medium).monospaced())
-                    .foregroundStyle(hasError ? Color.red : (isRecording ? Color.accentColor : (binding == nil ? .secondary : .primary)))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .frame(minWidth: 112)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(fillColor)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(borderColor, lineWidth: 1)
-                    )
+            recorderButton
+                .modifier(ShakeGeometryEffect(animatableData: CGFloat(shakeTrigger)))
+
+            let canClear = binding != nil && !isRecording
+            Button(action: onClear) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .modifier(ShakeGeometryEffect(animatableData: CGFloat(shakeTrigger)))
-
-            if binding != nil && !isRecording {
-                Button(action: onClear) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("清除快捷键")
-            }
+            .frame(width: 18, height: 18)
+            .opacity(canClear ? 1 : 0)
+            .allowsHitTesting(canClear)
+            .help("清除快捷键")
         }
         .onChange(of: isRecording) { _, active in
             if active {
@@ -385,6 +368,30 @@ private struct HotKeyRecorderControl: View {
         }
         .onDisappear {
             removeMonitor()
+        }
+    }
+
+    @ViewBuilder
+    private var recorderButton: some View {
+        let baseButton = Button {
+            if isRecording { onCancelRecording() } else { onStartRecording() }
+        } label: {
+            Text(isRecording ? "请按下快捷键…" : (binding?.displayString ?? "未设置"))
+                .font(.system(size: 12, weight: .medium).monospaced())
+                .foregroundStyle(hasError ? Color.red : (isRecording ? Color.accentColor : (binding == nil ? .secondary : .primary)))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .frame(minWidth: 112)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+
+        if hasError {
+            baseButton.glassEffect(.regular.tint(.red).interactive(), in: .capsule)
+        } else if isRecording {
+            baseButton.glassEffect(.regular.tint(.accentColor).interactive(), in: .capsule)
+        } else {
+            baseButton.glassEffect(.regular.interactive(), in: .capsule)
         }
     }
 

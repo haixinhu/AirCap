@@ -21,7 +21,7 @@ public final class PermissionOnboardingWindowController {
             win.titlebarAppearsTransparent = true
             win.titleVisibility = .hidden
             win.isReleasedWhenClosed = false
-            win.setContentSize(NSSize(width: 460, height: 350))
+            win.setContentSize(NSSize(width: 540, height: 356))
             win.center()
             window = win
         }
@@ -62,9 +62,23 @@ private struct PermissionOnboardingView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 10) {
-                stepRow(number: 1, text: "点击下方按钮前往「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」")
-                stepRow(number: 2, text: "开启「AirCap」开关即可立即开始截图")
+            HStack(alignment: .center, spacing: 16) {
+                VStack(alignment: .leading, spacing: 12) {
+                    stepRow(
+                        number: 1,
+                        text: "点击「前往系统设置」，进入「隐私与安全性 → 屏幕与系统音频录制」",
+                        note: nil
+                    )
+                    stepRow(
+                        number: 2,
+                        text: "打开「AirCap」右侧开关，即可开始截图",
+                        note: "若系统提示需要重启，点击「退出并重新打开」即可"
+                    )
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                PermissionToggleDemoCard(isAlreadyGranted: hasPermission)
+                    .frame(width: 168)
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -86,25 +100,26 @@ private struct PermissionOnboardingView: View {
 
             Spacer(minLength: 4)
 
-            HStack {
+            HStack(spacing: 10) {
                 Spacer()
                 Button("稍后再说") {
                     onDismiss()
                 }
+                .buttonStyle(.glass)
                 .keyboardShortcut(.cancelAction)
 
-                Button("开启屏幕录制权限") {
+                Button("前往系统设置") {
                     _ = CaptureService.requestPermission()
                     CaptureStore.shared.openScreenRecordingSettings()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
                 .keyboardShortcut(.defaultAction)
             }
         }
         .padding(.horizontal, 24)
         .padding(.top, 28)
         .padding(.bottom, 22)
-        .frame(width: 460, height: 350)
+        .frame(width: 540, height: 356)
         .onAppear {
             startPolling()
         }
@@ -114,17 +129,25 @@ private struct PermissionOnboardingView: View {
         }
     }
 
-    private func stepRow(number: Int, text: String) -> some View {
+    private func stepRow(number: Int, text: String, note: String?) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Text("\(number)")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.white)
                 .frame(width: 20, height: 20)
                 .background(Color.accentColor, in: Circle())
-            Text(text)
-                .font(.callout)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(text)
+                    .font(.callout)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let note {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
     }
 
@@ -144,6 +167,100 @@ private struct PermissionOnboardingView: View {
                     guard !Task.isCancelled else { break }
                     onDismiss()
                     break
+                }
+            }
+        }
+    }
+}
+
+private struct PermissionToggleDemoCard: View {
+    let isAlreadyGranted: Bool
+
+    @State private var isDemoOn = false
+    @State private var animTask: Task<Void, Never>?
+
+    private var effectiveOn: Bool {
+        isAlreadyGranted || isDemoOn
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("屏幕与系统音频录制")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            Divider()
+                .opacity(0.6)
+
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.18))
+                        .frame(width: 22, height: 22)
+                    Image(systemName: "camera.viewfinder")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+
+                Text("AirCap")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.primary)
+
+                Spacer(minLength: 4)
+
+                ZStack(alignment: effectiveOn ? .trailing : .leading) {
+                    Capsule()
+                        .fill(effectiveOn ? Color.green : Color.primary.opacity(0.18))
+                        .frame(width: 34, height: 20)
+
+                    Circle()
+                        .fill(.white)
+                        .shadow(color: .black.opacity(0.22), radius: 1.5, y: 0.5)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(effectiveOn && !isAlreadyGranted ? Color.accentColor.opacity(0.6) : .clear, lineWidth: 1.5)
+                        )
+                        .frame(width: 16, height: 16)
+                        .padding(2)
+                }
+                .animation(.spring(response: 0.45, dampingFraction: 0.78), value: effectiveOn)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 10)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+        )
+        .onAppear {
+            startDemoLoop()
+        }
+        .onDisappear {
+            animTask?.cancel()
+            animTask = nil
+        }
+    }
+
+    private func startDemoLoop() {
+        animTask?.cancel()
+        isDemoOn = false
+        animTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(650))
+                guard !Task.isCancelled else { break }
+                if !isAlreadyGranted {
+                    withAnimation(.spring(response: 0.45, dampingFraction: 0.78)) {
+                        isDemoOn = true
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(1600))
+                guard !Task.isCancelled else { break }
+                if !isAlreadyGranted {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        isDemoOn = false
+                    }
                 }
             }
         }
