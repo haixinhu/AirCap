@@ -1,0 +1,352 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import ImageProcessingKit
+
+private func makeRichPageMaster(width: Int, height: Int) throws -> CGImage {
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    // White background
+    ctx.setFillColor(CGColor(srgbRed: 0.96, green: 0.97, blue: 0.99, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+    // Draw varied asymmetric blocks/bars/stripes across the full height so every vertical window is uniquely textured
+    var y = 12
+    var idx = 0
+    while y < height - 24 {
+        let hue = Double((idx * 47) % 360) / 360.0
+        let barW = 60 + ((idx * 53) % max(80, width - 160))
+        let xOffset = 20 + ((idx * 79) % max(20, width - barW - 40))
+        let r = 0.25 + 0.65 * abs(sin(hue * .pi * 2))
+        let g = 0.25 + 0.65 * abs(sin((hue + 0.33) * .pi * 2))
+        let b = 0.25 + 0.65 * abs(sin((hue + 0.66) * .pi * 2))
+        // CGContext is Y-up, so flip Y for intuitive top-to-bottom layout
+        let cgY = height - y - 18
+        ctx.setFillColor(CGColor(srgbRed: r, green: g, blue: b, alpha: 1))
+        ctx.fill(CGRect(x: xOffset, y: cgY, width: barW, height: 18))
+
+        // Add high-contrast sub-blocks inside each row for crisp multi-column gradient features
+        ctx.setFillColor(CGColor(srgbRed: 0.12, green: 0.14, blue: 0.18, alpha: 1))
+        ctx.fill(CGRect(x: 24 + ((idx * 31) % 60), y: cgY + 4, width: 12, height: 10))
+        ctx.fill(CGRect(x: width - 90 - ((idx * 19) % 40), y: cgY + 4, width: 16, height: 10))
+        y += 28
+        idx += 1
+    }
+    return try #require(ctx.makeImage())
+}
+
+private func cropTopDown(_ image: CGImage, y: Int, height: Int) throws -> CGImage {
+    try #require(image.cropping(to: CGRect(x: 0, y: y, width: image.width, height: height)))
+}
+
+private func overlayChrome(
+    frame: CGImage,
+    headerHeight: Int,
+    footerHeight: Int,
+    scrollbarFraction: Double?,
+    translucentHeader: Bool = false
+) throws -> CGImage {
+    let w = frame.width, h = frame.height
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bytesPerRow: w * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.draw(frame, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+    if headerHeight > 0 {
+        if translucentHeader {
+            ctx.setFillColor(CGColor(srgbRed: 0.92, green: 0.94, blue: 0.98, alpha: 0.72))
+        } else {
+            ctx.setFillColor(CGColor(srgbRed: 0.16, green: 0.18, blue: 0.22, alpha: 1.0))
+        }
+        ctx.fill(CGRect(x: 0, y: h - headerHeight, width: w, height: headerHeight))
+        ctx.setFillColor(CGColor(srgbRed: 0.98, green: 0.98, blue: 1.0, alpha: 0.9))
+        ctx.fill(CGRect(x: 24, y: h - headerHeight / 2 - 6, width: 120, height: 12))
+    }
+
+    if footerHeight > 0 {
+        ctx.setFillColor(CGColor(srgbRed: 0.14, green: 0.16, blue: 0.20, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: footerHeight))
+        ctx.setFillColor(CGColor(srgbRed: 0.3, green: 0.65, blue: 0.95, alpha: 1.0))
+        ctx.fill(CGRect(x: w / 2 - 40, y: footerHeight / 2 - 5, width: 80, height: 10))
+    }
+
+    if let frac = scrollbarFraction {
+        let trackTop = h - headerHeight - 8
+        let trackBottom = footerHeight + 8
+        let thumbH = 44.0
+        let usable = max(1.0, Double(trackTop - trackBottom) - thumbH)
+        let thumbY = Double(trackTop) - thumbH - frac * usable
+        ctx.setFillColor(CGColor(srgbRed: 0.45, green: 0.47, blue: 0.52, alpha: 0.85))
+        ctx.fill(CGRect(x: Double(w - 10), y: thumbY, width: 6, height: thumbH))
+    }
+    return try #require(ctx.makeImage())
+}
+
+private func meanAbsoluteError(_ a: CGImage, _ b: CGImage, insetX: Int = 20) throws -> Double {
+    #expect(a.width == b.width && a.height == b.height)
+    guard a.width == b.width, a.height == b.height else { return 999.0 }
+    let w = a.width, h = a.height
+    let dataA = try #require(CFDataGetBytePtr(try #require(a.dataProvider?.data)))
+    let dataB = try #require(CFDataGetBytePtr(try #require(b.dataProvider?.data)))
+    let bprA = a.bytesPerRow, bprB = b.bytesPerRow
+    var totalDiff = 0
+    var count = 0
+    for y in 0..<h {
+        for x in insetX..<(w - insetX) {
+            let oA = y * bprA + x * 4
+            let oB = y * bprB + x * 4
+            totalDiff += abs(Int(dataA[oA]) - Int(dataB[oB]))
+            totalDiff += abs(Int(dataA[oA + 1]) - Int(dataB[oB + 1]))
+            totalDiff += abs(Int(dataA[oA + 2]) - Int(dataB[oB + 2]))
+            count += 3
+        }
+    }
+    return Double(totalDiff) / Double(max(1, count))
+}
+
+@Test
+func stitchesIrregularManualScrollAccuratelyAgainstGroundTruth() async throws {
+    let width = 480
+    let totalH = 2400
+    let viewportH = 540
+    let master = try makeRichPageMaster(width: width, height: totalH)
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
+
+    let offsets = [0, 110, 255, 380, 560, 740, 895, 1080, 1265, 1450, 1630, 1810, 1860]
+    var confidences: [Double] = []
+    for offset in offsets {
+        let frame = try cropTopDown(master, y: offset, height: viewportH)
+        let progress = try stitcher.append(image: frame)
+        confidences.append(progress.confidence)
+    }
+
+    let result = try stitcher.finalize()
+    #expect(result.width == width)
+    #expect(result.height == totalH)
+    #expect(confidences.dropFirst().allSatisfy { $0 > 0.92 })
+
+    let mae = try meanAbsoluteError(result, master, insetX: 0)
+    #expect(mae < 2.5)
+}
+
+@Test
+func stripsOpaqueStickyHeaderFooterAndMovingScrollbar() async throws {
+    let width = 480
+    let contentH = 1800
+    let viewportH = 520
+    let headerH = 64
+    let footerH = 48
+    let contentMaster = try makeRichPageMaster(width: width, height: contentH)
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 1.0))
+
+    let scrollStep = 140
+    var y = 0
+    var stepIndex = 0
+    while y + viewportH <= contentH {
+        let rawSlice = try cropTopDown(contentMaster, y: y, height: viewportH)
+        let frac = Double(stepIndex) / 10.0
+        let frame = try overlayChrome(frame: rawSlice, headerHeight: headerH, footerHeight: footerH, scrollbarFraction: frac)
+        let progress = try stitcher.append(image: frame)
+        if stepIndex > 0 {
+            if case .appended(let delta, _, _) = progress.status {
+                #expect(abs(delta - scrollStep) <= 1)
+            } else {
+                Issue.record("Expected appended status at step \(stepIndex), got \(progress.status)")
+            }
+        }
+        y += scrollStep
+        stepIndex += 1
+    }
+
+    let stitched = try stitcher.finalize()
+    let expectedHeight = viewportH + (stepIndex - 1) * scrollStep
+    #expect(abs(stitched.height - expectedHeight) <= 2)
+}
+
+@Test
+func stripsTranslucentLiquidGlassHeaderWithPersistenceGate() async throws {
+    let width = 480
+    let contentH = 1600
+    let viewportH = 520
+    let glassHeaderH = 64
+    let master = try makeRichPageMaster(width: width, height: contentH)
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 1.0))
+
+    let offsets = [0, 120, 240, 360, 480, 600, 720, 840]
+    var lastSafeTop = 0
+    for (i, offset) in offsets.enumerated() {
+        let raw = try cropTopDown(master, y: offset, height: viewportH)
+        let frame = try overlayChrome(frame: raw, headerHeight: glassHeaderH, footerHeight: 0, scrollbarFraction: nil, translucentHeader: true)
+        let progress = try stitcher.append(image: frame)
+        lastSafeTop = progress.safeBand.lowerBound
+        if i >= 2 {
+            #expect(lastSafeTop >= glassHeaderH - 4)
+        }
+    }
+    let stitched = try stitcher.finalize()
+    #expect(stitched.height == viewportH + 7 * 120)
+}
+
+@Test
+func guardsAgainstStationaryRollbackTooFastAndLowTextureWithRecovery() async throws {
+    let width = 440
+    let master = try makeRichPageMaster(width: width, height: 1800)
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 1.0))
+
+    let f0 = try cropTopDown(master, y: 0, height: 500)
+    let p0 = try stitcher.append(image: f0)
+    #expect(p0.status == .initialized)
+
+    // Stationary
+    let pStat = try stitcher.append(image: f0)
+    #expect(pStat.status == .stationary)
+
+    // Valid forward scroll
+    let f1 = try cropTopDown(master, y: 120, height: 500)
+    let p1 = try stitcher.append(image: f1)
+    if case .appended(let d, _, let h) = p1.status {
+        #expect(d == 120 && h == 620)
+    } else {
+        Issue.record("Expected .appended, got \(p1.status)")
+    }
+
+    // Rollback (user scrolled back up)
+    let fBack = try cropTopDown(master, y: 40, height: 500)
+    let pBack = try stitcher.append(image: fBack)
+    if case .rolledBack = pBack.status {
+        #expect(pBack.isPaused)
+    } else {
+        Issue.record("Expected .rolledBack, got \(pBack.status)")
+    }
+
+    // Too fast (no overlap)
+    let fFar = try cropTopDown(master, y: 1100, height: 500)
+    let pFar = try stitcher.append(image: fFar)
+    if case .tooFast = pFar.status {
+        #expect(pFar.isPaused)
+    } else {
+        Issue.record("Expected .tooFast, got \(pFar.status)")
+    }
+
+    // Low texture (blank white frame)
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let blankCtx = try #require(CGContext(data: nil, width: width, height: 500, bitsPerComponent: 8, bytesPerRow: width * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    blankCtx.setFillColor(.white)
+    blankCtx.fill(CGRect(x: 0, y: 0, width: width, height: 500))
+    let blank = try #require(blankCtx.makeImage())
+    let pBlank = try stitcher.append(image: blank)
+    #expect(pBlank.status == .lowTexture)
+
+    // Automatic recovery once user returns to overlapping scroll position
+    let f2 = try cropTopDown(master, y: 240, height: 500)
+    let p2 = try stitcher.append(image: f2)
+    if case .appended(let d2, _, let h2) = p2.status {
+        #expect(d2 == 120 && h2 == 740 && !p2.isPaused)
+    } else {
+        Issue.record("Expected automatic recovery .appended, got \(p2.status)")
+    }
+    stitcher.cancel()
+}
+
+@Test
+func undoLastSegmentRevertsHeightAndAllowsContinuedStitching() async throws {
+    let width = 440
+    let master = try makeRichPageMaster(width: width, height: 1400)
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 1.0))
+
+    _ = try stitcher.append(image: try cropTopDown(master, y: 0, height: 480))
+    _ = try stitcher.append(image: try cropTopDown(master, y: 120, height: 480))
+    let p2 = try stitcher.append(image: try cropTopDown(master, y: 240, height: 480))
+    #expect(p2.totalHeight == 720)
+
+    let undone = try #require(stitcher.undoLastSegment())
+    #expect(undone.totalHeight == 600)
+
+    let pNext = try stitcher.append(image: try cropTopDown(master, y: 260, height: 480))
+    #expect(pNext.totalHeight == 740)
+
+    let result = try stitcher.finalize()
+    #expect(result.height == 740)
+}
+
+@Test
+func diskSpillEnforcesPermissionsThumbnailCapTileAssemblyAndZeroResidueCleanup() async throws {
+    let width = 320
+    let spillThreshold = 8192
+    let totalH = 9600
+    let master = try makeRichPageMaster(width: width, height: totalH)
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 1.0, spillThresholdPixels: spillThreshold))
+
+    var y = 0
+    let step = 450
+    let viewport = 720
+    while y + viewport <= totalH {
+        let frame = try cropTopDown(master, y: y, height: viewport)
+        _ = try stitcher.append(image: frame)
+        y += step
+    }
+
+    #expect(stitcher.hasSpilledToDisk)
+    let stagingDir = try #require(stitcher.stagingDirectoryURL)
+    let attrs = try FileManager.default.attributesOfItem(atPath: stagingDir.path)
+    let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+    #expect(perms == 0o700)
+
+    let thumb = try #require(stitcher.previewThumbnail())
+    #expect(thumb.height <= 600)
+
+    let tiles = try stitcher.finalizeTiles(tileHeight: 4096)
+    #expect(tiles.count == 3)
+    #expect(tiles.allSatisfy { $0.height <= 4096 })
+    let combinedTileHeight = tiles.reduce(0) { $0 + $1.height }
+    #expect(combinedTileHeight > spillThreshold)
+    #expect(!FileManager.default.fileExists(atPath: stagingDir.path))
+
+    // Also verify cancel() cleans up spilled directory
+    let stitcher2 = ScrollingStitcher(config: ScrollingStitchConfig(scale: 1.0, spillThresholdPixels: spillThreshold))
+    var y2 = 0
+    while y2 + viewport <= totalH {
+        _ = try stitcher2.append(image: try cropTopDown(master, y: y2, height: viewport))
+        y2 += step
+    }
+    let dir2 = try #require(stitcher2.stagingDirectoryURL)
+    #expect(FileManager.default.fileExists(atPath: dir2.path))
+    stitcher2.cancel()
+    #expect(!FileManager.default.fileExists(atPath: dir2.path))
+}
+
+@Test
+func manualScrollPerFrameLatencyMeetsRealtimeBudget() async throws {
+    let width = 800
+    let viewport = 600
+    let master = try makeRichPageMaster(width: width, height: 3000)
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
+
+    let offsets = stride(from: 0, through: 2200, by: 160).map { $0 }
+    let frames = try offsets.map { try cropTopDown(master, y: $0, height: viewport) }
+
+    let start = ContinuousClock.now
+    for frame in frames {
+        _ = try stitcher.append(image: frame)
+    }
+    let elapsed = start.duration(to: .now)
+    let perFrameMs = (Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15) / Double(frames.count)
+    print("[benchmark] scrolling.stitch perFrame=\(String(format: "%.2f", perFrameMs))ms frames=\(frames.count)")
+    #expect(perFrameMs < 33.0)
+    stitcher.cancel()
+}
