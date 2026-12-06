@@ -1,0 +1,298 @@
+import AppKit
+import Carbon.HIToolbox
+import Foundation
+import OutputAndCloudKit
+import ServiceManagement
+
+public struct HotKeyBinding: Codable, Sendable, Equatable {
+    public let keyCode: UInt32
+    public let carbonModifiers: UInt32
+
+    public init(keyCode: UInt32, carbonModifiers: UInt32) {
+        self.keyCode = keyCode
+        self.carbonModifiers = carbonModifiers
+    }
+
+    public static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
+        var out: UInt32 = 0
+        if flags.contains(.control) { out |= UInt32(controlKey) }
+        if flags.contains(.option) { out |= UInt32(optionKey) }
+        if flags.contains(.shift) { out |= UInt32(shiftKey) }
+        if flags.contains(.command) { out |= UInt32(cmdKey) }
+        return out
+    }
+
+    public var menuModifierFlags: NSEvent.ModifierFlags {
+        var flags: NSEvent.ModifierFlags = []
+        if (carbonModifiers & UInt32(controlKey)) != 0 { flags.insert(.control) }
+        if (carbonModifiers & UInt32(optionKey)) != 0 { flags.insert(.option) }
+        if (carbonModifiers & UInt32(shiftKey)) != 0 { flags.insert(.shift) }
+        if (carbonModifiers & UInt32(cmdKey)) != 0 { flags.insert(.command) }
+        return flags
+    }
+
+    public var isValidGlobalShortcut: Bool {
+        let requiredMask = UInt32(cmdKey | controlKey | optionKey)
+        guard (carbonModifiers & requiredMask) != 0 else { return false }
+        return !Self.keyLabel(for: keyCode).isEmpty
+    }
+
+    public var displayString: String {
+        var s = ""
+        if (carbonModifiers & UInt32(controlKey)) != 0 { s += "⌃" }
+        if (carbonModifiers & UInt32(optionKey)) != 0 { s += "⌥" }
+        if (carbonModifiers & UInt32(shiftKey)) != 0 { s += "⇧" }
+        if (carbonModifiers & UInt32(cmdKey)) != 0 { s += "⌘" }
+        return s + Self.keyLabel(for: keyCode)
+    }
+
+    public var menuKeyEquivalent: String {
+        Self.menuKeyMap[keyCode] ?? ""
+    }
+
+    private static func keyLabel(for keyCode: UInt32) -> String {
+        keyLabelMap[keyCode] ?? ""
+    }
+
+    private static let keyLabelMap: [UInt32: String] = [
+        UInt32(kVK_ANSI_A): "A", UInt32(kVK_ANSI_B): "B", UInt32(kVK_ANSI_C): "C", UInt32(kVK_ANSI_D): "D",
+        UInt32(kVK_ANSI_E): "E", UInt32(kVK_ANSI_F): "F", UInt32(kVK_ANSI_G): "G", UInt32(kVK_ANSI_H): "H",
+        UInt32(kVK_ANSI_I): "I", UInt32(kVK_ANSI_J): "J", UInt32(kVK_ANSI_K): "K", UInt32(kVK_ANSI_L): "L",
+        UInt32(kVK_ANSI_M): "M", UInt32(kVK_ANSI_N): "N", UInt32(kVK_ANSI_O): "O", UInt32(kVK_ANSI_P): "P",
+        UInt32(kVK_ANSI_Q): "Q", UInt32(kVK_ANSI_R): "R", UInt32(kVK_ANSI_S): "S", UInt32(kVK_ANSI_T): "T",
+        UInt32(kVK_ANSI_U): "U", UInt32(kVK_ANSI_V): "V", UInt32(kVK_ANSI_W): "W", UInt32(kVK_ANSI_X): "X",
+        UInt32(kVK_ANSI_Y): "Y", UInt32(kVK_ANSI_Z): "Z",
+        UInt32(kVK_ANSI_0): "0", UInt32(kVK_ANSI_1): "1", UInt32(kVK_ANSI_2): "2", UInt32(kVK_ANSI_3): "3",
+        UInt32(kVK_ANSI_4): "4", UInt32(kVK_ANSI_5): "5", UInt32(kVK_ANSI_6): "6", UInt32(kVK_ANSI_7): "7",
+        UInt32(kVK_ANSI_8): "8", UInt32(kVK_ANSI_9): "9",
+        UInt32(kVK_ANSI_Minus): "-", UInt32(kVK_ANSI_Equal): "=", UInt32(kVK_ANSI_LeftBracket): "[",
+        UInt32(kVK_ANSI_RightBracket): "]", UInt32(kVK_ANSI_Semicolon): ";", UInt32(kVK_ANSI_Quote): "'",
+        UInt32(kVK_ANSI_Comma): ",", UInt32(kVK_ANSI_Period): ".", UInt32(kVK_ANSI_Slash): "/",
+        UInt32(kVK_ANSI_Grave): "`",
+        UInt32(kVK_F1): "F1", UInt32(kVK_F2): "F2", UInt32(kVK_F3): "F3", UInt32(kVK_F4): "F4",
+        UInt32(kVK_F5): "F5", UInt32(kVK_F6): "F6", UInt32(kVK_F7): "F7", UInt32(kVK_F8): "F8",
+        UInt32(kVK_F9): "F9", UInt32(kVK_F10): "F10", UInt32(kVK_F11): "F11", UInt32(kVK_F12): "F12"
+    ]
+
+    private static let menuKeyMap: [UInt32: String] = [
+        UInt32(kVK_ANSI_A): "a", UInt32(kVK_ANSI_B): "b", UInt32(kVK_ANSI_C): "c", UInt32(kVK_ANSI_D): "d",
+        UInt32(kVK_ANSI_E): "e", UInt32(kVK_ANSI_F): "f", UInt32(kVK_ANSI_G): "g", UInt32(kVK_ANSI_H): "h",
+        UInt32(kVK_ANSI_I): "i", UInt32(kVK_ANSI_J): "j", UInt32(kVK_ANSI_K): "k", UInt32(kVK_ANSI_L): "l",
+        UInt32(kVK_ANSI_M): "m", UInt32(kVK_ANSI_N): "n", UInt32(kVK_ANSI_O): "o", UInt32(kVK_ANSI_P): "p",
+        UInt32(kVK_ANSI_Q): "q", UInt32(kVK_ANSI_R): "r", UInt32(kVK_ANSI_S): "s", UInt32(kVK_ANSI_T): "t",
+        UInt32(kVK_ANSI_U): "u", UInt32(kVK_ANSI_V): "v", UInt32(kVK_ANSI_W): "w", UInt32(kVK_ANSI_X): "x",
+        UInt32(kVK_ANSI_Y): "y", UInt32(kVK_ANSI_Z): "z",
+        UInt32(kVK_ANSI_0): "0", UInt32(kVK_ANSI_1): "1", UInt32(kVK_ANSI_2): "2", UInt32(kVK_ANSI_3): "3",
+        UInt32(kVK_ANSI_4): "4", UInt32(kVK_ANSI_5): "5", UInt32(kVK_ANSI_6): "6", UInt32(kVK_ANSI_7): "7",
+        UInt32(kVK_ANSI_8): "8", UInt32(kVK_ANSI_9): "9",
+        UInt32(kVK_ANSI_Minus): "-", UInt32(kVK_ANSI_Equal): "=", UInt32(kVK_ANSI_LeftBracket): "[",
+        UInt32(kVK_ANSI_RightBracket): "]", UInt32(kVK_ANSI_Semicolon): ";", UInt32(kVK_ANSI_Quote): "'",
+        UInt32(kVK_ANSI_Comma): ",", UInt32(kVK_ANSI_Period): ".", UInt32(kVK_ANSI_Slash): "/",
+        UInt32(kVK_ANSI_Grave): "`"
+    ]
+}
+
+@MainActor
+public final class AppPreferences: ObservableObject {
+    public static let shared = AppPreferences()
+
+    private enum Keys {
+        static let hideDockIcon = "aircap.pref.hideDockIcon"
+        static let launchAtLogin = "aircap.pref.launchAtLogin"
+        static let removeWindowShadow = "aircap.pref.removeWindowShadow"
+        static let exportFormat = "aircap.pref.exportFormat"
+        static let exportQuality = "aircap.pref.exportQuality"
+        static let autoSaveEnabled = "aircap.pref.autoSaveEnabled"
+        static let autoSaveDirectoryPath = "aircap.pref.autoSaveDirectoryPath"
+        static let filenameTemplate = "aircap.pref.filenameTemplate"
+        static let hotKeys = "aircap.pref.hotKeys"
+    }
+
+    private let defaults: UserDefaults
+    private let manageSystemServices: Bool
+    private var isInitializing = true
+
+    @Published public var hideDockIcon: Bool {
+        didSet {
+            guard !isInitializing else { return }
+            defaults.set(hideDockIcon, forKey: Keys.hideDockIcon)
+            onDockVisibilityChanged?(hideDockIcon)
+        }
+    }
+
+    @Published public var launchAtLogin: Bool {
+        didSet {
+            guard !isInitializing else { return }
+            defaults.set(launchAtLogin, forKey: Keys.launchAtLogin)
+            applyLaunchAtLogin(launchAtLogin)
+        }
+    }
+
+    @Published public var launchAtLoginError: String?
+
+    @Published public var removeWindowShadow: Bool {
+        didSet {
+            guard !isInitializing else { return }
+            defaults.set(removeWindowShadow, forKey: Keys.removeWindowShadow)
+        }
+    }
+
+    @Published public var exportFormat: ImageExportFormat {
+        didSet {
+            guard !isInitializing else { return }
+            defaults.set(exportFormat.rawValue, forKey: Keys.exportFormat)
+        }
+    }
+
+    @Published public var exportQuality: Double {
+        didSet {
+            guard !isInitializing else { return }
+            let clamped = min(1.0, max(0.5, exportQuality))
+            if abs(clamped - exportQuality) > 0.0001 {
+                exportQuality = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.exportQuality)
+        }
+    }
+
+    @Published public var autoSaveEnabled: Bool {
+        didSet {
+            guard !isInitializing else { return }
+            defaults.set(autoSaveEnabled, forKey: Keys.autoSaveEnabled)
+        }
+    }
+
+    @Published public var autoSaveDirectoryPath: String {
+        didSet {
+            guard !isInitializing else { return }
+            defaults.set(autoSaveDirectoryPath, forKey: Keys.autoSaveDirectoryPath)
+        }
+    }
+
+    @Published public var filenameTemplate: String {
+        didSet {
+            guard !isInitializing else { return }
+            defaults.set(filenameTemplate, forKey: Keys.filenameTemplate)
+        }
+    }
+
+    @Published public private(set) var hotKeys: [HotKeyAction: HotKeyBinding]
+    @Published public var hotKeyStatuses: [HotKeyAction: OSStatus] = [:]
+
+    var onDockVisibilityChanged: ((Bool) -> Void)?
+    var onHotKeysChanged: (() -> Void)?
+
+    public static var defaultHotKeys: [HotKeyAction: HotKeyBinding] {
+        let mods = UInt32(controlKey | optionKey | cmdKey)
+        return [
+            .captureArea: HotKeyBinding(keyCode: UInt32(kVK_ANSI_P), carbonModifiers: mods),
+            .quickOCR: HotKeyBinding(keyCode: UInt32(kVK_ANSI_O), carbonModifiers: mods),
+            .quickTranslate: HotKeyBinding(keyCode: UInt32(kVK_ANSI_T), carbonModifiers: mods)
+        ]
+    }
+
+    public init(defaults: UserDefaults = .standard, manageSystemServices: Bool = true) {
+        self.defaults = defaults
+        self.manageSystemServices = manageSystemServices
+
+        let desktopPath = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first?.path
+            ?? NSHomeDirectory() + "/Desktop"
+
+        self.hideDockIcon = defaults.bool(forKey: Keys.hideDockIcon)
+        if manageSystemServices {
+            self.launchAtLogin = SMAppService.mainApp.status == .enabled
+        } else {
+            self.launchAtLogin = defaults.bool(forKey: Keys.launchAtLogin)
+        }
+        self.removeWindowShadow = defaults.bool(forKey: Keys.removeWindowShadow)
+
+        if let rawFmt = defaults.string(forKey: Keys.exportFormat), let fmt = ImageExportFormat(rawValue: rawFmt) {
+            self.exportFormat = fmt
+        } else {
+            self.exportFormat = .png
+        }
+
+        let storedQ = defaults.object(forKey: Keys.exportQuality) as? Double ?? 0.9
+        self.exportQuality = min(1.0, max(0.5, storedQ))
+        self.autoSaveEnabled = defaults.bool(forKey: Keys.autoSaveEnabled)
+        self.autoSaveDirectoryPath = defaults.string(forKey: Keys.autoSaveDirectoryPath) ?? desktopPath
+        self.filenameTemplate = defaults.string(forKey: Keys.filenameTemplate) ?? "AirCap_{date}_{time}"
+
+        if let data = defaults.data(forKey: Keys.hotKeys),
+           let decoded = try? JSONDecoder().decode([UInt32: HotKeyBinding].self, from: data) {
+            var map: [HotKeyAction: HotKeyBinding] = [:]
+            for (raw, binding) in decoded {
+                if let action = HotKeyAction(rawValue: raw), HotKeyAction.configurableActions.contains(action) {
+                    map[action] = binding
+                }
+            }
+            self.hotKeys = map
+        } else {
+            self.hotKeys = Self.defaultHotKeys
+        }
+
+        self.isInitializing = false
+    }
+
+    public var autoSaveDirectoryURL: URL? {
+        let trimmed = autoSaveDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return URL(fileURLWithPath: trimmed, isDirectory: true)
+    }
+
+    public func conflictingAction(for binding: HotKeyBinding, excluding action: HotKeyAction) -> HotKeyAction? {
+        hotKeys.first { $0.key != action && $0.value == binding }?.key
+    }
+
+    @discardableResult
+    public func setHotKey(_ binding: HotKeyBinding?, for action: HotKeyAction) -> String? {
+        guard HotKeyAction.configurableActions.contains(action) else { return nil }
+        if let binding {
+            guard binding.isValidGlobalShortcut else {
+                return "快捷键至少需包含 ⌘ / ⌃ / ⌥ 修饰键与有效主键"
+            }
+            if let conflict = conflictingAction(for: binding, excluding: action) {
+                return "与「\(conflict.displayTitle)」快捷键冲突"
+            }
+            hotKeys[action] = binding
+        } else {
+            hotKeys.removeValue(forKey: action)
+            hotKeyStatuses.removeValue(forKey: action)
+        }
+        persistHotKeys()
+        onHotKeysChanged?()
+        return nil
+    }
+
+    public func resetHotKeysToDefaults() {
+        hotKeys = Self.defaultHotKeys
+        hotKeyStatuses = [:]
+        persistHotKeys()
+        onHotKeysChanged?()
+    }
+
+    private func persistHotKeys() {
+        var encodedMap: [UInt32: HotKeyBinding] = [:]
+        for (action, binding) in hotKeys {
+            encodedMap[action.rawValue] = binding
+        }
+        if let data = try? JSONEncoder().encode(encodedMap) {
+            defaults.set(data, forKey: Keys.hotKeys)
+        }
+    }
+
+    private func applyLaunchAtLogin(_ enabled: Bool) {
+        guard manageSystemServices else { return }
+        launchAtLoginError = nil
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            launchAtLoginError = "设置开机自启失败：\(error.localizedDescription)"
+        }
+    }
+}

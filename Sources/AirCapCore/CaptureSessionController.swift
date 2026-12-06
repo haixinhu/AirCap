@@ -23,6 +23,7 @@ final class CaptureSessionController {
     private var snapshots: [DisplaySnapshot] = [], windows: [CaptureWindowDescriptor] = []
     private var hoveredWindow: CaptureWindowDescriptor?, activeAnnotatingView: AreaSelectionView?
     private var keyMonitor: Any?, useRGBColorFormat = false
+    private var windowCaptureIgnoreShadows = false
     private var quickCont: CheckedContinuation<QuickRegionResult, Error>?
     private var scrollingCont: CheckedContinuation<ScrollingCaptureTarget, Error>?
     private var interactiveCont: CheckedContinuation<InteractiveCaptureOutcome, Error>?
@@ -41,8 +42,8 @@ final class CaptureSessionController {
         return try await withCheckedThrowingContinuation { quickCont = $0; showPanels(mode: .quickArea) }
     }
 
-    func captureWindowSelection() async throws -> CapturedImage {
-        try ensureIdle()
+    func captureWindowSelection(ignoreShadows: Bool = false) async throws -> CapturedImage {
+        try ensureIdle(); windowCaptureIgnoreShadows = ignoreShadows
         async let s = CaptureService.captureAllDisplays(); async let w = CaptureService.availableWindows()
         (snapshots, windows) = try await (s, w)
         return try await withCheckedThrowingContinuation { quickCont = $0; showPanels(mode: .window) }.captured
@@ -144,9 +145,10 @@ final class CaptureSessionController {
     }
 
     private func finishWindow(_ window: CaptureWindowDescriptor) {
+        let ignoreShadows = windowCaptureIgnoreShadows
         clearPanels()
         Task { @MainActor in
-            do { resumeQuick(.success(QuickRegionResult(captured: try await CaptureService.captureWindow(id: window.id), screenRect: .zero))) }
+            do { resumeQuick(.success(QuickRegionResult(captured: try await CaptureService.captureWindow(id: window.id, ignoreShadows: ignoreShadows), screenRect: .zero))) }
             catch { resumeQuick(.failure(error)) }
         }
     }

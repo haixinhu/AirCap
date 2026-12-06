@@ -42,14 +42,34 @@ public final class CaptureStore: ObservableObject {
     var pinnedCount: Int { pinnedManager.panelCount }
 
     func registerHotKeys() {
-        let specs: [(HotKeyAction, Int, String, @MainActor () async -> Void)] = [
-            (.captureArea, kVK_ANSI_P, "区域截图", { [weak self] in await self?.captureArea() }),
-            (.quickOCR, kVK_ANSI_O, "截图识字", { [weak self] in await self?.captureQuickOCR() }),
-            (.quickTranslate, kVK_ANSI_T, "截图翻译", { [weak self] in await self?.captureQuickOCR(autoTranslate: true) })
-        ]
-        for (action, keyCode, label, handler) in specs {
-            let st = hotKeys.register(action: action, keyCode: UInt32(keyCode), modifiers: UInt32(controlKey | optionKey | cmdKey)) { Task { @MainActor in await handler() } }
-            if st != noErr { status = "\(label)热键注册失败，OSStatus \(st)" }
+        for action in HotKeyAction.configurableActions {
+            hotKeys.unregister(action: action)
+        }
+        var statuses: [HotKeyAction: OSStatus] = [:]
+        for action in HotKeyAction.configurableActions {
+            guard let binding = AppPreferences.shared.hotKeys[action] else { continue }
+            let st = hotKeys.register(action: action, keyCode: binding.keyCode, modifiers: binding.carbonModifiers) { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.performHotKeyAction(action)
+                }
+            }
+            statuses[action] = st
+            if st != noErr {
+                status = "\(action.displayTitle)热键注册失败，OSStatus \(st)"
+            }
+        }
+        AppPreferences.shared.hotKeyStatuses = statuses
+    }
+
+    private func performHotKeyAction(_ action: HotKeyAction) async {
+        switch action {
+        case .captureArea: await captureArea()
+        case .quickOCR: await captureQuickOCR(autoTranslate: false)
+        case .quickTranslate: await captureQuickOCR(autoTranslate: true)
+        case .captureFullScreen: await captureFullScreen()
+        case .captureWindow: await captureWindow()
+        case .captureScrolling: await captureScrolling()
+        case .cancelScrolling: break
         }
     }
 
@@ -80,7 +100,10 @@ public final class CaptureStore: ObservableObject {
         await performCapture { [delayedCapture] in try await delayedCapture.capture(after: target, screen: scr) }
     }
 
-    func captureWindow() async { await performCapture { [session] in try await session.captureWindowSelection() } }
+    func captureWindow() async {
+        let ignoreShadows = AppPreferences.shared.removeWindowShadow
+        await performCapture { [session] in try await session.captureWindowSelection(ignoreShadows: ignoreShadows) }
+    }
 
     func captureScrolling() async {
         await runCaptureSession(prepareStatus: "请框选需要滚动长截图的区域…", cancelStatus: "已取消滚动长截图", showMainWindowAfter: false) {
@@ -158,7 +181,27 @@ public final class CaptureStore: ObservableObject {
     func saveImage() async {
         do {
             status = "正在准备保存图片"; guard let out = try await outputImage() else { return }
-            let url = try await ImageOutputService.saveWithPanel(image: out.image, scale: out.scale)
+            let prefs = AppPreferences.shared
+            let url: URL
+            if prefs.autoSaveEnabled, let dir = prefs.autoSaveDirectoryURL {
+                url = try await ImageOutputService.saveDirectly(
+                    image: out.image,
+                    scale: out.scale,
+                    format: prefs.exportFormat,
+                    quality: prefs.exportQuality,
+                    filenameTemplate: prefs.filenameTemplate,
+                    directory: dir
+                )
+            } else {
+                url = try await ImageOutputService.saveWithPanel(
+                    image: out.image,
+                    scale: out.scale,
+                    format: prefs.exportFormat,
+                    quality: prefs.exportQuality,
+                    filenameTemplate: prefs.filenameTemplate,
+                    initialDirectory: prefs.autoSaveDirectoryURL
+                )
+            }
             hasCompletedCurrentSession = true; hideMainWindow(); handleEditorSessionEnded(); status = "已保存：\(url.lastPathComponent)"
         } catch ImageOutputError.saveCancelled { status = "已取消保存" }
         catch { status = "保存失败：\(error.localizedDescription)" }

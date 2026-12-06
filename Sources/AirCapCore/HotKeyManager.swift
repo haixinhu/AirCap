@@ -1,7 +1,33 @@
 import AppKit
 import Carbon.HIToolbox
 
-enum HotKeyAction: UInt32, Sendable, CaseIterable { case captureArea = 1, quickOCR = 2, quickTranslate = 3, cancelScrolling = 4 }
+public enum HotKeyAction: UInt32, Sendable, CaseIterable, Identifiable {
+    case captureArea = 1
+    case quickOCR = 2
+    case quickTranslate = 3
+    case cancelScrolling = 4
+    case captureFullScreen = 5
+    case captureWindow = 6
+    case captureScrolling = 7
+
+    public var id: UInt32 { rawValue }
+
+    public static let configurableActions: [HotKeyAction] = [
+        .captureArea, .quickOCR, .quickTranslate, .captureFullScreen, .captureWindow, .captureScrolling
+    ]
+
+    public var displayTitle: String {
+        switch self {
+        case .captureArea: "区域截图（含取色）"
+        case .quickOCR: "截图识字 (OCR)"
+        case .quickTranslate: "截图翻译"
+        case .cancelScrolling: "取消滚动长截图"
+        case .captureFullScreen: "全屏截图"
+        case .captureWindow: "窗口截图"
+        case .captureScrolling: "滚动长截图"
+        }
+    }
+}
 
 @MainActor
 final class HotKeyManager {

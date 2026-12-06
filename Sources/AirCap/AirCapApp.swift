@@ -7,7 +7,7 @@ struct AirCapApp: App {
 
     var body: some Scene {
         Settings {
-            EmptyView()
+            PreferencesView(preferences: AppPreferences.shared)
         }
     }
 }

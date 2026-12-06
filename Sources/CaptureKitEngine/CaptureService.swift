@@ -68,11 +68,11 @@ public enum CaptureService {
     }
 
     @concurrent
-    public static func captureWindow(id: CGWindowID) async throws -> CapturedImage {
+    public static func captureWindow(id: CGWindowID, ignoreShadows: Bool = false) async throws -> CapturedImage {
         try ensurePermission()
         let content = try await sharedContent()
         guard let window = content.windows.first(where: { $0.windowID == id }) else { throw CaptureError.windowNotFound }
-        let (image, scale, elapsed) = try await captureFiltered(SCContentFilter(desktopIndependentWindow: window), ignoreShadows: false)
+        let (image, scale, elapsed) = try await captureFiltered(SCContentFilter(desktopIndependentWindow: window), ignoreShadows: ignoreShadows)
         return CapturedImage(image: image, scale: scale, displayID: nil, sourceName: window.title ?? window.owningApplication?.applicationName ?? "窗口截图", elapsed: elapsed)
     }
 

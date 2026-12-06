@@ -1,8 +1,10 @@
 import AppKit
 import AnnotationEditorKit
+import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 import ImageProcessingKit
+import OutputAndCloudKit
 import Testing
 @testable import AirCapCore
 
@@ -529,5 +531,48 @@ struct UIInvariantTests {
 
         store.undo()
         #expect(store.document.annotations.count == countBeforeClone)
+    }
+
+    @Test
+    func preferencesPersistDetectHotKeyConflictsAndResetDefaults() throws {
+        let suiteName = "com.aircap.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = AppPreferences(defaults: defaults, manageSystemServices: false)
+        prefs.hideDockIcon = true
+        prefs.removeWindowShadow = true
+        prefs.exportFormat = .jpeg
+        prefs.exportQuality = 0.72
+        prefs.autoSaveEnabled = true
+        prefs.filenameTemplate = "Snap_{width}x{height}"
+
+        // Rejects shortcut without modifiers
+        let noModErr = prefs.setHotKey(HotKeyBinding(keyCode: UInt32(kVK_ANSI_A), carbonModifiers: 0), for: .captureFullScreen)
+        #expect(noModErr != nil)
+
+        // Rejects shortcut conflicting with .captureArea (⌃⌥⌘P)
+        let dupBinding = try #require(prefs.hotKeys[.captureArea])
+        let conflictErr = prefs.setHotKey(dupBinding, for: .captureFullScreen)
+        #expect(conflictErr != nil)
+
+        // Accepts valid non-conflicting shortcut
+        let validBinding = HotKeyBinding(keyCode: UInt32(kVK_ANSI_F), carbonModifiers: UInt32(controlKey | optionKey | cmdKey))
+        #expect(prefs.setHotKey(validBinding, for: .captureFullScreen) == nil)
+        #expect(validBinding.displayString == "⌃⌥⌘F")
+
+        // Persistence round-trip across fresh instance
+        let reloaded = AppPreferences(defaults: defaults, manageSystemServices: false)
+        #expect(reloaded.hideDockIcon)
+        #expect(reloaded.removeWindowShadow)
+        #expect(reloaded.exportFormat == .jpeg)
+        #expect(abs(reloaded.exportQuality - 0.72) < 1e-6)
+        #expect(reloaded.autoSaveEnabled)
+        #expect(reloaded.filenameTemplate == "Snap_{width}x{height}")
+        #expect(reloaded.hotKeys[.captureFullScreen] == validBinding)
+
+        reloaded.resetHotKeysToDefaults()
+        #expect(reloaded.hotKeys[.captureFullScreen] == nil)
+        #expect(reloaded.hotKeys[.captureArea]?.displayString == "⌃⌥⌘P")
     }
 }

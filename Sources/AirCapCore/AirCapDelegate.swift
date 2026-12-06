@@ -4,13 +4,24 @@ import VisionIntelKit
 @MainActor
 open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?, closeAllPinnedItem: NSMenuItem?
+    private var hotKeyMenuItems: [HotKeyAction: NSMenuItem] = [:]
     private var appearanceObservation: NSKeyValueObservation?
     public var launchSelfTestHandler: (([String]) -> Bool)?
 
     public override init() { super.init() }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular); configureStatusItem()
+        let prefs = AppPreferences.shared
+        NSApp.setActivationPolicy(prefs.hideDockIcon ? .accessory : .regular)
+        prefs.onDockVisibilityChanged = { hide in
+            NSApp.setActivationPolicy(hide ? .accessory : .regular)
+        }
+        prefs.onHotKeysChanged = { [weak self] in
+            CaptureStore.shared.registerHotKeys()
+            self?.syncMenuHotKeys()
+        }
+        configureStatusItem()
+        syncMenuHotKeys()
         syncAppIconForAppearance()
         appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in self?.syncAppIconForAppearance() }
@@ -44,14 +55,13 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "AirCap 轻截")
         let menu = NSMenu(); menu.delegate = self
-        let hot: NSEvent.ModifierFlags = [.control, .option, .command]
-        addItem(menu, "区域截图（含取色）", "crop", #selector(captureArea), key: "p", modifiers: hot)
-        addItem(menu, "截图识字 (OCR)", "text.viewfinder", #selector(captureQuickOCR), key: "o", modifiers: hot)
-        addItem(menu, "截图翻译", "translate", #selector(captureQuickTranslate), key: "t", modifiers: hot)
+        hotKeyMenuItems[.captureArea] = addItem(menu, "区域截图（含取色）", "crop", #selector(captureArea))
+        hotKeyMenuItems[.quickOCR] = addItem(menu, "截图识字 (OCR)", "text.viewfinder", #selector(captureQuickOCR))
+        hotKeyMenuItems[.quickTranslate] = addItem(menu, "截图翻译", "translate", #selector(captureQuickTranslate))
         menu.addItem(.separator())
-        addItem(menu, "全屏截图", "display", #selector(captureFullScreen))
-        addItem(menu, "窗口截图", "macwindow.on.rectangle", #selector(captureWindow))
-        addItem(menu, "滚动长截图", "arrow.up.and.down.text.horizontal", #selector(captureScrolling))
+        hotKeyMenuItems[.captureFullScreen] = addItem(menu, "全屏截图", "display", #selector(captureFullScreen))
+        hotKeyMenuItems[.captureWindow] = addItem(menu, "窗口截图", "macwindow.on.rectangle", #selector(captureWindow))
+        hotKeyMenuItems[.captureScrolling] = addItem(menu, "滚动长截图", "arrow.up.and.down.text.horizontal", #selector(captureScrolling))
 
         let delayItem = NSMenuItem(title: "延时截图", action: nil, keyEquivalent: "")
         delayItem.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil); delayItem.preferredImageVisibility = .visible
@@ -63,7 +73,8 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         delayItem.submenu = delayMenu; menu.addItem(delayItem); menu.addItem(.separator())
         addItem(menu, "打开深度编辑器", "slider.horizontal.3", #selector(openMain))
         closeAllPinnedItem = addItem(menu, "关闭全部置顶贴图", "pin.slash", #selector(closeAllPinned))
-        addItem(menu, "屏幕录制设置…", "gearshape", #selector(openScreenSettings)); menu.addItem(.separator())
+        addItem(menu, "偏好设置…", "gearshape", #selector(openPreferences), key: ",", modifiers: [.command])
+        addItem(menu, "屏幕录制设置…", "hand.raised", #selector(openScreenSettings)); menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil); quit.preferredImageVisibility = .visible
         menu.addItem(quit); item.menu = menu; statusItem = item
@@ -75,6 +86,19 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.keyEquivalentModifierMask = modifiers; item.target = self
         item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil); item.preferredImageVisibility = .visible
         menu.addItem(item); return item
+    }
+
+    private func syncMenuHotKeys() {
+        let bindings = AppPreferences.shared.hotKeys
+        for (action, item) in hotKeyMenuItems {
+            if let binding = bindings[action], !binding.menuKeyEquivalent.isEmpty {
+                item.keyEquivalent = binding.menuKeyEquivalent
+                item.keyEquivalentModifierMask = binding.menuModifierFlags
+            } else {
+                item.keyEquivalent = ""
+                item.keyEquivalentModifierMask = []
+            }
+        }
     }
 
     public func menuWillOpen(_ menu: NSMenu) {
@@ -92,5 +116,6 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func captureWindow() { Task { await CaptureStore.shared.captureWindow() } }
     @objc private func captureScrolling() { Task { await CaptureStore.shared.captureScrolling() } }
     @objc private func captureDelayed(_ sender: NSMenuItem) { Task { await CaptureStore.shared.captureDelayed(seconds: sender.tag > 0 ? sender.tag : 3) } }
+    @objc private func openPreferences() { PreferencesWindowController.shared.show() }
     @objc private func openScreenSettings() { CaptureStore.shared.openScreenRecordingSettings() }
 }
