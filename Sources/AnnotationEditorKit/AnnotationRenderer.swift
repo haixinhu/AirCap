@@ -22,12 +22,26 @@ internal enum SharedRenderResources {
         let blurs: [BlurSpecKey]
     }
 
+    private struct TileCacheKey: Hashable {
+        let imageID: ObjectIdentifier
+        let startY: Int
+        let tileHeight: Int
+    }
+
     static let ciContext: CIContext = MTLCreateSystemDefaultDevice().map {
         CIContext(mtlDevice: $0, options: [.cacheIntermediates: false])
     } ?? CIContext(options: nil)
 
     private static let blurCache = LRUCache<BlurCacheKey, CGImage>(capacity: 32)
     private static let sanitizedBaseCache = LRUCache<SanitizedBaseKey, CGImage>(capacity: 8)
+    private static let tileCache = LRUCache<TileCacheKey, CGImage>(capacity: 16)
+
+    static func cachedVerticalTile(for image: CGImage, startY: Int, height: Int) -> CGImage? {
+        let key = TileCacheKey(imageID: ObjectIdentifier(image), startY: startY, tileHeight: height)
+        return tileCache.getOrInsert(key) {
+            image.cropping(to: CGRect(x: 0, y: startY, width: image.width, height: height))
+        }
+    }
 
     static func cachedBlurImage(for image: CGImage, pixelRect: CGRect, scale: Double, intensity: Double, produce: () -> CGImage?) -> CGImage? {
         let key = BlurCacheKey(
@@ -99,6 +113,7 @@ internal enum SharedRenderResources {
     static func clear() {
         blurCache.removeAll()
         sanitizedBaseCache.removeAll()
+        tileCache.removeAll()
     }
 }
 
@@ -108,8 +123,23 @@ public enum AnnotationRenderError: LocalizedError {
 }
 
 public enum AnnotationRenderer {
+    public static let metalTextureSafeLimit = 16_384
+    public static let verticalTileHeight = 4_096
     public static let darkInkColor = RGBAColor(red: 0.02, green: 0.02, blue: 0.025)
     public static let lightInkColor = RGBAColor(red: 1.0, green: 1.0, blue: 1.0)
+
+    public static func verticalTileRanges(forHeight pixelHeight: Int, tileHeight: Int = verticalTileHeight) -> [Range<Int>] {
+        guard pixelHeight > 0 else { return [] }
+        let step = max(256, tileHeight)
+        var ranges: [Range<Int>] = []
+        var y = 0
+        while y < pixelHeight {
+            let end = min(pixelHeight, y + step)
+            ranges.append(y..<end)
+            y = end
+        }
+        return ranges
+    }
 
     public static func relativeLuminance(of color: RGBAColor) -> Double {
         PixelColorSampler.relativeLuminance(red: color.red, green: color.green, blue: color.blue)
@@ -159,12 +189,13 @@ public enum AnnotationRenderer {
         in rect: NSRect,
         zoom: Double,
         selectedID: UUID?,
-        hiddenID: UUID? = nil
+        hiddenID: UUID? = nil,
+        visibleRect: NSRect? = nil
     ) {
         if let backdrop = document.backdrop {
             BackdropRenderer.draw(image: document.image, logicalSize: document.baseCanvasSize, config: backdrop, in: rect, zoom: zoom)
         } else {
-            drawCGImage(document.image, in: rect, fallbackSize: document.baseCanvasSize)
+            drawCGImage(document.image, in: rect, fallbackSize: document.baseCanvasSize, visibleRect: visibleRect)
         }
 
         let clipPath: NSBezierPath
@@ -468,7 +499,32 @@ public enum AnnotationRenderer {
         NSGraphicsContext.restoreGraphicsState()
     }
 
-    private static func drawCGImage(_ image: CGImage, in rect: NSRect, fallbackSize: CGSize) {
+    private static func drawCGImage(_ image: CGImage, in rect: NSRect, fallbackSize: CGSize, visibleRect: NSRect? = nil) {
+        if image.height > metalTextureSafeLimit, let cg = NSGraphicsContext.current?.cgContext {
+            let totalH = Double(image.height)
+            cg.saveGState()
+            cg.interpolationQuality = .high
+            for range in verticalTileRanges(forHeight: image.height) {
+                let tileH = range.count
+                // CGImage is top-down while AppKit rect is Y-up
+                let fracTop = Double(range.lowerBound) / totalH
+                let fracHeight = Double(tileH) / totalH
+                let tileRect = NSRect(
+                    x: rect.minX,
+                    y: rect.maxY - (fracTop + fracHeight) * rect.height,
+                    width: rect.width,
+                    height: fracHeight * rect.height
+                )
+                if let visibleRect, !tileRect.intersects(visibleRect) {
+                    continue
+                }
+                if let tile = SharedRenderResources.cachedVerticalTile(for: image, startY: range.lowerBound, height: tileH) {
+                    cg.draw(tile, in: tileRect)
+                }
+            }
+            cg.restoreGState()
+            return
+        }
         if let cg = NSGraphicsContext.current?.cgContext {
             cg.saveGState()
             cg.interpolationQuality = .high

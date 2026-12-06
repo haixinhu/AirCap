@@ -5,6 +5,58 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+public enum ImageExportFormat: String, Sendable, Equatable {
+    case png, webp, heic, jpeg
+}
+
+public struct ImageExportRoute: Sendable, Equatable {
+    public let effectiveFormat: ImageExportFormat
+    public let shouldDownscaleTo1x: Bool
+    public let includeTIFFInPasteboard: Bool
+    public let warningMessage: String?
+}
+
+public enum ImageExportRoutingPolicy {
+    public static let webpMaxDimension = 16_383
+    public static let heicSafeMaxDimension = 16_384
+    public static let pasteboardTIFFMaxPixels = 8_000_000
+    public static let pngRecommendedDownscaleHeight = 24_576
+
+    public static func resolve(
+        pixelWidth: Int,
+        pixelHeight: Int,
+        scale: Double,
+        requestedFormat: ImageExportFormat = .png
+    ) -> ImageExportRoute {
+        let maxSide = max(pixelWidth, pixelHeight)
+        var effectiveFormat = requestedFormat
+        var warning: String?
+
+        if requestedFormat == .webp && maxSide > webpMaxDimension {
+            effectiveFormat = .png
+            warning = "长图尺寸超过 WebP 上限 (16,383 px)，已自动降级为 PNG 导出"
+        } else if requestedFormat == .heic && maxSide > heicSafeMaxDimension {
+            effectiveFormat = .png
+            warning = "长图尺寸超过 HEIC 安全上限 (16,384 px)，已自动降级为 PNG 导出"
+        }
+
+        let shouldDownscale = scale > 1.0 && pixelHeight > pngRecommendedDownscaleHeight
+        if shouldDownscale && warning == nil {
+            warning = "超长截图建议按 1× 分辨率导出以提升兼容性"
+        }
+
+        let totalPixels = pixelWidth * pixelHeight
+        let includeTIFF = totalPixels <= pasteboardTIFFMaxPixels && maxSide <= 8192
+
+        return ImageExportRoute(
+            effectiveFormat: effectiveFormat,
+            shouldDownscaleTo1x: shouldDownscale,
+            includeTIFFInPasteboard: includeTIFF,
+            warningMessage: warning
+        )
+    }
+}
+
 public enum ImageOutputError: LocalizedError {
     case encodingFailed, saveCancelled, pasteboardWriteFailed
     public var errorDescription: String? {
@@ -29,14 +81,39 @@ public enum ImageOutputService {
     @concurrent
     private static func encodedPNG(image: CGImage, scale: Double) async throws -> Data { try pngData(image: image, scale: scale) }
 
+    public static func downscaleTo1xIfNeeded(image: CGImage, scale: Double) -> (image: CGImage, scale: Double) {
+        guard scale > 1.0 else { return (image, scale) }
+        let targetW = max(1, Int((Double(image.width) / scale).rounded()))
+        let targetH = max(1, Int((Double(image.height) / scale).rounded()))
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: targetW,
+            height: targetH,
+            bitsPerComponent: 8,
+            bytesPerRow: targetW * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return (image, scale)
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        guard let scaled = ctx.makeImage() else { return (image, scale) }
+        return (scaled, 1.0)
+    }
+
     @MainActor
     public static func copyToPasteboard(image: CGImage, scale: Double) async throws {
+        let route = ImageExportRoutingPolicy.resolve(pixelWidth: image.width, pixelHeight: image.height, scale: scale, requestedFormat: .png)
         let png = try await encodedPNG(image: image, scale: scale)
-        let logical = ScreenCoordinateMapper.logicalSize(pixelWidth: image.width, pixelHeight: image.height, scale: scale)
-        let nsImage = NSImage(cgImage: image, size: NSSize(width: logical.width, height: logical.height))
         let item = NSPasteboardItem()
         item.setData(png, forType: .png)
-        if let tiff = nsImage.tiffRepresentation { item.setData(tiff, forType: .tiff) }
+        if route.includeTIFFInPasteboard {
+            let logical = ScreenCoordinateMapper.logicalSize(pixelWidth: image.width, pixelHeight: image.height, scale: scale)
+            let nsImage = NSImage(cgImage: image, size: NSSize(width: logical.width, height: logical.height))
+            if let tiff = nsImage.tiffRepresentation { item.setData(tiff, forType: .tiff) }
+        }
         NSPasteboard.general.clearContents()
         guard NSPasteboard.general.writeObjects([item]) else { throw ImageOutputError.pasteboardWriteFailed }
     }

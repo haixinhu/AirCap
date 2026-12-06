@@ -263,7 +263,24 @@ public enum BackdropRenderer {
             cg.saveGState()
             cg.setShadow(offset: CGSize(width: 0, height: -config.shadowRadius * zoom * 0.28), blur: config.shadowRadius * zoom * 1.15, color: CGColor(red: 0, green: 0, blue: 0, alpha: config.shadowOpacity))
             cg.beginTransparencyLayer(auxiliaryInfo: nil)
-            NSGraphicsContext.saveGraphicsState(); roundedPath.addClip(); cg.interpolationQuality = .high; cg.draw(image, in: content); NSGraphicsContext.restoreGraphicsState()
+            NSGraphicsContext.saveGraphicsState(); roundedPath.addClip(); cg.interpolationQuality = .high
+            if image.height > 16_384 {
+                let totalH = Double(image.height)
+                var y = 0
+                while y < image.height {
+                    let tileH = min(4096, image.height - y)
+                    let fracTop = Double(y) / totalH
+                    let fracHeight = Double(tileH) / totalH
+                    let tileRect = NSRect(x: content.minX, y: content.maxY - (fracTop + fracHeight) * content.height, width: content.width, height: fracHeight * content.height)
+                    if let tile = image.cropping(to: CGRect(x: 0, y: y, width: image.width, height: tileH)) {
+                        cg.draw(tile, in: tileRect)
+                    }
+                    y += tileH
+                }
+            } else {
+                cg.draw(image, in: content)
+            }
+            NSGraphicsContext.restoreGraphicsState()
             cg.endTransparencyLayer(); cg.restoreGState()
         } else {
             NSGraphicsContext.saveGraphicsState(); roundedPath.addClip(); NSImage(cgImage: image, size: logicalSize).draw(in: content); NSGraphicsContext.restoreGraphicsState()

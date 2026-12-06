@@ -93,6 +93,11 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
 
     func syncLiveTextOverlay() {
         guard let store else { return }
+        if store.document.image.height > AnnotationRenderer.metalTextureSafeLimit {
+            if !store.liveTextSelectedText.isEmpty { store.liveTextSelectedText = "" }
+            liveTextController.sync(in: self, active: false, image: store.document.image, delegate: self) { _ in }
+            return
+        }
         if !store.isLiveTextActive && !store.liveTextSelectedText.isEmpty { store.liveTextSelectedText = "" }
         liveTextController.sync(in: self, active: store.isLiveTextActive, image: store.document.image, delegate: self) { [weak self] analyzing in
             if self?.store?.isLiveTextAnalyzing != analyzing { self?.store?.isLiveTextAnalyzing = analyzing }
@@ -102,7 +107,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     public override func draw(_ dirtyRect: NSRect) {
         PerfMetrics.measure("canvas.draw") {
             if store.document.backdrop == nil { NSColor.white.setFill(); bounds.fill() }
-            AnnotationRenderer.draw(document: store.document, in: bounds, zoom: store.zoom, selectedID: store.selectedID, hiddenID: textSession.activeAnnotationID)
+            AnnotationRenderer.draw(document: store.document, in: bounds, zoom: store.zoom, selectedID: store.selectedID, hiddenID: textSession.activeAnnotationID, visibleRect: dirtyRect)
             if store.isTranslationActive, !store.translationStore.showingOriginal, !store.translationStore.blocks.isEmpty {
                 TranslationOverlayRenderer.draw(blocks: store.translationStore.blocks, in: baseImageViewRect(), hoveredID: hoveredTranslationBlockID)
             } else {

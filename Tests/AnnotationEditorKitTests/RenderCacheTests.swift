@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ImageProcessingKit
@@ -63,4 +64,50 @@ func cachedBackdropAndBlurRenderMatchesColdRenderPixelForPixel() throws {
     }
     let elapsed = start.duration(to: .now)
     #expect(elapsed < .seconds(2))
+}
+
+@Test
+func tallImageExceeding16384PxSlicesInto4096PxTilesAndRendersVisibleViewport() throws {
+    let tallH = 17_000
+    let w = 64
+    let ranges = AnnotationRenderer.verticalTileRanges(forHeight: tallH)
+    #expect(ranges.count == 5)
+    #expect(ranges.allSatisfy { $0.count <= AnnotationRenderer.verticalTileHeight })
+    #expect(ranges.reduce(0) { $0 + $1.count } == tallH)
+
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let ctx = try #require(CGContext(
+        data: nil, width: w, height: tallH, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    // Bottom in CGContext Y-up corresponds to bottom of image; top corresponds to top of image
+    ctx.setFillColor(CGColor(srgbRed: 0.1, green: 0.3, blue: 0.9, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: tallH - 2000, width: w, height: 2000))
+    ctx.setFillColor(CGColor(srgbRed: 0.9, green: 0.2, blue: 0.2, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: 2000))
+    let tallImage = try #require(ctx.makeImage())
+
+    let doc = AnnotationDocument(image: tallImage, scale: 1)
+    guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: 400,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+    ), let gctx = NSGraphicsContext(bitmapImageRep: rep) else {
+        Issue.record("Failed to allocate viewport test context")
+        return
+    }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = gctx
+    let canvasRect = NSRect(x: 0, y: 0, width: w, height: 400)
+    AnnotationRenderer.draw(document: doc, in: canvasRect, zoom: 400.0 / Double(tallH), selectedID: nil, visibleRect: canvasRect)
+    gctx.flushGraphics()
+    NSGraphicsContext.restoreGraphicsState()
+
+    let out = try #require(rep.cgImage)
+    let bytes = try #require(CFDataGetBytePtr(try #require(out.dataProvider?.data)))
+    // Top of output (y = 10) should be blue; bottom of output (y = 390) should be red
+    let topOff = 10 * out.bytesPerRow + 32 * 4
+    let botOff = 390 * out.bytesPerRow + 32 * 4
+    #expect(bytes[topOff + 2] > bytes[topOff] + 40)
+    #expect(bytes[botOff] > bytes[botOff + 2] + 40)
 }

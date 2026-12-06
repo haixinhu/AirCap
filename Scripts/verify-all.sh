@@ -18,6 +18,8 @@ Scripts/verify-advanced-editor.sh
 sleep 1
 Scripts/verify-phaseb.sh
 sleep 1
+Scripts/verify-scrolling.sh
+sleep 1
 
 # Always rebuild clean non-verify production app and verify strict signature
 Scripts/build-app.sh
