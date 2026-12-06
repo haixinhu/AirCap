@@ -328,31 +328,112 @@ public enum AnnotationRenderer {
         case .blur:
             drawBlur(annotation, document: document, canvasRect: canvasRect, zoom: zoom)
         case .freehand:
-            let hasPoints = !annotation.points.isEmpty
-            let hasExtras = annotation.extraStrokes.contains { !$0.isEmpty }
-            guard hasPoints || hasExtras else { return }
-            let path = NSBezierPath()
-            let appendStroke: ([CGPoint]) -> Void = { stroke in
-                guard let first = stroke.first else { return }
-                let p0 = appPoint(first, canvasRect: canvasRect, zoom: zoom)
-                path.move(to: p0)
-                if stroke.count == 1 {
-                    path.line(to: p0)
-                } else {
-                    for pt in stroke.dropFirst() {
-                        path.line(to: appPoint(pt, canvasRect: canvasRect, zoom: zoom))
+            let allStrokes = ([annotation.points] + annotation.extraStrokes).filter { !$0.isEmpty }
+            guard !allStrokes.isEmpty else { return }
+            switch annotation.freehandStyle {
+            case .sculptedCross:
+                var armPaths: [NSBezierPath] = []
+                for (armIndex, stroke) in allStrokes.enumerated() where stroke.count >= 2 {
+                    let a = appPoint(stroke[0], canvasRect: canvasRect, zoom: zoom)
+                    let b = appPoint(stroke[stroke.count - 1], canvasRect: canvasRect, zoom: zoom)
+                    let length = hypot(b.x - a.x, b.y - a.y)
+                    guard length >= 1.0 else { continue }
+                    let nx = -(b.y - a.y) / length
+                    let ny = (b.x - a.x) / length
+                    let sign = armIndex % 2 == 0 ? 1.0 : -1.0
+                    let mid = CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
+                    let ctrl = CGPoint(x: mid.x + nx * length * 0.018 * sign, y: mid.y + ny * length * 0.018 * sign)
+                    let centerHalf = min(length * 0.085, max(1.3, annotation.lineWidth * zoom * 0.56))
+                    let endHalf = centerHalf * 0.52
+                    if let contour = ArrowGeometry.taperedBrushContour(
+                        start: a,
+                        controlPoint: ctrl,
+                        end: b,
+                        centerHalfWidth: centerHalf,
+                        endHalfWidth: endHalf,
+                        samples: 20
+                    ), let first = contour.first {
+                        let p = NSBezierPath()
+                        p.move(to: first)
+                        for pt in contour.dropFirst() { p.line(to: pt) }
+                        p.close()
+                        armPaths.append(p)
                     }
                 }
+                guard !armPaths.isEmpty else { return }
+                let halo = contrastHaloStyle(for: annotation.color, zoom: zoom)
+                withShadow(blur: halo.shadowBlur, offsetY: halo.shadowOffsetY, opacity: halo.shadowOpacity) {
+                    nsColor(from: halo.strokeColor).setStroke()
+                    for arm in armPaths {
+                        if let haloArm = arm.copy() as? NSBezierPath {
+                            haloArm.lineWidth = halo.strokeWidth * 2.0
+                            haloArm.lineJoinStyle = .round
+                            haloArm.lineCapStyle = .round
+                            haloArm.stroke()
+                        }
+                    }
+                }
+                color.setFill()
+                for arm in armPaths {
+                    arm.fill()
+                }
+            case .crispPolyline:
+                let path = NSBezierPath()
+                for stroke in allStrokes {
+                    let p0 = appPoint(stroke[0], canvasRect: canvasRect, zoom: zoom)
+                    path.move(to: p0)
+                    if stroke.count == 1 {
+                        path.line(to: p0)
+                    } else {
+                        for pt in stroke.dropFirst() {
+                            path.line(to: appPoint(pt, canvasRect: canvasRect, zoom: zoom))
+                        }
+                    }
+                }
+                drawStrokedWithContrastHalo(path, lineWidth: annotation.lineWidth * zoom, color: annotation.color, zoom: zoom, lineCap: .round, lineJoin: .round)
+            case .smooth:
+                let path = NSBezierPath()
+                for stroke in allStrokes {
+                    let viewPts = stroke.map { appPoint($0, canvasRect: canvasRect, zoom: zoom) }
+                    appendSmoothQuadraticBezier(viewPts, to: path)
+                }
+                drawStrokedWithContrastHalo(path, lineWidth: annotation.lineWidth * zoom, color: annotation.color, zoom: zoom, lineCap: .round, lineJoin: .round)
             }
-            if hasPoints { appendStroke(annotation.points) }
-            for stroke in annotation.extraStrokes where !stroke.isEmpty {
-                appendStroke(stroke)
-            }
-            drawStrokedWithContrastHalo(path, lineWidth: annotation.lineWidth * zoom, color: annotation.color, zoom: zoom, lineCap: .round, lineJoin: .round)
         case .magnifier:
             drawMagnifier(annotation, document: document, activeBlurs: activeBlurs, canvasRect: canvasRect, zoom: zoom)
         case .spotlight:
             break
+        }
+    }
+
+    private static func appendSmoothQuadraticBezier(_ pts: [NSPoint], to path: NSBezierPath) {
+        guard let first = pts.first else { return }
+        if pts.count == 1 {
+            path.move(to: first)
+            path.line(to: first)
+            return
+        }
+        if pts.count == 2 {
+            path.move(to: first)
+            path.line(to: pts[1])
+            return
+        }
+        let mid: (NSPoint, NSPoint) -> NSPoint = { a, b in
+            NSPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
+        }
+        path.move(to: first)
+        var current = mid(first, pts[1])
+        path.line(to: current)
+        for idx in 1..<(pts.count - 1) {
+            let q = pts[idx]
+            let p2 = mid(q, pts[idx + 1])
+            let c1 = NSPoint(x: current.x + (2.0 / 3.0) * (q.x - current.x), y: current.y + (2.0 / 3.0) * (q.y - current.y))
+            let c2 = NSPoint(x: p2.x + (2.0 / 3.0) * (q.x - p2.x), y: p2.y + (2.0 / 3.0) * (q.y - p2.y))
+            path.curve(to: p2, controlPoint1: c1, controlPoint2: c2)
+            current = p2
+        }
+        if let last = pts.last {
+            path.line(to: last)
         }
     }
 
@@ -362,14 +443,23 @@ public enum AnnotationRenderer {
         guard side >= 4 else { return }
         let circleRect = NSRect(x: rect.midX - side / 2, y: rect.midY - side / 2, width: side, height: side)
         let circle = NSBezierPath(ovalIn: circleRect)
-        withShadow(blur: max(2, 4 * zoom), offsetY: -1 * zoom, opacity: 0.28) {
-            nsColor(from: annotation.color).setFill()
-            circle.fill()
-        }
+        let halo = contrastHaloStyle(for: annotation.color, zoom: zoom)
         let isLight = prefersDarkForeground(on: annotation.color)
-        (isLight ? NSColor.black.withAlphaComponent(0.18) : NSColor.white).setStroke()
-        circle.lineWidth = isLight ? max(1.0, 1.2 * zoom) : max(1.5, 2.0 * zoom)
-        circle.stroke()
+        let rimWidth = max(1.25, 1.5 * zoom)
+
+        withShadow(blur: max(2.5, 4.5 * zoom), offsetY: -max(0.85, 1.35 * zoom), opacity: isLight ? 0.30 : 0.26) {
+            let haloCircle = NSBezierPath(ovalIn: circleRect)
+            haloCircle.lineWidth = rimWidth * 2.0
+            nsColor(from: halo.strokeColor).setStroke()
+            haloCircle.stroke()
+        }
+        nsColor(from: annotation.color).setFill()
+        circle.fill()
+        if isLight && relativeLuminance(of: annotation.color) <= 0.78 {
+            NSColor.black.withAlphaComponent(0.12).setStroke()
+            circle.lineWidth = max(0.75, 0.9 * zoom)
+            circle.stroke()
+        }
 
         let label = "\(annotation.counterNumber)" as NSString
         let style = NSMutableParagraphStyle()
@@ -634,7 +724,7 @@ public enum AnnotationRenderer {
     }
 
     private static func drawCGImage(_ image: CGImage, in rect: NSRect, fallbackSize: CGSize, visibleRect: NSRect? = nil) {
-        if image.height > metalTextureSafeLimit, let cg = NSGraphicsContext.current?.cgContext {
+        if (image.height > metalTextureSafeLimit || (visibleRect != nil && image.height > verticalTileHeight)), let cg = NSGraphicsContext.current?.cgContext {
             let totalH = Double(image.height)
             cg.saveGState()
             cg.interpolationQuality = .high

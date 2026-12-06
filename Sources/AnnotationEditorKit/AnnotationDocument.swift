@@ -137,7 +137,7 @@ public struct AnnotationDocument: Sendable {
                     }
                     let segments = Self.clipPolyline(ann.points, to: rect, delta: delta)
                     return segments.enumerated().map { idx, t in
-                        Annotation(id: idx == 0 ? ann.id : UUID(), kind: .freehand, start: t[0], end: t[t.count - 1], color: ann.color, lineWidth: ann.lineWidth, text: ann.text, textSize: ann.textSize, points: t, dimOpacity: ann.dimOpacity, counterNumber: ann.counterNumber, blurIntensity: ann.blurIntensity, magnification: ann.magnification, effectShape: ann.effectShape, textBackground: ann.textBackground)
+                        Annotation(id: idx == 0 ? ann.id : UUID(), kind: .freehand, start: t[0], end: t[t.count - 1], color: ann.color, lineWidth: ann.lineWidth, text: ann.text, textSize: ann.textSize, points: t, dimOpacity: ann.dimOpacity, counterNumber: ann.counterNumber, blurIntensity: ann.blurIntensity, magnification: ann.magnification, effectShape: ann.effectShape, textBackground: ann.textBackground, freehandStyle: ann.freehandStyle)
                     }
                 } else {
                     let allStrokes = ([ann.points] + ann.extraStrokes).filter { !$0.isEmpty }
@@ -151,6 +151,9 @@ public struct AnnotationDocument: Sendable {
                     var c = ann
                     c.points = firstStroke
                     c.extraStrokes = Array(surviving.dropFirst())
+                    if surviving.count < 2 && c.freehandStyle == .sculptedCross {
+                        c.freehandStyle = .crispPolyline
+                    }
                     c.start = firstPt
                     c.end = lastPt
                     return [c]

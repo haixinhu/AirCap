@@ -302,3 +302,90 @@ func adaptiveContrastHaloSeparatesSameColorAnnotationsFromBackground() async thr
     }
     #expect(foundSoftShadow)
 }
+
+@Test
+func counterBadgeHaloSmoothBezierAndSculptedCrossRenderCleanly() async throws {
+    let redCG = CGColor(srgbRed: RGBAColor.red.red, green: RGBAColor.red.green, blue: RGBAColor.red.blue, alpha: 1.0)
+    let redBase = try solidImage(width: 400, height: 240, color: redCG)
+
+    // 1. Red counter badge on solid red background -> bright white halo rim separates badge
+    let counterDoc = AnnotationDocument(
+        image: redBase,
+        scale: 2,
+        annotations: [Annotation(kind: .counter, start: CGPoint(x: 80, y: 40), end: CGPoint(x: 112, y: 72), color: .red, counterNumber: 1)]
+    )
+    let counterImg = try await AnnotationRenderer.renderOffscreen(document: counterDoc)
+    let cBytes = try #require(CFDataGetBytePtr(try #require(counterImg.dataProvider?.data)))
+    let cBpr = counterImg.bytesPerRow
+    var counterHasHalo = false
+    for py in 72...152 {
+        let off = py * cBpr + 192 * 4
+        if cBytes[off + 1] > 120 && cBytes[off + 2] > 120 {
+            counterHasHalo = true
+            break
+        }
+    }
+    #expect(counterHasHalo)
+
+    // 2. White counter badge on pure white background -> adaptive darker perimeter shadow/halo
+    let white = RGBAColor(red: 1, green: 1, blue: 1)
+    let whiteBase = try solidImage(width: 400, height: 240, color: .white)
+    let whiteCounterDoc = AnnotationDocument(
+        image: whiteBase,
+        scale: 2,
+        annotations: [Annotation(kind: .counter, start: CGPoint(x: 80, y: 40), end: CGPoint(x: 112, y: 72), color: white, counterNumber: 2)]
+    )
+    let wcImg = try await AnnotationRenderer.renderOffscreen(document: whiteCounterDoc)
+    let wcBytes = try #require(CFDataGetBytePtr(try #require(wcImg.dataProvider?.data)))
+    var minWhiteRim = UInt8(255)
+    for py in 72...152 {
+        let off = py * wcImg.bytesPerRow + 192 * 4
+        minWhiteRim = min(minWhiteRim, wcBytes[off])
+    }
+    #expect(minWhiteRim < 235)
+
+    // 3. Smooth quadratic Bezier freehand stroke curves past sharp V-corner (midpoint pulls inward)
+    let vStroke = Annotation(
+        kind: .freehand,
+        start: CGPoint(x: 40, y: 80),
+        end: CGPoint(x: 160, y: 80),
+        color: .red,
+        lineWidth: 4,
+        points: [CGPoint(x: 40, y: 80), CGPoint(x: 100, y: 20), CGPoint(x: 160, y: 80)],
+        freehandStyle: .smooth
+    )
+    let smoothImg = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(image: whiteBase, scale: 2, annotations: [vStroke]))
+    let sBytes = try #require(CFDataGetBytePtr(try #require(smoothImg.dataProvider?.data)))
+    // At exact corner vertex (100, 20) -> pixel (200, 40), smoothed quadratic Bezier curves below it (stays white)
+    let apexOff = 40 * smoothImg.bytesPerRow + 200 * 4
+    #expect(sBytes[apexOff + 1] > 200)
+
+    // 4. Sculpted Bezier Cross (✕) on solid red background: center stays pure red (no white seam), outer rim has bright halo
+    let cross = Annotation(
+        kind: .freehand,
+        start: CGPoint(x: 60, y: 30),
+        end: CGPoint(x: 140, y: 110),
+        color: .red,
+        lineWidth: 5,
+        points: [CGPoint(x: 60, y: 30), CGPoint(x: 140, y: 110)],
+        extraStrokes: [[CGPoint(x: 140, y: 30), CGPoint(x: 60, y: 110)]],
+        freehandStyle: .sculptedCross
+    )
+    let crossImg = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(image: redBase, scale: 2, annotations: [cross]))
+    let xBytes = try #require(CFDataGetBytePtr(try #require(crossImg.dataProvider?.data)))
+    let xBpr = crossImg.bytesPerRow
+    // Center at (100, 70) -> pixel (200, 140) must remain pure red (no white seam!)
+    let centerOff = 140 * xBpr + 200 * 4
+    #expect(xBytes[centerOff] > 200 && xBytes[centerOff + 1] < 90)
+
+    // Outer edge of cross arm near (80, 50) -> pixel x=160, scan y=80..120 has bright white halo
+    var crossHasOuterHalo = false
+    for py in 80...120 {
+        let off = py * xBpr + 160 * 4
+        if xBytes[off + 1] > 120 && xBytes[off + 2] > 120 {
+            crossHasOuterHalo = true
+            break
+        }
+    }
+    #expect(crossHasOuterHalo)
+}

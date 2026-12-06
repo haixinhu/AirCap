@@ -761,9 +761,109 @@ struct UIInvariantTests {
         #expect(store.document.annotations.count == 1)
         #expect(store.document.annotations[0].kind == .freehand)
         #expect(store.document.annotations[0].extraStrokes.count == 1)
+        #expect(store.document.annotations[0].freehandStyle == .sculptedCross)
+        #expect(store.selectedID == store.document.annotations[0].id)
 
         store.undo()
         #expect(store.document.annotations.count == 2)
+    }
+
+    @Test
+    func freehandToolSupportsDirectSelectionMoveAndResizeWithoutSwitchingToSelect() async throws {
+        let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 400, height: 300), scale: 1))
+        store.selectTool(.freehand)
+        let engine = CanvasInteractionEngine(
+            supportsCropAndEffects: true,
+            docToView: { NSPoint(x: $0.x, y: 300 - $0.y) },
+            docRectToView: { NSRect(x: $0.minX, y: 300 - $0.maxY, width: $0.width, height: $0.height) },
+            zoomProvider: { 1.0 }
+        )
+        engine.dwellDelay = .milliseconds(25)
+
+        // 1. Draw a raw diagonal freehand stroke -> selectedID is cleared on finish
+        engine.begin(at: CGPoint(x: 40, y: 40), in: store) { _ in }
+        engine.update(to: CGPoint(x: 120, y: 120), square: false, in: store)
+        engine.finish(in: store, isInlineTextActive: false)
+        #expect(store.document.annotations.count == 1)
+        #expect(store.selectedID == nil)
+
+        // 2. While STILL in .freehand tool, click directly on the stroke to select & drag it
+        let origBounds = store.document.annotations[0].bounds
+        engine.begin(at: CGPoint(x: 80, y: 80), in: store) { _ in }
+        engine.update(to: CGPoint(x: 110, y: 100), square: false, bypassSnap: true, in: store)
+        engine.finish(in: store, isInlineTextActive: false)
+        #expect(store.selectedID == store.document.annotations[0].id)
+        #expect(abs(store.document.annotations[0].bounds.minX - (origBounds.minX + 30)) < 1e-6)
+
+        // 3. Grab its southEast resize handle while STILL in .freehand tool -> expands bounds
+        let curBounds = store.document.annotations[0].bounds
+        engine.begin(at: CGPoint(x: curBounds.maxX, y: curBounds.maxY), in: store) { _ in }
+        engine.update(to: CGPoint(x: curBounds.maxX + 40, y: curBounds.maxY + 30), square: false, in: store)
+        engine.finish(in: store, isInlineTextActive: false)
+        #expect(store.document.annotations[0].bounds.width > curBounds.width + 30)
+
+        // 4. Draw a rectangle with dwell while in .freehand tool -> snaps to .rectangle and stays immediately selected
+        let rectPts: [CGPoint] = [
+            CGPoint(x: 200, y: 40), CGPoint(x: 320, y: 40),
+            CGPoint(x: 320, y: 120), CGPoint(x: 200, y: 120), CGPoint(x: 200, y: 40)
+        ]
+        engine.begin(at: rectPts[0], in: store) { _ in }
+        for idx in 0..<(rectPts.count - 1) {
+            let a = rectPts[idx], b = rectPts[idx + 1]
+            for step in 1...6 {
+                let t = Double(step) / 6.0
+                engine.update(to: CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t), square: false, in: store)
+            }
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        engine.finish(in: store, isInlineTextActive: false)
+        #expect(store.document.annotations.count == 2)
+        #expect(store.document.annotations[1].kind == .rectangle)
+        #expect(store.selectedID == store.document.annotations[1].id)
+    }
+
+    @Test
+    func tallScrollingImageRendersVisibleNonBlankPixelsInDeepEditorWindow() throws {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+
+        let w = 600, h = 9000
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        // Distinctive deep teal image so any rendered pixel is unmistakably non-white
+        ctx.setFillColor(red: 0.08, green: 0.45, blue: 0.58, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        let tallImg = try #require(ctx.makeImage())
+
+        let editor = EditorStore(document: AnnotationDocument(image: tallImg, scale: 1))
+        #expect(editor.isTallImage)
+        CaptureStore.shared.editor = editor
+        CaptureStore.shared.canCopyOrSave = true
+        CaptureStore.shared.showMainWindow()
+
+        let win = try #require(NSApp.windows.first(where: { !($0 is NSPanel) }))
+        defer { win.close() }
+        win.setContentSize(NSSize(width: 960, height: 600))
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+
+        let contentView = try #require(win.contentView)
+        let rep = try #require(contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds))
+        contentView.cacheDisplay(in: contentView.bounds, to: rep)
+
+        // Sample center area of the editor window to verify real tall-image pixels rendered (not blank white)
+        let sampleX = Int(rep.pixelsWide / 2)
+        let sampleY = Int(rep.pixelsHigh / 2)
+        let color = try #require(rep.colorAt(x: sampleX, y: sampleY)?.usingColorSpace(.sRGB))
+        #expect(color.redComponent < 0.35)
+        #expect(color.blueComponent > 0.35)
     }
 
     @Test

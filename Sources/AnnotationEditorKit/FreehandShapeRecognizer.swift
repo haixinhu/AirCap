@@ -122,13 +122,14 @@ public enum FreehandShapeRecognizer {
         let c = hit.point
         let r = (l1 + l2) / 4.0
 
-        let diagTolerance = 30.0 * Double.pi / 180.0
-        let isDiag1 = abs(acuteAngleBetween(a1, Double.pi / 4)) <= diagTolerance
-            || abs(acuteAngleBetween(a1, -Double.pi / 4)) <= diagTolerance
-        let isDiag2 = abs(acuteAngleBetween(a2, Double.pi / 4)) <= diagTolerance
-            || abs(acuteAngleBetween(a2, -Double.pi / 4)) <= diagTolerance
+        let axisTol = 15.0 * Double.pi / 180.0
+        let a1Horiz = acuteAngleBetween(a1, 0) <= axisTol
+        let a1Vert = acuteAngleBetween(a1, Double.pi / 2) <= axisTol
+        let a2Horiz = acuteAngleBetween(a2, 0) <= axisTol
+        let a2Vert = acuteAngleBetween(a2, Double.pi / 2) <= axisTol
+        let isPlus = (a1Horiz && a2Vert) || (a1Vert && a2Horiz)
 
-        if isDiag1 && isDiag2 {
+        if !isPlus {
             let s = r * cos(Double.pi / 4)
             return (
                 [CGPoint(x: c.x - s, y: c.y - s), CGPoint(x: c.x + s, y: c.y + s)],
@@ -136,7 +137,7 @@ public enum FreehandShapeRecognizer {
             )
         }
 
-        // Orthogonal equal-length arms centered at intersection aligned to average orientation
+        // Intentional '+': orthogonal equal-length arms centered at intersection
         let dir1 = CGVector(dx: cos(a1), dy: sin(a1))
         var dir2 = CGVector(dx: -dir1.dy, dy: dir1.dx)
         if dir2.dx * cos(a2) + dir2.dy * sin(a2) < 0 {
@@ -156,125 +157,169 @@ public enum FreehandShapeRecognizer {
         arcLength: Double,
         bbox: CGRect
     ) -> RecognizedFreehandShape? {
-        let w = bbox.width, h = bbox.height
-        let diag = hypot(w, h)
-        guard w >= 16.0, h >= 16.0, diag >= 24.0 else { return nil }
-        guard arcLength >= 1.25 * (w + h), arcLength <= 2.65 * (w + h) else { return nil }
+        let rawW = bbox.width, rawH = bbox.height
+        let rawDiag = hypot(rawW, rawH)
+        guard rawW >= 16.0, rawH >= 16.0, rawDiag >= 24.0 else { return nil }
+        guard arcLength >= 1.20 * (rawW + rawH), arcLength <= 2.95 * (rawW + rawH) else { return nil }
 
         guard let first = resampled.first, let last = resampled.last else { return nil }
         let endDist = hypot(last.x - first.x, last.y - first.y)
-        let endClosed = endDist <= max(24.0, diag * 0.28)
-        let tailCount = max(2, resampled.count / 5)
+        let endClosed = endDist <= max(28.0, rawDiag * 0.34)
+
+        let headLimit = max(2, Int(Double(resampled.count) * 0.28))
+        let tailStart = max(headLimit, resampled.count - headLimit)
         var minOverlapDist = Double.greatestFiniteMagnitude
-        for p in resampled.prefix(tailCount) {
-            for q in resampled.suffix(tailCount) {
-                minOverlapDist = min(minOverlapDist, hypot(p.x - q.x, p.y - q.y))
+        var bestI = 0
+        var bestJ = resampled.count - 1
+        let minLoopPoints = max(6, resampled.count / 2)
+        for i in 0..<headLimit {
+            for j in tailStart..<resampled.count where (j - i) >= minLoopPoints {
+                let d = hypot(resampled[i].x - resampled[j].x, resampled[i].y - resampled[j].y)
+                if d < minOverlapDist {
+                    minOverlapDist = d
+                    bestI = i
+                    bestJ = j
+                }
             }
         }
-        guard endClosed || minOverlapDist <= max(16.0, diag * 0.18) else { return nil }
+        let overlapClosed = minOverlapDist <= max(18.0, rawDiag * 0.22)
+        guard endClosed || overlapClosed else { return nil }
 
-        let areaRatio = abs(signedPolygonArea(resampled)) / max(1.0, w * h)
-        guard areaRatio >= 0.55 else { return nil }
+        let loop: [CGPoint]
+        if overlapClosed && (endDist > max(18.0, rawDiag * 0.22) || minOverlapDist < endDist * 0.65) {
+            loop = Array(resampled[bestI...bestJ])
+        } else {
+            loop = resampled
+        }
+        guard loop.count >= 4 else { return nil }
 
+        let loopBox = boundingBox(of: loop)
+        let w = loopBox.width, h = loopBox.height
+        guard w >= 16.0, h >= 16.0 else { return nil }
+        let cx = loopBox.midX, cy = loopBox.midY
         let minSide = min(w, h)
-        var rectErrSum = 0.0
-        var ellipseErrs: [Double] = []
-        ellipseErrs.reserveCapacity(resampled.count)
-        let cx = bbox.midX, cy = bbox.midY
-        let rx = max(1.0, w * 0.5), ry = max(1.0, h * 0.5)
 
-        var nearLeft = false, nearRight = false, nearTop = false, nearBottom = false
-        var quadMask = 0
-        let edgeBand = 0.15 * minSide
-
-        for p in resampled {
-            let dLeft = abs(p.x - bbox.minX)
-            let dRight = abs(p.x - bbox.maxX)
-            let dTop = abs(p.y - bbox.minY)
-            let dBottom = abs(p.y - bbox.maxY)
-            if dLeft <= edgeBand { nearLeft = true }
-            if dRight <= edgeBand { nearRight = true }
-            if dTop <= edgeBand { nearTop = true }
-            if dBottom <= edgeBand { nearBottom = true }
-
-            let dEdge = min(min(dLeft, dRight), min(dTop, dBottom))
-            rectErrSum += dEdge / minSide
-
-            let nx = (p.x - cx) / rx
-            let ny = (p.y - cy) / ry
-            ellipseErrs.append(abs(hypot(nx, ny) - 1.0))
-
-            let qBit = (p.x >= cx ? 1 : 0) | (p.y >= cy ? 2 : 0)
-            quadMask |= (1 << qBit)
+        let axisMetrics = closedShapeMetrics(loop: loop, angle: 0)
+        if let axisMetrics, isRectangleMetrics(axisMetrics) {
+            return .rectangle(rect: loopBox)
         }
 
-        let meanRectErr = rectErrSum / Double(resampled.count)
-        let meanEllipseErr = ellipseErrs.reduce(0, +) / Double(ellipseErrs.count)
-        let sortedEllipseErrs = ellipseErrs.sorted()
-        let p90Index = min(sortedEllipseErrs.count - 1, Int(Double(sortedEllipseErrs.count) * 0.90))
-        let p90EllipseErr = sortedEllipseErrs[p90Index]
-
-        let corners = simplifiedClosedCorners(points: rawPoints, diag: diag)
-        if (4...5).contains(corners.count),
-           areaRatio >= 0.76,
-           meanRectErr <= 0.085,
-           meanRectErr < meanEllipseErr * 1.15,
-           nearLeft && nearRight && nearTop && nearBottom {
-            return .rectangle(rect: bbox)
+        if let pcaAngle = principalAxisAngle(of: loop),
+           let pcaMetrics = closedShapeMetrics(loop: loop, angle: -pcaAngle),
+           isRectangleMetrics(pcaMetrics) {
+            return .rectangle(rect: loopBox)
         }
 
-        if meanEllipseErr <= 0.14,
-           p90EllipseErr <= 0.24,
-           areaRatio >= 0.56,
-           quadMask == 0b1111 {
+        if let m = axisMetrics,
+           m.meanL2Err <= 0.16,
+           m.p90L2Err <= 0.28,
+           m.areaRatio >= 0.54,
+           m.quadMask == 0b1111,
+           m.meanL2Err <= m.meanLInfErr * 1.05 {
             if minSide / max(w, h) >= 0.85 {
                 let d = (w + h) * 0.5
                 let square = CGRect(x: cx - d * 0.5, y: cy - d * 0.5, width: d, height: d)
                 return .circle(rect: square)
             }
-            return .ellipse(rect: bbox)
+            return .ellipse(rect: loopBox)
         }
 
         return nil
     }
 
-    private static func simplifiedClosedCorners(points: [CGPoint], diag: Double) -> [CGPoint] {
-        var simplified = douglasPeucker(points, epsilon: max(6.0, diag * 0.055))
-        if simplified.count > 2,
-           let first = simplified.first,
-           let last = simplified.last,
-           hypot(last.x - first.x, last.y - first.y) <= max(12.0, diag * 0.14) {
-            simplified.removeLast()
+    private struct ClosedShapeMetrics {
+        let areaRatio: Double
+        let meanLInfErr: Double
+        let p90LInfErr: Double
+        let meanL2Err: Double
+        let p90L2Err: Double
+        let quadMask: Int
+        let cornerHits: Int
+        let allEdgesCovered: Bool
+    }
+
+    private static func isRectangleMetrics(_ m: ClosedShapeMetrics) -> Bool {
+        m.areaRatio >= 0.68
+            && m.allEdgesCovered
+            && m.quadMask == 0b1111
+            && m.meanLInfErr <= 0.16
+            && m.p90LInfErr <= 0.30
+            && (m.meanLInfErr < m.meanL2Err || (m.cornerHits >= 3 && m.meanLInfErr <= m.meanL2Err * 1.15))
+            && (m.cornerHits >= 3 || m.areaRatio >= 0.80)
+    }
+
+    private static func closedShapeMetrics(loop: [CGPoint], angle: Double) -> ClosedShapeMetrics? {
+        let transformed: [CGPoint]
+        if abs(angle) < 1e-6 {
+            transformed = loop
+        } else {
+            let cosA = cos(angle), sinA = sin(angle)
+            transformed = loop.map { CGPoint(x: $0.x * cosA - $0.y * sinA, y: $0.x * sinA + $0.y * cosA) }
         }
-        // Merge vertices that are very close
-        var merged: [CGPoint] = []
-        let minStep = diag * 0.10
-        for pt in simplified {
-            if let prev = merged.last, hypot(pt.x - prev.x, pt.y - prev.y) < minStep {
-                continue
+        let box = boundingBox(of: transformed)
+        let w = box.width, h = box.height
+        guard w >= 12.0, h >= 12.0 else { return nil }
+        let cx = box.midX, cy = box.midY
+        let rx = max(1.0, w * 0.5), ry = max(1.0, h * 0.5)
+        let areaRatio = abs(signedPolygonArea(transformed)) / max(1.0, w * h)
+        guard areaRatio >= 0.54 else { return nil }
+
+        var lInfErrs: [Double] = []
+        var l2Errs: [Double] = []
+        lInfErrs.reserveCapacity(transformed.count)
+        l2Errs.reserveCapacity(transformed.count)
+        var nearLeft = false, nearRight = false, nearTop = false, nearBottom = false
+        var quadMask = 0, cornerMask = 0
+
+        for p in transformed {
+            let u = (p.x - cx) / rx
+            let v = (p.y - cy) / ry
+            if u <= -0.75 { nearLeft = true }
+            if u >= 0.75 { nearRight = true }
+            if v <= -0.75 { nearTop = true }
+            if v >= 0.75 { nearBottom = true }
+
+            lInfErrs.append(abs(max(abs(u), abs(v)) - 1.0))
+            l2Errs.append(abs(hypot(u, v) - 1.0))
+
+            let qBit = (u >= 0 ? 1 : 0) | (v >= 0 ? 2 : 0)
+            quadMask |= (1 << qBit)
+            if abs(u) >= 0.72 && abs(v) >= 0.72 {
+                cornerMask |= (1 << qBit)
             }
-            merged.append(pt)
         }
-        if merged.count >= 3 {
-            var filtered: [CGPoint] = []
-            let minTurn = 25.0 * Double.pi / 180.0
-            for idx in merged.indices {
-                let prev = merged[(idx - 1 + merged.count) % merged.count]
-                let cur = merged[idx]
-                let next = merged[(idx + 1) % merged.count]
-                let v1 = CGVector(dx: cur.x - prev.x, dy: cur.y - prev.y)
-                let v2 = CGVector(dx: next.x - cur.x, dy: next.y - cur.y)
-                let l1 = hypot(v1.dx, v1.dy), l2 = hypot(v2.dx, v2.dy)
-                if l1 > 1e-6, l2 > 1e-6 {
-                    let cosA = max(-1.0, min(1.0, (v1.dx * v2.dx + v1.dy * v2.dy) / (l1 * l2)))
-                    if acos(cosA) >= minTurn {
-                        filtered.append(cur)
-                    }
-                }
-            }
-            if !filtered.isEmpty { merged = filtered }
+
+        let meanLInf = lInfErrs.reduce(0, +) / Double(lInfErrs.count)
+        let meanL2 = l2Errs.reduce(0, +) / Double(l2Errs.count)
+        let p90Idx = min(transformed.count - 1, Int(Double(transformed.count) * 0.90))
+        return ClosedShapeMetrics(
+            areaRatio: areaRatio,
+            meanLInfErr: meanLInf,
+            p90LInfErr: lInfErrs.sorted()[p90Idx],
+            meanL2Err: meanL2,
+            p90L2Err: l2Errs.sorted()[p90Idx],
+            quadMask: quadMask,
+            cornerHits: cornerMask.nonzeroBitCount,
+            allEdgesCovered: nearLeft && nearRight && nearTop && nearBottom
+        )
+    }
+
+    private static func principalAxisAngle(of points: [CGPoint]) -> Double? {
+        guard points.count >= 4 else { return nil }
+        let n = Double(points.count)
+        let mx = points.reduce(0.0) { $0 + $1.x } / n
+        let my = points.reduce(0.0) { $0 + $1.y } / n
+        var cxx = 0.0, cyy = 0.0, cxy = 0.0
+        for p in points {
+            let dx = p.x - mx, dy = p.y - my
+            cxx += dx * dx; cyy += dy * dy; cxy += dx * dy
         }
-        return merged
+        let trace = cxx + cyy
+        guard trace > 1e-6 else { return nil }
+        let diff = cxx - cyy
+        let disc = hypot(diff, 2.0 * cxy)
+        guard disc / trace > 0.15 else { return nil }
+        return 0.5 * atan2(2.0 * cxy, diff)
     }
 
     // MARK: - Checkmark (✓)

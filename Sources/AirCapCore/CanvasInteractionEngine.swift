@@ -78,7 +78,7 @@ final class CanvasInteractionEngine {
         store.beginGesture(); changed = false; dragStart = point; dragLast = point
         lastDragTimestamp = .now; smoothedDragSpeed = 0
 
-        if store.tool != .crop && store.tool != .freehand, let sel = store.document.annotations.first(where: { $0.id == store.selectedID }) {
+        if store.tool != .crop, let sel = store.document.annotations.first(where: { $0.id == store.selectedID }) {
             let vpt = docToView(point)
             if sel.kind == .arrow, let handle = arrowHandle(at: vpt, for: sel) {
                 draggingArrowHandle = handle
@@ -119,7 +119,11 @@ final class CanvasInteractionEngine {
         case .crop:
             if supportsCropAndEffects { dragRect = CGRect(origin: point, size: .zero) }
         case .freehand:
-            let ann = Annotation(kind: .freehand, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, points: [point])
+            if let hit = store.document.hitTestForegroundAnnotation(at: point) {
+                selectOrOptionClone(hit, optionClone: optionClone, in: store)
+                return
+            }
+            let ann = Annotation(kind: .freehand, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, points: [point], freehandStyle: .smooth)
             store.document.annotations.append(ann); store.selectedID = ann.id; draggingID = ann.id; creating = true
             dwellTask?.cancel(); dwellTask = nil
             dwellAnchorViewPoint = docToView(point)
@@ -279,8 +283,13 @@ final class CanvasInteractionEngine {
                 lastFreehandStroke = nil
             } else {
                 changed = true
-                if ann.kind == .freehand && ann.extraStrokes.isEmpty && ann.points.count >= 2 {
+                let isTwoStrokeCandidate = ann.kind == .freehand
+                    && ann.extraStrokes.isEmpty
+                    && ann.points.count >= 2
+                    && (!smartShapeSnapped || (ann.freehandStyle == .crispPolyline && ann.points.count == 2))
+                if isTwoStrokeCandidate {
                     lastFreehandStroke = (id: ann.id, timestamp: .now)
+                    store.selectedID = nil
                 } else {
                     lastFreehandStroke = nil
                 }
@@ -343,6 +352,7 @@ final class CanvasInteractionEngine {
         switch result.shape {
         case .line(let s, let e):
             snapped.kind = .freehand
+            snapped.freehandStyle = .crispPolyline
             snapped.start = s
             snapped.end = e
             snapped.points = [s, e]
@@ -363,12 +373,14 @@ final class CanvasInteractionEngine {
             snapped.isFilled = false
         case .checkmark(let pts):
             snapped.kind = .freehand
+            snapped.freehandStyle = .crispPolyline
             snapped.points = pts
             snapped.extraStrokes = []
             snapped.start = pts.first ?? current.start
             snapped.end = pts.last ?? current.end
         case .cross(let firstStroke, let secondStroke):
             snapped.kind = .freehand
+            snapped.freehandStyle = .sculptedCross
             snapped.points = firstStroke
             snapped.extraStrokes = [secondStroke]
             snapped.start = firstStroke.first ?? current.start

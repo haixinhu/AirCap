@@ -239,6 +239,63 @@ public enum ArrowGeometry {
         )
     }
 
+    public static func taperedBrushContour(
+        start: CGPoint,
+        controlPoint: CGPoint?,
+        end: CGPoint,
+        centerHalfWidth: Double,
+        endHalfWidth: Double,
+        samples: Int = 20
+    ) -> [CGPoint]? {
+        let chord = hypot(end.x - start.x, end.y - start.y)
+        guard chord >= 1.0 else { return nil }
+        let steps = max(8, samples)
+        let fallbackDir = CGVector(dx: (end.x - start.x) / chord, dy: (end.y - start.y) / chord)
+
+        var leftRail: [CGPoint] = []
+        var rightRail: [CGPoint] = []
+        leftRail.reserveCapacity(steps + 1)
+        rightRail.reserveCapacity(steps + 1)
+
+        var startTan = fallbackDir
+        var endTan = fallbackDir
+
+        for k in 0...steps {
+            let u = Double(k) / Double(steps)
+            let p = evaluate(start: start, controlPoint: controlPoint, end: end, t: u)
+            let tan = unitTangent(start: start, controlPoint: controlPoint, end: end, t: u, fallback: fallbackDir)
+            if k == 0 { startTan = tan }
+            if k == steps { endTan = tan }
+            let n = CGVector(dx: -tan.dy, dy: tan.dx)
+            let hw = endHalfWidth + (centerHalfWidth - endHalfWidth) * pow(sin(Double.pi * u), 0.75)
+            leftRail.append(CGPoint(x: p.x + n.dx * hw, y: p.y + n.dy * hw))
+            rightRail.append(CGPoint(x: p.x - n.dx * hw, y: p.y - n.dy * hw))
+        }
+
+        let endNorm = CGVector(dx: -endTan.dy, dy: endTan.dx)
+        let endCap: [CGPoint] = [Double.pi * 0.25, Double.pi * 0.5, Double.pi * 0.75].map { phi in
+            CGPoint(
+                x: end.x + (cos(phi) * endNorm.dx + sin(phi) * endTan.dx) * endHalfWidth,
+                y: end.y + (cos(phi) * endNorm.dy + sin(phi) * endTan.dy) * endHalfWidth
+            )
+        }
+        let startNorm = CGVector(dx: -startTan.dy, dy: startTan.dx)
+        let startCap: [CGPoint] = [Double.pi * 0.25, Double.pi * 0.5, Double.pi * 0.75].map { phi in
+            CGPoint(
+                x: start.x + (-cos(phi) * startNorm.dx - sin(phi) * startTan.dx) * endHalfWidth,
+                y: start.y + (-cos(phi) * startNorm.dy - sin(phi) * startTan.dy) * endHalfWidth
+            )
+        }
+
+        var contour: [CGPoint] = []
+        contour.reserveCapacity(leftRail.count + rightRail.count + endCap.count + startCap.count)
+        contour.append(contentsOf: leftRail)
+        contour.append(contentsOf: endCap)
+        contour.append(contentsOf: rightRail.reversed())
+        contour.append(contentsOf: startCap)
+        return contour
+    }
+
     private static func parameter(atArcLength target: Double, tValues: [Double], cumLengths: [Double]) -> Double {
         guard let lastLen = cumLengths.last, lastLen > 0 else { return 0 }
         if target <= 0 { return 0 }

@@ -20,6 +20,12 @@ public enum EffectShape: String, Sendable, Equatable {
     case oval, roundedRect
 }
 
+public enum FreehandStrokeStyle: String, Sendable, Equatable {
+    case smooth
+    case crispPolyline
+    case sculptedCross
+}
+
 public struct Annotation: Identifiable, Sendable, Equatable {
     public let id: UUID
     public var kind: AnnotationKind
@@ -34,6 +40,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
     public var textBackground: RGBAColor?
     public var controlPoint: CGPoint?
     public var extraStrokes: [[CGPoint]]
+    public var freehandStyle: FreehandStrokeStyle
 
     public init(
         id: UUID = UUID(), kind: AnnotationKind, start: CGPoint, end: CGPoint,
@@ -41,7 +48,8 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         points: [CGPoint] = [], dimOpacity: Double = 0.55, counterNumber: Int = 1,
         blurIntensity: Double = 1.0, magnification: Double = 2.0, effectShape: EffectShape? = nil,
         isFilled: Bool = false, textBackground: RGBAColor? = nil,
-        controlPoint: CGPoint? = nil, extraStrokes: [[CGPoint]] = []
+        controlPoint: CGPoint? = nil, extraStrokes: [[CGPoint]] = [],
+        freehandStyle: FreehandStrokeStyle = .smooth
     ) {
         self.id = id; self.kind = kind; self.start = start; self.end = end; self.color = color
         self.lineWidth = lineWidth; self.text = text; self.textSize = textSize; self.points = points
@@ -52,6 +60,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         self.textBackground = textBackground
         self.controlPoint = controlPoint
         self.extraStrokes = extraStrokes
+        self.freehandStyle = freehandStyle
     }
 
     public var bounds: CGRect {
@@ -157,7 +166,8 @@ public struct Annotation: Identifiable, Sendable, Equatable {
             isFilled: isFilled,
             textBackground: textBackground,
             controlPoint: controlPoint,
-            extraStrokes: extraStrokes
+            extraStrokes: extraStrokes,
+            freehandStyle: freehandStyle
         )
     }
 

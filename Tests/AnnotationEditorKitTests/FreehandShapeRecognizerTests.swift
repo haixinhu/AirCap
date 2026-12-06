@@ -166,4 +166,55 @@ func rejectsRandomScribbleAndTinyDot() {
     // Tiny tap/dot must NOT snap
     let dot = [CGPoint(x: 10, y: 10), CGPoint(x: 11, y: 11), CGPoint(x: 12, y: 11), CGPoint(x: 12, y: 12)]
     #expect(FreehandShapeRecognizer.recognize(points: dot) == nil)
+
+    // Triangle must NOT falsely classify as rectangle or ellipse
+    let tri = makeLinePoints(from: CGPoint(x: 100, y: 20), to: CGPoint(x: 180, y: 150), steps: 14)
+        + makeLinePoints(from: CGPoint(x: 180, y: 150), to: CGPoint(x: 20, y: 150), steps: 14).dropFirst()
+        + makeLinePoints(from: CGPoint(x: 20, y: 150), to: CGPoint(x: 100, y: 20), steps: 14).dropFirst()
+    #expect(FreehandShapeRecognizer.recognize(points: tri) == nil)
+}
+
+@Test
+func recognizesHumanDrawnRectanglesWithAspectTiltRoundedCornersAndOvershoot() throws {
+    // 1. Wide/short text highlight box (320x48) with wobble
+    let widePts = makeRectanglePoints(rect: CGRect(x: 20, y: 80, width: 320, height: 48), stepsPerEdge: 16, jitter: 2.5)
+    let wideRes = try #require(FreehandShapeRecognizer.recognize(points: widePts))
+    if case .rectangle(let r) = wideRes.shape {
+        #expect(r.width > 290 && r.height < 65)
+    } else {
+        Issue.record("Expected wide rectangle, got \(wideRes.shape)")
+    }
+
+    // 2. Slightly tilted rectangle (~7 degrees)
+    let cx = 160.0, cy = 120.0, rad = 7.0 * Double.pi / 180.0
+    let baseRect = makeRectanglePoints(rect: CGRect(x: 60, y: 70, width: 200, height: 100), stepsPerEdge: 12, jitter: 1.5)
+    let tilted = baseRect.map { pt -> CGPoint in
+        let dx = pt.x - cx, dy = pt.y - cy
+        return CGPoint(x: cx + dx * cos(rad) - dy * sin(rad), y: cy + dx * sin(rad) + dy * cos(rad))
+    }
+    let tiltedRes = try #require(FreehandShapeRecognizer.recognize(points: tilted))
+    if case .rectangle = tiltedRes.shape {
+        // Expected
+    } else {
+        Issue.record("Expected tilted rectangle, got \(tiltedRes.shape)")
+    }
+
+    // 3. Mid-edge started rectangle with 18px overshoot tail
+    let pMidTop = CGPoint(x: 150, y: 40)
+    let pTR = CGPoint(x: 240, y: 40)
+    let pBR = CGPoint(x: 240, y: 140)
+    let pBL = CGPoint(x: 60, y: 140)
+    let pTL = CGPoint(x: 60, y: 40)
+    let pOvershoot = CGPoint(x: 168, y: 44)
+    let overshootRect = makeLinePoints(from: pMidTop, to: pTR, steps: 8)
+        + makeLinePoints(from: pTR, to: pBR, steps: 10).dropFirst()
+        + makeLinePoints(from: pBR, to: pBL, steps: 14).dropFirst()
+        + makeLinePoints(from: pBL, to: pTL, steps: 10).dropFirst()
+        + makeLinePoints(from: pTL, to: pOvershoot, steps: 10).dropFirst()
+    let overshootRes = try #require(FreehandShapeRecognizer.recognize(points: overshootRect))
+    if case .rectangle(let r) = overshootRes.shape {
+        #expect(r.width >= 170 && r.height >= 90)
+    } else {
+        Issue.record("Expected overshoot rectangle, got \(overshootRes.shape)")
+    }
 }
