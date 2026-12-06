@@ -213,7 +213,15 @@ public enum AnnotationRenderer {
         let spotlights = document.annotations.filter { $0.kind == .spotlight && $0.id != hiddenID }
         if !spotlights.isEmpty {
             let path = NSBezierPath(rect: rect)
-            spotlights.forEach { path.append(NSBezierPath(rect: appRect($0.bounds, canvasRect: rect, zoom: zoom))) }
+            for spot in spotlights {
+                let sr = appRect(spot.bounds, canvasRect: rect, zoom: zoom)
+                if spot.effectShape == .oval {
+                    path.append(NSBezierPath(ovalIn: sr))
+                } else {
+                    let cr = min(12.0 * zoom, min(sr.width, sr.height) * 0.25)
+                    path.append(NSBezierPath(roundedRect: sr, xRadius: cr, yRadius: cr))
+                }
+            }
             path.windingRule = .evenOdd
             NSColor.black.withAlphaComponent(spotlights.map(\.dimOpacity).max() ?? 0.55).setFill()
             path.fill()
@@ -368,8 +376,8 @@ public enum AnnotationRenderer {
         guard let crop = image.cropping(to: pixelRect) else { return nil }
         let effectiveScale = max(1.0, scale)
         let clampedIntensity = min(2.5, max(0.25, intensity))
-        let normalized = (clampedIntensity - 0.25) / 1.95
-        let blockSize = max(8.0, 8.0 + normalized * 14.0) * effectiveScale
+        let t = max(0.0, min(1.15, (clampedIntensity - 0.25) / 1.95))
+        let blockSize = (6.0 + 14.0 * pow(t, 1.3)) * effectiveScale
         let downW = max(1, Int((pixelRect.width / blockSize).rounded(.down)))
         let downH = max(1, Int((pixelRect.height / blockSize).rounded(.down)))
 
@@ -415,7 +423,7 @@ public enum AnnotationRenderer {
             scaleX: pixelRect.width / Double(downW),
             y: pixelRect.height / Double(downH)
         ))
-        let radius = max(12.0 * effectiveScale, min(72.0 * effectiveScale, (12.0 + pow(clampedIntensity, 1.7) * 16.0) * effectiveScale))
+        let radius = min(72.0 * effectiveScale, (6.0 + 32.0 * pow(t, 1.8)) * effectiveScale)
         guard let filter = CIFilter(name: "CIGaussianBlur") else { return nil }
         filter.setValue(scaledInput.clampedToExtent(), forKey: kCIInputImageKey)
         filter.setValue(radius, forKey: kCIInputRadiusKey)
@@ -433,49 +441,52 @@ public enum AnnotationRenderer {
 
     private static func drawMagnifier(_ annotation: Annotation, document: AnnotationDocument, sourceImage: CGImage, canvasRect: NSRect, zoom: Double) {
         let rect = appRect(annotation.bounds, canvasRect: canvasRect, zoom: zoom)
-        let side = min(rect.width, rect.height)
-        guard side >= 8 else { return }
-        let circleRect = NSRect(x: rect.midX - side / 2, y: rect.midY - side / 2, width: side, height: side)
+        guard rect.width >= 8, rect.height >= 8 else { return }
         let padding = document.backdrop?.padding ?? 0
         let baseCenter = CGPoint(x: annotation.bounds.midX - padding, y: annotation.bounds.midY - padding)
         let m = max(1.5, min(4.0, annotation.magnification))
         let magWidth = document.baseCanvasSize.width * zoom * m, magHeight = document.baseCanvasSize.height * zoom * m
-        let imgX = circleRect.midX - baseCenter.x * zoom * m
-        let imgY = circleRect.midY - (document.baseCanvasSize.height - baseCenter.y) * zoom * m
+        let imgX = rect.midX - baseCenter.x * zoom * m
+        let imgY = rect.midY - (document.baseCanvasSize.height - baseCenter.y) * zoom * m
 
-        // Inset shadow caster so subpixel fringe never leaks around borderless oval on dark backgrounds
+        let cr = min(14.0 * zoom, min(rect.width, rect.height) * 0.25)
+        let lensPath: NSBezierPath = annotation.effectShape == .oval
+            ? NSBezierPath(ovalIn: rect)
+            : NSBezierPath(roundedRect: rect, xRadius: cr, yRadius: cr)
+
         let shadowInset = max(0.75, 0.75 * zoom)
-        withShadow(
-            blur: max(3, (annotation.magnifierBorderless ? 8.0 : 6.0) * zoom),
-            offsetY: -2 * zoom,
-            opacity: annotation.magnifierBorderless ? 0.22 : 0.28
-        ) {
+        let shadowRect = rect.insetBy(dx: shadowInset, dy: shadowInset)
+        let shadowPath: NSBezierPath = annotation.effectShape == .oval
+            ? NSBezierPath(ovalIn: shadowRect)
+            : NSBezierPath(roundedRect: shadowRect, xRadius: max(0, cr - shadowInset), yRadius: max(0, cr - shadowInset))
+
+        withShadow(blur: max(3, 6.0 * zoom), offsetY: -2 * zoom, opacity: 0.28) {
             NSColor.black.setFill()
-            NSBezierPath(ovalIn: circleRect.insetBy(dx: shadowInset, dy: shadowInset)).fill()
+            shadowPath.fill()
         }
 
         NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(ovalIn: circleRect).addClip()
+        lensPath.addClip()
         let magRect = NSRect(x: imgX, y: imgY, width: magWidth, height: magHeight)
-        if !magRect.contains(circleRect) {
+        if !magRect.contains(rect) {
             NSColor(white: 0.5, alpha: 0.15).setFill()
-            circleRect.fill()
+            rect.fill()
         }
         drawCGImage(sourceImage, in: magRect, fallbackSize: document.baseCanvasSize)
         NSGraphicsContext.restoreGraphicsState()
 
-        if !annotation.magnifierBorderless {
-            let rimWidth = max(2.0, 2.5 * zoom)
-            NSColor.white.setStroke()
-            let whiteRing = NSBezierPath(ovalIn: circleRect)
-            whiteRing.lineWidth = rimWidth
-            whiteRing.stroke()
+        let rimWidth = max(2.0, 2.5 * zoom)
+        NSColor.white.setStroke()
+        lensPath.lineWidth = rimWidth
+        lensPath.stroke()
 
-            let outerRing = NSBezierPath(ovalIn: circleRect.insetBy(dx: -rimWidth / 2, dy: -rimWidth / 2))
-            NSColor.black.withAlphaComponent(0.18).setStroke()
-            outerRing.lineWidth = max(0.5, 0.75 * zoom)
-            outerRing.stroke()
-        }
+        let outerRect = rect.insetBy(dx: -rimWidth / 2, dy: -rimWidth / 2)
+        let outerPath: NSBezierPath = annotation.effectShape == .oval
+            ? NSBezierPath(ovalIn: outerRect)
+            : NSBezierPath(roundedRect: outerRect, xRadius: cr + rimWidth / 2, yRadius: cr + rimWidth / 2)
+        NSColor.black.withAlphaComponent(0.18).setStroke()
+        outerPath.lineWidth = max(0.5, 0.75 * zoom)
+        outerPath.stroke()
     }
 
     public static func fittedTextBounds(text: String, textSize: Double, origin: CGPoint, maxWidth: Double = 600) -> CGRect {

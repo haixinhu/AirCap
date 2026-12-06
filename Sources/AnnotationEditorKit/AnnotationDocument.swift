@@ -101,7 +101,7 @@ public struct AnnotationDocument: Sendable {
                 if run.count >= 2 { segments.append(run) }
                 return segments.enumerated().map { idx, pts in
                     let t = pts.map { CGPoint(x: $0.x + delta.dx, y: $0.y + delta.dy) }
-                    return Annotation(id: idx == 0 ? ann.id : UUID(), kind: .freehand, start: t[0], end: t[t.count - 1], color: ann.color, lineWidth: ann.lineWidth, text: ann.text, textSize: ann.textSize, points: t, dimOpacity: ann.dimOpacity, counterNumber: ann.counterNumber, blurIntensity: ann.blurIntensity, magnification: ann.magnification, magnifierBorderless: ann.magnifierBorderless, textBackground: ann.textBackground)
+                    return Annotation(id: idx == 0 ? ann.id : UUID(), kind: .freehand, start: t[0], end: t[t.count - 1], color: ann.color, lineWidth: ann.lineWidth, text: ann.text, textSize: ann.textSize, points: t, dimOpacity: ann.dimOpacity, counterNumber: ann.counterNumber, blurIntensity: ann.blurIntensity, magnification: ann.magnification, effectShape: ann.effectShape, textBackground: ann.textBackground)
                 }
             case .arrow:
                 guard let clipped = Self.clipSegment(ann.start, ann.end, to: rect), hypot(clipped.1.x - clipped.0.x, clipped.1.y - clipped.0.y) >= 1.0 else { return [] }

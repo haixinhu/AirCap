@@ -13,6 +13,10 @@ public enum AnnotationKind: String, Sendable, CaseIterable {
     case arrow, rectangle, ellipse, text, counter, blur, freehand, magnifier, spotlight
 }
 
+public enum EffectShape: String, Sendable, Equatable {
+    case oval, roundedRect
+}
+
 public struct Annotation: Identifiable, Sendable, Equatable {
     public let id: UUID
     public var kind: AnnotationKind
@@ -22,20 +26,22 @@ public struct Annotation: Identifiable, Sendable, Equatable {
     public var text: String
     public var points: [CGPoint]
     public var counterNumber: Int
-    public var magnifierBorderless: Bool
+    public var effectShape: EffectShape
     public var textBackground: RGBAColor?
 
     public init(
         id: UUID = UUID(), kind: AnnotationKind, start: CGPoint, end: CGPoint,
         color: RGBAColor = .red, lineWidth: Double = 4, text: String = "", textSize: Double = 24,
         points: [CGPoint] = [], dimOpacity: Double = 0.55, counterNumber: Int = 1,
-        blurIntensity: Double = 1.0, magnification: Double = 2.0, magnifierBorderless: Bool = false,
+        blurIntensity: Double = 1.0, magnification: Double = 2.0, effectShape: EffectShape? = nil,
         textBackground: RGBAColor? = nil
     ) {
         self.id = id; self.kind = kind; self.start = start; self.end = end; self.color = color
         self.lineWidth = lineWidth; self.text = text; self.textSize = textSize; self.points = points
         self.dimOpacity = dimOpacity; self.counterNumber = counterNumber; self.blurIntensity = blurIntensity
-        self.magnification = magnification; self.magnifierBorderless = magnifierBorderless; self.textBackground = textBackground
+        self.magnification = magnification
+        self.effectShape = effectShape ?? (kind == .magnifier ? .oval : .roundedRect)
+        self.textBackground = textBackground
     }
 
     public var bounds: CGRect {
@@ -74,12 +80,19 @@ public struct Annotation: Identifiable, Sendable, Equatable {
             let irx = max(1.0, rx - tol), iry = max(1.0, ry - tol)
             let inner = (dx * dx) / (irx * irx) + (dy * dy) / (iry * iry)
             return outer <= 1.0 && (rx <= tol || ry <= tol || inner >= 1.0)
-        case .counter, .magnifier:
+        case .counter:
             return hypot(point.x - bounds.midX, point.y - bounds.midY) <= max(bounds.width, bounds.height) / 2 + 6
         case .freehand:
             guard !points.isEmpty else { return false }
             return zip(points, points.dropFirst()).contains { Self.segmentDistance(point, $0.0, $0.1) <= max(8, lineWidth + 4) }
-        case .text, .blur, .spotlight:
+        case .magnifier, .spotlight:
+            if effectShape == .oval {
+                let rx = max(1.0, bounds.width / 2 + 6), ry = max(1.0, bounds.height / 2 + 6)
+                let dx = point.x - bounds.midX, dy = point.y - bounds.midY
+                return (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) <= 1.0
+            }
+            return visualBounds.insetBy(dx: -6, dy: -6).contains(point)
+        case .text, .blur:
             return visualBounds.insetBy(dx: -6, dy: -6).contains(point)
         }
     }

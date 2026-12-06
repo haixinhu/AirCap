@@ -37,11 +37,21 @@ public enum AnnotationResizeGeometry {
         if movesNorth { rect.origin.y = point.y; rect.size.height = orig.maxY - point.y }
         else if movesSouth { rect.size.height = point.y - orig.minY }
 
-        if annotation.kind == .counter || annotation.kind == .magnifier {
-            let side = max(annotation.kind == .counter ? 24.0 : 48.0, max(rect.width, rect.height))
+        if annotation.kind == .counter {
+            let side = max(24.0, max(rect.width, rect.height))
             rect.origin.x = movesWest ? orig.maxX - side : (movesEast ? orig.minX : orig.midX - side / 2)
             rect.origin.y = movesNorth ? orig.maxY - side : (movesSouth ? orig.minY : orig.midY - side / 2)
             rect.size = CGSize(width: side, height: side)
+        } else if annotation.kind == .magnifier {
+            let minSide = 32.0
+            if rect.size.width < minSide {
+                if movesWest { rect.origin.x = orig.maxX - minSide }
+                rect.size.width = minSide
+            }
+            if rect.size.height < minSide {
+                if movesNorth { rect.origin.y = orig.maxY - minSide }
+                rect.size.height = minSide
+            }
         } else if annotation.kind != .arrow {
             if rect.size.width < 4 {
                 if movesWest { rect.origin.x = orig.maxX - 4 }

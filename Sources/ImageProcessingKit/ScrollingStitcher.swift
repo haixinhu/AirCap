@@ -390,7 +390,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
             }
         }
 
-        let maxAllowedStep = Int(Double(safeHeight) * 0.65)
+        let maxAllowedStep = Int(Double(safeHeight) * 0.78)
         if registration.deltaY > maxAllowedStep {
             return lock.withLock {
                 $0.lastConfidence = registration.confidence
@@ -685,77 +685,82 @@ public final class ScrollingStitcher: @unchecked Sendable {
         safeBottom: Int
     ) -> (deltaY: Int, confidence: Double) {
         let safeH = safeBottom - safeTop
-        let dsW = max(16, activeWidth / 2)
-        let dsH = max(16, safeH / 2)
+        // 3-level pyramid: 4x coarse 1D gradient projection -> 2x multi-column ZNCC -> 1:1 fine refinement
+        let ds4W = max(16, activeWidth / 4)
+        let ds4H = max(16, safeH / 4)
+        let ds2W = max(16, activeWidth / 2)
+        let ds2H = max(16, safeH / 2)
 
-        guard let prevDS = downsampleLumaBand(prev, fullWidth: width, insetX: insetX, activeWidth: activeWidth, yStart: safeTop, yEnd: safeBottom, dstW: dsW, dstH: dsH),
-              let curDS = downsampleLumaBand(cur, fullWidth: width, insetX: insetX, activeWidth: activeWidth, yStart: safeTop, yEnd: safeBottom, dstW: dsW, dstH: dsH) else {
+        guard let prev4 = downsampleLumaBand(prev, fullWidth: width, insetX: insetX, activeWidth: activeWidth, yStart: safeTop, yEnd: safeBottom, dstW: ds4W, dstH: ds4H),
+              let cur4 = downsampleLumaBand(cur, fullWidth: width, insetX: insetX, activeWidth: activeWidth, yStart: safeTop, yEnd: safeBottom, dstW: ds4W, dstH: ds4H),
+              let prevDS = downsampleLumaBand(prev, fullWidth: width, insetX: insetX, activeWidth: activeWidth, yStart: safeTop, yEnd: safeBottom, dstW: ds2W, dstH: ds2H),
+              let curDS = downsampleLumaBand(cur, fullWidth: width, insetX: insetX, activeWidth: activeWidth, yStart: safeTop, yEnd: safeBottom, dstW: ds2W, dstH: ds2H) else {
             return (0, 0)
         }
 
-        // 5 vertical columns inside the 2x-downsampled safe band
         let columnCount = 5
-        let colWidth = max(4, dsW / columnCount)
+        let col4Width = max(3, ds4W / columnCount)
         let prevColEnergies = (0..<columnCount).map { col in
-            columnGradientProjection(prevDS, width: dsW, height: dsH, xStart: col * colWidth, colWidth: min(colWidth, dsW - col * colWidth))
+            columnGradientProjection(prev4, width: ds4W, height: ds4H, xStart: col * col4Width, colWidth: min(col4Width, ds4W - col * col4Width))
         }
         let curColEnergies = (0..<columnCount).map { col in
-            columnGradientProjection(curDS, width: dsW, height: dsH, xStart: col * colWidth, colWidth: min(colWidth, dsW - col * colWidth))
+            columnGradientProjection(cur4, width: ds4W, height: ds4H, xStart: col * col4Width, colWidth: min(col4Width, ds4W - col * col4Width))
         }
 
-        let maxDownDS = max(4, Int(Double(dsH) * 0.65))
-        let maxUpDS = max(4, Int(Double(dsH) * 0.30))
-        let minOverlapDS = max(8, dsH / 4)
+        let maxDown4 = max(4, Int(Double(ds4H) * 0.78))
+        let maxUp4 = max(4, Int(Double(ds4H) * 0.30))
+        let minOverlap4 = max(6, ds4H / 5)
 
-        // 1D gradient projection correlation -> Top-8 candidates
-        var coarseScores: [(shiftDS: Int, score: Double)] = []
-        coarseScores.reserveCapacity(maxDownDS + maxUpDS + 1)
+        var coarseScores: [(shift4: Int, score: Double)] = []
+        coarseScores.reserveCapacity(maxDown4 + maxUp4 + 1)
 
-        for shift in (-maxUpDS)...maxDownDS {
-            let overlapLen = dsH - abs(shift)
-            guard overlapLen >= minOverlapDS else { continue }
+        for shift in (-maxUp4)...maxDown4 {
+            let overlapLen = ds4H - abs(shift)
+            guard overlapLen >= minOverlap4 else { continue }
             let pStart = shift >= 0 ? shift : 0
             let cStart = shift >= 0 ? 0 : -shift
             var colVotes: [Double] = []
             colVotes.reserveCapacity(columnCount)
             for col in 0..<columnCount {
-                let ncc = normalizedCorrelation1D(
-                    prevColEnergies[col], startA: pStart,
-                    curColEnergies[col], startB: cStart,
-                    length: overlapLen
-                )
-                if let ncc { colVotes.append(ncc) }
+                if let ncc = normalizedCorrelation1D(prevColEnergies[col], startA: pStart, curColEnergies[col], startB: cStart, length: overlapLen) {
+                    colVotes.append(ncc)
+                }
             }
             if !colVotes.isEmpty {
                 colVotes.sort(by: >)
                 let keep = max(1, Int(ceil(Double(colVotes.count) * 0.6)))
-                let meanTop = colVotes.prefix(keep).reduce(0, +) / Double(keep)
-                coarseScores.append((shift, meanTop))
+                coarseScores.append((shift, colVotes.prefix(keep).reduce(0, +) / Double(keep)))
             }
         }
 
-        // Deduplicate 1D peaks (at least 4 DS pixels apart) so periodic aliases don't crowd out the true shift
-        var distinctPeaks: [Int] = []
+        // Deduplicate 4x peaks -> verify Top-5 clusters on 2x band
+        var distinctPeaks4: [Int] = []
         for candidate in coarseScores.sorted(by: { $0.score > $1.score }) {
-            if !distinctPeaks.contains(where: { abs($0 - candidate.shiftDS) <= 3 }) {
-                distinctPeaks.append(candidate.shiftDS)
-                if distinctPeaks.count == 6 { break }
+            if !distinctPeaks4.contains(where: { abs($0 - candidate.shift4) <= 2 }) {
+                distinctPeaks4.append(candidate.shift4)
+                if distinctPeaks4.count == 5 { break }
             }
         }
 
+        let col2Width = max(4, ds2W / columnCount)
         var bestCoarse: (shiftDS: Int, score: Double)?
-        for shiftDS in distinctPeaks {
-            let znccScore = multiColumnZNCC2D(
-                prevDS: prevDS,
-                curDS: curDS,
-                width: dsW,
-                height: dsH,
-                shiftY: shiftDS,
-                columnCount: columnCount,
-                colWidth: colWidth
-            )
-            if bestCoarse == nil || znccScore > bestCoarse!.score {
-                bestCoarse = (shiftDS, znccScore)
+        for shift4 in distinctPeaks4 {
+            let center2 = shift4 * 2
+            for shift2 in (center2 - 1)...(center2 + 1) {
+                let overlap2 = ds2H - abs(shift2)
+                guard overlap2 >= max(8, ds2H / 5) else { continue }
+                let znccScore = multiColumnZNCC2D(
+                    prevDS: prevDS,
+                    curDS: curDS,
+                    width: ds2W,
+                    height: ds2H,
+                    shiftY: shift2,
+                    columnCount: columnCount,
+                    colWidth: col2Width
+                )
+                if bestCoarse == nil || znccScore > bestCoarse!.score {
+                    bestCoarse = (shift2, znccScore)
+                }
             }
         }
 
@@ -769,7 +774,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
         var bestFullScore = -1.0
         for delta in (centerFull - 4)...(centerFull + 4) {
             let overlap = safeH - abs(delta)
-            guard overlap >= max(16, safeH / 4) else { continue }
+            guard overlap >= max(16, safeH / 5) else { continue }
             let score = multiColumnZNCCFullRes(
                 prev: prev,
                 cur: cur,
@@ -952,7 +957,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
         let cRowStart = safeTop + (deltaY >= 0 ? 0 : -deltaY)
 
         let columnCount = 5
-        let colStepX = max(8, activeWidth / 16)
+        let colStepX = max(12, activeWidth / 12)
         let rowStepY = 1
         let colBandW = max(4, activeWidth / columnCount)
         let maxSamples = overlapH * ((colBandW + colStepX - 1) / colStepX + 1)

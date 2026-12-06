@@ -85,13 +85,19 @@ struct AnnotationAttributesBar: View {
                     store.applyLiveMagnification(isEditing: $0)
                 }
                 LiquidGlassDivider()
-                GlassActionPillButton(symbol: "circle", title: "边框", help: store.magnifierBorderless ? "开启放大镜边框" : "关闭边框（切换为无边框悬浮）", isLit: !store.magnifierBorderless) {
-                    store.magnifierBorderless.toggle(); store.applyLiveMagnifierBorderless()
+                GlassActionPillButton(symbol: "rectangle", title: "矩形", help: store.magnifierShape == .roundedRect ? "切换为圆形 / 椭圆放大镜" : "切换为圆角矩形放大镜", isLit: store.magnifierShape == .roundedRect) {
+                    store.magnifierShape = store.magnifierShape == .roundedRect ? .oval : .roundedRect
+                    store.applyLiveMagnifierShape()
                 }
 
             case .spotlight:
                 LiquidGlassCompactSlider(value: $store.spotlightDimOpacity, range: 0.15...0.85, symbol: "sun.min", sliderWidth: compact ? 96 : 116, help: "聚光灯背景暗度", readoutText: "\(Int((store.spotlightDimOpacity * 100).rounded()))%") {
                     store.applyLiveSpotlightOpacity(isEditing: $0)
+                }
+                LiquidGlassDivider()
+                GlassActionPillButton(symbol: "circle", title: "圆形", help: store.spotlightShape == .oval ? "切换为圆角矩形聚光灯" : "切换为圆形 / 椭圆聚光灯", isLit: store.spotlightShape == .oval) {
+                    store.spotlightShape = store.spotlightShape == .oval ? .roundedRect : .oval
+                    store.applyLiveSpotlightShape()
                 }
 
             case .shape:

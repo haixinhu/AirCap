@@ -55,7 +55,7 @@ func counterIncrementsAutomaticallyAndKeepsCircularResize() throws {
 }
 
 @Test
-func magnifierEnforcesCircleResizeAndMagnifiesCenterPixels() async throws {
+func magnifierAllowsFreeAspectOvalResizeAndMagnifiesCenterPixels() async throws {
     let base = try makePatternImage(width: 120, height: 120)
     let magnifier = Annotation(
         kind: .magnifier,
@@ -68,7 +68,14 @@ func magnifierEnforcesCircleResizeAndMagnifiesCenterPixels() async throws {
         handle: .southEast,
         to: CGPoint(x: 40, y: 40)
     )
-    #expect(resized.bounds.width == 48 && resized.bounds.height == 48)
+    #expect(resized.bounds.width == 32 && resized.bounds.height == 32)
+
+    let ovalResized = AnnotationResizeGeometry.resize(
+        magnifier,
+        handle: .east,
+        to: CGPoint(x: 110, y: 90)
+    )
+    #expect(ovalResized.bounds.width == 80 && ovalResized.bounds.height == 60)
 
     let document = AnnotationDocument(
         image: base,
@@ -145,7 +152,7 @@ func lightAndWhiteCounterRendersHighContrastDarkDigit() async throws {
 }
 
 @Test
-func magnifierBorderlessOmitsWhiteRimWhileBorderedDrawsCrispWhiteRim() async throws {
+func magnifierAndSpotlightSupportOvalAndRoundedRectShapes() async throws {
     let width = 120
     let height = 120
     let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -162,43 +169,24 @@ func magnifierBorderlessOmitsWhiteRimWhileBorderedDrawsCrispWhiteRim() async thr
     ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
     let darkBase = try #require(ctx.makeImage())
 
-    let bordered = Annotation(
-        kind: .magnifier,
-        start: CGPoint(x: 30, y: 30),
-        end: CGPoint(x: 90, y: 90),
-        magnification: 2.0
-    )
-    #expect(bordered.magnifierBorderless == false)
+    let ovalMag = Annotation(kind: .magnifier, start: CGPoint(x: 20, y: 30), end: CGPoint(x: 100, y: 90), magnification: 2.0)
+    #expect(ovalMag.effectShape == .oval)
+    let rectMag = Annotation(kind: .magnifier, start: CGPoint(x: 20, y: 30), end: CGPoint(x: 100, y: 90), magnification: 2.0, effectShape: .roundedRect)
+    #expect(rectMag.effectShape == .roundedRect)
 
-    let borderless = Annotation(
-        kind: .magnifier,
-        start: CGPoint(x: 30, y: 30),
-        end: CGPoint(x: 90, y: 90),
-        magnification: 2.0,
-        magnifierBorderless: true
-    )
-    #expect(borderless.magnifierBorderless == true)
+    let ovalMagImg = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(image: darkBase, scale: 1, annotations: [ovalMag]))
+    let rectMagImg = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(image: darkBase, scale: 1, annotations: [rectMag]))
+    let ovalBytes = try #require(CFDataGetBytePtr(#require(ovalMagImg.dataProvider?.data)))
+    let rectBytes = try #require(CFDataGetBytePtr(#require(rectMagImg.dataProvider?.data)))
 
-    let borderedImage = try await AnnotationRenderer.renderOffscreen(
-        document: AnnotationDocument(image: darkBase, scale: 1, annotations: [bordered])
-    )
-    let borderlessImage = try await AnnotationRenderer.renderOffscreen(
-        document: AnnotationDocument(image: darkBase, scale: 1, annotations: [borderless])
-    )
+    // Corner-near point (x = 24, y = 34) lies inside roundedRect rim/interior, outside oval rim
+    let cornerOff = 34 * ovalMagImg.bytesPerRow + 24 * 4
+    #expect(rectBytes[cornerOff] >= ovalBytes[cornerOff])
 
-    let borderedBytes = try #require(CFDataGetBytePtr(#require(borderedImage.dataProvider?.data)))
-    let borderlessBytes = try #require(CFDataGetBytePtr(#require(borderlessImage.dataProvider?.data)))
-
-    // Sample perimeter point on the circle (x = 90, y = 60)
-    let rimOffset = 60 * borderedImage.bytesPerRow + 90 * 4
-    #expect(borderedBytes[rimOffset] > 200)
-    #expect(borderedBytes[rimOffset + 1] > 200)
-    #expect(borderedBytes[rimOffset + 2] > 200)
-
-    let borderlessOffset = 60 * borderlessImage.bytesPerRow + 90 * 4
-    #expect(borderlessBytes[borderlessOffset] < 80)
-    #expect(borderlessBytes[borderlessOffset + 1] < 80)
-    #expect(borderlessBytes[borderlessOffset + 2] < 80)
+    let rectSpot = Annotation(kind: .spotlight, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 100, y: 100), dimOpacity: 0.6)
+    #expect(rectSpot.effectShape == .roundedRect)
+    let ovalSpot = Annotation(kind: .spotlight, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 100, y: 100), dimOpacity: 0.6, effectShape: .oval)
+    #expect(ovalSpot.effectShape == .oval)
 }
 
 @Test

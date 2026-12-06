@@ -500,27 +500,51 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
 
     private func drawLoupe(at point: NSPoint) {
         let sampled = sampleColorAtCursor() ?? SampledPixelColor(red: 0, green: 0, blue: 0)
+        let isDraggingSelection = selection != nil
         let label = selection.map { "\(Int(($0.width * snapshot.scale).rounded())) × \(Int(($0.height * snapshot.scale).rounded())) px" }
             ?? (useRGBFormat ? sampled.rgbString : sampled.hexString)
-        let labelAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.white]
-        let labelSize = (label as NSString).size(withAttributes: labelAttrs)
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let primaryInk = isDark ? NSColor.white : NSColor(white: 0.08, alpha: 1)
+        let secondaryInk = isDark ? NSColor.white.withAlphaComponent(0.62) : NSColor.black.withAlphaComponent(0.54)
 
-        let lensSide: CGFloat = 112, gap: CGFloat = 6, pillH: CGFloat = 26
-        let pillW = max(112, ceil(labelSize.width) + 36), boxW = max(lensSide, pillW), totalH = lensSide + gap + pillH
-        var ox = point.x + 18, oy = point.y - totalH - 18
-        if ox + boxW > bounds.width - 8 { ox = point.x - boxW - 18 }
+        let labelAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold), .foregroundColor: primaryInk]
+        let hintText = "C 复制 · Tab 切换" as NSString
+        let hintAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 9.5, weight: .medium), .foregroundColor: secondaryInk]
+        let labelSize = (label as NSString).size(withAttributes: labelAttrs)
+        let hintSize = hintText.size(withAttributes: hintAttrs)
+
+        let pad: CGFloat = 8
+        let lensSide: CGFloat = 112
+        let footerH: CGFloat = isDraggingSelection ? 24 : 38
+        let cardW = max(lensSide + pad * 2, ceil(max(labelSize.width + 24, hintSize.width)) + pad * 2)
+        let cardH = pad + lensSide + 6 + footerH + pad * 0.75
+
+        var ox = point.x + 18, oy = point.y - cardH - 18
+        if ox + cardW > bounds.width - 8 { ox = point.x - cardW - 18 }
         if oy < 8 { oy = point.y + 18 }
 
-        let pillRect = NSRect(x: ox + (boxW - pillW) / 2, y: oy, width: pillW, height: pillH)
-        let lensRect = NSRect(x: ox + (boxW - lensSide) / 2, y: oy + pillH + gap, width: lensSide, height: lensSide)
-        let px = Int((point.x * snapshot.scale).rounded(.down)), py = Int(((snapshot.cgFrame.height - point.y) * snapshot.scale).rounded(.down))
+        let cardRect = NSRect(x: ox, y: oy, width: cardW, height: cardH)
+        let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: 14, yRadius: 14)
 
-        // 1. Circular pixel lens with soft drop shadow & double ring (matches magnifier style)
-        let lensPath = NSBezierPath(ovalIn: lensRect)
-        let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(0.32); shadow.shadowBlurRadius = 10; shadow.shadowOffset = NSSize(width: 0, height: -2)
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.44 : 0.22)
+        shadow.shadowBlurRadius = 16
+        shadow.shadowOffset = NSSize(width: 0, height: -4)
+
         NSGraphicsContext.saveGraphicsState()
-        shadow.set(); NSColor(white: 0.10, alpha: 0.94).setFill(); lensPath.fill()
+        shadow.set()
+        (isDark ? NSColor(white: 0.14, alpha: 0.84) : NSColor(white: 0.98, alpha: 0.86)).setFill()
+        cardPath.fill()
         NSGraphicsContext.restoreGraphicsState()
+
+        (isDark ? NSColor.white.withAlphaComponent(0.22) : NSColor.black.withAlphaComponent(0.10)).setStroke()
+        cardPath.lineWidth = 0.75
+        cardPath.stroke()
+
+        // Top rounded-square pixel grid (matches pixel geometry without circular clipping)
+        let lensRect = NSRect(x: cardRect.midX - lensSide / 2, y: cardRect.maxY - pad - lensSide, width: lensSide, height: lensSide)
+        let lensPath = NSBezierPath(roundedRect: lensRect, xRadius: 9, yRadius: 9)
+        let px = Int((point.x * snapshot.scale).rounded(.down)), py = Int(((snapshot.cgFrame.height - point.y) * snapshot.scale).rounded(.down))
 
         NSGraphicsContext.saveGraphicsState()
         lensPath.addClip()
@@ -538,31 +562,37 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
                 let y = lensRect.minY + CGFloat(row) * ch
                 grid.move(to: NSPoint(x: lensRect.minX, y: y)); grid.line(to: NSPoint(x: lensRect.maxX, y: y))
             }
-            NSColor.white.withAlphaComponent(0.14).setStroke(); grid.lineWidth = 0.5; grid.stroke()
+            (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(0.12)).setStroke()
+            grid.lineWidth = 0.5; grid.stroke()
 
             let crossRect = NSRect(x: lensRect.minX + CGFloat(loupe.crosshairCol) * cw, y: lensRect.minY + CGFloat(loupe.crosshairRowFromBottom) * ch, width: cw, height: ch)
-            let cross = NSBezierPath(rect: crossRect)
-            NSColor.black.withAlphaComponent(0.65).setStroke(); cross.lineWidth = 2.4; cross.stroke()
+            let cross = NSBezierPath(roundedRect: crossRect, xRadius: 1.5, yRadius: 1.5)
+            NSColor.black.withAlphaComponent(0.70).setStroke(); cross.lineWidth = 2.4; cross.stroke()
             NSColor.white.setStroke(); cross.lineWidth = 1.4; cross.stroke()
         }
         NSGraphicsContext.restoreGraphicsState()
 
-        NSColor.black.withAlphaComponent(0.28).setStroke(); let outerRim = NSBezierPath(ovalIn: lensRect.insetBy(dx: -0.4, dy: -0.4)); outerRim.lineWidth = 0.8; outerRim.stroke()
-        NSColor.white.withAlphaComponent(0.95).setStroke(); let innerRim = NSBezierPath(ovalIn: lensRect.insetBy(dx: 0.6, dy: 0.6)); innerRim.lineWidth = 2.0; innerRim.stroke()
+        (isDark ? NSColor.white.withAlphaComponent(0.24) : NSColor.black.withAlphaComponent(0.14)).setStroke()
+        lensPath.lineWidth = 0.75
+        lensPath.stroke()
 
-        // 2. Capsule info pill with circular color swatch + monospaced value
-        let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: pillH / 2, yRadius: pillH / 2)
-        NSGraphicsContext.saveGraphicsState()
-        shadow.set(); NSColor(white: 0.10, alpha: 0.86).setFill(); pillPath.fill()
-        NSGraphicsContext.restoreGraphicsState()
-        NSColor.white.withAlphaComponent(0.22).setStroke(); pillPath.lineWidth = 0.75; pillPath.stroke()
-
-        let swatchRect = NSRect(x: pillRect.minX + 8, y: pillRect.midY - 6, width: 12, height: 12)
+        // Integrated footer inside the same glass card
+        let primaryRowY = isDraggingSelection ? cardRect.minY + pad * 0.75 + 4 : cardRect.minY + pad * 0.75 + 18
+        let swatchSize: CGFloat = 11
+        let rowWidth = swatchSize + 6 + labelSize.width
+        let rowStartX = cardRect.midX - rowWidth / 2
+        let swatchRect = NSRect(x: rowStartX, y: primaryRowY + (labelSize.height - swatchSize) / 2, width: swatchSize, height: swatchSize)
         let swatchPath = NSBezierPath(ovalIn: swatchRect)
         NSColor(srgbRed: Double(sampled.red) / 255, green: Double(sampled.green) / 255, blue: Double(sampled.blue) / 255, alpha: 1).setFill()
         swatchPath.fill()
-        NSColor.white.withAlphaComponent(0.35).setStroke(); swatchPath.lineWidth = 0.75; swatchPath.stroke()
-        (label as NSString).draw(at: NSPoint(x: swatchRect.maxX + 6, y: pillRect.midY - labelSize.height / 2), withAttributes: labelAttrs)
+        (isDark ? NSColor.white.withAlphaComponent(0.35) : NSColor.black.withAlphaComponent(0.20)).setStroke()
+        swatchPath.lineWidth = 0.75; swatchPath.stroke()
+
+        (label as NSString).draw(at: NSPoint(x: swatchRect.maxX + 6, y: primaryRowY), withAttributes: labelAttrs)
+
+        if !isDraggingSelection {
+            hintText.draw(at: NSPoint(x: cardRect.midX - hintSize.width / 2, y: cardRect.minY + pad * 0.75 + 1), withAttributes: hintAttrs)
+        }
     }
 
     private func docPoint(_ pt: NSPoint, in selection: NSRect, docSize: CGSize) -> CGPoint {

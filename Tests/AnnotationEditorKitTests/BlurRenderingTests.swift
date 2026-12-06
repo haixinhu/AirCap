@@ -210,3 +210,25 @@ func blurIrreversiblyDestroysHighFrequencyStripesAtMinimumIntensityAndPreservesO
     #expect(bytes[topOffset + 2] > bytes[topOffset] + 20)
     #expect(bytes[bottomOffset] > bytes[bottomOffset + 2] + 20)
 }
+
+@Test
+func blurMidAndHighIntensitiesProduceClearlyDistinctStrength() async throws {
+    let base = try splitImage(width: 120, height: 120)
+    let midDoc = AnnotationDocument(
+        image: base,
+        scale: 1,
+        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 110, y: 110), blurIntensity: 1.0)]
+    )
+    let maxDoc = AnnotationDocument(
+        image: base,
+        scale: 1,
+        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 110, y: 110), blurIntensity: 2.2)]
+    )
+    let mid = try await AnnotationRenderer.renderOffscreen(document: midDoc)
+    let high = try await AnnotationRenderer.renderOffscreen(document: maxDoc)
+    let midBytes = try #require(CFDataGetBytePtr(#require(mid.dataProvider?.data)))
+    let highBytes = try #require(CFDataGetBytePtr(#require(high.dataProvider?.data)))
+    // At x = 35 (25px left of seam x=60), max blur spreads red significantly further than 45% mid blur
+    let off = 60 * mid.bytesPerRow + 35 * 4
+    #expect(highBytes[off] > midBytes[off] + 15)
+}

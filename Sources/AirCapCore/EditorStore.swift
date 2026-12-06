@@ -43,7 +43,8 @@ public final class EditorStore: ObservableObject {
     @Published public var nextCounterValue = 1
     @Published public var blurIntensity = 1.0
     @Published public var magnification = 2.0
-    @Published public var magnifierBorderless = false
+    @Published public var magnifierShape: EffectShape = .oval
+    @Published public var spotlightShape: EffectShape = .roundedRect
     @Published public var spotlightDimOpacity = 0.55
     @Published public private(set) var renderRevision = 0
     @Published public var textBackgroundEnabled = false
@@ -64,6 +65,7 @@ public final class EditorStore: ObservableObject {
     var shouldYieldCopyShortcut: Bool { isEditingTextInput || (isLiveTextActive && !liveTextSelectedText.isEmpty) }
 
     private var history = AnnotationHistory()
+    private var pendingNextCounterValue = 1
     private var gestureStart, styleEditStart, backdropEditStart, draftTextStart: AnnotationDocument?
     private var draftTextID: UUID?
     private var isSyncingSelection = false
@@ -170,7 +172,7 @@ public final class EditorStore: ObservableObject {
     public func replaceBaseImage(_ image: CGImage, scale: Double) {
         history.clear(); styleEditStart = nil; backdropEditStart = nil; draftTextStart = nil; draftTextID = nil; gestureStart = nil
         document = AnnotationDocument(image: image, scale: scale)
-        selectedID = nil; pendingCrop = nil; nextCounterValue = 1
+        selectedID = nil; pendingCrop = nil; nextCounterValue = 1; pendingNextCounterValue = 1
         deactivateModes(); translationStore.reset(); bumpRevision()
     }
 
@@ -185,14 +187,16 @@ public final class EditorStore: ObservableObject {
             color = Color(.sRGB, red: ann.color.red, green: ann.color.green, blue: ann.color.blue, opacity: ann.color.alpha)
             lineWidth = ann.lineWidth; blurIntensity = ann.blurIntensity; magnification = ann.magnification
             spotlightDimOpacity = ann.dimOpacity; textBackgroundEnabled = ann.textBackground != nil
-            if ann.kind == .magnifier { magnifierBorderless = ann.magnifierBorderless }
+            if ann.kind == .magnifier { magnifierShape = ann.effectShape }
+            if ann.kind == .spotlight { spotlightShape = ann.effectShape }
             if ann.kind == .text { textSize = ann.textSize; text = ann.text }
             if ann.kind == .counter {
+                if !wasCounter { pendingNextCounterValue = nextCounterValue }
                 nextCounterValue = min(99, max(1, ann.counterNumber))
                 counterDiameter = max(24, min(64, min(ann.bounds.width, ann.bounds.height)))
-            } else if wasCounter { nextCounterValue = min(99, max(1, document.nextCounterNumber())) }
+            } else if wasCounter { nextCounterValue = pendingNextCounterValue }
             isSyncingSelection = false
-        } else if wasCounter { nextCounterValue = min(99, max(1, document.nextCounterNumber())) }
+        } else if wasCounter { nextCounterValue = pendingNextCounterValue }
         bumpRevision()
     }
 
@@ -200,11 +204,14 @@ public final class EditorStore: ObservableObject {
 
     @discardableResult
     public func addCounter(at point: CGPoint) -> Annotation {
-        var number = min(99, max(1, nextCounterValue))
-        if let sel = selectedAnnotation, sel.kind == .counter, sel.counterNumber == number { number = min(99, max(1, document.nextCounterNumber())) }
+        let rawNumber = (selectedAnnotation?.kind == .counter) ? pendingNextCounterValue : nextCounterValue
+        let number = min(99, max(1, rawNumber))
         let r = max(12.0, counterDiameter / 2.0)
         let ann = Annotation(kind: .counter, start: CGPoint(x: point.x - r, y: point.y - r), end: CGPoint(x: point.x + r, y: point.y + r), color: rgbaColor(), counterNumber: number)
-        addAnnotation(ann); nextCounterValue = min(99, max(number + 1, document.nextCounterNumber()))
+        commit { document.annotations.append(ann); selectedID = nil }
+        let next = min(99, number + 1)
+        pendingNextCounterValue = next
+        nextCounterValue = next
         return ann
     }
 
@@ -217,7 +224,11 @@ public final class EditorStore: ObservableObject {
 
     public func updateSelectedCounterNumber(_ value: Int) {
         let clamped = min(99, max(1, value)); nextCounterValue = clamped
-        guard !isSyncingSelection, let selectedID, let i = document.annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .counter }), document.annotations[i].counterNumber != clamped else { return }
+        guard !isSyncingSelection, let selectedID, let i = document.annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .counter }) else {
+            pendingNextCounterValue = clamped
+            return
+        }
+        guard document.annotations[i].counterNumber != clamped else { return }
         commit { document.annotations[i].counterNumber = clamped }
     }
 
@@ -227,7 +238,11 @@ public final class EditorStore: ObservableObject {
         if isEditingInlineText { cancelPendingInlineTextIfNeeded() }
         let wasCounter = selectedAnnotation?.kind == .counter
         commit { document.annotations.removeAll { $0.id == selectedID }; self.selectedID = nil }
-        if wasCounter { nextCounterValue = min(99, max(1, document.nextCounterNumber())) }
+        if wasCounter {
+            let next = min(99, max(1, document.nextCounterNumber()))
+            pendingNextCounterValue = next
+            nextCounterValue = next
+        }
     }
 
     private func mutateSelectedStyle(matching predicate: (Annotation) -> Bool = { _ in true }, allowDraft: Bool = false, isEditing: Bool = false, _ mutation: (inout Annotation) -> Bool) {
@@ -266,9 +281,15 @@ public final class EditorStore: ObservableObject {
         guard let i = magnifierTargetIndex() else { return }; let v = magnification
         mutateStyleIndices([i], isEditing: isEditing) { guard $0.magnification != v else { return false }; $0.magnification = v; return true }
     }
-    public func applyLiveMagnifierBorderless() {
-        guard let i = magnifierTargetIndex() else { return }; let v = magnifierBorderless
-        mutateStyleIndices([i], isEditing: false) { guard $0.magnifierBorderless != v else { return false }; $0.magnifierBorderless = v; return true }
+    public func applyLiveMagnifierShape() {
+        guard let i = magnifierTargetIndex() else { return }; let shape = magnifierShape
+        mutateStyleIndices([i], isEditing: false) { guard $0.effectShape != shape else { return false }; $0.effectShape = shape; return true }
+    }
+    public func applyLiveSpotlightShape() {
+        let indices = selectedID.flatMap { id in document.annotations.firstIndex { $0.id == id && $0.kind == .spotlight }.map { [$0] } }
+            ?? (tool == .spotlight ? document.annotations.lastIndex { $0.kind == .spotlight }.map { [$0] } ?? [] : [])
+        guard !indices.isEmpty else { return }; let shape = spotlightShape
+        mutateStyleIndices(indices, isEditing: false) { guard $0.effectShape != shape else { return false }; $0.effectShape = shape; return true }
     }
     func applyLiveSpotlightOpacity(isEditing: Bool) {
         let indices = selectedID.flatMap { id in document.annotations.firstIndex { $0.id == id && $0.kind == .spotlight }.map { [$0] } } ?? document.annotations.indices.filter { document.annotations[$0].kind == .spotlight }
@@ -367,7 +388,9 @@ public final class EditorStore: ObservableObject {
     }
     private func syncAfterHistoryChange() {
         selectedID = nil; pendingCrop = nil; styleEditStart = nil; backdropEditStart = nil; draftTextStart = nil; draftTextID = nil
-        nextCounterValue = min(99, max(1, document.nextCounterNumber()))
+        let next = min(99, max(1, document.nextCounterNumber()))
+        pendingNextCounterValue = next
+        nextCounterValue = next
         if let b = document.backdrop { backdropPadding = b.padding } else { isBackdropPanelActive = false }
         reapplyAutoFitIfNeeded(); bumpRevision()
     }

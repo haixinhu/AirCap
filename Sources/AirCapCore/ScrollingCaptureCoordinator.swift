@@ -37,7 +37,6 @@ final class ScrollingHUDModel: ObservableObject {
     @Published var pixelWidth: Int = 0
     @Published var confidence: Double = 1.0
     @Published var stripCount: Int = 0
-    @Published var canUndoSegment: Bool = false
     @Published var spilledToDisk: Bool = false
     @Published var thumbnail: NSImage?
     @Published var statusHint: String = "请缓慢向下滚动目标区域"
@@ -55,7 +54,6 @@ final class ScrollingHUDModel: ObservableObject {
         pixelWidth = progress.width
         confidence = progress.confidence
         stripCount = progress.stripCount
-        canUndoSegment = progress.stripCount > 1
         spilledToDisk = progress.spilledToDisk
 
         if let thumbnailImage {
@@ -89,7 +87,6 @@ final class ScrollingHUDModel: ObservableObject {
 
 private struct ScrollingCaptureHUDView: View {
     @ObservedObject var model: ScrollingHUDModel
-    let onUndo: () -> Void
     let onCancel: () -> Void
     let onFinish: () -> Void
 
@@ -153,15 +150,6 @@ private struct ScrollingCaptureHUDView: View {
                 }
 
                 HStack(spacing: 6) {
-                    LiquidGlassIconButton(
-                        symbol: "arrow.uturn.backward",
-                        help: "撤回上一段",
-                        isDisabled: !model.canUndoSegment || model.phase == .finalizing,
-                        size: 32,
-                        height: 30,
-                        iconSize: 13.5,
-                        action: onUndo
-                    )
                     LiquidGlassIconButton(
                         symbol: "xmark",
                         help: "取消 (Esc)",
@@ -292,7 +280,6 @@ public final class ScrollingCaptureCoordinator {
 
         let hudView = ScrollingCaptureHUDView(
             model: model,
-            onUndo: { [weak self] in self?.undoLastSegment() },
             onCancel: { [weak self] in self?.cancel() },
             onFinish: { [weak self] in self?.finish() }
         )
@@ -321,9 +308,9 @@ public final class ScrollingCaptureCoordinator {
             let streamConfig = ScrollingStreamConfig(
                 displayID: target.displayID,
                 sourceRect: target.localCGRect,
-                fps: 30,
-                queueDepth: 4,
-                ringCapacity: 4
+                fps: 60,
+                queueDepth: 6,
+                ringCapacity: 12
             )
             let startInfo = try await streamEngine.start(config: streamConfig)
             let stitch = ScrollingStitcher(config: ScrollingStitchConfig(scale: startInfo.scale))
@@ -340,21 +327,28 @@ public final class ScrollingCaptureCoordinator {
             }
 
             consumerTask = Task.detached(priority: .userInitiated) { [weak self] in
+                var lastThumbTime = ContinuousClock.now - .seconds(1)
                 while !Task.isCancelled {
                     guard let frame = await startInfo.ring.nextFrame() else { break }
-                    let latest = startInfo.ring.popLatest() ?? frame
+                    let activeFrame = startInfo.ring.stats.bufferedCount > 8 ? (startInfo.ring.popLatest() ?? frame) : frame
                     do {
-                        let progress: ScrollingStitchProgress = try latest.bgraPixels.withUnsafeBytes { raw in
+                        let progress: ScrollingStitchProgress = try activeFrame.bgraPixels.withUnsafeBytes { raw in
                             guard let base = raw.baseAddress else { throw ScrollingStitchError.invalidImage }
-                            return try stitch.appendBGRA(base, width: latest.width, height: latest.height, bytesPerRow: latest.bytesPerRow)
+                            return try stitch.appendBGRA(base, width: activeFrame.width, height: activeFrame.height, bytesPerRow: activeFrame.bytesPerRow)
                         }
+                        let now = ContinuousClock.now
                         let shouldRefreshThumb: Bool
                         switch progress.status {
-                        case .initialized, .appended: shouldRefreshThumb = true
-                        default: shouldRefreshThumb = false
+                        case .initialized:
+                            shouldRefreshThumb = true
+                        case .appended:
+                            shouldRefreshThumb = lastThumbTime.duration(to: now) >= .milliseconds(100)
+                        default:
+                            shouldRefreshThumb = false
                         }
+                        if shouldRefreshThumb { lastThumbTime = now }
                         let thumb = shouldRefreshThumb ? stitch.previewThumbnail() : nil
-                        await MainActor.run { [weak self] in
+                        Task { @MainActor [weak self] in
                             self?.applyUIUpdate(progress: progress, thumbnail: thumb)
                         }
                     } catch {
@@ -383,14 +377,6 @@ public final class ScrollingCaptureCoordinator {
         let frame = Self.hudFrame(forSelection: target.screenRect, hudSize: fitSize, inVisibleFrame: visible)
         if abs(hudPanel.frame.height - frame.height) > 2 || abs(hudPanel.frame.origin.y - frame.origin.y) > 2 {
             hudPanel.setFrame(frame, display: true)
-        }
-    }
-
-    func undoLastSegment() {
-        guard let stitcher, hudModel?.phase != .finalizing else { return }
-        if let progress = stitcher.undoLastSegment() {
-            let thumb = stitcher.previewThumbnail()
-            applyUIUpdate(progress: progress, thumbnail: thumb)
         }
     }
 

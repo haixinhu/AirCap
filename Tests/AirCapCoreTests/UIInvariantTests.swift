@@ -195,7 +195,6 @@ struct UIInvariantTests {
         model.applyProgress(initProg, thumbnailImage: nil)
         #expect(model.phase == .capturing)
         #expect(!model.isWarning)
-        #expect(!model.canUndoSegment)
 
         let appendedProg = ScrollingStitchProgress(
             status: .appended(deltaY: 200, confidence: 0.96, totalHeight: 1000),
@@ -204,7 +203,6 @@ struct UIInvariantTests {
         )
         model.applyProgress(appendedProg, thumbnailImage: nil)
         #expect(model.phase == .capturing)
-        #expect(model.canUndoSegment)
         #expect(model.confidencePercent == 96)
 
         let tooFastProg = ScrollingStitchProgress(
@@ -246,5 +244,32 @@ struct UIInvariantTests {
         )
         #expect(flippedLeft.maxX < 1000)
         #expect(visible.contains(flippedLeft))
+    }
+
+    @Test
+    func counterPresetNextValueAndEditSelectedAreDecoupled() throws {
+        let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(), scale: 1))
+        store.selectTool(.counter)
+        store.updateSelectedCounterNumber(5)
+        let c5 = store.addCounter(at: CGPoint(x: 40, y: 40))
+        #expect(c5.counterNumber == 5)
+        #expect(store.selectedID == nil)
+        #expect(store.nextCounterValue == 6)
+
+        // Adjusting stepper while no counter is selected sets NEXT counter without modifying c5
+        store.updateSelectedCounterNumber(3)
+        #expect(store.document.annotations.first(where: { $0.id == c5.id })?.counterNumber == 5)
+        let c3 = store.addCounter(at: CGPoint(x: 100, y: 40))
+        #expect(c3.counterNumber == 3)
+        #expect(store.nextCounterValue == 4)
+
+        // Selecting an existing counter edits that counter and restores pending next value on deselect
+        store.selectAnnotation(id: c5.id)
+        #expect(store.nextCounterValue == 5)
+        store.updateSelectedCounterNumber(8)
+        #expect(store.document.annotations.first(where: { $0.id == c5.id })?.counterNumber == 8)
+
+        store.selectAnnotation(id: nil)
+        #expect(store.nextCounterValue == 4)
     }
 }

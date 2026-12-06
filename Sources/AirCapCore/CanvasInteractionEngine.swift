@@ -72,7 +72,8 @@ final class CanvasInteractionEngine {
             case .arrow: .arrow; case .rectangle: .rectangle; case .ellipse: .ellipse
             case .blur: .blur; case .magnifier: .magnifier; default: .spotlight
             }
-            let ann = Annotation(kind: kind, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, dimOpacity: store.spotlightDimOpacity, blurIntensity: store.blurIntensity, magnification: store.magnification, magnifierBorderless: store.magnifierBorderless)
+            let shape: EffectShape? = kind == .magnifier ? store.magnifierShape : (kind == .spotlight ? store.spotlightShape : nil)
+            let ann = Annotation(kind: kind, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, dimOpacity: store.spotlightDimOpacity, blurIntensity: store.blurIntensity, magnification: store.magnification, effectShape: shape)
             store.document.annotations.append(ann); store.selectedID = ann.id; draggingID = ann.id; creating = true
         }
     }
@@ -118,7 +119,7 @@ final class CanvasInteractionEngine {
         }
         if creating, let dragStart {
             var end = point
-            if (square && store.tool != .arrow) || store.tool == .magnifier {
+            if square && store.tool != .arrow {
                 let side = max(abs(point.x - dragStart.x), abs(point.y - dragStart.y))
                 end = CGPoint(x: dragStart.x + (point.x >= dragStart.x ? side : -side), y: dragStart.y + (point.y >= dragStart.y ? side : -side))
             }

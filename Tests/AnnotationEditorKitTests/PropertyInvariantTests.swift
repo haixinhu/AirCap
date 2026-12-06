@@ -364,35 +364,35 @@ func property15_magnifierConservationAndRimRendering() throws {
     let base = try makeSolidCGImage(width: 240, height: 180)
 
     for _ in 0..<200 {
-        let borderless = rng.nextBool()
+        let shape: EffectShape = rng.nextBool() ? .oval : .roundedRect
         let scaleFactor = rng.nextDouble(in: 1.5...4.0)
         let mag = Annotation(
             kind: .magnifier,
             start: CGPoint(x: 60, y: 40),
             end: CGPoint(x: 132, y: 112),
             magnification: scaleFactor,
-            magnifierBorderless: borderless
+            effectShape: shape
         )
         let handle = rng.pick(ResizeHandle.allCases)
         let target = CGPoint(x: rng.nextDouble(in: 10...220), y: rng.nextDouble(in: 10...160))
         let resized = AnnotationResizeGeometry.resize(mag, handle: handle, to: target)
-        #expect(resized.magnifierBorderless == borderless)
+        #expect(resized.effectShape == shape)
         #expect(abs(resized.magnification - scaleFactor) < 1e-9)
-        #expect(abs(resized.bounds.width - resized.bounds.height) < 1e-6)
-        #expect(resized.bounds.width >= 48.0 - 1e-6)
+        #expect(resized.bounds.width >= 32.0 - 1e-6)
+        #expect(resized.bounds.height >= 32.0 - 1e-6)
 
         var doc = AnnotationDocument(image: base, scale: 1, annotations: [resized])
         let origBounds = resized.bounds
         for _ in 0..<4 { try doc.rotateClockwise() }
         #expect(doc.annotations.count == 1)
-        #expect(doc.annotations[0].magnifierBorderless == borderless)
+        #expect(doc.annotations[0].effectShape == shape)
         #expect(abs(doc.annotations[0].magnification - scaleFactor) < 1e-9)
         #expect(abs(doc.annotations[0].bounds.minX - origBounds.minX) < 1e-6)
         #expect(abs(doc.annotations[0].bounds.minY - origBounds.minY) < 1e-6)
 
         try doc.crop(to: CGRect(x: 20, y: 15, width: 200, height: 150))
         if let kept = doc.annotations.first {
-            #expect(kept.magnifierBorderless == borderless)
+            #expect(kept.effectShape == shape)
             #expect(abs(kept.magnification - scaleFactor) < 1e-9)
         }
     }
