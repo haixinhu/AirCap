@@ -18,6 +18,59 @@ public struct PinnedImageState: Sendable, Equatable {
     public var shouldShowShadow: Bool { opacity >= 0.99 }
 }
 
+@MainActor
+private final class PinnedHUDModel: ObservableObject {
+    @Published var isIntelligenceActive = false
+    @Published var justCopied = false
+}
+
+private struct PinnedOverlayHUDView: View {
+    @ObservedObject var model: PinnedHUDModel
+    let onClose: () -> Void
+    let onToggleIntelligence: () -> Void
+    let onCopy: () -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            GlassIconButton(
+                symbol: "xmark",
+                help: "取消置顶 (Esc / 双击)",
+                size: 24,
+                height: 24,
+                iconSize: 10.5,
+                action: onClose
+            )
+            Rectangle()
+                .fill(Color.primary.opacity(0.14))
+                .frame(width: 1, height: 14)
+                .padding(.horizontal, 2)
+            GlassIconButton(
+                symbol: "text.viewfinder",
+                help: "文字识别与翻译 (T)",
+                isTintedActive: model.isIntelligenceActive,
+                size: 24,
+                height: 24,
+                iconSize: 11.5,
+                action: onToggleIntelligence
+            )
+            GlassIconButton(
+                symbol: model.justCopied ? "checkmark" : "doc.on.doc",
+                help: model.justCopied ? "已复制" : "复制图片 (⌘C)",
+                tint: model.justCopied ? .green : nil,
+                size: 24,
+                height: 24,
+                iconSize: 11.5,
+                action: onCopy
+            )
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3)
+        .glassEffect(.regular, in: .capsule)
+        .padding(4)
+        .fixedSize()
+    }
+}
+
 private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDelegate {
     enum Action { case copy, save, resetZoom, resetOpacity, toggleIntelligence, toggleLiveText, toggleTranslation, openEditor, close, closeAll }
 
@@ -26,30 +79,35 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     private let intelligenceStore: ImageIntelligenceStore
     private let hasOpenEditor: () -> Bool
     private let onAction: (Action) -> Void
-    private let overlayGlass = NSGlassEffectView()
-    private let intelligenceButton = NSButton(), copyButton = NSButton(), closeButton = NSButton()
+    private let hudModel = PinnedHUDModel()
+    private let overlayHUDHost: NSHostingView<PinnedOverlayHUDView>
     private let liveTextController = LiveTextOverlayController()
     private var hoverTrackingArea: NSTrackingArea?, hoveredBlockID: UUID?
     private(set) var isLiveTextActive = false, isTranslationActive = false
 
     init(image: NSImage, cgImage: CGImage, intelligenceStore: ImageIntelligenceStore, hasOpenEditor: @escaping () -> Bool, onAction: @escaping (Action) -> Void) {
         self.image = image; self.cgImage = cgImage; self.intelligenceStore = intelligenceStore; self.hasOpenEditor = hasOpenEditor; self.onAction = onAction
+        let model = self.hudModel
+        var pendingCopy: (() -> Void)?
+        let hudView = PinnedOverlayHUDView(
+            model: model,
+            onClose: { onAction(.close) },
+            onToggleIntelligence: { onAction(.toggleIntelligence) },
+            onCopy: { pendingCopy?() }
+        )
+        let host = NSHostingView(rootView: hudView)
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor.clear.cgColor
+        host.alphaValue = 0
+        host.translatesAutoresizingMaskIntoConstraints = false
+        self.overlayHUDHost = host
         super.init(frame: .zero)
-        overlayGlass.style = .regular; overlayGlass.cornerRadius = 14; overlayGlass.alphaValue = 0; overlayGlass.translatesAutoresizingMaskIntoConstraints = false
-        let container = NSView(); container.translatesAutoresizingMaskIntoConstraints = false; overlayGlass.contentView = container
-        let specs: [(NSButton, String, String, Selector)] = [
-            (intelligenceButton, "text.viewfinder", "文字识别与翻译 (T)", #selector(toggleIntelligenceTapped)),
-            (copyButton, "doc.on.doc", "复制图片 (⌘C)", #selector(copyTapped)),
-            (closeButton, "xmark", "取消置顶 (Esc / 双击)", #selector(closeTapped))
-        ]
-        for (i, (btn, sym, tip, sel)) in specs.enumerated() {
-            btn.isBordered = true; btn.bezelStyle = .accessoryBarAction; btn.image = NSImage(systemSymbolName: sym, accessibilityDescription: tip)
-            btn.symbolConfiguration = .init(pointSize: 11.5, weight: .semibold); btn.contentTintColor = .labelColor
-            btn.toolTip = tip; btn.target = self; btn.action = sel; btn.translatesAutoresizingMaskIntoConstraints = false; container.addSubview(btn)
-            NSLayoutConstraint.activate([btn.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: CGFloat(4 + i * 28)), btn.centerYAnchor.constraint(equalTo: container.centerYAnchor), btn.widthAnchor.constraint(equalToConstant: 24), btn.heightAnchor.constraint(equalToConstant: 24)])
-        }
-        addSubview(overlayGlass)
-        NSLayoutConstraint.activate([overlayGlass.topAnchor.constraint(equalTo: topAnchor, constant: 8), overlayGlass.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8), overlayGlass.heightAnchor.constraint(equalToConstant: 28), overlayGlass.widthAnchor.constraint(equalToConstant: 88)])
+        pendingCopy = { [weak self] in self?.copyTapped() }
+        addSubview(overlayHUDHost)
+        NSLayoutConstraint.activate([
+            overlayHUDHost.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            overlayHUDHost.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6)
+        ])
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
@@ -63,8 +121,8 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard bounds.width >= 80, bounds.height >= 40 else { return }
-        NSAnimationContext.runAnimationGroup { $0.duration = 0.14; overlayGlass.animator().alphaValue = 1 }
+        guard bounds.width >= 96, bounds.height >= 40 else { return }
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.14; overlayHUDHost.animator().alphaValue = 1 }
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -78,7 +136,7 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     override func mouseExited(with event: NSEvent) {
         if hoveredBlockID != nil { hoveredBlockID = nil; needsDisplay = true }
         guard !isLiveTextActive && !isTranslationActive else { return }
-        NSAnimationContext.runAnimationGroup { $0.duration = 0.16; overlayGlass.animator().alphaValue = 0 }
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.16; overlayHUDHost.animator().alphaValue = 0 }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -111,9 +169,9 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
         isLiveTextActive = liveText; isTranslationActive = translation
         if !translation { hoveredBlockID = nil }
         let intelActive = liveText || translation
-        intelligenceButton.contentTintColor = intelActive ? .controlAccentColor : .labelColor
-        if intelActive { overlayGlass.alphaValue = (bounds.width >= 80 && bounds.height >= 40) ? 1 : 0 }
-        liveTextController.sync(in: self, below: overlayGlass, active: liveText, image: cgImage, delegate: self)
+        hudModel.isIntelligenceActive = intelActive
+        if intelActive { overlayHUDHost.alphaValue = (bounds.width >= 96 && bounds.height >= 40) ? 1 : 0 }
+        liveTextController.sync(in: self, below: overlayHUDHost, active: liveText, image: cgImage, delegate: self)
         window?.invalidateCursorRects(for: self); needsDisplay = true
     }
 
@@ -141,9 +199,10 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     }
 
     @objc private func copyTapped() {
-        onAction(.copy); copyButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "已复制"); copyButton.contentTintColor = .systemGreen
+        onAction(.copy)
+        hudModel.justCopied = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "复制图片"); self?.copyButton.contentTintColor = .labelColor
+            self?.hudModel.justCopied = false
         }
     }
     @objc private func toggleIntelligenceTapped() { onAction(.toggleIntelligence) }
@@ -210,8 +269,8 @@ public final class PinnedImagePanel: NSPanel {
     private func handoffToEditor() {
         guard let handler = onOpenEditor else { return }
         let img = exportableImage(), scale = imageScale
-        if initialMode != .standard { close() }
         handler(img, scale)
+        close()
     }
 
     private func setMode(liveText: Bool, translation: Bool) {

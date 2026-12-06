@@ -422,7 +422,11 @@ public enum AnnotationRenderer {
             ? NSBezierPath(ovalIn: shadowRect)
             : NSBezierPath(roundedRect: shadowRect, xRadius: max(0, cr - shadowInset), yRadius: max(0, cr - shadowInset))
 
-        withShadow(blur: max(3, 8.0 * zoom), offsetY: -2 * zoom, opacity: 0.24) {
+        withShadow(blur: max(6, 16.0 * zoom), offsetY: -4.0 * zoom, opacity: 0.20) {
+            NSColor.black.setFill()
+            shadowPath.fill()
+        }
+        withShadow(blur: max(2, 3.5 * zoom), offsetY: -1.0 * zoom, opacity: 0.24) {
             NSColor.black.setFill()
             shadowPath.fill()
         }
@@ -469,7 +473,23 @@ public enum AnnotationRenderer {
             let drawRect = NSRect(x: drawLeft, y: drawBottom, width: (cropPixelRect.width / scale) * zoom * m, height: (cropPixelRect.height / scale) * zoom * m)
             drawCGImage(patchImage, in: drawRect, fallbackSize: cropPixelRect.size)
         }
+        if let gloss = NSGradient(colorsAndLocations:
+            (NSColor.white.withAlphaComponent(0.18), 0.0),
+            (NSColor.white.withAlphaComponent(0.04), 0.28),
+            (NSColor.clear, 0.44),
+            (NSColor.clear, 0.88),
+            (NSColor.white.withAlphaComponent(0.07), 1.0)
+        ) {
+            gloss.draw(in: rect, angle: -90)
+        }
+        NSColor.white.withAlphaComponent(0.42).setStroke()
+        lensPath.lineWidth = max(1.0, 1.5 * zoom)
+        lensPath.stroke()
         NSGraphicsContext.restoreGraphicsState()
+
+        NSColor.black.withAlphaComponent(0.12).setStroke()
+        lensPath.lineWidth = max(0.5, 0.6 * zoom)
+        lensPath.stroke()
     }
 
     public static func fittedTextBounds(text: String, textSize: Double, origin: CGPoint, maxWidth: Double = 600) -> CGRect {
@@ -479,7 +499,7 @@ public enum AnnotationRenderer {
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: NSFont.systemFont(ofSize: textSize, weight: .semibold)]
         )
-        return CGRect(x: origin.x, y: origin.y, width: max(60.0, ceil(measured.width) + 12.0), height: max(ceil(textSize * 1.45), ceil(measured.height) + 8.0))
+        return CGRect(x: origin.x, y: origin.y, width: max(36.0, ceil(measured.width) + 6.0), height: max(ceil(textSize * 1.28), ceil(measured.height) + 4.0))
     }
 
     private static func withShadow(blur: CGFloat, offsetY: CGFloat, opacity: CGFloat, _ draw: () -> Void) {

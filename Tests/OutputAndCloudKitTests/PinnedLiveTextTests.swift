@@ -32,6 +32,35 @@ func pinnedPanelTogglesLiveTextAndWindowDragState() throws {
 }
 
 @Test @MainActor
+func pinnedPanelClosesWhenHandingOffToEditor() throws {
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: 160,
+        height: 100,
+        bitsPerComponent: 8,
+        bytesPerRow: 160 * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    let image = try #require(ctx.makeImage())
+    let manager = PinnedWindowManager()
+    var handedOff = false
+    manager.onOpenInEditor = { _, _ in handedOff = true }
+
+    let panel = manager.pin(image: image, scale: 1)
+    #expect(manager.panelCount == 1)
+    #expect(panel.isVisible)
+
+    // Invoke menu action "在编辑器中标注" -> opens editor and closes the pinned panel
+    let menu = try #require(panel.contentView?.menu(for: NSEvent()))
+    let editItem = try #require(menu.items.first(where: { $0.title == "在编辑器中标注" }))
+    _ = editItem.target?.perform(editItem.action, with: editItem)
+
+    #expect(handedOff)
+    #expect(!panel.isVisible)
+}
+
+@Test @MainActor
 func translationOverlayRendererSamplesBackgroundAndCompositesSafely() throws {
     let width = 320
     let height = 160

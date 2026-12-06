@@ -28,22 +28,39 @@ struct LiquidGlassOptionStrip: View {
             ForEach(presets.indices, id: \.self) { index in
                 let item = presets[index]
                 let selected = abs(selection - item.value) < tolerance
-                Button {
+                LiquidGlassOptionDotButton(item: item, selected: selected) {
                     selection = item.value
                     onSelect()
-                } label: {
-                    switch item.style {
-                    case .dot(let diameter):
-                        ZStack {
-                            Circle().fill(selected ? Color.accentColor.opacity(0.18) : .clear).frame(width: 24, height: 24)
-                            Circle().fill(selected ? Color.accentColor : Color.primary.opacity(0.75)).frame(width: diameter, height: diameter)
-                        }
-                    }
                 }
-                .buttonStyle(.plain)
-                .help(item.help)
             }
         }
+    }
+}
+
+private struct LiquidGlassOptionDotButton: View {
+    let item: LiquidGlassOptionPreset
+    let selected: Bool
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            switch item.style {
+            case .dot(let diameter):
+                ZStack {
+                    Circle()
+                        .fill(selected ? Color.accentColor.opacity(0.18) : (isHovering ? Color.primary.opacity(0.08) : .clear))
+                    Circle()
+                        .fill(selected ? Color.accentColor : Color.primary.opacity(0.75))
+                        .frame(width: diameter, height: diameter)
+                }
+                .frame(width: 26, height: 26)
+                .contentShape(Circle())
+            }
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .help(item.help)
     }
 }
 

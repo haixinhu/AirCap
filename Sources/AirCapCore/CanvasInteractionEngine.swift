@@ -46,7 +46,7 @@ final class CanvasInteractionEngine {
             store.selectAnnotation(id: hit?.id); draggingID = hit?.id; return
         }
         if store.tool == .text {
-            if let hit = store.document.hitTestAnnotation(at: point, matching: .text) {
+            if let hit = store.document.hitTestForegroundAnnotation(at: point) {
                 store.selectAnnotation(id: hit.id); draggingID = hit.id; return
             }
             store.endGesture(changed: false)
@@ -56,7 +56,7 @@ final class CanvasInteractionEngine {
         switch store.tool {
         case .select, .text: break
         case .counter:
-            if let hit = store.document.hitTestAnnotation(at: point, matching: .counter) {
+            if let hit = store.document.hitTestForegroundAnnotation(at: point) {
                 store.selectAnnotation(id: hit.id); draggingID = hit.id; return
             }
             store.endGesture(changed: false)
@@ -66,11 +66,22 @@ final class CanvasInteractionEngine {
         case .freehand:
             let ann = Annotation(kind: .freehand, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, points: [point])
             store.document.annotations.append(ann); store.selectedID = ann.id; draggingID = ann.id; creating = true
-        case .arrow, .rectangle, .ellipse, .blur, .magnifier, .spotlight:
+        case .arrow, .rectangle, .ellipse:
+            if let hit = store.document.hitTestForegroundAnnotation(at: point) {
+                store.selectAnnotation(id: hit.id); draggingID = hit.id; return
+            }
+            let kind: AnnotationKind = switch store.tool {
+            case .arrow: .arrow; case .rectangle: .rectangle; default: .ellipse
+            }
+            let ann = Annotation(kind: kind, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, dimOpacity: store.spotlightDimOpacity, blurIntensity: store.blurIntensity, magnification: store.magnification, effectShape: nil)
+            store.document.annotations.append(ann); store.selectedID = ann.id; draggingID = ann.id; creating = true
+        case .blur, .magnifier, .spotlight:
             guard supportsCropAndEffects || (store.tool != .magnifier && store.tool != .spotlight) else { break }
             let kind: AnnotationKind = switch store.tool {
-            case .arrow: .arrow; case .rectangle: .rectangle; case .ellipse: .ellipse
             case .blur: .blur; case .magnifier: .magnifier; default: .spotlight
+            }
+            if let hit = store.document.hitTestAnnotation(at: point, matching: kind) {
+                store.selectAnnotation(id: hit.id); draggingID = hit.id; return
             }
             let shape: EffectShape? = kind == .magnifier ? store.magnifierShape : (kind == .spotlight ? store.spotlightShape : nil)
             let ann = Annotation(kind: kind, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, dimOpacity: store.spotlightDimOpacity, blurIntensity: store.blurIntensity, magnification: store.magnification, effectShape: shape)

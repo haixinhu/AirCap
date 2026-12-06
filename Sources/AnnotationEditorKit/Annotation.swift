@@ -11,6 +11,8 @@ public struct RGBAColor: Sendable, Equatable {
 
 public enum AnnotationKind: String, Sendable, CaseIterable {
     case arrow, rectangle, ellipse, text, counter, blur, freehand, magnifier, spotlight
+
+    public var isBackgroundEffect: Bool { self == .blur || self == .spotlight }
 }
 
 public enum EffectShape: String, Sendable, Equatable {
@@ -57,7 +59,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
 
     public var textPillPadding: CGSize {
         guard kind == .text, textBackground != nil else { return .zero }
-        return CGSize(width: max(10.0, textSize * 0.42), height: max(5.0, textSize * 0.22))
+        return CGSize(width: max(6.0, min(10.0, textSize * 0.25)), height: max(3.0, min(5.0, textSize * 0.12)))
     }
 
     public var visualBounds: CGRect {

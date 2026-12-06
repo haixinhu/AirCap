@@ -5,6 +5,7 @@ import Combine
 import CoreFoundationKit
 import Foundation
 import OutputAndCloudKit
+import QuartzCore
 import SwiftUI
 import VisionIntelKit
 import VisionKit
@@ -210,6 +211,21 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     private var isInsideSelection = false
 
     private var canAdjustSelection: Bool { isAnnotating && editor?.isIntelligenceActive == false && editor?.tool == .select && editor?.document.annotations.isEmpty == true && !textSession.isActive }
+    private var isDragNone: Bool {
+        if case .none = dragMode { return true }
+        return false
+    }
+    private let snapshotLayerView = PassthroughLayerView()
+    private let selectionChromeView = PassthroughLayerView()
+    private let dimMaskLayer = CAShapeLayer()
+    private let selectionBorderLayer = CAShapeLayer()
+    private let handlesLayer = CAShapeLayer()
+    private lazy var annotationOverlayView = InlineAnnotationOverlayView { [weak self] in
+        self?.drawInlineAnnotations()
+    }
+    private var cachedToolbarSize: NSSize = .zero
+    private var lastSizeBadgeLabel = ""
+    private var cachedSizeBadgeSize: NSSize = .zero
     private lazy var interactionEngine = CanvasInteractionEngine(
         supportsCropAndEffects: false,
         docToView: { [weak self] p in guard let self, let s = self.selection else { return .zero }; return NSPoint(x: s.minX + p.x, y: s.maxY - p.y) },
@@ -220,13 +236,47 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         hostView: self, storeProvider: { [weak self] in self?.editor },
         docToView: { [weak self] p in guard let self, let s = self.selection else { return .zero }; return NSPoint(x: s.minX + p.x, y: s.maxY - p.y) },
         containerBounds: { [weak self] in self?.selection ?? .zero }, zoomProvider: { 1.0 },
-        onNeedsDisplay: { [weak self] in self?.needsDisplay = true }
+        onNeedsDisplay: { [weak self] in self?.invalidateAnnotationOverlay() }
     )
 
     var isInlineTextActive: Bool { textSession.isActive }
     var isEditingHexField: Bool { editor?.isEditingHexField == true }
-    init(snapshot: DisplaySnapshot, mode: Mode) { self.snapshot = snapshot; self.mode = mode; super.init(frame: .zero) }
+    init(snapshot: DisplaySnapshot, mode: Mode) {
+        self.snapshot = snapshot; self.mode = mode
+        super.init(frame: .zero)
+        wantsLayer = true
+
+        snapshotLayerView.wantsLayer = true
+        snapshotLayerView.layer?.contents = snapshot.image
+        snapshotLayerView.layer?.contentsGravity = .resize
+        snapshotLayerView.autoresizingMask = [.width, .height]
+        addSubview(snapshotLayerView)
+
+        selectionChromeView.wantsLayer = true
+        selectionChromeView.autoresizingMask = [.width, .height]
+        dimMaskLayer.fillRule = .evenOdd
+        selectionBorderLayer.fillColor = nil
+        handlesLayer.fillColor = NSColor.white.cgColor
+        handlesLayer.strokeColor = NSColor.black.withAlphaComponent(0.35).cgColor
+        handlesLayer.lineWidth = 0.8
+        selectionChromeView.layer?.addSublayer(dimMaskLayer)
+        selectionChromeView.layer?.addSublayer(selectionBorderLayer)
+        selectionChromeView.layer?.addSublayer(handlesLayer)
+        addSubview(selectionChromeView)
+
+        annotationOverlayView.autoresizingMask = [.width, .height]
+        annotationOverlayView.isHidden = true
+        addSubview(annotationOverlayView)
+    }
     required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        snapshotLayerView.frame = bounds
+        selectionChromeView.frame = bounds
+        annotationOverlayView.frame = bounds
+        syncSelectionLayers(redrawAnnotations: false)
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas(); if let tracking { removeTrackingArea(tracking) }
@@ -243,41 +293,94 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         addCursorRect(bounds, cursor: (isAnnotating || mode == .window) ? .arrow : .crosshair)
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        NSGraphicsContext.current?.cgContext.draw(snapshot.image, in: bounds)
+    private func invalidateAnnotationOverlay() {
+        syncSelectionLayers(redrawAnnotations: true)
+    }
+
+    private func syncSelectionLayers(redrawAnnotations: Bool = false) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dimMaskLayer.frame = bounds
+        selectionBorderLayer.frame = bounds
+        handlesLayer.frame = bounds
+
         if mode == .window {
-            NSColor.black.withAlphaComponent(0.12).setFill(); bounds.fill()
+            dimMaskLayer.path = CGPath(rect: bounds, transform: nil)
+            dimMaskLayer.fillColor = NSColor.black.withAlphaComponent(0.12).cgColor
             if let h = hoveredWindowRect?.intersection(bounds) {
-                NSColor.systemBlue.withAlphaComponent(0.18).setFill(); h.fill()
-                NSColor.systemBlue.setStroke(); let b = NSBezierPath(rect: h); b.lineWidth = 3; b.stroke()
+                selectionBorderLayer.path = CGPath(rect: h, transform: nil)
+                selectionBorderLayer.fillColor = NSColor.systemBlue.withAlphaComponent(0.18).cgColor
+                selectionBorderLayer.strokeColor = NSColor.systemBlue.cgColor
+                selectionBorderLayer.lineWidth = 3
+            } else {
+                selectionBorderLayer.path = nil
+                selectionBorderLayer.fillColor = nil
             }
+            handlesLayer.path = nil
+            annotationOverlayView.isHidden = true
+            CATransaction.commit()
             return
         }
-        let shade = NSBezierPath(rect: bounds)
-        if let active = selection ?? (start == nil && mode == .interactiveArea ? hoveredWindowRect?.intersection(bounds) : nil) { shade.append(NSBezierPath(rect: active)) }
-        shade.windingRule = .evenOdd; NSColor.black.withAlphaComponent(isAnnotating ? 0.42 : 0.28).setFill(); shade.fill()
+
+        let shade = CGMutablePath()
+        shade.addRect(bounds)
+        if let active = selection ?? (start == nil && mode == .interactiveArea ? hoveredWindowRect?.intersection(bounds) : nil) {
+            shade.addRect(active)
+        }
+        dimMaskLayer.path = shade
+        dimMaskLayer.fillColor = NSColor.black.withAlphaComponent(isAnnotating ? 0.42 : 0.28).cgColor
 
         if isAnnotating, let selection, let editor {
-            NSGraphicsContext.saveGraphicsState(); NSBezierPath(rect: selection).addClip()
-            AnnotationRenderer.draw(document: editor.document, in: selection, zoom: 1.0, selectedID: editor.selectedID, hiddenID: textSession.activeAnnotationID)
-            if editor.isTranslationActive && !editor.translationStore.showingOriginal && !editor.translationStore.blocks.isEmpty {
-                TranslationOverlayRenderer.draw(blocks: editor.translationStore.blocks, in: selection, hoveredID: hoveredTranslationBlockID)
-            } else if !textSession.isActive && !editor.isIntelligenceActive {
-                interactionEngine.drawHandles(for: editor)
-            }
-            NSGraphicsContext.restoreGraphicsState()
-            (editor.isIntelligenceActive ? NSColor.controlAccentColor.withAlphaComponent(0.9) : NSColor.white.withAlphaComponent(0.9)).setStroke()
-            let b = NSBezierPath(rect: selection); b.lineWidth = editor.isIntelligenceActive ? 2 : 1.5; b.stroke()
+            selectionBorderLayer.fillColor = nil
+            selectionBorderLayer.path = CGPath(rect: selection, transform: nil)
+            selectionBorderLayer.strokeColor = (editor.isIntelligenceActive ? NSColor.controlAccentColor.withAlphaComponent(0.9) : NSColor.white.withAlphaComponent(0.9)).cgColor
+            selectionBorderLayer.lineWidth = editor.isIntelligenceActive ? 2 : 1.5
+
             if canAdjustSelection {
+                let hp = CGMutablePath()
                 for (_, c) in selectionHandlePoints(for: selection) {
-                    let dot = NSBezierPath(ovalIn: NSRect(x: c.x - 3.5, y: c.y - 3.5, width: 7, height: 7))
-                    NSColor.white.setFill(); dot.fill(); NSColor.black.withAlphaComponent(0.35).setStroke(); dot.lineWidth = 0.8; dot.stroke()
+                    hp.addEllipse(in: CGRect(x: c.x - 3.5, y: c.y - 3.5, width: 7, height: 7))
                 }
+                handlesLayer.path = hp
+            } else {
+                handlesLayer.path = nil
+            }
+            let showOverlay = isDragNone
+            annotationOverlayView.isHidden = !showOverlay
+            CATransaction.commit()
+            if showOverlay && redrawAnnotations {
+                annotationOverlayView.needsDisplay = true
             }
             return
         }
-        if let selection { NSColor.systemBlue.setStroke(); let b = NSBezierPath(rect: selection); b.lineWidth = 2; b.stroke() }
-        else if mode == .interactiveArea, start == nil, let h = hoveredWindowRect?.intersection(bounds) { NSColor.systemBlue.setStroke(); let b = NSBezierPath(rect: h); b.lineWidth = 2.5; b.stroke() }
+
+        annotationOverlayView.isHidden = true
+        handlesLayer.path = nil
+        selectionBorderLayer.fillColor = nil
+        if let selection {
+            selectionBorderLayer.path = CGPath(rect: selection, transform: nil)
+            selectionBorderLayer.strokeColor = NSColor.systemBlue.cgColor
+            selectionBorderLayer.lineWidth = 2
+        } else if mode == .interactiveArea, start == nil, let h = hoveredWindowRect?.intersection(bounds) {
+            selectionBorderLayer.path = CGPath(rect: h, transform: nil)
+            selectionBorderLayer.strokeColor = NSColor.systemBlue.cgColor
+            selectionBorderLayer.lineWidth = 2.5
+        } else {
+            selectionBorderLayer.path = nil
+        }
+        CATransaction.commit()
+    }
+
+    private func drawInlineAnnotations() {
+        guard isAnnotating, isDragNone, let selection, let editor else { return }
+        NSGraphicsContext.saveGraphicsState(); NSBezierPath(rect: selection).addClip()
+        AnnotationRenderer.draw(document: editor.document, in: selection, zoom: 1.0, selectedID: editor.selectedID, hiddenID: textSession.activeAnnotationID)
+        if editor.isTranslationActive && !editor.translationStore.showingOriginal && !editor.translationStore.blocks.isEmpty {
+            TranslationOverlayRenderer.draw(blocks: editor.translationStore.blocks, in: selection, hoveredID: hoveredTranslationBlockID)
+        } else if !textSession.isActive && !editor.isIntelligenceActive {
+            interactionEngine.drawHandles(for: editor)
+        }
+        NSGraphicsContext.restoreGraphicsState()
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -291,10 +394,10 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         if isAnnotating {
             if let editor, let selection, editor.isTranslationActive, !editor.translationStore.showingOriginal, !editor.translationStore.blocks.isEmpty {
                 let hit = TranslationOverlayRenderer.hitTest(at: local, blocks: editor.translationStore.blocks, in: selection)
-                if hit?.id != hoveredTranslationBlockID { hoveredTranslationBlockID = hit?.id; window?.invalidateCursorRects(for: self); needsDisplay = true }
+                if hit?.id != hoveredTranslationBlockID { hoveredTranslationBlockID = hit?.id; window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay() }
                 return
             }
-            if hoveredTranslationBlockID != nil { hoveredTranslationBlockID = nil; window?.invalidateCursorRects(for: self); needsDisplay = true }
+            if hoveredTranslationBlockID != nil { hoveredTranslationBlockID = nil; window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay() }
             guard canAdjustSelection, let selection else {
                 if hoveredHandle != nil || isInsideSelection { hoveredHandle = nil; isInsideSelection = false; window?.invalidateCursorRects(for: self) }
                 return
@@ -304,13 +407,13 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             if h != hoveredHandle || inside != isInsideSelection { hoveredHandle = h; isInsideSelection = inside; window?.invalidateCursorRects(for: self) }
             return
         }
-        cursorPoint = local; onHoverSelecting?(); updateLoupeOverlay(); needsDisplay = true
+        cursorPoint = local; onHoverSelecting?(); updateLoupeOverlay(); syncSelectionLayers()
     }
 
     override func mouseDown(with event: NSEvent) {
         if mode == .window { onWindowSelect?(); return }
         if isAnnotating { handleAnnotatingMouseDown(event); return }
-        start = convert(event.locationInWindow, from: nil); cursorPoint = start; selection = nil; updateLoupeOverlay(); needsDisplay = true
+        start = convert(event.locationInWindow, from: nil); cursorPoint = start; selection = nil; updateLoupeOverlay(); syncSelectionLayers()
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -322,7 +425,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         if event.modifierFlags.contains(.shift) { w = max(w, h); h = w }
         selection = NSRect(x: cur.x >= start.x ? start.x : start.x - w, y: cur.y >= start.y ? start.y : start.y - h, width: w, height: h).intersection(bounds)
         updateLoupeOverlay()
-        needsDisplay = true
+        syncSelectionLayers()
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -334,12 +437,12 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         if mode == .interactiveArea, let h = hoveredWindowRect?.intersection(bounds), h.width >= 8, h.height >= 8 {
             selection = h; onEnterInlineEdit?(h); return
         }
-        start = nil; selection = nil; needsDisplay = true
+        start = nil; selection = nil; syncSelectionLayers()
     }
 
     func nudgeSelection(dx: CGFloat, dy: CGFloat) -> Bool {
         guard !isAnnotating, let rect = selection else { return false }
-        selection = SelectionRectGeometry.move(rect, delta: CGPoint(x: dx, y: dy), in: bounds); needsDisplay = true; return true
+        selection = SelectionRectGeometry.move(rect, delta: CGPoint(x: dx, y: dy), in: bounds); syncSelectionLayers(); return true
     }
 
     func sampleColorAtCursor() -> SampledPixelColor? {
@@ -368,18 +471,18 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             onOpenQR: { [weak self] r in guard let url = BarcodeLinkPolicy.validatedWebURL(from: r.payload) else { return }; NSWorkspace.shared.open(url); self?.onCancel?() }
         )
         let host = NSHostingView(rootView: toolbar); host.wantsLayer = true; host.layer?.backgroundColor = NSColor.clear.cgColor
-        addSubview(host); toolbarHost = host; layoutToolbar(for: rect); window?.invalidateCursorRects(for: self); needsDisplay = true
+        addSubview(host); toolbarHost = host; layoutToolbar(for: rect, recomputeSize: true); window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay()
 
         cancellables.removeAll()
         store.$renderRevision.sink { [weak self] _ in
-            self?.textSession.syncLifecycle(); self?.syncLiveTextOverlay(); self?.needsDisplay = true
+            self?.textSession.syncLifecycle(); self?.syncLiveTextOverlay(); self?.invalidateAnnotationOverlay()
         }.store(in: &cancellables)
         Publishers.Merge4(store.$tool.map { _ in () }, store.$selectedID.map { _ in () }, store.$isLiveTextActive.map { _ in () }, store.$isTranslationActive.map { _ in () })
             .sink { [weak self] in
                 guard let self else { return }
                 if self.editor?.isTranslationActive != true { self.hoveredTranslationBlockID = nil }
-                self.textSession.syncLifecycle(); self.syncLiveTextOverlay(); self.window?.invalidateCursorRects(for: self); self.needsDisplay = true
-                if let sel = self.selection { DispatchQueue.main.async { [weak self] in self?.layoutToolbar(for: sel) } }
+                self.textSession.syncLifecycle(); self.syncLiveTextOverlay(); self.window?.invalidateCursorRects(for: self); self.invalidateAnnotationOverlay()
+                if let sel = self.selection { DispatchQueue.main.async { [weak self] in self?.layoutToolbar(for: sel, recomputeSize: true) } }
             }.store(in: &cancellables)
         scheduleQRScan(for: captured.image)
     }
@@ -388,7 +491,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
 
     func exitIntelligenceModeIfActive() -> Bool {
         guard let editor, editor.isIntelligenceActive else { return false }
-        editor.setIntelligenceActive(false); syncLiveTextOverlay(); window?.invalidateCursorRects(for: self); needsDisplay = true; return true
+        editor.setIntelligenceActive(false); syncLiveTextOverlay(); window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay(); return true
     }
 
     private func syncLiveTextOverlay() {
@@ -404,7 +507,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             try? await Task.sleep(for: .milliseconds(120)); guard !Task.isCancelled else { return }
             let results = (try? await BarcodeService.detect(image: image)) ?? []
             guard !Task.isCancelled, let self else { return }
-            self.toolbarModel.qrResults = results; if let cur = self.selection { self.layoutToolbar(for: cur) }
+            self.toolbarModel.qrResults = results; if let cur = self.selection { self.layoutToolbar(for: cur, recomputeSize: true) }
         }
     }
 
@@ -422,24 +525,29 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         guard let editor, let capturedResult else { return false }
         if event.keyCode == 36 || event.keyCode == 76 { onCompleteOutcome?(.copy(capturedResult, editor)); return true }
         if event.modifierFlags.contains(.command), let chars = event.charactersIgnoringModifiers?.lowercased() {
-            if chars == "z" { if event.modifierFlags.contains(.shift) { editor.redo() } else { editor.undo() }; needsDisplay = true; return true }
+            if chars == "z" { if event.modifierFlags.contains(.shift) { editor.redo() } else { editor.undo() }; invalidateAnnotationOverlay(); return true }
             if chars == "s" { onCompleteOutcome?(.save(capturedResult, editor)); return true }
         }
-        if event.keyCode == 51 || event.keyCode == 117 { editor.deleteSelected(); needsDisplay = true; return true }
+        if event.keyCode == 51 || event.keyCode == 117 { editor.deleteSelected(); invalidateAnnotationOverlay(); return true }
         if canAdjustSelection, let selection {
             let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
             let delta: CGPoint? = switch event.keyCode { case 123, 0: CGPoint(x: -step, y: 0); case 124, 2: CGPoint(x: step, y: 0); case 125, 1: CGPoint(x: 0, y: -step); case 126, 13: CGPoint(x: 0, y: step); default: nil }
             if let delta {
                 let moved = SelectionRectGeometry.move(selection, delta: delta, in: bounds)
-                self.selection = moved; applyRecroppedSelection(moved); layoutToolbar(for: moved); needsDisplay = true; return true
+                self.selection = moved; applyRecroppedSelection(moved); layoutToolbar(for: moved, recomputeSize: false); invalidateAnnotationOverlay(); return true
             }
         }
         return false
     }
 
-    private func layoutToolbar(for rect: NSRect) {
-        guard let toolbarHost else { return }; toolbarHost.layoutSubtreeIfNeeded()
-        let f = toolbarHost.fittingSize, w = max(480, f.width), h = max(56, f.height)
+    private func layoutToolbar(for rect: NSRect, recomputeSize: Bool = true) {
+        guard let toolbarHost else { return }
+        if recomputeSize || cachedToolbarSize == .zero {
+            toolbarHost.layoutSubtreeIfNeeded()
+            let f = toolbarHost.fittingSize
+            cachedToolbarSize = NSSize(width: max(480, f.width), height: max(56, f.height))
+        }
+        let w = cachedToolbarSize.width, h = cachedToolbarSize.height
         let x = max(12, min(bounds.width - w - 12, rect.midX - w / 2))
         var y = rect.minY - h - 10; if y < 12 { y = rect.maxY + 10; if y + h > bounds.height - 12 { y = max(12, rect.minY + 12) } }
         toolbarHost.frame = NSRect(x: x, y: y, width: w, height: h)
@@ -468,25 +576,29 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             if editor.tool == .select { onCompleteOutcome?(.copy(capturedResult, editor)); return }
         }
         interactionEngine.begin(at: pt, in: editor) { [weak self] in self?.textSession.begin($0, isDraft: true) }
-        layoutToolbar(for: selection); needsDisplay = true
+        layoutToolbar(for: selection, recomputeSize: true); invalidateAnnotationOverlay()
     }
 
     private func handleAnnotatingMouseDragged(_ event: NSEvent) {
         guard let selection, let editor, !editor.isIntelligenceActive else { return }
         let local = convert(event.locationInWindow, from: nil)
         switch dragMode {
-        case .move(let sm, let sr): let next = SelectionRectGeometry.move(sr, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds); self.selection = next; layoutToolbar(for: next); updateSizeBadgeOverlay(for: next); needsDisplay = true; return
-        case .resize(let h, let sm, let sr): let next = SelectionRectGeometry.resize(sr, handle: h, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds); self.selection = next; layoutToolbar(for: next); updateSizeBadgeOverlay(for: next); needsDisplay = true; return
+        case .move(let sm, let sr):
+            let next = SelectionRectGeometry.move(sr, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds)
+            self.selection = next; layoutToolbar(for: next, recomputeSize: false); updateSizeBadgeOverlay(for: next); syncSelectionLayers(redrawAnnotations: false); return
+        case .resize(let h, let sm, let sr):
+            let next = SelectionRectGeometry.resize(sr, handle: h, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds)
+            self.selection = next; layoutToolbar(for: next, recomputeSize: false); updateSizeBadgeOverlay(for: next); syncSelectionLayers(redrawAnnotations: false); return
         case .none: break
         }
         interactionEngine.update(to: docPoint(local, in: selection, docSize: editor.document.canvasSize), square: event.modifierFlags.contains(.shift), in: editor)
-        needsDisplay = true
+        invalidateAnnotationOverlay()
     }
 
     private func handleAnnotatingMouseUp() {
         guard let editor, let selection, !editor.isIntelligenceActive else { return }
-        if case .none = dragMode { interactionEngine.finish(in: editor, isInlineTextActive: textSession.isActive); layoutToolbar(for: selection); needsDisplay = true; return }
-        dragMode = .none; updateSizeBadgeOverlay(for: nil); applyRecroppedSelection(selection); layoutToolbar(for: selection); window?.invalidateCursorRects(for: self); needsDisplay = true
+        if case .none = dragMode { interactionEngine.finish(in: editor, isInlineTextActive: textSession.isActive); layoutToolbar(for: selection, recomputeSize: true); invalidateAnnotationOverlay(); return }
+        dragMode = .none; updateSizeBadgeOverlay(for: nil); applyRecroppedSelection(selection); layoutToolbar(for: selection, recomputeSize: false); window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay()
     }
 
     private func applyRecroppedSelection(_ rect: NSRect) {
@@ -502,15 +614,11 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     }
 
     private func updateSizeBadgeOverlay(for rect: NSRect?) {
-        guard isAnnotating, let rect else {
+        guard isAnnotating, let rect, !isDragNone else {
             sizeBadgeHost?.isHidden = true
             return
         }
-        if case .none = dragMode {
-            sizeBadgeHost?.isHidden = true
-            return
-        }
-        sizeBadgeModel.label = "\(Int((rect.width * snapshot.scale).rounded())) × \(Int((rect.height * snapshot.scale).rounded())) px"
+        let nextLabel = "\(Int((rect.width * snapshot.scale).rounded())) × \(Int((rect.height * snapshot.scale).rounded())) px"
         let host: PassthroughSizeBadgeHost
         if let existing = sizeBadgeHost {
             host = existing
@@ -522,9 +630,14 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             sizeBadgeHost = created
             host = created
         }
-        host.layoutSubtreeIfNeeded()
-        let fit = host.fittingSize
-        let bw = max(72, fit.width), bh = max(24, fit.height)
+        if nextLabel != lastSizeBadgeLabel || cachedSizeBadgeSize == .zero {
+            lastSizeBadgeLabel = nextLabel
+            sizeBadgeModel.label = nextLabel
+            host.layoutSubtreeIfNeeded()
+            let fit = host.fittingSize
+            cachedSizeBadgeSize = NSSize(width: max(72, fit.width), height: max(24, fit.height))
+        }
+        let bw = cachedSizeBadgeSize.width, bh = cachedSizeBadgeSize.height
         var y = rect.maxY + 6
         if y + bh > bounds.height - 6 { y = max(6, rect.maxY - bh - 6) }
         let x = max(6, min(bounds.width - bw - 6, rect.minX))
@@ -679,6 +792,22 @@ private struct LoupeGlassCardView: View {
 @MainActor
 private final class SizeBadgeModel: ObservableObject {
     @Published var label: String = ""
+}
+
+private final class PassthroughLayerView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private final class InlineAnnotationOverlayView: NSView {
+    private let drawBlock: () -> Void
+    init(drawBlock: @escaping () -> Void) {
+        self.drawBlock = drawBlock
+        super.init(frame: .zero)
+    }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+    override var isOpaque: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) { drawBlock() }
 }
 
 private final class PassthroughSizeBadgeHost: NSHostingView<SelectionSizeBadgeGlassView> {

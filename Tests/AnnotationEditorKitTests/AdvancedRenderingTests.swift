@@ -188,8 +188,8 @@ func textPillVisualBoundsAndHitTestCoverPillPadding() {
         textSize: 24,
         textBackground: .red
     )
-    #expect(pill.textPillPadding.width >= 10)
-    #expect(pill.textPillPadding.height >= 5)
+    #expect(pill.textPillPadding.width >= 6)
+    #expect(pill.textPillPadding.height >= 3)
     #expect(pill.visualBounds.width > pill.bounds.width)
-    #expect(pill.hitTest(CGPoint(x: 88, y: 116)))
+    #expect(pill.hitTest(CGPoint(x: 92, y: 116)))
 }

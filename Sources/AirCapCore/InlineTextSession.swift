@@ -125,11 +125,11 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
     private func computeLayout(for annotation: Annotation, text: String) -> (containerFrame: NSRect, fieldFrame: NSRect) {
         let displayText = text.isEmpty ? "输入文字…" : text, zoom = max(0.25, zoomProvider()), bounds = containerBounds()
         let font = NSFont.systemFont(ofSize: annotation.textSize * zoom, weight: .semibold)
-        let padX: CGFloat = annotation.textBackground != nil ? max(8, annotation.textPillPadding.width * zoom) : 6
-        let padY: CGFloat = annotation.textBackground != nil ? max(4, annotation.textPillPadding.height * zoom) : 4
+        let padX: CGFloat = annotation.textBackground != nil ? max(6, annotation.textPillPadding.width * zoom) : 4
+        let padY: CGFloat = annotation.textBackground != nil ? max(3, annotation.textPillPadding.height * zoom) : 2
         let originView = docToView(annotation.bounds.origin)
         let measured = (displayText as NSString).boundingRect(with: NSSize(width: max(120, bounds.maxX - originView.x - padX * 2 - 12), height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
-        let cw = max(92, ceil(measured.width) + 20) + padX * 2, ch = max(ceil(annotation.textSize * zoom * 1.4), ceil(measured.height) + 6) + padY * 2
+        let cw = max(56, ceil(measured.width) + 10) + padX * 2, ch = max(ceil(annotation.textSize * zoom * 1.28), ceil(measured.height) + 4) + padY * 2
         var cf = NSRect(x: originView.x - padX, y: originView.y - ch + padY, width: cw, height: ch)
         cf.origin.x = max(bounds.minX + 4, min(bounds.maxX - 4 - cf.width, cf.origin.x))
         cf.origin.y = max(bounds.minY + 4, min(bounds.maxY - 4 - cf.height, cf.origin.y))

@@ -390,4 +390,36 @@ struct UIInvariantTests {
         #expect(medRange.lowerBound >= 4 && medRange.lowerBound <= 8 && medRange.upperBound <= 48)
         #expect(largeRange.lowerBound == 8 && largeRange.upperBound == 72)
     }
+
+    @Test
+    func drawingToolClickSelectsForegroundBorderWithoutHijackingBackgroundOrInterior() throws {
+        let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 400, height: 300), scale: 1))
+        let blur = Annotation(kind: .blur, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 320, y: 220))
+        let rect = Annotation(kind: .rectangle, start: CGPoint(x: 80, y: 80), end: CGPoint(x: 200, y: 180), lineWidth: 4)
+        store.addAnnotation(blur)
+        store.addAnnotation(rect)
+        store.selectAnnotation(id: nil)
+
+        let engine = CanvasInteractionEngine(
+            supportsCropAndEffects: true,
+            docToView: { NSPoint(x: $0.x, y: 300 - $0.y) },
+            docRectToView: { NSRect(x: $0.minX, y: 300 - $0.maxY, width: $0.width, height: $0.height) },
+            zoomProvider: { 1.0 }
+        )
+
+        // 1. Clicking rectangle border while in .rectangle tool selects the rectangle directly
+        store.selectTool(.rectangle)
+        engine.begin(at: CGPoint(x: 80, y: 130), in: store, onStartDraftText: { _ in })
+        #expect(store.selectedID == rect.id)
+        #expect(!engine.creating)
+        engine.reset()
+
+        // 2. Clicking hollow rectangle interior over blur starts a new rectangle (does NOT hijack blur or rect)
+        store.selectAnnotation(id: nil)
+        let beforeCount = store.document.annotations.count
+        engine.begin(at: CGPoint(x: 140, y: 130), in: store, onStartDraftText: { _ in })
+        #expect(engine.creating)
+        #expect(store.document.annotations.count == beforeCount + 1)
+        engine.reset()
+    }
 }

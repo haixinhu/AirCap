@@ -36,6 +36,11 @@ public struct AnnotationDocument: Sendable {
             ?? annotations.reversed().first { $0.kind == .spotlight && $0.hitTest(point) }
     }
 
+    public func hitTestForegroundAnnotation(at point: CGPoint) -> Annotation? {
+        if backdrop != nil, !contentBounds.contains(point) { return nil }
+        return annotations.reversed().first { !$0.kind.isBackgroundEffect && $0.hitTest(point) }
+    }
+
     public func nextCounterNumber() -> Int {
         (annotations.filter { $0.kind == .counter }.map(\.counterNumber).max() ?? 0) + 1
     }
