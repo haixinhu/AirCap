@@ -61,6 +61,10 @@ let package = Package(
             dependencies: ["CoreFoundationKit"]
         ),
         .testTarget(
+            name: "CaptureKitEngineTests",
+            dependencies: ["CaptureKitEngine", "CoreFoundationKit", "ImageProcessingKit"]
+        ),
+        .testTarget(
             name: "OutputAndCloudKitTests",
             dependencies: ["OutputAndCloudKit"]
         ),

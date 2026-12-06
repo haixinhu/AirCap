@@ -1,0 +1,336 @@
+import CoreFoundationKit
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Foundation
+import os
+@preconcurrency import ScreenCaptureKit
+
+public struct ScrollingStreamConfig: Sendable, Equatable {
+    public let displayID: CGDirectDisplayID
+    public let sourceRect: ScreenRect
+    public let fps: Int
+    public let queueDepth: Int
+    public let ringCapacity: Int
+
+    public init(
+        displayID: CGDirectDisplayID,
+        sourceRect: ScreenRect,
+        fps: Int = 30,
+        queueDepth: Int = 4,
+        ringCapacity: Int = 4
+    ) {
+        self.displayID = displayID
+        self.sourceRect = sourceRect
+        self.fps = min(60, max(15, fps))
+        self.queueDepth = min(8, max(3, queueDepth))
+        self.ringCapacity = min(16, max(1, ringCapacity))
+    }
+}
+
+public struct ScrollingStreamStartInfo: Sendable {
+    public let ring: ScrollingCaptureFrameRing
+    public let scale: Double
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let clampedSourceRect: CGRect
+}
+
+public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SCStreamOutput, SCStreamDelegate {
+    private struct ActiveState: @unchecked Sendable {
+        var stream: SCStream?
+        var filter: SCContentFilter?
+        var ring: ScrollingCaptureFrameRing?
+        var clampedSourceRect: CGRect = .zero
+        var scale: Double = 1.0
+        var pixelWidth: Int = 0
+        var pixelHeight: Int = 0
+        var sequence: UInt64 = 0
+        var isActive = false
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: ActiveState())
+    private let sampleQueue = DispatchQueue(label: "com.aegis.aircap.scrolling-stream", qos: .userInteractive)
+    public var onStreamStopped: (@Sendable (Error?) -> Void)?
+
+    public override init() {
+        super.init()
+    }
+
+    // MARK: - Static Testable Geometry & Pixel Helpers
+
+    public static func shouldAcceptFrameStatus(_ status: SCFrameStatus) -> Bool {
+        status == .complete
+    }
+
+    public static func computePixelGeometry(
+        sourceRect: ScreenRect,
+        displaySize: CGSize,
+        pointPixelScale: Double
+    ) -> (clampedRect: CGRect, pixelWidth: Int, pixelHeight: Int)? {
+        guard displaySize.width >= 16, displaySize.height >= 16, pointPixelScale > 0 else { return nil }
+        let displayBounds = CGRect(origin: .zero, size: displaySize)
+        let rawRect = CGRect(x: sourceRect.x, y: sourceRect.y, width: sourceRect.width, height: sourceRect.height)
+        let clamped = rawRect.standardized.intersection(displayBounds)
+        guard !clamped.isNull, clamped.width >= 16, clamped.height >= 16 else { return nil }
+        let pixelW = max(16, Int(ceil(clamped.width * pointPixelScale)))
+        let pixelH = max(16, Int(ceil(clamped.height * pointPixelScale)))
+        return (clamped, pixelW, pixelH)
+    }
+
+    public static func extractTightBGRA(from pixelBuffer: CVPixelBuffer) -> (data: Data, width: Int, height: Int, bytesPerRow: Int)? {
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        guard width > 0, height > 0 else { return nil }
+        let lockResult = CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        guard lockResult == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let srcBase = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+        let srcBytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let tightBytesPerRow = width * 4
+        guard srcBytesPerRow >= tightBytesPerRow else { return nil }
+
+        var out = Data(count: tightBytesPerRow * height)
+        out.withUnsafeMutableBytes { dstRaw in
+            guard let dstBase = dstRaw.baseAddress else { return }
+            if srcBytesPerRow == tightBytesPerRow {
+                memcpy(dstBase, srcBase, tightBytesPerRow * height)
+            } else {
+                for row in 0..<height {
+                    memcpy(
+                        dstBase.advanced(by: row * tightBytesPerRow),
+                        srcBase.advanced(by: row * srcBytesPerRow),
+                        tightBytesPerRow
+                    )
+                }
+            }
+        }
+        return (out, width, height, tightBytesPerRow)
+    }
+
+    public static func convertCGImageToTightBGRA(_ image: CGImage) -> (data: Data, width: Int, height: Int, bytesPerRow: Int)? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+        let bytesPerRow = width * 4
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        var out = Data(count: bytesPerRow * height)
+        let ok = out.withUnsafeMutableBytes { outRaw -> Bool in
+            guard let ctx = CGContext(
+                data: outRaw.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            ) else { return false }
+            ctx.interpolationQuality = .none
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return ok ? (out, width, height, bytesPerRow) : nil
+    }
+
+    // MARK: - Stream Lifecycle
+
+    @concurrent
+    public func start(config: ScrollingStreamConfig) async throws -> ScrollingStreamStartInfo {
+        guard CaptureService.preflight() else {
+            throw CaptureError.screenRecordingPermissionMissing
+        }
+        let alreadyActive = lock.withLock { $0.isActive }
+        guard !alreadyActive else {
+            throw CaptureError.sessionAlreadyActive
+        }
+
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first(where: { $0.displayID == config.displayID }) else {
+            throw CaptureError.displayNotFound
+        }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let ownApps = content.applications.filter { $0.processID == ownPID }
+        let filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
+        let scale = max(1.0, Double(filter.pointPixelScale))
+
+        guard let geometry = Self.computePixelGeometry(
+            sourceRect: config.sourceRect,
+            displaySize: CGSize(width: CGFloat(display.width), height: CGFloat(display.height)),
+            pointPixelScale: scale
+        ) else {
+            throw CaptureError.invalidCrop
+        }
+
+        let streamConfig = SCStreamConfiguration()
+        streamConfig.sourceRect = geometry.clampedRect
+        streamConfig.width = geometry.pixelWidth
+        streamConfig.height = geometry.pixelHeight
+        streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(config.fps))
+        streamConfig.queueDepth = config.queueDepth
+        streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
+        streamConfig.showsCursor = false
+        streamConfig.scalesToFit = false
+
+        let ring = ScrollingCaptureFrameRing(capacity: config.ringCapacity)
+        let stream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+
+        lock.withLock { state in
+            state.stream = stream
+            state.filter = filter
+            state.ring = ring
+            state.clampedSourceRect = geometry.clampedRect
+            state.scale = scale
+            state.pixelWidth = geometry.pixelWidth
+            state.pixelHeight = geometry.pixelHeight
+            state.sequence = 0
+            state.isActive = true
+        }
+
+        do {
+            try await stream.startCapture()
+        } catch {
+            await stop()
+            throw error
+        }
+
+        // Guarantee fast initial frame if display is stationary when stream starts
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard let self else { return }
+            let needsSeed: Bool = self.lock.withLock { $0.isActive && ($0.ring?.stats.pushedCount ?? 0) == 0 }
+            if needsSeed {
+                _ = try? await self.captureFallbackFrame()
+            }
+        }
+
+        return ScrollingStreamStartInfo(
+            ring: ring,
+            scale: scale,
+            pixelWidth: geometry.pixelWidth,
+            pixelHeight: geometry.pixelHeight,
+            clampedSourceRect: geometry.clampedRect
+        )
+    }
+
+    @concurrent
+    @discardableResult
+    public func captureFallbackFrame() async throws -> ScrollingCapturedFrame {
+        let snap = lock.withLock { state in
+            (state.filter, state.ring, state.clampedSourceRect, state.scale, state.pixelWidth, state.pixelHeight, state.isActive)
+        }
+        guard snap.6, let filter = snap.0, let ring = snap.1 else {
+            throw CaptureError.windowNotFound
+        }
+
+        let shotConfig = SCScreenshotConfiguration()
+        shotConfig.width = max(1, Int(ceil(filter.contentRect.width * CGFloat(filter.pointPixelScale))))
+        shotConfig.height = max(1, Int(ceil(filter.contentRect.height * CGFloat(filter.pointPixelScale))))
+        shotConfig.showsCursor = false
+        shotConfig.dynamicRange = .sdr
+
+        let output = try await SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: shotConfig)
+        guard let fullImage = output.sdrImage else {
+            throw CaptureError.missingImage
+        }
+
+        let sourceRect = snap.2
+        let scale = snap.3
+        let cropRect = CGRect(
+            x: Int((sourceRect.origin.x * scale).rounded()),
+            y: Int((sourceRect.origin.y * scale).rounded()),
+            width: snap.4,
+            height: snap.5
+        )
+        let cropped = fullImage.cropping(to: cropRect) ?? fullImage
+        guard let bgra = Self.convertCGImageToTightBGRA(cropped) else {
+            throw CaptureError.missingImage
+        }
+
+        let seq: UInt64 = lock.withLock { state in
+            state.sequence += 1
+            return state.sequence
+        }
+        let frame = ScrollingCapturedFrame(
+            sequence: seq,
+            timestampSeconds: ProcessInfo.processInfo.systemUptime,
+            width: bgra.width,
+            height: bgra.height,
+            bytesPerRow: bgra.bytesPerRow,
+            scale: scale,
+            bgraPixels: bgra.data,
+            isFallbackSnapshot: true
+        )
+        ring.push(frame)
+        return frame
+    }
+
+    @concurrent
+    public func stop() async {
+        let (stream, ring): (SCStream?, ScrollingCaptureFrameRing?) = lock.withLock { state in
+            let s = state.stream
+            let r = state.ring
+            state.stream = nil
+            state.filter = nil
+            state.ring = nil
+            state.isActive = false
+            return (s, r)
+        }
+        if let stream {
+            try? stream.removeStreamOutput(self, type: .screen)
+            try? await stream.stopCapture()
+        }
+        ring?.finish()
+    }
+
+    // MARK: - SCStreamOutput & SCStreamDelegate
+
+    public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let info = attachments.first,
+              let statusRaw = info[.status] as? Int,
+              let status = SCFrameStatus(rawValue: statusRaw),
+              Self.shouldAcceptFrameStatus(status) else {
+            return
+        }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+              let bgra = Self.extractTightBGRA(from: pixelBuffer) else {
+            return
+        }
+
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let timestamp = pts.isValid ? pts.seconds : ProcessInfo.processInfo.systemUptime
+
+        let target: (ring: ScrollingCaptureFrameRing, seq: UInt64, scale: Double)? = lock.withLock { state in
+            guard state.isActive, let ring = state.ring else { return nil }
+            state.sequence += 1
+            return (ring, state.sequence, state.scale)
+        }
+        guard let target else { return }
+
+        let frame = ScrollingCapturedFrame(
+            sequence: target.seq,
+            timestampSeconds: timestamp,
+            width: bgra.width,
+            height: bgra.height,
+            bytesPerRow: bgra.bytesPerRow,
+            scale: target.scale,
+            bgraPixels: bgra.data,
+            isFallbackSnapshot: false
+        )
+        target.ring.push(frame)
+    }
+
+    public func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        let callback = onStreamStopped
+        let ring: ScrollingCaptureFrameRing? = lock.withLock { state in
+            state.isActive = false
+            return state.ring
+        }
+        ring?.finish()
+        callback?(error)
+    }
+}

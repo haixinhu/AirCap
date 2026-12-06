@@ -1,0 +1,204 @@
+import CaptureKitEngine
+import CoreFoundationKit
+import CoreGraphics
+import CoreVideo
+import Foundation
+import ImageProcessingKit
+import ScreenCaptureKit
+import Testing
+
+@Test
+func frameStatusFilterAcceptsOnlyCompleteAndRejectsIdleAndBlank() {
+    #expect(ScrollingFrameStreamEngine.shouldAcceptFrameStatus(.complete))
+    #expect(!ScrollingFrameStreamEngine.shouldAcceptFrameStatus(.idle))
+    #expect(!ScrollingFrameStreamEngine.shouldAcceptFrameStatus(.blank))
+    #expect(!ScrollingFrameStreamEngine.shouldAcceptFrameStatus(.suspended))
+    #expect(!ScrollingFrameStreamEngine.shouldAcceptFrameStatus(.started))
+    #expect(!ScrollingFrameStreamEngine.shouldAcceptFrameStatus(.stopped))
+}
+
+@Test
+func pixelGeometryClampsAndAppliesExactRetinaScale() throws {
+    let displaySize = CGSize(width: 1440, height: 900)
+
+    let g1 = try #require(ScrollingFrameStreamEngine.computePixelGeometry(
+        sourceRect: ScreenRect(x: 100, y: 120, width: 400, height: 600),
+        displaySize: displaySize,
+        pointPixelScale: 2.0
+    ))
+    #expect(g1.clampedRect == CGRect(x: 100, y: 120, width: 400, height: 600))
+    #expect(g1.pixelWidth == 800 && g1.pixelHeight == 1200)
+
+    let gClamped = try #require(ScrollingFrameStreamEngine.computePixelGeometry(
+        sourceRect: ScreenRect(x: -20, y: 500, width: 500, height: 500),
+        displaySize: displaySize,
+        pointPixelScale: 1.0
+    ))
+    #expect(gClamped.clampedRect == CGRect(x: 0, y: 500, width: 480, height: 400))
+    #expect(gClamped.pixelWidth == 480 && gClamped.pixelHeight == 400)
+
+    let tooSmall = ScrollingFrameStreamEngine.computePixelGeometry(
+        sourceRect: ScreenRect(x: 10, y: 10, width: 12, height: 12),
+        displaySize: displaySize,
+        pointPixelScale: 2.0
+    )
+    #expect(tooSmall == nil)
+}
+
+@Test
+func ringBufferDropsOldestWhenFullAndWakesAsyncConsumer() async throws {
+    let ring = ScrollingCaptureFrameRing(capacity: 3)
+    for i in 1...5 {
+        ring.push(ScrollingCapturedFrame(
+            sequence: UInt64(i),
+            timestampSeconds: Double(i) * 0.033,
+            width: 32,
+            height: 32,
+            bytesPerRow: 128,
+            scale: 2.0,
+            bgraPixels: Data(count: 32 * 128)
+        ))
+    }
+
+    let stats = ring.stats
+    #expect(stats.pushedCount == 5)
+    #expect(stats.droppedCount == 2)
+    #expect(stats.bufferedCount == 3)
+
+    // Oldest two (1, 2) were evicted -> remaining are 3, 4, 5
+    #expect(ring.popNext()?.sequence == 3)
+    #expect(ring.popNext()?.sequence == 4)
+    #expect(ring.popNext()?.sequence == 5)
+    #expect(ring.popNext() == nil)
+
+    let consumer = Task<UInt64?, Never> {
+        let frame = await ring.nextFrame()
+        return frame?.sequence
+    }
+    try await Task.sleep(for: .milliseconds(20))
+    ring.push(ScrollingCapturedFrame(
+        sequence: 99,
+        timestampSeconds: 1.0,
+        width: 32,
+        height: 32,
+        bytesPerRow: 128,
+        scale: 2.0,
+        bgraPixels: Data(count: 32 * 128)
+    ))
+    let received = await consumer.value
+    #expect(received == 99)
+
+    ring.finish()
+    let afterFinish = await ring.nextFrame()
+    #expect(afterFinish == nil)
+}
+
+@Test
+func extractTightBGRAStripsRowPaddingFromCVPixelBuffer() throws {
+    let w = 24
+    let h = 16
+    var maybeBuffer: CVPixelBuffer?
+    let attrs: [CFString: Any] = [
+        kCVPixelBufferBytesPerRowAlignmentKey: 64,
+        kCVPixelBufferCGImageCompatibilityKey: true
+    ]
+    let status = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        w,
+        h,
+        kCVPixelFormatType_32BGRA,
+        attrs as CFDictionary,
+        &maybeBuffer
+    )
+    #expect(status == kCVReturnSuccess)
+    let pb = try #require(maybeBuffer)
+
+    CVPixelBufferLockBaseAddress(pb, [])
+    let base = try #require(CVPixelBufferGetBaseAddress(pb)).assumingMemoryBound(to: UInt8.self)
+    let bpr = CVPixelBufferGetBytesPerRow(pb)
+    #expect(bpr >= w * 4)
+    for y in 0..<h {
+        for x in 0..<w {
+            let off = y * bpr + x * 4
+            base[off] = 0x11       // B
+            base[off + 1] = 0x22   // G
+            base[off + 2] = 0x33   // R
+            base[off + 3] = 0xFF   // A
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, [])
+
+    let extracted = try #require(ScrollingFrameStreamEngine.extractTightBGRA(from: pb))
+    #expect(extracted.width == w && extracted.height == h && extracted.bytesPerRow == w * 4)
+    #expect(extracted.data.count == w * h * 4)
+    #expect(extracted.data[0] == 0x11 && extracted.data[1] == 0x22 && extracted.data[2] == 0x33 && extracted.data[3] == 0xFF)
+}
+
+@Test
+func endToEndBGRARingToScrollingStitcherProducesExactStitchedImage() async throws {
+    let width = 360
+    let totalH = 1400
+    let viewportH = 440
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: width,
+        height: totalH,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 0.96, green: 0.97, blue: 0.99, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: totalH))
+    for idx in 0..<45 {
+        let y = 14 + idx * 30
+        let barW = 70 + ((idx * 41) % 180)
+        let xOff = 24 + ((idx * 53) % (width - barW - 48))
+        let cgY = totalH - y - 16
+        ctx.setFillColor(CGColor(
+            srgbRed: 0.2 + 0.6 * abs(sin(Double(idx) * 0.7)),
+            green: 0.2 + 0.6 * abs(sin(Double(idx) * 1.1 + 1.0)),
+            blue: 0.2 + 0.6 * abs(sin(Double(idx) * 1.5 + 2.0)),
+            alpha: 1
+        ))
+        ctx.fill(CGRect(x: xOff, y: cgY, width: barW, height: 16))
+    }
+    let master = try #require(ctx.makeImage())
+
+    let ring = ScrollingCaptureFrameRing(capacity: 6)
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
+
+    let offsets = [0, 120, 250, 380, 520, 660, 810, 960]
+    let producer = Task {
+        for (idx, off) in offsets.enumerated() {
+            let slice = try #require(master.cropping(to: CGRect(x: 0, y: off, width: width, height: viewportH)))
+            let bgra = try #require(ScrollingFrameStreamEngine.convertCGImageToTightBGRA(slice))
+            ring.push(ScrollingCapturedFrame(
+                sequence: UInt64(idx + 1),
+                timestampSeconds: Double(idx) * 0.033,
+                width: bgra.width,
+                height: bgra.height,
+                bytesPerRow: bgra.bytesPerRow,
+                scale: 2.0,
+                bgraPixels: bgra.data
+            ))
+        }
+        ring.finish()
+    }
+
+    let consumer = Task.detached(priority: .userInitiated) { () throws -> CGImage in
+        while let frame = await ring.nextFrame() {
+            try frame.bgraPixels.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                _ = try stitcher.appendBGRA(base, width: frame.width, height: frame.height, bytesPerRow: frame.bytesPerRow)
+            }
+        }
+        return try stitcher.finalize()
+    }
+
+    try await producer.value
+    let stitched = try await consumer.value
+    #expect(stitched.width == width)
+    #expect(stitched.height == totalH)
+}
