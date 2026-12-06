@@ -229,3 +229,61 @@ func backpressurePopAndAdaptiveCatchUpReportAccurateDrops() async throws {
     #expect(catchUp.droppedBeforeFrame == 1)
     #expect(catchUp.remainingBuffered == 1)
 }
+
+@Test
+func bufferPoolReusesSlotsHandlesExhaustionAndMatchesZeroCopyPixelBuffer() throws {
+    let pool = ScrollingFrameBufferPool(capacity: 2)
+    let b1 = try #require(pool.acquire(byteCount: 256))
+    let b2 = try #require(pool.acquire(byteCount: 256))
+    // 3rd concurrent acquire triggers exhaustion fallback without crashing
+    let b3 = try #require(pool.acquire(byteCount: 256))
+    #expect(pool.stats.exhaustions == 1)
+    b1.release()
+    b2.release()
+    b3.release()
+    #expect(pool.stats.availableCount == 2)
+
+    let b4 = try #require(pool.acquire(byteCount: 256))
+    #expect(pool.stats.reuses == 1)
+    b4.release()
+
+    // Odd-pixel 1x / 2x geometry parity
+    let odd1x = try #require(ScrollingFrameStreamEngine.computePixelGeometry(
+        sourceRect: ScreenRect(x: 11, y: 13, width: 799, height: 601),
+        displaySize: CGSize(width: 1920, height: 1080),
+        pointPixelScale: 1.0
+    ))
+    #expect(odd1x.pixelWidth == 799 && odd1x.pixelHeight == 601)
+
+    let odd2x = try #require(ScrollingFrameStreamEngine.computePixelGeometry(
+        sourceRect: ScreenRect(x: 11.5, y: 13.5, width: 799.5, height: 600.5),
+        displaySize: CGSize(width: 1440, height: 900),
+        pointPixelScale: 2.0
+    ))
+    #expect(odd2x.pixelWidth == 1599 && odd2x.pixelHeight == 1201)
+
+    // Zero-copy CVPixelBuffer vs pooled buffer withBGRABytes parity
+    var pb: CVPixelBuffer?
+    let attrs: [CFString: Any] = [kCVPixelBufferBytesPerRowAlignmentKey: 64]
+    #expect(CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess)
+    let pixelBuffer = try #require(pb)
+    CVPixelBufferLockBaseAddress(pixelBuffer, [])
+    let base = try #require(CVPixelBufferGetBaseAddress(pixelBuffer)).assumingMemoryBound(to: UInt8.self)
+    base[0] = 0x42; base[1] = 0x84; base[2] = 0xC6; base[3] = 0xFF
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+
+    let zcFrame = ScrollingCapturedFrame(
+        sequence: 1, timestampSeconds: 0, width: 16, height: 16,
+        bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer), scale: 2.0,
+        bgraPixels: Data(), pixelBufferBox: UncheckedPixelBufferBox(pixelBuffer)
+    )
+    let pooled = try #require(ScrollingFrameStreamEngine.extractTightBGRA(from: pixelBuffer, into: pool))
+    let poolFrame = ScrollingCapturedFrame(
+        sequence: 2, timestampSeconds: 0, width: pooled.width, height: pooled.height,
+        bytesPerRow: pooled.bytesPerRow, scale: 2.0, bgraPixels: Data(), pooledBuffer: pooled.pooled
+    )
+    let zcByte0 = zcFrame.withBGRABytes { ptr, _ in ptr.load(as: UInt8.self) }
+    let poolByte0 = poolFrame.withBGRABytes { ptr, _ in ptr.load(as: UInt8.self) }
+    #expect(zcByte0 == 0x42 && poolByte0 == 0x42)
+    poolFrame.pooledBuffer?.release()
+}

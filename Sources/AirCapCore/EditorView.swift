@@ -51,7 +51,9 @@ struct EditorView: View {
                 Button { store.rotate() } label: { Label("顺时针旋转 90°", systemImage: "rotate.right") }.help("顺时针旋转 90°")
                 Toggle(isOn: Binding(get: { store.isBackdropPanelActive }, set: { _ in withAnimation(.spring(duration: 0.25, bounce: 0.2)) { store.toggleBackdropPanel() } })) {
                     Label("背景美化", systemImage: store.document.backdrop != nil ? "sparkles.rectangle.stack.fill" : "sparkles.rectangle.stack")
-                }.help(store.document.backdrop == nil ? "开启背景美化" : (store.isBackdropPanelActive ? "收起背景设置" : "调整背景美化"))
+                }
+                .disabled(store.isTallImage)
+                .help(store.isTallImage ? "超长截图暂不支持背景美化" : (store.document.backdrop == nil ? "开启背景美化" : (store.isBackdropPanelActive ? "收起背景设置" : "调整背景美化")))
             }
             ToolbarSpacer(.fixed, placement: .principal)
             ToolbarItemGroup(placement: .principal) {

@@ -187,6 +187,11 @@ struct UIInvariantTests {
     func scrollingHUDStateMachineAndPlacementGeometry() {
         let model = ScrollingHUDModel()
         #expect(model.phase == .idle)
+        #expect(model.statusBadgeText == "准备中")
+
+        model.phase = .preparing
+        #expect(model.statusBadgeText == "准备中")
+        #expect(!model.isWarning)
 
         let initProg = ScrollingStitchProgress(
             status: .initialized, totalHeight: 800, width: 600, confidence: 1.0,
@@ -194,6 +199,7 @@ struct UIInvariantTests {
         )
         model.applyProgress(initProg, thumbnailImage: nil)
         #expect(model.phase == .capturing)
+        #expect(model.statusBadgeText == "拼接中")
         #expect(!model.isWarning)
 
         let appendedProg = ScrollingStitchProgress(
@@ -205,12 +211,23 @@ struct UIInvariantTests {
         #expect(model.phase == .capturing)
         #expect(model.confidencePercent == 96)
 
+        let inRangeProg = ScrollingStitchProgress(
+            status: .inCapturedRange(viewportY: 120, confidence: 0.95),
+            totalHeight: 1000, width: 600, confidence: 0.95,
+            stripCount: 2, safeBand: 0...799, spilledToDisk: false, isPaused: false, viewportY: 120
+        )
+        model.applyProgress(inRangeProg, thumbnailImage: nil)
+        #expect(model.phase == .inCapturedRange)
+        #expect(model.statusBadgeText == "已覆盖")
+        #expect(!model.isWarning)
+
         let recoveringProg = ScrollingStitchProgress(
             status: .recovering(confidence: 0.55, missCount: 1), totalHeight: 1000, width: 600, confidence: 0.96,
             stripCount: 2, safeBand: 0...799, spilledToDisk: false, isPaused: false
         )
         model.applyProgress(recoveringProg, thumbnailImage: nil)
         #expect(model.phase == .recovering)
+        #expect(model.statusBadgeText == "对齐中")
         #expect(!model.isWarning)
 
         let tooFastProg = ScrollingStitchProgress(
@@ -219,8 +236,9 @@ struct UIInvariantTests {
         )
         model.applyProgress(tooFastProg, thumbnailImage: nil)
         #expect(model.phase == .pausedTooFast)
+        #expect(model.statusBadgeText == "请放慢")
         #expect(model.isWarning)
-        #expect(model.statusHint.contains("缓慢向下滚动"))
+        #expect(model.statusHint.contains("缓慢滚动"))
 
         let rollbackProg = ScrollingStitchProgress(
             status: .rolledBack(deltaY: -60), totalHeight: 1000, width: 600, confidence: 0.94,
@@ -228,6 +246,7 @@ struct UIInvariantTests {
         )
         model.applyProgress(rollbackProg, thumbnailImage: nil)
         #expect(model.phase == .pausedRollback)
+        #expect(model.statusBadgeText == "已回滚")
         #expect(model.isWarning)
         #expect(model.statusHint.contains("回滚"))
 
@@ -279,5 +298,16 @@ struct UIInvariantTests {
 
         store.selectAnnotation(id: nil)
         #expect(store.nextCounterValue == 4)
+    }
+
+    @Test
+    func tallImageUsesFitWidthAutoZoomAndDisablesBackdrop() throws {
+        let tallImage = try makeTestImage(width: 800, height: 18_000)
+        let store = EditorStore(document: AnnotationDocument(image: tallImage, scale: 2.0))
+        #expect(store.isTallImage)
+        #expect(store.zoom >= 0.8 && store.zoom <= 1.0)
+        store.toggleBackdropPanel()
+        #expect(!store.isBackdropPanelActive)
+        #expect(store.document.backdrop == nil)
     }
 }

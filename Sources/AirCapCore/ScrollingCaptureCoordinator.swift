@@ -22,7 +22,9 @@ public struct ScrollingCaptureTarget: Sendable, Equatable {
 
 public enum ScrollingCapturePhase: Sendable, Equatable {
     case idle
+    case preparing
     case capturing
+    case inCapturedRange
     case recovering
     case pausedTooFast
     case pausedRollback
@@ -40,7 +42,7 @@ final class ScrollingHUDModel: ObservableObject {
     @Published var stripCount: Int = 0
     @Published var spilledToDisk: Bool = false
     @Published var thumbnail: NSImage?
-    @Published var statusHint: String = "请缓慢向下滚动目标区域"
+    @Published var statusHint: String = "正在准备捕捉…"
 
     var confidencePercent: Int {
         Int((min(1.0, max(0.0, confidence)) * 100.0).rounded())
@@ -48,6 +50,31 @@ final class ScrollingHUDModel: ObservableObject {
 
     var isWarning: Bool {
         phase == .pausedTooFast || phase == .pausedRollback || phase == .heightLimitReached
+    }
+
+    var statusBadgeText: String {
+        switch phase {
+        case .idle, .preparing: "准备中"
+        case .capturing: "拼接中"
+        case .inCapturedRange: "已覆盖"
+        case .recovering: "对齐中"
+        case .lowTexture: "纯色区"
+        case .pausedTooFast: "请放慢"
+        case .pausedRollback: "已回滚"
+        case .heightLimitReached: "已达上限"
+        case .finalizing: "合成中"
+        }
+    }
+
+    var statusBadgeColor: Color {
+        switch phase {
+        case .idle, .preparing, .lowTexture: .secondary
+        case .capturing: .green
+        case .inCapturedRange: .blue
+        case .recovering: .teal
+        case .pausedTooFast, .pausedRollback, .heightLimitReached: .orange
+        case .finalizing: .accentColor
+        }
     }
 
     func applyProgress(_ progress: ScrollingStitchProgress, thumbnailImage: CGImage?) {
@@ -65,25 +92,28 @@ final class ScrollingHUDModel: ObservableObject {
         }
 
         switch progress.status {
+        case .inCapturedRange:
+            phase = .inCapturedRange
+            statusHint = "正在查看已截取区域"
         case .recovering:
             phase = .recovering
             statusHint = "正在对齐画面…"
         case .tooFast:
             phase = .pausedTooFast
-            statusHint = "滚动稍快，请缓慢向下滚动"
+            statusHint = "滚动稍快，请缓慢滚动"
         case .rolledBack:
             phase = .pausedRollback
             statusHint = "检测到回滚，请继续向下滚动"
         case .lowTexture:
             phase = .lowTexture
-            statusHint = "纯色区域较多，继续向下滚动"
+            statusHint = "纯色区域较多，继续滚动"
         case .heightLimitReached:
             phase = .heightLimitReached
             statusHint = "已达最大高度，请点击完成"
-        case .initialized, .appended, .stationary:
+        case .initialized, .appended, .prepended, .stationary:
             if !progress.isPaused {
                 phase = .capturing
-                statusHint = "缓慢向下滚动，完成后点击 ✓"
+                statusHint = "上下滚动即可延展，完成后点击 ✓"
             }
         }
     }
@@ -104,12 +134,17 @@ private struct ScrollingCaptureHUDView: View {
                     Text("长截图")
                         .font(.system(size: 13, weight: .semibold))
                     Spacer(minLength: 6)
-                    Text("\(model.confidencePercent)%")
-                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(model.isWarning ? .orange : .green)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background((model.isWarning ? Color.orange : Color.green).opacity(0.14), in: Capsule())
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(model.statusBadgeColor)
+                            .frame(width: 6, height: 6)
+                        Text(model.statusBadgeText)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(model.statusBadgeColor)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(model.statusBadgeColor.opacity(0.14), in: Capsule())
                 }
 
                 Text("\(model.pixelWidth) × \(model.totalHeight) px")
@@ -275,7 +310,8 @@ public final class ScrollingCaptureCoordinator {
         startClock = .now
 
         let model = ScrollingHUDModel()
-        model.phase = .capturing
+        model.phase = .preparing
+        model.statusHint = "正在准备捕捉…"
         hudModel = model
 
         let border = ScrollingBorderOverlayPanel(selectionScreenRect: target.screenRect)
@@ -339,22 +375,22 @@ public final class ScrollingCaptureCoordinator {
                         : popped
                     let hadDrop = popped.droppedBeforeFrame > 0 || active.droppedBeforeFrame > 0
                     do {
-                        let progress: ScrollingStitchProgress = try active.frame.bgraPixels.withUnsafeBytes { raw in
-                            guard let base = raw.baseAddress else { throw ScrollingStitchError.invalidImage }
-                            return try stitch.appendBGRA(
+                        let progress: ScrollingStitchProgress = try active.frame.withBGRABytes { base, bpr in
+                            try stitch.appendBGRA(
                                 base,
                                 width: active.frame.width,
                                 height: active.frame.height,
-                                bytesPerRow: active.frame.bytesPerRow,
+                                bytesPerRow: bpr,
                                 hadBackpressureDrop: hadDrop
                             )
                         }
+                        active.frame.pooledBuffer?.release()
                         let now = ContinuousClock.now
                         let shouldRefreshThumb: Bool
                         switch progress.status {
                         case .initialized:
                             shouldRefreshThumb = true
-                        case .appended:
+                        case .appended, .prepended:
                             shouldRefreshThumb = lastThumbTime.duration(to: now) >= .milliseconds(100)
                         default:
                             shouldRefreshThumb = false

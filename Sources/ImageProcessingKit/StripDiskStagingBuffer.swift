@@ -46,9 +46,21 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         let height: Int
     }
 
+    private struct ProvisionalStrip {
+        let isHead: Bool
+        let rgbaPixels: Data
+        let height: Int
+        let overlapRows: Data?
+        let featherRows: Int
+    }
+
     private struct State {
-        var strips: [StripEntry] = []
-        var thumbnailSlices: [ThumbnailSlice] = []
+        // headStrips are stored in prepend order, so reversed() yields top-to-bottom order
+        var headStrips: [StripEntry] = []
+        var tailStrips: [StripEntry] = []
+        var headThumbnailSlices: [ThumbnailSlice] = []
+        var tailThumbnailSlices: [ThumbnailSlice] = []
+        var provisionalQueue: [ProvisionalStrip] = []
         var totalHeight: Int = 0
         var hasCreatedStagingDir = false
     }
@@ -85,22 +97,40 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     }
 
     public var totalHeight: Int {
+        lock.withLock { state in
+            state.totalHeight + state.provisionalQueue.reduce(0) { $0 + $1.height }
+        }
+    }
+
+    public var committedHeight: Int {
         lock.withLock { $0.totalHeight }
     }
 
     public var stripCount: Int {
-        lock.withLock { $0.strips.count }
+        lock.withLock { $0.headStrips.count + $0.tailStrips.count }
+    }
+
+    public var firstStripHeight: Int? {
+        lock.withLock { $0.headStrips.last?.height ?? $0.tailStrips.first?.height }
     }
 
     public var lastStripHeight: Int? {
-        lock.withLock { $0.strips.last?.height }
+        lock.withLock { $0.tailStrips.last?.height ?? $0.headStrips.first?.height }
+    }
+
+    public var hasProvisionalStrips: Bool {
+        lock.withLock { !$0.provisionalQueue.isEmpty }
+    }
+
+    public var provisionalHeight: Int {
+        lock.withLock { $0.provisionalQueue.reduce(0) { $0 + $1.height } }
     }
 
     public var spilledStripCount: Int {
-        lock.withLock {
-            $0.strips.reduce(into: 0) { count, entry in
-                if case .disk = entry.payload { count += 1 }
-            }
+        lock.withLock { state in
+            let h = state.headStrips.reduce(into: 0) { if case .disk = $1.payload { $0 += 1 } }
+            let t = state.tailStrips.reduce(into: 0) { if case .disk = $1.payload { $0 += 1 } }
+            return h + t
         }
     }
 
@@ -116,14 +146,14 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         let thumbSlice = makeThumbnailSlice(from: rgbaPixels, sourceHeight: height)
         let id = UUID()
         return try lock.withLock { state in
-            state.strips.append(StripEntry(id: id, height: height, payload: .memory(rgbaPixels)))
+            state.tailStrips.append(StripEntry(id: id, height: height, payload: .memory(rgbaPixels)))
             if let thumbSlice {
-                state.thumbnailSlices.append(thumbSlice)
+                state.tailThumbnailSlices.append(thumbSlice)
             }
             state.totalHeight += height
             try spillOldestIfNeeded(&state)
             let isSpilled: Bool
-            if let last = state.strips.last, case .disk = last.payload {
+            if let last = state.tailStrips.last, case .disk = last.payload {
                 isSpilled = true
             } else {
                 isSpilled = false
@@ -133,30 +163,189 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     }
 
     @discardableResult
+    public func prependStrip(rgbaPixels: Data, height: Int) throws -> StagedStripMetadata {
+        guard height > 0, rgbaPixels.count == height * bytesPerRow else {
+            throw StripStagingError.invalidDimensions
+        }
+        let thumbSlice = makeThumbnailSlice(from: rgbaPixels, sourceHeight: height)
+        let id = UUID()
+        return try lock.withLock { state in
+            state.headStrips.append(StripEntry(id: id, height: height, payload: .memory(rgbaPixels)))
+            if let thumbSlice {
+                state.headThumbnailSlices.append(thumbSlice)
+            }
+            state.totalHeight += height
+            try spillOldestIfNeeded(&state)
+            let isSpilled: Bool
+            if let last = state.headStrips.last, case .disk = last.payload {
+                isSpilled = true
+            } else {
+                isSpilled = false
+            }
+            return StagedStripMetadata(id: id, height: height, isSpilledToDisk: isSpilled)
+        }
+    }
+
+    // Memory-only delayed commit queue for provisional safe-band strips (never spills to disk)
+    public func stageProvisionalStrip(
+        isHead: Bool,
+        rgbaPixels: Data,
+        height: Int,
+        overlapRows: Data? = nil,
+        featherRows: Int = 0
+    ) throws {
+        guard height > 0, rgbaPixels.count == height * bytesPerRow else {
+            throw StripStagingError.invalidDimensions
+        }
+        lock.withLock { state in
+            state.provisionalQueue.append(
+                ProvisionalStrip(
+                    isHead: isHead,
+                    rgbaPixels: rgbaPixels,
+                    height: height,
+                    overlapRows: overlapRows,
+                    featherRows: featherRows
+                )
+            )
+        }
+    }
+
+    public func commitProvisionalQueue() throws {
+        let queued: [ProvisionalStrip] = lock.withLock { state in
+            let items = state.provisionalQueue
+            state.provisionalQueue.removeAll(keepingCapacity: true)
+            return items
+        }
+        for item in queued {
+            if item.isHead {
+                if let overlap = item.overlapRows, item.featherRows > 0 {
+                    _ = try? blendHeadRows(with: overlap, rowCount: item.featherRows)
+                }
+                _ = try prependStrip(rgbaPixels: item.rgbaPixels, height: item.height)
+            } else {
+                if let overlap = item.overlapRows, item.featherRows > 0 {
+                    _ = try? blendTailRows(with: overlap, rowCount: item.featherRows)
+                }
+                _ = try appendStrip(rgbaPixels: item.rgbaPixels, height: item.height)
+            }
+        }
+    }
+
+    public func discardProvisionalQueue() {
+        lock.withLock { state in
+            state.provisionalQueue.removeAll(keepingCapacity: false)
+        }
+    }
+
+    @discardableResult
     public func trimBottomRows(_ count: Int) throws -> Data? {
         guard count > 0 else { return nil }
         return try lock.withLock { state in
-            guard var last = state.strips.popLast(), count < last.height else {
+            if !state.tailStrips.isEmpty {
+                guard var last = state.tailStrips.popLast(), count < last.height else {
+                    throw StripStagingError.stripOutOfRange
+                }
+                let trimBytes = count * bytesPerRow
+                let oldData = try readStripData(last.payload)
+                let removed = Data(oldData.suffix(trimBytes))
+                let remaining = Data(oldData.prefix(oldData.count - trimBytes))
+                let newHeight = last.height - count
+                if case .disk(let url, _) = last.payload {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                last = StripEntry(id: last.id, height: newHeight, payload: .memory(remaining))
+                state.tailStrips.append(last)
+                state.totalHeight -= count
+                if !state.tailThumbnailSlices.isEmpty {
+                    state.tailThumbnailSlices.removeLast()
+                    if let rebuilt = makeThumbnailSlice(from: remaining, sourceHeight: newHeight) {
+                        state.tailThumbnailSlices.append(rebuilt)
+                    }
+                }
+                return removed
+            } else if !state.headStrips.isEmpty {
+                var first = state.headStrips.removeFirst()
+                guard count < first.height else {
+                    state.headStrips.insert(first, at: 0)
+                    throw StripStagingError.stripOutOfRange
+                }
+                let trimBytes = count * bytesPerRow
+                let oldData = try readStripData(first.payload)
+                let removed = Data(oldData.suffix(trimBytes))
+                let remaining = Data(oldData.prefix(oldData.count - trimBytes))
+                let newHeight = first.height - count
+                if case .disk(let url, _) = first.payload {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                first = StripEntry(id: first.id, height: newHeight, payload: .memory(remaining))
+                state.headStrips.insert(first, at: 0)
+                state.totalHeight -= count
+                if !state.headThumbnailSlices.isEmpty {
+                    state.headThumbnailSlices.removeFirst()
+                    if let rebuilt = makeThumbnailSlice(from: remaining, sourceHeight: newHeight) {
+                        state.headThumbnailSlices.insert(rebuilt, at: 0)
+                    }
+                }
+                return removed
+            } else {
                 throw StripStagingError.stripOutOfRange
             }
-            let trimBytes = count * bytesPerRow
-            let oldData = try readStripData(last.payload)
-            let removed = Data(oldData.suffix(trimBytes))
-            let remaining = Data(oldData.prefix(oldData.count - trimBytes))
-            let newHeight = last.height - count
-            if case .disk(let url, _) = last.payload {
-                try? FileManager.default.removeItem(at: url)
-            }
-            last = StripEntry(id: last.id, height: newHeight, payload: .memory(remaining))
-            state.strips.append(last)
-            state.totalHeight -= count
-            if !state.thumbnailSlices.isEmpty {
-                state.thumbnailSlices.removeLast()
-                if let rebuilt = makeThumbnailSlice(from: remaining, sourceHeight: newHeight) {
-                    state.thumbnailSlices.append(rebuilt)
+        }
+    }
+
+    @discardableResult
+    public func trimTopRows(_ count: Int) throws -> Data? {
+        guard count > 0 else { return nil }
+        return try lock.withLock { state in
+            if !state.headStrips.isEmpty {
+                guard var top = state.headStrips.popLast(), count < top.height else {
+                    throw StripStagingError.stripOutOfRange
                 }
+                let trimBytes = count * bytesPerRow
+                let oldData = try readStripData(top.payload)
+                let removed = Data(oldData.prefix(trimBytes))
+                let remaining = Data(oldData.suffix(oldData.count - trimBytes))
+                let newHeight = top.height - count
+                if case .disk(let url, _) = top.payload {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                top = StripEntry(id: top.id, height: newHeight, payload: .memory(remaining))
+                state.headStrips.append(top)
+                state.totalHeight -= count
+                if !state.headThumbnailSlices.isEmpty {
+                    state.headThumbnailSlices.removeLast()
+                    if let rebuilt = makeThumbnailSlice(from: remaining, sourceHeight: newHeight) {
+                        state.headThumbnailSlices.append(rebuilt)
+                    }
+                }
+                return removed
+            } else if !state.tailStrips.isEmpty {
+                var first = state.tailStrips.removeFirst()
+                guard count < first.height else {
+                    state.tailStrips.insert(first, at: 0)
+                    throw StripStagingError.stripOutOfRange
+                }
+                let trimBytes = count * bytesPerRow
+                let oldData = try readStripData(first.payload)
+                let removed = Data(oldData.prefix(trimBytes))
+                let remaining = Data(oldData.suffix(oldData.count - trimBytes))
+                let newHeight = first.height - count
+                if case .disk(let url, _) = first.payload {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                first = StripEntry(id: first.id, height: newHeight, payload: .memory(remaining))
+                state.tailStrips.insert(first, at: 0)
+                state.totalHeight -= count
+                if !state.tailThumbnailSlices.isEmpty {
+                    state.tailThumbnailSlices.removeFirst()
+                    if let rebuilt = makeThumbnailSlice(from: remaining, sourceHeight: newHeight) {
+                        state.tailThumbnailSlices.insert(rebuilt, at: 0)
+                    }
+                }
+                return removed
+            } else {
+                throw StripStagingError.stripOutOfRange
             }
-            return removed
         }
     }
 
@@ -165,7 +354,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             throw StripStagingError.invalidDimensions
         }
         try lock.withLock { state in
-            guard let last = state.strips.popLast() else {
+            guard let last = state.tailStrips.popLast() else {
                 throw StripStagingError.stripOutOfRange
             }
             var merged = try readStripData(last.payload)
@@ -174,13 +363,13 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 try? FileManager.default.removeItem(at: url)
             }
             let newHeight = last.height + rowCount
-            state.strips.append(StripEntry(id: last.id, height: newHeight, payload: .memory(merged)))
+            state.tailStrips.append(StripEntry(id: last.id, height: newHeight, payload: .memory(merged)))
             state.totalHeight += rowCount
-            if !state.thumbnailSlices.isEmpty {
-                state.thumbnailSlices.removeLast()
+            if !state.tailThumbnailSlices.isEmpty {
+                state.tailThumbnailSlices.removeLast()
             }
             if let rebuilt = makeThumbnailSlice(from: merged, sourceHeight: newHeight) {
-                state.thumbnailSlices.append(rebuilt)
+                state.tailThumbnailSlices.append(rebuilt)
             }
         }
     }
@@ -191,7 +380,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             return nil
         }
         return try lock.withLock { state in
-            guard let last = state.strips.last, last.height >= rowCount else {
+            guard let last = state.tailStrips.last, last.height >= rowCount else {
                 return nil
             }
             var data = try readStripData(last.payload)
@@ -219,8 +408,52 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             if case .disk(let url, _) = last.payload {
                 try? FileManager.default.removeItem(at: url)
             }
-            state.strips[state.strips.count - 1].payload = .memory(data)
+            state.tailStrips[state.tailStrips.count - 1].payload = .memory(data)
             return originalTail
+        }
+    }
+
+    @discardableResult
+    public func blendHeadRows(with overlapRows: Data, rowCount: Int) throws -> Data? {
+        guard rowCount > 0, overlapRows.count == rowCount * bytesPerRow else {
+            return nil
+        }
+        return try lock.withLock { state in
+            let isHead = !state.headStrips.isEmpty
+            let targetOpt = isHead ? state.headStrips.last : state.tailStrips.first
+            guard let target = targetOpt, target.height >= rowCount else {
+                return nil
+            }
+            var data = try readStripData(target.payload)
+            let headByteCount = rowCount * bytesPerRow
+            let originalHead = Data(data.prefix(headByteCount))
+
+            data.withUnsafeMutableBytes { dstRaw in
+                overlapRows.withUnsafeBytes { srcRaw in
+                    let dst = dstRaw.bindMemory(to: UInt8.self)
+                    let src = srcRaw.bindMemory(to: UInt8.self)
+                    for row in 0..<rowCount {
+                        // Topmost row gets strongest blend toward new head strip
+                        let alpha = Double(rowCount - row) / Double(rowCount + 1)
+                        let invAlpha = 1.0 - alpha
+                        let rowBase = row * bytesPerRow
+                        for i in 0..<bytesPerRow {
+                            let blended = Double(dst[rowBase + i]) * invAlpha + Double(src[rowBase + i]) * alpha
+                            dst[rowBase + i] = UInt8(min(255, max(0, Int(blended.rounded()))))
+                        }
+                    }
+                }
+            }
+
+            if case .disk(let url, _) = target.payload {
+                try? FileManager.default.removeItem(at: url)
+            }
+            if isHead {
+                state.headStrips[state.headStrips.count - 1].payload = .memory(data)
+            } else {
+                state.tailStrips[0].payload = .memory(data)
+            }
+            return originalHead
         }
     }
 
@@ -229,7 +462,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             throw StripStagingError.invalidDimensions
         }
         try lock.withLock { state in
-            guard let last = state.strips.last, last.height >= rowCount else {
+            guard let last = state.tailStrips.last, last.height >= rowCount else {
                 throw StripStagingError.stripOutOfRange
             }
             var data = try readStripData(last.payload)
@@ -238,29 +471,31 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             if case .disk(let url, _) = last.payload {
                 try? FileManager.default.removeItem(at: url)
             }
-            state.strips[state.strips.count - 1].payload = .memory(data)
+            state.tailStrips[state.tailStrips.count - 1].payload = .memory(data)
         }
     }
 
     @discardableResult
     public func undoLastStrip() -> Bool {
         lock.withLock { state in
-            guard state.strips.count > 1, let removed = state.strips.popLast() else {
+            guard state.tailStrips.count > 1, let removed = state.tailStrips.popLast() else {
                 return false
             }
             if case .disk(let url, _) = removed.payload {
                 try? FileManager.default.removeItem(at: url)
             }
             state.totalHeight -= removed.height
-            if state.thumbnailSlices.count > state.strips.count {
-                state.thumbnailSlices.removeLast()
+            if state.tailThumbnailSlices.count > state.tailStrips.count {
+                state.tailThumbnailSlices.removeLast()
             }
             return true
         }
     }
 
     public func makeThumbnailImage() -> CGImage? {
-        let snapshot = lock.withLock { $0.thumbnailSlices }
+        let snapshot: [ThumbnailSlice] = lock.withLock { state in
+            Array(state.headThumbnailSlices.reversed()) + state.tailThumbnailSlices
+        }
         guard !snapshot.isEmpty else { return nil }
         let thumbW = snapshot[0].width
         let rawTotalH = snapshot.reduce(0) { $0 + $1.height }
@@ -318,10 +553,21 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         return ctx.makeImage()
     }
 
-    public func assembleImage(appendingFooter footerRGBA: Data? = nil, footerHeight: Int = 0) throws -> CGImage {
-        let validFooterHeight = (footerRGBA != nil && footerHeight > 0 && footerRGBA?.count == footerHeight * bytesPerRow) ? footerHeight : 0
-        let (strips, totalStripHeight) = lock.withLock { ($0.strips, $0.totalHeight) }
-        let finalHeight = totalStripHeight + validFooterHeight
+    public func assembleImage(
+        prependingHeader headerRGBA: Data? = nil,
+        headerHeight: Int = 0,
+        appendingFooter footerRGBA: Data? = nil,
+        footerHeight: Int = 0
+    ) throws -> CGImage {
+        if hasProvisionalStrips {
+            try? commitProvisionalQueue()
+        }
+        let validHeaderH = (headerRGBA != nil && headerHeight > 0 && headerRGBA?.count == headerHeight * bytesPerRow) ? headerHeight : 0
+        let validFooterH = (footerRGBA != nil && footerHeight > 0 && footerRGBA?.count == footerHeight * bytesPerRow) ? footerHeight : 0
+        let (orderedStrips, totalStripHeight) = lock.withLock { state in
+            (Array(state.headStrips.reversed()) + state.tailStrips, state.totalHeight)
+        }
+        let finalHeight = validHeaderH + totalStripHeight + validFooterH
         guard finalHeight > 0 else {
             throw StripStagingError.imageAssemblyFailed
         }
@@ -332,12 +578,20 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 throw StripStagingError.imageAssemblyFailed
             }
             var byteOffset = 0
-            for entry in strips {
+            if validHeaderH > 0, let headerRGBA {
+                headerRGBA.withUnsafeBytes { headerRaw in
+                    if let src = headerRaw.baseAddress {
+                        memcpy(dstBase.advanced(by: byteOffset), src, headerRGBA.count)
+                    }
+                }
+                byteOffset += headerRGBA.count
+            }
+            for entry in orderedStrips {
                 let expectedBytes = entry.height * bytesPerRow
                 try copyPayload(entry.payload, expectedBytes: expectedBytes, into: dstBase.advanced(by: byteOffset))
                 byteOffset += expectedBytes
             }
-            if validFooterHeight > 0, let footerRGBA {
+            if validFooterH > 0, let footerRGBA {
                 footerRGBA.withUnsafeBytes { footerRaw in
                     if let src = footerRaw.baseAddress {
                         memcpy(dstBase.advanced(by: byteOffset), src, footerRGBA.count)
@@ -349,16 +603,27 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         return try makeSRGBImage(from: assembled, width: width, height: finalHeight)
     }
 
-    public func assembleTiles(tileHeight: Int = 4096, appendingFooter footerRGBA: Data? = nil, footerHeight: Int = 0) throws -> [CGImage] {
+    public func assembleTiles(
+        tileHeight: Int = 4096,
+        prependingHeader headerRGBA: Data? = nil,
+        headerHeight: Int = 0,
+        appendingFooter footerRGBA: Data? = nil,
+        footerHeight: Int = 0
+    ) throws -> [CGImage] {
+        if hasProvisionalStrips {
+            try? commitProvisionalQueue()
+        }
         let clampedTileHeight = max(256, tileHeight)
-        let validFooterHeight = (footerRGBA != nil && footerHeight > 0 && footerRGBA?.count == footerHeight * bytesPerRow) ? footerHeight : 0
-        let (strips, totalStripHeight) = lock.withLock { ($0.strips, $0.totalHeight) }
-        let finalHeight = totalStripHeight + validFooterHeight
+        let validHeaderH = (headerRGBA != nil && headerHeight > 0 && headerRGBA?.count == headerHeight * bytesPerRow) ? headerHeight : 0
+        let validFooterH = (footerRGBA != nil && footerHeight > 0 && footerRGBA?.count == footerHeight * bytesPerRow) ? footerHeight : 0
+        let (orderedStrips, totalStripHeight) = lock.withLock { state in
+            (Array(state.headStrips.reversed()) + state.tailStrips, state.totalHeight)
+        }
+        let finalHeight = validHeaderH + totalStripHeight + validFooterH
         guard finalHeight > 0 else {
             throw StripStagingError.imageAssemblyFailed
         }
 
-        // Build lightweight row sources mapped over the strips + optional footer
         var sourceOffset = 0
         struct RowSpan {
             let startY: Int
@@ -366,13 +631,17 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             let payload: Payload
         }
         var spans: [RowSpan] = []
-        spans.reserveCapacity(strips.count + 1)
-        for entry in strips {
+        spans.reserveCapacity(orderedStrips.count + 2)
+        if validHeaderH > 0, let headerRGBA {
+            spans.append(RowSpan(startY: sourceOffset, height: validHeaderH, payload: .memory(headerRGBA)))
+            sourceOffset += validHeaderH
+        }
+        for entry in orderedStrips {
             spans.append(RowSpan(startY: sourceOffset, height: entry.height, payload: entry.payload))
             sourceOffset += entry.height
         }
-        if validFooterHeight > 0, let footerRGBA {
-            spans.append(RowSpan(startY: sourceOffset, height: validFooterHeight, payload: .memory(footerRGBA)))
+        if validFooterH > 0, let footerRGBA {
+            spans.append(RowSpan(startY: sourceOffset, height: validFooterH, payload: .memory(footerRGBA)))
         }
 
         var tiles: [CGImage] = []
@@ -409,8 +678,11 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     public func purge() {
         let dirToDelete: URL? = lock.withLock { state in
-            state.strips.removeAll()
-            state.thumbnailSlices.removeAll()
+            state.headStrips.removeAll()
+            state.tailStrips.removeAll()
+            state.headThumbnailSlices.removeAll()
+            state.tailThumbnailSlices.removeAll()
+            state.provisionalQueue.removeAll()
             state.totalHeight = 0
             let hadDir = state.hasCreatedStagingDir
             state.hasCreatedStagingDir = false
@@ -423,48 +695,62 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     private func spillOldestIfNeeded(_ state: inout State) throws {
         guard state.totalHeight > spillThresholdPixels else { return }
-        var inMemoryIndices: [Int] = []
-        for (idx, entry) in state.strips.enumerated() {
-            if case .memory = entry.payload {
-                inMemoryIndices.append(idx)
-            }
-        }
-        guard inMemoryIndices.count > maxInMemoryReferenceStrips else { return }
-        let spillCount = inMemoryIndices.count - maxInMemoryReferenceStrips
-        try ensureStagingDirectory(&state)
 
-        for idx in inMemoryIndices.prefix(spillCount) {
-            guard case .memory(let data) = state.strips[idx].payload else { continue }
-            let fileURL = stagingDirectoryURL.appendingPathComponent("\(state.strips[idx].id.uuidString).rgba")
-            let fd = open(fileURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
-            guard fd >= 0 else {
-                throw StripStagingError.diskWriteFailed
-            }
-            var writeOK = true
-            data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else {
-                    writeOK = false
-                    return
-                }
-                var written = 0
-                let total = data.count
-                while written < total {
-                    let n = Darwin.write(fd, base.advanced(by: written), total - written)
-                    if n <= 0 {
-                        if errno == EINTR { continue }
-                        writeOK = false
-                        break
-                    }
-                    written += n
-                }
-            }
-            close(fd)
-            guard writeOK else {
-                try? FileManager.default.removeItem(at: fileURL)
-                throw StripStagingError.diskWriteFailed
-            }
-            state.strips[idx].payload = .disk(fileURL, byteCount: data.count)
+        // Keep at most maxInMemoryReferenceStrips in RAM across both head & tail ends
+        var inMemoryTail: [Int] = []
+        for (idx, entry) in state.tailStrips.enumerated() {
+            if case .memory = entry.payload { inMemoryTail.append(idx) }
         }
+        let keepTail = max(1, maxInMemoryReferenceStrips - (state.headStrips.isEmpty ? 0 : 1))
+        if inMemoryTail.count > keepTail {
+            try ensureStagingDirectory(&state)
+            for idx in inMemoryTail.prefix(inMemoryTail.count - keepTail) {
+                try spillStripEntry(&state.tailStrips[idx])
+            }
+        }
+
+        var inMemoryHead: [Int] = []
+        for (idx, entry) in state.headStrips.enumerated() {
+            if case .memory = entry.payload { inMemoryHead.append(idx) }
+        }
+        let keepHead = max(1, maxInMemoryReferenceStrips / 2)
+        if inMemoryHead.count > keepHead {
+            try ensureStagingDirectory(&state)
+            for idx in inMemoryHead.prefix(inMemoryHead.count - keepHead) {
+                try spillStripEntry(&state.headStrips[idx])
+            }
+        }
+    }
+
+    private func spillStripEntry(_ entry: inout StripEntry) throws {
+        guard case .memory(let data) = entry.payload else { return }
+        let fileURL = stagingDirectoryURL.appendingPathComponent("\(entry.id.uuidString).rgba")
+        let fd = open(fileURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        guard fd >= 0 else { throw StripStagingError.diskWriteFailed }
+        var writeOK = true
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else {
+                writeOK = false
+                return
+            }
+            var written = 0
+            let total = data.count
+            while written < total {
+                let n = Darwin.write(fd, base.advanced(by: written), total - written)
+                if n <= 0 {
+                    if errno == EINTR { continue }
+                    writeOK = false
+                    break
+                }
+                written += n
+            }
+        }
+        close(fd)
+        guard writeOK else {
+            try? FileManager.default.removeItem(at: fileURL)
+            throw StripStagingError.diskWriteFailed
+        }
+        entry.payload = .disk(fileURL, byteCount: data.count)
     }
 
     private func ensureStagingDirectory(_ state: inout State) throws {

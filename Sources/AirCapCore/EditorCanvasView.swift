@@ -16,27 +16,37 @@ struct EditorCanvasRepresentable: NSViewRepresentable {
         }
         let scroll = ZoomableScrollView(); scroll.editorStore = store
         let clip = CenteringClipView(); clip.drawsBackground = false; clip.automaticallyAdjustsContentInsets = false
+        clip.postsBoundsChangedNotifications = true
         clip.contentInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12); scroll.contentView = clip
         scroll.automaticallyAdjustsContentInsets = false; scroll.contentInsets = clip.contentInsets
         scroll.borderType = .noBorder; scroll.scrollerStyle = .overlay; scroll.drawsBackground = false
         scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = true; scroll.autohidesScrollers = true
         scroll.documentView = canvas
+        canvas.observeScrollClipView(clip)
         return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         (scroll as? ZoomableScrollView)?.editorStore = store
         guard let canvas = scroll.documentView as? EditorCanvasView else { return }
-        canvas.store = store; wire(canvas); canvas.syncInlineEditorLifecycle()
+        canvas.store = store; wire(canvas); canvas.syncInlineEditorLifecycle(); canvas.syncLayerMode()
         let size = store.document.canvasSize, target = NSRect(x: 0, y: 0, width: size.width * store.zoom, height: size.height * store.zoom)
         if canvas.frame.size != target.size {
             let clip = scroll.contentView, old = canvas.frame.size, ob = clip.bounds
+            let isInitialSize = old.width <= 1 && old.height <= 1
             canvas.frame = target
             var prop = clip.bounds
-            prop.origin = NSPoint(x: target.width * (old.width > 0 ? ob.midX / old.width : 0.5) - prop.width / 2, y: target.height * (old.height > 0 ? ob.midY / old.height : 0.5) - prop.height / 2)
+            if isInitialSize && store.isTallImage {
+                prop.origin = NSPoint(
+                    x: target.width * 0.5 - prop.width / 2,
+                    y: max(0, target.height - prop.height + clip.contentInsets.top)
+                )
+            } else {
+                prop.origin = NSPoint(x: target.width * (old.width > 0 ? ob.midX / old.width : 0.5) - prop.width / 2, y: target.height * (old.height > 0 ? ob.midY / old.height : 0.5) - prop.height / 2)
+            }
             clip.setBoundsOrigin(clip.constrainBoundsRect(prop).origin); scroll.reflectScrolledClipView(clip); clip.needsDisplay = true
         }
-        canvas.syncLiveTextOverlay(); canvas.needsDisplay = true
+        canvas.syncLiveTextOverlay(); canvas.invalidateCanvas()
     }
 
     private func wire(_ canvas: EditorCanvasView) {
@@ -81,8 +91,17 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     var store: EditorStore!
     private let liveTextController = LiveTextOverlayController()
     private var hoveredTranslationBlockID: UUID?, hoverTrackingArea: NSTrackingArea?
+    private var tiledBaseView: TiledBaseImageView?
+    private var vectorOverlayView: ViewportVectorOverlayView?
+    private var boundsObserver: NSObjectProtocol?
     private lazy var interactionEngine = CanvasInteractionEngine(supportsCropAndEffects: true, docToView: { [weak self] in self?.viewPoint($0) ?? .zero }, docRectToView: { [weak self] in self?.viewRect($0) ?? .zero }, zoomProvider: { [weak self] in self?.store?.zoom ?? 1.0 })
-    private lazy var textSession = InlineTextSession(hostView: self, storeProvider: { [weak self] in self?.store }, docToView: { [weak self] in self?.viewPoint($0) ?? .zero }, containerBounds: { [weak self] in self?.bounds ?? .zero }, zoomProvider: { [weak self] in self?.store?.zoom ?? 1.0 }, onNeedsDisplay: { [weak self] in self?.needsDisplay = true })
+    private lazy var textSession = InlineTextSession(hostView: self, storeProvider: { [weak self] in self?.store }, docToView: { [weak self] in self?.viewPoint($0) ?? .zero }, containerBounds: { [weak self] in self?.bounds ?? .zero }, zoomProvider: { [weak self] in self?.store?.zoom ?? 1.0 }, onNeedsDisplay: { [weak self] in self?.invalidateCanvas() })
+
+    isolated deinit {
+        if let boundsObserver {
+            NotificationCenter.default.removeObserver(boundsObserver)
+        }
+    }
 
     public override var acceptsFirstResponder: Bool { true }
     public override var isOpaque: Bool { store?.document.backdrop == nil }
@@ -90,6 +109,68 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     func syncInlineEditorLifecycle() { textSession.syncLifecycle() }
     func commitInlineTextEditing() { textSession.commit() }
     func cancelInlineTextEditing() { textSession.cancel() }
+
+    func observeScrollClipView(_ clip: NSClipView) {
+        if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
+        boundsObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: clip,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncVectorOverlayViewport()
+            }
+        }
+    }
+
+    func syncLayerMode() {
+        guard let store else { return }
+        if store.isTallImage {
+            let base: TiledBaseImageView
+            if let existing = tiledBaseView {
+                base = existing
+            } else {
+                let created = TiledBaseImageView(frame: bounds)
+                created.autoresizingMask = [.width, .height]
+                addSubview(created, positioned: .below, relativeTo: subviews.first)
+                tiledBaseView = created
+                base = created
+            }
+            base.updateImage(store.document.image, boundsSize: bounds.size)
+
+            if vectorOverlayView == nil {
+                let overlay = ViewportVectorOverlayView(frame: enclosingScrollView?.documentVisibleRect ?? bounds)
+                overlay.drawOverlay = { [weak self] canvasRect, visibleRect in
+                    self?.drawVectorContents(in: canvasRect, visibleRect: visibleRect)
+                }
+                addSubview(overlay, positioned: .above, relativeTo: base)
+                vectorOverlayView = overlay
+            }
+            syncVectorOverlayViewport()
+        } else {
+            tiledBaseView?.removeFromSuperview(); tiledBaseView = nil
+            vectorOverlayView?.removeFromSuperview(); vectorOverlayView = nil
+        }
+    }
+
+    func syncVectorOverlayViewport() {
+        guard let vectorOverlayView else { return }
+        let vis = enclosingScrollView?.documentVisibleRect ?? bounds
+        let clamped = vis.intersection(bounds)
+        if !clamped.isNull, clamped.width > 0, clamped.height > 0, vectorOverlayView.frame != clamped {
+            vectorOverlayView.frame = clamped
+        }
+        vectorOverlayView.needsDisplay = true
+    }
+
+    func invalidateCanvas() {
+        if store?.isTallImage == true {
+            syncLayerMode()
+            vectorOverlayView?.needsDisplay = true
+        } else {
+            needsDisplay = true
+        }
+    }
 
     func syncLiveTextOverlay() {
         guard let store else { return }
@@ -105,18 +186,40 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     }
 
     public override func draw(_ dirtyRect: NSRect) {
+        guard store?.isTallImage != true else { return }
         PerfMetrics.measure("canvas.draw") {
             if store.document.backdrop == nil { NSColor.white.setFill(); bounds.fill() }
             AnnotationRenderer.draw(document: store.document, in: bounds, zoom: store.zoom, selectedID: store.selectedID, hiddenID: textSession.activeAnnotationID, visibleRect: dirtyRect)
-            if store.isTranslationActive, !store.translationStore.showingOriginal, !store.translationStore.blocks.isEmpty {
-                TranslationOverlayRenderer.draw(blocks: store.translationStore.blocks, in: baseImageViewRect(), hoveredID: hoveredTranslationBlockID)
-            } else {
-                if let rect = interactionEngine.dragRect ?? store.pendingCrop {
-                    NSColor.systemGreen.withAlphaComponent(0.12).setFill(); viewRect(rect).fill()
-                    NSColor.systemGreen.setStroke(); let p = NSBezierPath(rect: viewRect(rect)); p.lineWidth = 2; p.setLineDash([6, 4], count: 2, phase: 0); p.stroke()
-                }
-                if !textSession.isActive, store.tool != .crop { interactionEngine.drawHandles(for: store) }
+            drawVectorOverlaysAfterBase()
+        }
+    }
+
+    private func drawVectorContents(in canvasRect: NSRect, visibleRect: NSRect) {
+        AnnotationRenderer.drawVectorOverlay(
+            document: store.document,
+            in: canvasRect,
+            zoom: store.zoom,
+            selectedID: store.selectedID,
+            hiddenID: textSession.activeAnnotationID,
+            visibleRect: visibleRect
+        )
+        NSGraphicsContext.saveGraphicsState()
+        let xform = NSAffineTransform()
+        xform.translateX(by: canvasRect.minX, yBy: canvasRect.minY)
+        xform.concat()
+        drawVectorOverlaysAfterBase()
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    private func drawVectorOverlaysAfterBase() {
+        if store.isTranslationActive, !store.translationStore.showingOriginal, !store.translationStore.blocks.isEmpty {
+            TranslationOverlayRenderer.draw(blocks: store.translationStore.blocks, in: baseImageViewRect(), hoveredID: hoveredTranslationBlockID)
+        } else {
+            if let rect = interactionEngine.dragRect ?? store.pendingCrop {
+                NSColor.systemGreen.withAlphaComponent(0.12).setFill(); viewRect(rect).fill()
+                NSColor.systemGreen.setStroke(); let p = NSBezierPath(rect: viewRect(rect)); p.lineWidth = 2; p.setLineDash([6, 4], count: 2, phase: 0); p.stroke()
             }
+            if !textSession.isActive, store.tool != .crop { interactionEngine.drawHandles(for: store) }
         }
     }
 
@@ -161,11 +264,11 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
 
     public override func mouseDragged(with event: NSEvent) {
         guard !store.isLiveTextActive && !store.isTranslationActive else { return }
-        interactionEngine.update(to: documentPoint(event), square: event.modifierFlags.contains(.shift), in: store); needsDisplay = true
+        interactionEngine.update(to: documentPoint(event), square: event.modifierFlags.contains(.shift), in: store); invalidateCanvas()
     }
     public override func mouseUp(with event: NSEvent) {
         guard !store.isLiveTextActive && !store.isTranslationActive else { return }
-        interactionEngine.finish(in: store, isInlineTextActive: textSession.isActive); needsDisplay = true
+        interactionEngine.finish(in: store, isInlineTextActive: textSession.isActive); invalidateCanvas()
     }
 
     public func performVerificationDrag(from start: CGPoint, to end: CGPoint) { runVerificationStroke(from: start, to: end) }
@@ -214,4 +317,82 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         return CGRect(x: b.padding / max(1, c.width), y: b.padding / max(1, c.height), width: base.width / max(1, c.width), height: base.height / max(1, c.height))
     }
     public func textSelectionDidChange(_ overlayView: ImageAnalysisOverlayView) { store?.liveTextSelectedText = overlayView.selectedText }
+}
+
+private final class TiledBaseLayerDelegate: NSObject, CALayerDelegate {
+    var image: CGImage?
+
+    func draw(_ layer: CALayer, in ctx: CGContext) {
+        guard let image else { return }
+        let bounds = layer.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let clipBox = ctx.boundingBoxOfClipPath
+        let totalH = Double(image.height)
+        ctx.saveGState()
+        ctx.interpolationQuality = .high
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+        for range in AnnotationRenderer.verticalTileRanges(forHeight: image.height) {
+            let fracTop = Double(range.lowerBound) / totalH
+            let fracH = Double(range.count) / totalH
+            let tileRect = NSRect(
+                x: 0,
+                y: bounds.height - (fracTop + fracH) * bounds.height,
+                width: bounds.width,
+                height: fracH * bounds.height
+            )
+            if tileRect.intersects(clipBox) {
+                AnnotationRenderer.drawVerticalTileSlice(image: image, startY: range.lowerBound, height: range.count, in: tileRect)
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        ctx.restoreGState()
+    }
+}
+
+private final class TiledBaseImageView: NSView {
+    private let tiledDelegate = TiledBaseLayerDelegate()
+    private var lastImageID: ObjectIdentifier?
+    private var lastBoundsSize: CGSize = .zero
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func makeBackingLayer() -> CALayer {
+        let tiled = CATiledLayer()
+        tiled.tileSize = CGSize(width: 1024, height: 1024)
+        tiled.levelsOfDetail = 4
+        tiled.levelsOfDetailBias = 2
+        tiled.delegate = tiledDelegate
+        tiled.backgroundColor = NSColor.white.cgColor
+        return tiled
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func updateImage(_ image: CGImage, boundsSize: CGSize) {
+        let id = ObjectIdentifier(image)
+        tiledDelegate.image = image
+        if lastImageID != id || lastBoundsSize != boundsSize {
+            lastImageID = id
+            lastBoundsSize = boundsSize
+            layer?.setNeedsDisplay()
+        }
+    }
+}
+
+private final class ViewportVectorOverlayView: NSView {
+    var drawOverlay: ((NSRect, NSRect) -> Void)?
+    override var isOpaque: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let superBounds = superview?.bounds, superBounds.width > 0, superBounds.height > 0 else { return }
+        let canvasRect = NSRect(x: -frame.minX, y: -frame.minY, width: superBounds.width, height: superBounds.height)
+        drawOverlay?(canvasRect, bounds)
+    }
 }

@@ -72,6 +72,7 @@ public final class EditorStore: ObservableObject {
     public private(set) var isAutoFitZoom = true
     private var lastViewportSize: CGSize = .zero
 
+    public var isTallImage: Bool { document.image.height > 8192 || document.image.width > 8192 }
     var maxAutoFitZoom: Double { min(3.0, max(2.0, document.scale * 1.5)) }
     public var backdropPaddingRange: ClosedRange<Double> { BackdropPalette.paddingRange(for: document.baseCanvasSize) }
     public var canUndo: Bool { history.canUndo }
@@ -81,7 +82,11 @@ public final class EditorStore: ObservableObject {
     public init(document: AnnotationDocument) {
         self.document = document
         let sz = document.canvasSize, cap = min(3.0, max(2.0, document.scale * 1.5))
-        self.zoom = min(cap, max(0.25, min(860.0 / max(1.0, sz.width), 380.0 / max(1.0, sz.height))))
+        if sz.height > sz.width * 2.2 {
+            self.zoom = min(1.0, max(0.25, 860.0 / max(1.0, sz.width)))
+        } else {
+            self.zoom = min(cap, max(0.25, min(860.0 / max(1.0, sz.width), 380.0 / max(1.0, sz.height))))
+        }
         self.nextCounterValue = document.nextCounterNumber()
         let r = BackdropPalette.paddingRange(for: document.baseCanvasSize)
         self.backdropPadding = (r.lowerBound + (r.upperBound - r.lowerBound) * 0.35).rounded()
@@ -96,7 +101,12 @@ public final class EditorStore: ObservableObject {
         lastViewportSize = viewportSize
         guard isAutoFitZoom else { return }
         let s = document.canvasSize
-        let target = min(maxAutoFitZoom, max(0.25, min(max(120.0, viewportSize.width - 24) / max(1.0, s.width), max(120.0, viewportSize.height - 24) / max(1.0, s.height))))
+        let target: Double
+        if s.height > s.width * 2.2 {
+            target = min(1.0, max(0.25, max(120.0, viewportSize.width - 36) / max(1.0, s.width)))
+        } else {
+            target = min(maxAutoFitZoom, max(0.25, min(max(120.0, viewportSize.width - 24) / max(1.0, s.width), max(120.0, viewportSize.height - 24) / max(1.0, s.height))))
+        }
         if abs(zoom - target) > 0.005 { zoom = target; bumpRevision() }
     }
 
@@ -132,6 +142,7 @@ public final class EditorStore: ObservableObject {
     }
 
     public func toggleBackdropPanel() {
+        guard !isTallImage else { return }
         commitPendingInlineTextIfNeeded()
         if document.backdrop == nil { setBackdropEnabled(true) }
         if !isBackdropPanelActive { deactivateModes(except: .backdrop); isBackdropPanelActive = true; selectedID = nil; pendingCrop = nil }

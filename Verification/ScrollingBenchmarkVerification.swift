@@ -116,8 +116,8 @@ extension CaptureStore {
             }
             stripeStitcher.cancel()
 
-            // Suite 8: recovering(2) -> tooFast(3rd) + recovery + rollback
-            let guardStitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
+            // Suite 8: recovering(2) -> tooFast(3rd) + recovery + rollback (unidirectional mode)
+            let guardStitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0, allowBidirectional: false))
             _ = try appendBGRAFrame(try cropTopDown(normalMaster, y: 0, height: vpH), to: guardStitcher)
             _ = try appendBGRAFrame(try cropTopDown(normalMaster, y: 240, height: vpH), to: guardStitcher)
             let farImg = try cropTopDown(normalMaster, y: 7800, height: vpH)
@@ -175,9 +175,37 @@ extension CaptureStore {
                 throw ScrollingBenchmarkError.routingFailed
             }
 
+            // Suite 10: Bi-directional (down -> up past origin -> Loop Closure snap) + Shadow Mode Telemetry at 1600x1400
+            let biMaster = try makeBenchmarkMaster(width: w, height: 5600)
+            let biOffsets = [1400, 1760, 2120, 1760, 1400, 1040, 680, 320, 680, 1040, 1400, 2120, 2600]
+            let biStitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0, allowBidirectional: true))
+            for off in biOffsets {
+                _ = try appendBGRAFrame(try cropTopDown(biMaster, y: off, height: vpH), to: biStitcher)
+            }
+            let biTel = biStitcher.telemetry
+            let biOut = try biStitcher.finalize()
+            let biExpectedH = (2600 + vpH) - 320
+            guard abs(biOut.height - biExpectedH) <= 2, biTel.loopClosureSnaps > 0 else {
+                throw ScrollingBenchmarkError.accuracyFailed("双向+闭环校正异常: h=\(biOut.height) expected=\(biExpectedH) snaps=\(biTel.loopClosureSnaps)")
+            }
+
+            // Suite 11: Odd-pixel 1599x1399 (2x Retina)
+            let oddMaster = try makeBenchmarkMaster(width: 1599, height: 3201)
+            let oddStitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
+            for off in [0, 340, 680, 1020, 1360, 1802] {
+                _ = try appendBGRAFrame(try cropTopDown(oddMaster, y: off, height: 1399), to: oddStitcher)
+            }
+            let oddOut = try oddStitcher.finalize()
+            guard oddOut.width == 1599, abs(oddOut.height - 3201) <= 2 else {
+                throw ScrollingBenchmarkError.accuracyFailed("奇数像素选区异常: \(oddOut.width)x\(oddOut.height)")
+            }
+
+            // Suite 12: Zero-Copy CVPixelBuffer vs Small BufferPool A/B benchmark at 1600x1400
+            let abResult = try runBufferPoolVsZeroCopyAB(master: normalMaster, offsets: [0, 220, 440, 660, 880, 1100, 1320], viewportH: vpH)
+
             let msg = String(
-                format: "滚动长截图离线压测通过：1600×1400 2× P50 %.2f ms / P95 %.2f ms；静止 P95 %.2f ms；快滚 P95 %.2f ms；9 项正确性与 18000 px 磁盘分片清理通过\n",
-                normalRes.p50Ms, normalRes.p95Ms, statRes.steadyP95Ms, fastRes.p95Ms
+                format: "滚动长截图离线压测通过：1600×1400 2× P50 %.2f ms / P95 %.2f ms；静止 P95 %.2f ms；快滚 P95 %.2f ms；BufferPool %.2f ms vs ZeroCopy %.2f ms；Shadow命中率 %.0f%%；12 项全场景与 18000 px 磁盘分片清理通过\n",
+                normalRes.p50Ms, normalRes.p95Ms, statRes.steadyP95Ms, fastRes.p95Ms, abResult.poolP50Ms, abResult.zeroCopyP50Ms, biTel.hitRate * 100.0
             )
             try msg.write(to: URL(fileURLWithPath: "/tmp/prismshot-scrolling-benchmark.log"), atomically: true, encoding: .utf8)
         } catch {
@@ -188,6 +216,83 @@ extension CaptureStore {
             )
         }
         NSApp.terminate(nil)
+    }
+
+    private func runBufferPoolVsZeroCopyAB(master: CGImage, offsets: [Int], viewportH: Int) throws -> (poolP50Ms: Double, zeroCopyP50Ms: Double) {
+        let w = master.width
+        let bprTight = w * 4
+        var rawSlices: [Data] = []
+        rawSlices.reserveCapacity(offsets.count)
+        for off in offsets {
+            let slice = try cropTopDown(master, y: off, height: viewportH)
+            guard let bgra = ScrollingFrameStreamEngine.convertCGImageToTightBGRA(slice) else {
+                throw ScrollingBenchmarkError.frameGenerationFailed
+            }
+            rawSlices.append(bgra.data)
+        }
+
+        // A: Small BufferPool (capacity 8)
+        let pool = ScrollingFrameBufferPool(capacity: 8)
+        let poolStitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
+        var poolTimes: [Double] = []
+        for (idx, data) in rawSlices.enumerated() {
+            let t0 = ContinuousClock.now
+            guard let buf = pool.acquire(byteCount: bprTight * viewportH) else { throw ScrollingBenchmarkError.frameGenerationFailed }
+            data.withUnsafeBytes { raw in
+                if let src = raw.baseAddress { memcpy(buf.pointer, src, bprTight * viewportH) }
+            }
+            let frame = ScrollingCapturedFrame(
+                sequence: UInt64(idx + 1), timestampSeconds: Double(idx) * 0.016,
+                width: w, height: viewportH, bytesPerRow: bprTight, scale: 2.0,
+                bgraPixels: Data(), pooledBuffer: buf
+            )
+            _ = try frame.withBGRABytes { ptr, bpr in
+                try poolStitcher.appendBGRA(ptr, width: w, height: viewportH, bytesPerRow: bpr)
+            }
+            frame.pooledBuffer?.release()
+            let dt = t0.duration(to: .now)
+            poolTimes.append(Double(dt.components.seconds) * 1000.0 + Double(dt.components.attoseconds) / 1e15)
+        }
+        poolStitcher.cancel()
+
+        // B: Zero-Copy CVPixelBuffer
+        let zcStitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
+        var zcTimes: [Double] = []
+        for (idx, data) in rawSlices.enumerated() {
+            var pb: CVPixelBuffer?
+            let attrs: [CFString: Any] = [kCVPixelBufferBytesPerRowAlignmentKey: 64]
+            guard CVPixelBufferCreate(kCFAllocatorDefault, w, viewportH, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess,
+                  let pixelBuffer = pb else { throw ScrollingBenchmarkError.frameGenerationFailed }
+            CVPixelBufferLockBaseAddress(pixelBuffer, [])
+            if let dst = CVPixelBufferGetBaseAddress(pixelBuffer) {
+                let dstBPR = CVPixelBufferGetBytesPerRow(pixelBuffer)
+                data.withUnsafeBytes { raw in
+                    if let src = raw.baseAddress {
+                        for r in 0..<viewportH {
+                            memcpy(dst.advanced(by: r * dstBPR), src.advanced(by: r * bprTight), bprTight)
+                        }
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+
+            let t0 = ContinuousClock.now
+            let frame = ScrollingCapturedFrame(
+                sequence: UInt64(idx + 1), timestampSeconds: Double(idx) * 0.016,
+                width: w, height: viewportH, bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer), scale: 2.0,
+                bgraPixels: Data(), pixelBufferBox: UncheckedPixelBufferBox(pixelBuffer)
+            )
+            _ = try frame.withBGRABytes { ptr, bpr in
+                try zcStitcher.appendBGRA(ptr, width: w, height: viewportH, bytesPerRow: bpr)
+            }
+            let dt = t0.duration(to: .now)
+            zcTimes.append(Double(dt.components.seconds) * 1000.0 + Double(dt.components.attoseconds) / 1e15)
+        }
+        zcStitcher.cancel()
+
+        let sortedPool = poolTimes.sorted()
+        let sortedZC = zcTimes.sorted()
+        return (sortedPool[sortedPool.count / 2], sortedZC[sortedZC.count / 2])
     }
 
     private func gifScrollOffsets(offsets: [Int]) -> [Int] { offsets }

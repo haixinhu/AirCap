@@ -6,25 +6,33 @@ import Foundation
 import os
 @preconcurrency import ScreenCaptureKit
 
+public enum ScrollingFrameDeliveryMode: Sendable, Equatable {
+    case bufferPool
+    case zeroCopyPixelBuffer
+}
+
 public struct ScrollingStreamConfig: Sendable, Equatable {
     public let displayID: CGDirectDisplayID
     public let sourceRect: ScreenRect
     public let fps: Int
     public let queueDepth: Int
     public let ringCapacity: Int
+    public let deliveryMode: ScrollingFrameDeliveryMode
 
     public init(
         displayID: CGDirectDisplayID,
         sourceRect: ScreenRect,
         fps: Int = 30,
         queueDepth: Int = 4,
-        ringCapacity: Int = 4
+        ringCapacity: Int = 4,
+        deliveryMode: ScrollingFrameDeliveryMode = .bufferPool
     ) {
         self.displayID = displayID
         self.sourceRect = sourceRect
         self.fps = min(60, max(15, fps))
         self.queueDepth = min(8, max(3, queueDepth))
         self.ringCapacity = min(24, max(1, ringCapacity))
+        self.deliveryMode = deliveryMode
     }
 }
 
@@ -41,6 +49,8 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
         var stream: SCStream?
         var filter: SCContentFilter?
         var ring: ScrollingCaptureFrameRing?
+        var bufferPool: ScrollingFrameBufferPool?
+        var deliveryMode: ScrollingFrameDeliveryMode = .bufferPool
         var clampedSourceRect: CGRect = .zero
         var scale: Double = 1.0
         var pixelWidth: Int = 0
@@ -76,6 +86,35 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
         let pixelW = max(16, Int(ceil(clamped.width * pointPixelScale)))
         let pixelH = max(16, Int(ceil(clamped.height * pointPixelScale)))
         return (clamped, pixelW, pixelH)
+    }
+
+    public static func extractTightBGRA(from pixelBuffer: CVPixelBuffer, into pool: ScrollingFrameBufferPool) -> (pooled: PooledBGRABuffer, width: Int, height: Int, bytesPerRow: Int)? {
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        guard width > 0, height > 0 else { return nil }
+        let lockResult = CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        guard lockResult == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let srcBase = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+        let srcBytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let tightBytesPerRow = width * 4
+        guard srcBytesPerRow >= tightBytesPerRow,
+              let pooled = pool.acquire(byteCount: tightBytesPerRow * height) else { return nil }
+
+        let dstBase = pooled.pointer
+        if srcBytesPerRow == tightBytesPerRow {
+            memcpy(dstBase, srcBase, tightBytesPerRow * height)
+        } else {
+            for row in 0..<height {
+                memcpy(
+                    dstBase.advanced(by: row * tightBytesPerRow),
+                    srcBase.advanced(by: row * srcBytesPerRow),
+                    tightBytesPerRow
+                )
+            }
+        }
+        return (pooled, width, height, tightBytesPerRow)
     }
 
     public static func extractTightBGRA(from pixelBuffer: CVPixelBuffer) -> (data: Data, width: Int, height: Int, bytesPerRow: Int)? {
@@ -174,6 +213,7 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
         streamConfig.scalesToFit = false
 
         let ring = ScrollingCaptureFrameRing(capacity: config.ringCapacity)
+        let pool = ScrollingFrameBufferPool(capacity: max(8, min(16, config.ringCapacity)))
         let stream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
 
@@ -181,6 +221,8 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
             state.stream = stream
             state.filter = filter
             state.ring = ring
+            state.bufferPool = pool
+            state.deliveryMode = config.deliveryMode
             state.clampedSourceRect = geometry.clampedRect
             state.scale = scale
             state.pixelWidth = geometry.pixelWidth
@@ -275,6 +317,7 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
             state.stream = nil
             state.filter = nil
             state.ring = nil
+            state.bufferPool = nil
             state.isActive = false
             return (s, r)
         }
@@ -296,31 +339,66 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
               Self.shouldAcceptFrameStatus(status) else {
             return
         }
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
-              let bgra = Self.extractTightBGRA(from: pixelBuffer) else {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
         }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let timestamp = pts.isValid ? pts.seconds : ProcessInfo.processInfo.systemUptime
 
-        let target: (ring: ScrollingCaptureFrameRing, seq: UInt64, scale: Double)? = lock.withLock { state in
+        let target: (ring: ScrollingCaptureFrameRing, pool: ScrollingFrameBufferPool?, mode: ScrollingFrameDeliveryMode, seq: UInt64, scale: Double)? = lock.withLock { state in
             guard state.isActive, let ring = state.ring else { return nil }
             state.sequence += 1
-            return (ring, state.sequence, state.scale)
+            return (ring, state.bufferPool, state.deliveryMode, state.sequence, state.scale)
         }
         guard let target else { return }
 
-        let frame = ScrollingCapturedFrame(
-            sequence: target.seq,
-            timestampSeconds: timestamp,
-            width: bgra.width,
-            height: bgra.height,
-            bytesPerRow: bgra.bytesPerRow,
-            scale: target.scale,
-            bgraPixels: bgra.data,
-            isFallbackSnapshot: false
-        )
+        let frame: ScrollingCapturedFrame
+        switch target.mode {
+        case .zeroCopyPixelBuffer:
+            let w = CVPixelBufferGetWidth(pixelBuffer)
+            let h = CVPixelBufferGetHeight(pixelBuffer)
+            let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            guard w > 0, h > 0, bpr >= w * 4 else { return }
+            frame = ScrollingCapturedFrame(
+                sequence: target.seq,
+                timestampSeconds: timestamp,
+                width: w,
+                height: h,
+                bytesPerRow: bpr,
+                scale: target.scale,
+                bgraPixels: Data(),
+                pixelBufferBox: UncheckedPixelBufferBox(pixelBuffer),
+                isFallbackSnapshot: false
+            )
+        case .bufferPool:
+            if let pool = target.pool, let pooled = Self.extractTightBGRA(from: pixelBuffer, into: pool) {
+                frame = ScrollingCapturedFrame(
+                    sequence: target.seq,
+                    timestampSeconds: timestamp,
+                    width: pooled.width,
+                    height: pooled.height,
+                    bytesPerRow: pooled.bytesPerRow,
+                    scale: target.scale,
+                    bgraPixels: Data(),
+                    pooledBuffer: pooled.pooled,
+                    isFallbackSnapshot: false
+                )
+            } else if let bgra = Self.extractTightBGRA(from: pixelBuffer) {
+                frame = ScrollingCapturedFrame(
+                    sequence: target.seq,
+                    timestampSeconds: timestamp,
+                    width: bgra.width,
+                    height: bgra.height,
+                    bytesPerRow: bgra.bytesPerRow,
+                    scale: target.scale,
+                    bgraPixels: bgra.data,
+                    isFallbackSnapshot: false
+                )
+            } else {
+                return
+            }
+        }
         target.ring.push(frame)
     }
 

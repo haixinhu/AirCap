@@ -11,17 +11,6 @@ internal enum SharedRenderResources {
         let x, y, width, height, quantizedScale, quantizedIntensity: Int
     }
 
-    private struct BlurSpecKey: Hashable {
-        let x, y, width, height, quantizedIntensity: Int
-    }
-
-    private struct SanitizedBaseKey: Hashable {
-        let imageID: ObjectIdentifier
-        let paddingTenths: Int
-        let scaleTenths: Int
-        let blurs: [BlurSpecKey]
-    }
-
     private struct TileCacheKey: Hashable {
         let imageID: ObjectIdentifier
         let startY: Int
@@ -33,7 +22,6 @@ internal enum SharedRenderResources {
     } ?? CIContext(options: nil)
 
     private static let blurCache = LRUCache<BlurCacheKey, CGImage>(capacity: 32)
-    private static let sanitizedBaseCache = LRUCache<SanitizedBaseKey, CGImage>(capacity: 8)
     private static let tileCache = LRUCache<TileCacheKey, CGImage>(capacity: 16)
 
     static func cachedVerticalTile(for image: CGImage, startY: Int, height: Int) -> CGImage? {
@@ -54,65 +42,8 @@ internal enum SharedRenderResources {
         return blurCache.getOrInsert(key, produce: produce)
     }
 
-    static func sanitizedBaseImage(
-        for document: AnnotationDocument,
-        blurs: [Annotation],
-        produceBlur: (Annotation) -> (CGRect, CGImage)?
-    ) -> CGImage? {
-        let padding = document.backdrop?.padding ?? 0
-        let scale = document.scale
-        let imgW = document.image.width
-        let imgH = document.image.height
-        let blurSpecs: [BlurSpecKey] = blurs.compactMap { ann in
-            let baseBounds = ann.bounds.offsetBy(dx: -padding, dy: -padding)
-            let minX = max(0, floor(baseBounds.minX * scale))
-            let minY = max(0, floor(baseBounds.minY * scale))
-            let maxX = min(Double(imgW), ceil(baseBounds.maxX * scale))
-            let maxY = min(Double(imgH), ceil(baseBounds.maxY * scale))
-            guard maxX > minX, maxY > minY else { return nil }
-            let clampedIntensity = min(2.5, max(0.25, ann.blurIntensity))
-            return BlurSpecKey(
-                x: Int(minX.rounded()), y: Int(minY.rounded()),
-                width: Int((maxX - minX).rounded()), height: Int((maxY - minY).rounded()),
-                quantizedIntensity: Int((clampedIntensity * 40).rounded())
-            )
-        }
-        let key = SanitizedBaseKey(
-            imageID: ObjectIdentifier(document.image),
-            paddingTenths: Int((padding * 10).rounded()),
-            scaleTenths: Int((scale * 10).rounded()),
-            blurs: blurSpecs
-        )
-        return sanitizedBaseCache.getOrInsert(key) {
-            let colorSpace = (document.image.colorSpace?.model == .rgb ? document.image.colorSpace : nil) ?? CGColorSpaceCreateDeviceRGB()
-            guard let ctx = CGContext(
-                data: nil,
-                width: imgW,
-                height: imgH,
-                bitsPerComponent: 8,
-                bytesPerRow: imgW * 4,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else { return nil }
-            ctx.interpolationQuality = .high
-            ctx.draw(document.image, in: CGRect(x: 0, y: 0, width: imgW, height: imgH))
-            for ann in blurs {
-                guard let (pixelRect, blurImage) = produceBlur(ann) else { continue }
-                let flippedRect = CGRect(
-                    x: pixelRect.minX,
-                    y: Double(imgH) - pixelRect.maxY,
-                    width: pixelRect.width,
-                    height: pixelRect.height
-                )
-                ctx.draw(blurImage, in: flippedRect)
-            }
-            return ctx.makeImage()
-        }
-    }
-
     static func clear() {
         blurCache.removeAll()
-        sanitizedBaseCache.removeAll()
         tileCache.removeAll()
     }
 }
@@ -197,7 +128,17 @@ public enum AnnotationRenderer {
         } else {
             drawCGImage(document.image, in: rect, fallbackSize: document.baseCanvasSize, visibleRect: visibleRect)
         }
+        drawVectorOverlay(document: document, in: rect, zoom: zoom, selectedID: selectedID, hiddenID: hiddenID, visibleRect: visibleRect)
+    }
 
+    public static func drawVectorOverlay(
+        document: AnnotationDocument,
+        in rect: NSRect,
+        zoom: Double,
+        selectedID: UUID?,
+        hiddenID: UUID? = nil,
+        visibleRect: NSRect? = nil
+    ) {
         let clipPath: NSBezierPath
         if let backdrop = document.backdrop {
             let pad = backdrop.padding * zoom
@@ -208,11 +149,13 @@ public enum AnnotationRenderer {
             clipPath = NSBezierPath(rect: rect)
         }
 
+        let cullRect = visibleRect?.insetBy(dx: -64, dy: -64)
+
         NSGraphicsContext.saveGraphicsState()
         clipPath.addClip()
         let spotlights = document.annotations.filter { $0.kind == .spotlight && $0.id != hiddenID }
         if !spotlights.isEmpty {
-            let path = NSBezierPath(rect: rect)
+            let path = NSBezierPath(rect: visibleRect ?? rect)
             for spot in spotlights {
                 let sr = appRect(spot.bounds, canvasRect: rect, zoom: zoom)
                 if spot.effectShape == .oval {
@@ -227,25 +170,27 @@ public enum AnnotationRenderer {
             path.fill()
         }
         let activeBlurs = document.annotations.filter { $0.kind == .blur && $0.id != hiddenID }
-        let hasMagnifier = document.annotations.contains { $0.kind == .magnifier && $0.id != hiddenID }
-        let magnifierSource: CGImage = (hasMagnifier && !activeBlurs.isEmpty)
-            ? (SharedRenderResources.sanitizedBaseImage(for: document, blurs: activeBlurs) {
-                blurPixelRectAndImage(for: $0, document: document)
-            } ?? document.image)
-            : document.image
         for blurAnnotation in activeBlurs {
+            if let cullRect, !appRect(blurAnnotation.visualBounds, canvasRect: rect, zoom: zoom).intersects(cullRect) {
+                continue
+            }
             drawBlur(blurAnnotation, document: document, canvasRect: rect, zoom: zoom)
         }
         for annotation in document.annotations where annotation.kind != .spotlight && annotation.kind != .blur && annotation.id != hiddenID {
-            draw(annotation, document: document, magnifierSource: magnifierSource, canvasRect: rect, zoom: zoom)
+            if let cullRect, !appRect(annotation.visualBounds, canvasRect: rect, zoom: zoom).intersects(cullRect) {
+                continue
+            }
+            draw(annotation, document: document, activeBlurs: activeBlurs, canvasRect: rect, zoom: zoom)
         }
         NSGraphicsContext.restoreGraphicsState()
 
         for annotation in document.annotations where annotation.id == selectedID && annotation.id != hiddenID && annotation.kind != .arrow {
+            let selRect = appRect(annotation.visualBounds, canvasRect: rect, zoom: zoom)
+            if let cullRect, !selRect.intersects(cullRect) { continue }
             NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(rect: rect).addClip()
+            NSBezierPath(rect: visibleRect ?? rect).addClip()
             NSColor.controlAccentColor.setStroke()
-            let path = NSBezierPath(rect: appRect(annotation.visualBounds, canvasRect: rect, zoom: zoom))
+            let path = NSBezierPath(rect: selRect)
             path.lineWidth = 1.5
             path.setLineDash([5, 4], count: 2, phase: 0)
             path.stroke()
@@ -253,7 +198,16 @@ public enum AnnotationRenderer {
         }
     }
 
-    private static func draw(_ annotation: Annotation, document: AnnotationDocument, magnifierSource: CGImage, canvasRect: NSRect, zoom: Double) {
+    public static func drawVerticalTileSlice(image: CGImage, startY: Int, height: Int, in tileRect: NSRect) {
+        guard let tile = SharedRenderResources.cachedVerticalTile(for: image, startY: startY, height: height),
+              let cg = NSGraphicsContext.current?.cgContext else { return }
+        cg.saveGState()
+        cg.interpolationQuality = .high
+        cg.draw(tile, in: tileRect)
+        cg.restoreGState()
+    }
+
+    private static func draw(_ annotation: Annotation, document: AnnotationDocument, activeBlurs: [Annotation], canvasRect: NSRect, zoom: Double) {
         let color = nsColor(from: annotation.color)
         switch annotation.kind {
         case .arrow:
@@ -323,7 +277,7 @@ public enum AnnotationRenderer {
             annotation.points.dropFirst().forEach { path.line(to: appPoint($0, canvasRect: canvasRect, zoom: zoom)) }
             path.stroke()
         case .magnifier:
-            drawMagnifier(annotation, document: document, sourceImage: magnifierSource, canvasRect: canvasRect, zoom: zoom)
+            drawMagnifier(annotation, document: document, activeBlurs: activeBlurs, canvasRect: canvasRect, zoom: zoom)
         case .spotlight:
             break
         }
@@ -376,8 +330,8 @@ public enum AnnotationRenderer {
         guard let crop = image.cropping(to: pixelRect) else { return nil }
         let effectiveScale = max(1.0, scale)
         let clampedIntensity = min(2.5, max(0.25, intensity))
-        let t = max(0.0, min(1.15, (clampedIntensity - 0.25) / 1.95))
-        let blockSize = (5.0 + 19.0 * pow(t, 2.2)) * effectiveScale
+        let t = min(1.0, max(0.0, (clampedIntensity - 0.25) / 1.95))
+        let blockSize = (3.8 * pow(22.0 / 3.8, t)) * effectiveScale
         let downW = max(1, Int((pixelRect.width / blockSize).rounded(.down)))
         let downH = max(1, Int((pixelRect.height / blockSize).rounded(.down)))
 
@@ -423,7 +377,7 @@ public enum AnnotationRenderer {
             scaleX: pixelRect.width / Double(downW),
             y: pixelRect.height / Double(downH)
         ))
-        let radius = min(96.0 * effectiveScale, (4.5 + 43.5 * pow(t, 2.4)) * effectiveScale)
+        let radius = min(96.0 * effectiveScale, (3.2 * pow(42.0 / 3.2, t)) * effectiveScale)
         guard let filter = CIFilter(name: "CIGaussianBlur") else { return nil }
         filter.setValue(scaledInput.clampedToExtent(), forKey: kCIInputImageKey)
         filter.setValue(radius, forKey: kCIInputRadiusKey)
@@ -439,15 +393,23 @@ public enum AnnotationRenderer {
         drawCGImage(outputImage, in: appRect(drawRect, canvasRect: canvasRect, zoom: zoom), fallbackSize: drawRect.size)
     }
 
-    private static func drawMagnifier(_ annotation: Annotation, document: AnnotationDocument, sourceImage: CGImage, canvasRect: NSRect, zoom: Double) {
+    private static func drawMagnifier(_ annotation: Annotation, document: AnnotationDocument, activeBlurs: [Annotation], canvasRect: NSRect, zoom: Double) {
         let rect = appRect(annotation.bounds, canvasRect: canvasRect, zoom: zoom)
         guard rect.width >= 8, rect.height >= 8 else { return }
         let padding = document.backdrop?.padding ?? 0
         let baseCenter = CGPoint(x: annotation.bounds.midX - padding, y: annotation.bounds.midY - padding)
         let m = max(1.5, min(4.0, annotation.magnification))
-        let magWidth = document.baseCanvasSize.width * zoom * m, magHeight = document.baseCanvasSize.height * zoom * m
-        let imgX = rect.midX - baseCenter.x * zoom * m
-        let imgY = rect.midY - (document.baseCanvasSize.height - baseCenter.y) * zoom * m
+        let halfSrcW = (annotation.bounds.width / m) / 2.0
+        let halfSrcH = (annotation.bounds.height / m) / 2.0
+        let srcDocRect = CGRect(x: baseCenter.x - halfSrcW, y: baseCenter.y - halfSrcH, width: halfSrcW * 2.0, height: halfSrcH * 2.0)
+
+        let scale = document.scale
+        let imgW = Double(document.image.width), imgH = Double(document.image.height)
+        let cropMinX = max(0, Int(floor(srcDocRect.minX * scale)))
+        let cropMinY = max(0, Int(floor(srcDocRect.minY * scale)))
+        let cropMaxX = min(Int(imgW), Int(ceil(srcDocRect.maxX * scale)))
+        let cropMaxY = min(Int(imgH), Int(ceil(srcDocRect.maxY * scale)))
+        let cropPixelRect = CGRect(x: cropMinX, y: cropMinY, width: max(0, cropMaxX - cropMinX), height: max(0, cropMaxY - cropMinY))
 
         let cr = min(14.0 * zoom, min(rect.width, rect.height) * 0.25)
         let lensPath: NSBezierPath = annotation.effectShape == .oval
@@ -467,12 +429,46 @@ public enum AnnotationRenderer {
 
         NSGraphicsContext.saveGraphicsState()
         lensPath.addClip()
+
+        let magWidth = document.baseCanvasSize.width * zoom * m, magHeight = document.baseCanvasSize.height * zoom * m
+        let imgX = rect.midX - baseCenter.x * zoom * m
+        let imgY = rect.midY - (document.baseCanvasSize.height - baseCenter.y) * zoom * m
         let magRect = NSRect(x: imgX, y: imgY, width: magWidth, height: magHeight)
         if !magRect.contains(rect) {
             NSColor(white: 0.5, alpha: 0.15).setFill()
             rect.fill()
         }
-        drawCGImage(sourceImage, in: magRect, fallbackSize: document.baseCanvasSize)
+
+        if cropPixelRect.width >= 1, cropPixelRect.height >= 1,
+           let localCrop = document.image.cropping(to: cropPixelRect) {
+            // Composite only intersecting blur stickers into this small local patch (O(lensArea), zero full-image allocation)
+            var patchImage: CGImage = localCrop
+            let intersectingBlurs = activeBlurs.compactMap { blur -> (CGRect, CGImage)? in
+                guard let result = blurPixelRectAndImage(for: blur, document: document),
+                      result.0.intersects(cropPixelRect) else { return nil }
+                return result
+            }
+            if !intersectingBlurs.isEmpty {
+                let cs = (document.image.colorSpace?.model == .rgb ? document.image.colorSpace : nil) ?? CGColorSpaceCreateDeviceRGB()
+                let pw = Int(cropPixelRect.width), ph = Int(cropPixelRect.height)
+                if let ctx = CGContext(data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: pw * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                    ctx.interpolationQuality = .high
+                    ctx.draw(localCrop, in: CGRect(x: 0, y: 0, width: pw, height: ph))
+                    for (blurPxRect, blurImg) in intersectingBlurs {
+                        let relX = blurPxRect.minX - cropPixelRect.minX
+                        let relYTop = blurPxRect.minY - cropPixelRect.minY
+                        let flippedY = Double(ph) - (relYTop + blurPxRect.height)
+                        ctx.draw(blurImg, in: CGRect(x: relX, y: flippedY, width: blurPxRect.width, height: blurPxRect.height))
+                    }
+                    if let sanitized = ctx.makeImage() { patchImage = sanitized }
+                }
+            }
+
+            let drawLeft = rect.midX + (cropPixelRect.minX / scale - baseCenter.x) * zoom * m
+            let drawBottom = rect.midY + (baseCenter.y - cropPixelRect.maxY / scale) * zoom * m
+            let drawRect = NSRect(x: drawLeft, y: drawBottom, width: (cropPixelRect.width / scale) * zoom * m, height: (cropPixelRect.height / scale) * zoom * m)
+            drawCGImage(patchImage, in: drawRect, fallbackSize: cropPixelRect.size)
+        }
         NSGraphicsContext.restoreGraphicsState()
     }
 

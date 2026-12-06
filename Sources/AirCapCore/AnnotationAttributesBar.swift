@@ -76,7 +76,7 @@ struct AnnotationAttributesBar: View {
                 }
 
             case .blur:
-                LiquidGlassCompactSlider(value: $store.blurIntensity, range: 0.25...2.2, symbol: "drop.halffull", sliderWidth: compact ? 96 : 116, help: "模糊强度", readoutText: "\(Int(((store.blurIntensity - 0.25) / 1.95 * 90 + 10).rounded()))%") {
+                LiquidGlassCompactSlider(value: $store.blurIntensity, range: 0.25...2.2, symbol: "drop.halffull", sliderWidth: compact ? 96 : 116, help: "模糊强度", readoutText: "\(Int(((store.blurIntensity - 0.25) / 1.95 * 99 + 1).rounded()))%") {
                     store.applyLiveBlurIntensity(isEditing: $0)
                 }
 
@@ -85,13 +85,14 @@ struct AnnotationAttributesBar: View {
                     store.applyLiveMagnification(isEditing: $0)
                 }
                 LiquidGlassDivider()
-                HStack(spacing: 3) {
-                    LiquidGlassIconButton(symbol: "rectangle", help: "圆角矩形", isSelected: store.magnifierShape == .roundedRect, size: compact ? 28 : 26, height: compact ? 26 : 24, iconSize: compact ? 13 : 12.5) {
-                        store.magnifierShape = .roundedRect; store.applyLiveMagnifierShape()
-                    }
-                    LiquidGlassIconButton(symbol: "circle", help: "圆形 / 椭圆", isSelected: store.magnifierShape == .oval, size: compact ? 28 : 26, height: compact ? 26 : 24, iconSize: compact ? 13 : 12.5) {
-                        store.magnifierShape = .oval; store.applyLiveMagnifierShape()
-                    }
+                GlassActionPillButton(
+                    symbol: "rectangle",
+                    title: "矩形",
+                    help: store.magnifierShape == .roundedRect ? "切回圆形放大镜" : "切换为圆角矩形放大镜",
+                    isLit: store.magnifierShape == .roundedRect
+                ) {
+                    store.magnifierShape = store.magnifierShape == .roundedRect ? .oval : .roundedRect
+                    store.applyLiveMagnifierShape()
                 }
 
             case .spotlight:
@@ -99,13 +100,14 @@ struct AnnotationAttributesBar: View {
                     store.applyLiveSpotlightOpacity(isEditing: $0)
                 }
                 LiquidGlassDivider()
-                HStack(spacing: 3) {
-                    LiquidGlassIconButton(symbol: "rectangle", help: "圆角矩形", isSelected: store.spotlightShape == .roundedRect, size: compact ? 28 : 26, height: compact ? 26 : 24, iconSize: compact ? 13 : 12.5) {
-                        store.spotlightShape = .roundedRect; store.applyLiveSpotlightShape()
-                    }
-                    LiquidGlassIconButton(symbol: "circle", help: "圆形 / 椭圆", isSelected: store.spotlightShape == .oval, size: compact ? 28 : 26, height: compact ? 26 : 24, iconSize: compact ? 13 : 12.5) {
-                        store.spotlightShape = .oval; store.applyLiveSpotlightShape()
-                    }
+                GlassActionPillButton(
+                    symbol: "circle",
+                    title: "圆形",
+                    help: store.spotlightShape == .oval ? "切回圆角矩形聚光灯" : "切换为圆形 / 椭圆聚光灯",
+                    isLit: store.spotlightShape == .oval
+                ) {
+                    store.spotlightShape = store.spotlightShape == .oval ? .roundedRect : .oval
+                    store.applyLiveSpotlightShape()
                 }
 
             case .shape:

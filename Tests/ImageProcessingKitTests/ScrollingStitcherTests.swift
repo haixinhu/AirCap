@@ -206,7 +206,7 @@ func stripsTranslucentLiquidGlassHeaderWithPersistenceGate() async throws {
 func guardsAgainstStationaryRollbackTooFastAndLowTextureWithRecovery() async throws {
     let width = 440
     let master = try makeRichPageMaster(width: width, height: 1800)
-    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 1.0))
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 1.0, allowBidirectional: false))
 
     let f0 = try cropTopDown(master, y: 0, height: 500)
     let p0 = try stitcher.append(image: f0)
@@ -493,4 +493,87 @@ func multiAnchorRecoveryMatchesEarlierAnchorWhenLatestIsSkipped() async throws {
         Issue.record("Expected recovery append, got \(pRecovered.status)")
     }
     stitcher.cancel()
+}
+
+@Test
+func bidirectionalPrependAppendAndLoopClosureSnapWithoutDrift() async throws {
+    let width = 520
+    let totalH = 2600
+    let viewportH = 560
+    let master = try makeRichPageMaster(width: width, height: totalH)
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0, allowBidirectional: true))
+
+    let offsets = [800, 960, 1120, 960, 800, 620, 420, 200, 420, 620, 800, 1120, 1300]
+    var sawPrepend = false
+    var sawInCapturedRange = false
+    for off in offsets {
+        let p = try stitcher.append(image: try cropTopDown(master, y: off, height: viewportH))
+        if case .prepended = p.status { sawPrepend = true }
+        if case .inCapturedRange = p.status { sawInCapturedRange = true }
+    }
+    #expect(sawPrepend)
+    #expect(sawInCapturedRange)
+    #expect(stitcher.telemetry.loopClosureSnaps > 0)
+
+    let stitched = try stitcher.finalize()
+    let expectedH = (1300 + viewportH) - 200
+    #expect(abs(stitched.height - expectedH) <= 2)
+
+    let groundTruth = try cropTopDown(master, y: 200, height: stitched.height)
+    let mae = try meanAbsoluteError(stitched, groundTruth, insetX: 20)
+    #expect(mae < 2.5)
+}
+
+@Test
+func provisionalSafeBandDelaysDiskSpillAndPromotesOrDiscardsCleanly() async throws {
+    let width = 520
+    let viewportH = 560
+    let headerH = 84
+    let master = try makeRichPageMaster(width: width, height: 2200)
+
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0, spillThresholdPixels: 600))
+    let f0 = try overlayChrome(frame: try cropTopDown(master, y: 0, height: viewportH), headerHeight: headerH, footerHeight: 0, scrollbarFraction: nil)
+    let f1 = try overlayChrome(frame: try cropTopDown(master, y: 260, height: viewportH), headerHeight: headerH, footerHeight: 0, scrollbarFraction: nil)
+    let f2 = try overlayChrome(frame: try cropTopDown(master, y: 480, height: viewportH), headerHeight: headerH, footerHeight: 0, scrollbarFraction: nil)
+
+    _ = try stitcher.append(image: f0)
+    let p1 = try stitcher.append(image: f1)
+    #expect(!stitcher.hasSpilledToDisk)
+    if case .appended = p1.status {} else {
+        Issue.record("Expected provisional or committed append on f1, got \(p1.status)")
+    }
+    _ = try stitcher.append(image: f2)
+    let result = try stitcher.finalize()
+    #expect(abs(result.height - (viewportH + 480)) <= 4)
+}
+
+@Test
+func shadowModeMotionPredictorRecordsHitAndFallbackTelemetry() async throws {
+    let width = 520
+    let viewportH = 560
+    let master = try makeRichPageMaster(width: width, height: 2400)
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
+
+    for off in [0, 120, 260, 420, 600, 780, 960, 1020, 1280] {
+        _ = try stitcher.append(image: try cropTopDown(master, y: off, height: viewportH))
+    }
+    let tel = stitcher.telemetry
+    #expect(tel.predictionAttempts > 0)
+    #expect(abs((tel.hitRate + tel.fallbackRate) - 1.0) < 1e-6)
+    stitcher.cancel()
+}
+
+@Test
+func oddPixelDimensionsStitchCleanly() async throws {
+    let width = 801
+    let height = 1401
+    let viewportH = 601
+    let master = try makeRichPageMaster(width: width, height: height)
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
+    for off in [0, 180, 360, 540, 800] {
+        _ = try stitcher.append(image: try cropTopDown(master, y: off, height: viewportH))
+    }
+    let out = try stitcher.finalize()
+    #expect(out.width == width)
+    #expect(abs(out.height - height) <= 2)
 }

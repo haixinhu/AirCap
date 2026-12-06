@@ -1,5 +1,147 @@
+import CoreVideo
 import Foundation
 import os
+
+public struct ScrollingBufferPoolStats: Sendable, Equatable {
+    public let capacity: Int
+    public let availableCount: Int
+    public let allocations: UInt64
+    public let reuses: UInt64
+    public let exhaustions: UInt64
+}
+
+public final class PooledBGRABuffer: @unchecked Sendable {
+    public let byteCount: Int
+    public let pointer: UnsafeMutableRawPointer
+    private weak var pool: ScrollingFrameBufferPool?
+    private let released = OSAllocatedUnfairLock(initialState: false)
+
+    init(byteCount: Int, pointer: UnsafeMutableRawPointer, pool: ScrollingFrameBufferPool?) {
+        self.byteCount = byteCount
+        self.pointer = pointer
+        self.pool = pool
+    }
+
+    deinit {
+        release()
+    }
+
+    public func release() {
+        let shouldReturn = released.withLock { flag -> Bool in
+            guard !flag else { return false }
+            flag = true
+            return true
+        }
+        guard shouldReturn else { return }
+        if let pool {
+            pool.recycle(pointer: pointer, byteCount: byteCount)
+        } else {
+            free(pointer)
+        }
+    }
+}
+
+public final class ScrollingFrameBufferPool: @unchecked Sendable {
+    private struct UncheckedMutPtr: @unchecked Sendable {
+        let ptr: UnsafeMutableRawPointer
+    }
+
+    private struct State: @unchecked Sendable {
+        var freeSlots: [UnsafeMutableRawPointer] = []
+        var slotByteCount: Int = 0
+        var allocations: UInt64 = 0
+        var reuses: UInt64 = 0
+        var exhaustions: UInt64 = 0
+    }
+
+    public let capacity: Int
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    public init(capacity: Int = 12) {
+        self.capacity = min(24, max(2, capacity))
+    }
+
+    deinit {
+        lock.withLock { state in
+            for ptr in state.freeSlots {
+                free(ptr)
+            }
+            state.freeSlots.removeAll()
+        }
+    }
+
+    public var stats: ScrollingBufferPoolStats {
+        lock.withLock { state in
+            ScrollingBufferPoolStats(
+                capacity: capacity,
+                availableCount: state.freeSlots.count,
+                allocations: state.allocations,
+                reuses: state.reuses,
+                exhaustions: state.exhaustions
+            )
+        }
+    }
+
+    public func acquire(byteCount: Int) -> PooledBGRABuffer? {
+        guard byteCount > 0 else { return nil }
+        enum Action: @unchecked Sendable {
+            case reuse(UnsafeMutableRawPointer)
+            case allocate(exhausted: Bool)
+        }
+
+        let action: Action = lock.withLock { state in
+            if state.slotByteCount != byteCount {
+                for ptr in state.freeSlots {
+                    free(ptr)
+                }
+                state.freeSlots.removeAll(keepingCapacity: true)
+                state.slotByteCount = byteCount
+            }
+            if let ptr = state.freeSlots.popLast() {
+                state.reuses += 1
+                return .reuse(ptr)
+            }
+            let exhausted = state.allocations >= UInt64(capacity)
+            if exhausted {
+                state.exhaustions += 1
+            } else {
+                state.allocations += 1
+            }
+            return .allocate(exhausted: exhausted)
+        }
+
+        switch action {
+        case .reuse(let ptr):
+            return PooledBGRABuffer(byteCount: byteCount, pointer: ptr, pool: self)
+        case .allocate(let exhausted):
+            guard let ptr = malloc(byteCount) else { return nil }
+            // Exhaustion fallback allocations are freed on release instead of overfilling pool
+            return PooledBGRABuffer(byteCount: byteCount, pointer: ptr, pool: exhausted ? nil : self)
+        }
+    }
+
+    fileprivate func recycle(pointer: UnsafeMutableRawPointer, byteCount: Int) {
+        let ptrBox = UncheckedMutPtr(ptr: pointer)
+        let shouldFree: Bool = lock.withLock { state in
+            guard state.slotByteCount == byteCount, state.freeSlots.count < capacity else {
+                return true
+            }
+            state.freeSlots.append(ptrBox.ptr)
+            return false
+        }
+        if shouldFree {
+            free(pointer)
+        }
+    }
+}
+
+public final class UncheckedPixelBufferBox: @unchecked Sendable {
+    public let pixelBuffer: CVPixelBuffer
+
+    public init(_ pixelBuffer: CVPixelBuffer) {
+        self.pixelBuffer = pixelBuffer
+    }
+}
 
 public struct ScrollingCapturedFrame: Sendable {
     public let sequence: UInt64
@@ -9,6 +151,8 @@ public struct ScrollingCapturedFrame: Sendable {
     public let bytesPerRow: Int
     public let scale: Double
     public let bgraPixels: Data
+    public let pooledBuffer: PooledBGRABuffer?
+    public let pixelBufferBox: UncheckedPixelBufferBox?
     public let isFallbackSnapshot: Bool
 
     public init(
@@ -19,6 +163,8 @@ public struct ScrollingCapturedFrame: Sendable {
         bytesPerRow: Int,
         scale: Double,
         bgraPixels: Data,
+        pooledBuffer: PooledBGRABuffer? = nil,
+        pixelBufferBox: UncheckedPixelBufferBox? = nil,
         isFallbackSnapshot: Bool = false
     ) {
         self.sequence = sequence
@@ -28,7 +174,30 @@ public struct ScrollingCapturedFrame: Sendable {
         self.bytesPerRow = bytesPerRow
         self.scale = scale
         self.bgraPixels = bgraPixels
+        self.pooledBuffer = pooledBuffer
+        self.pixelBufferBox = pixelBufferBox
         self.isFallbackSnapshot = isFallbackSnapshot
+    }
+
+    public func withBGRABytes<R>(_ body: (UnsafeRawPointer, Int) throws -> R) rethrows -> R {
+        if let pooledBuffer {
+            return try body(UnsafeRawPointer(pooledBuffer.pointer), bytesPerRow)
+        }
+        if let pb = pixelBufferBox?.pixelBuffer {
+            if CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess {
+                defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+                if let base = CVPixelBufferGetBaseAddress(pb) {
+                    return try body(base, CVPixelBufferGetBytesPerRow(pb))
+                }
+            }
+        }
+        return try bgraPixels.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else {
+                let empty: [UInt8] = [0]
+                return try empty.withUnsafeBytes { try body($0.baseAddress!, bytesPerRow) }
+            }
+            return try body(base, bytesPerRow)
+        }
     }
 }
 
