@@ -85,12 +85,12 @@ struct AnnotationAttributesBar: View {
                     store.applyLiveMagnification(isEditing: $0)
                 }
                 LiquidGlassDivider()
-                GlassValueMenu(title: store.magnifierShape == .oval ? "圆形" : "矩形", help: "放大镜形状") {
-                    Button { store.magnifierShape = .oval; store.applyLiveMagnifierShape() } label: {
-                        if store.magnifierShape == .oval { Label("圆形 / 椭圆", systemImage: "checkmark") } else { Text("圆形 / 椭圆") }
+                HStack(spacing: 3) {
+                    LiquidGlassIconButton(symbol: "rectangle", help: "圆角矩形", isSelected: store.magnifierShape == .roundedRect, size: compact ? 28 : 26, height: compact ? 26 : 24, iconSize: compact ? 13 : 12.5) {
+                        store.magnifierShape = .roundedRect; store.applyLiveMagnifierShape()
                     }
-                    Button { store.magnifierShape = .roundedRect; store.applyLiveMagnifierShape() } label: {
-                        if store.magnifierShape == .roundedRect { Label("圆角矩形", systemImage: "checkmark") } else { Text("圆角矩形") }
+                    LiquidGlassIconButton(symbol: "circle", help: "圆形 / 椭圆", isSelected: store.magnifierShape == .oval, size: compact ? 28 : 26, height: compact ? 26 : 24, iconSize: compact ? 13 : 12.5) {
+                        store.magnifierShape = .oval; store.applyLiveMagnifierShape()
                     }
                 }
 
@@ -99,12 +99,12 @@ struct AnnotationAttributesBar: View {
                     store.applyLiveSpotlightOpacity(isEditing: $0)
                 }
                 LiquidGlassDivider()
-                GlassValueMenu(title: store.spotlightShape == .oval ? "圆形" : "矩形", help: "聚光灯形状") {
-                    Button { store.spotlightShape = .roundedRect; store.applyLiveSpotlightShape() } label: {
-                        if store.spotlightShape == .roundedRect { Label("圆角矩形", systemImage: "checkmark") } else { Text("圆角矩形") }
+                HStack(spacing: 3) {
+                    LiquidGlassIconButton(symbol: "rectangle", help: "圆角矩形", isSelected: store.spotlightShape == .roundedRect, size: compact ? 28 : 26, height: compact ? 26 : 24, iconSize: compact ? 13 : 12.5) {
+                        store.spotlightShape = .roundedRect; store.applyLiveSpotlightShape()
                     }
-                    Button { store.spotlightShape = .oval; store.applyLiveSpotlightShape() } label: {
-                        if store.spotlightShape == .oval { Label("圆形 / 椭圆", systemImage: "checkmark") } else { Text("圆形 / 椭圆") }
+                    LiquidGlassIconButton(symbol: "circle", help: "圆形 / 椭圆", isSelected: store.spotlightShape == .oval, size: compact ? 28 : 26, height: compact ? 26 : 24, iconSize: compact ? 13 : 12.5) {
+                        store.spotlightShape = .oval; store.applyLiveSpotlightShape()
                     }
                 }
 

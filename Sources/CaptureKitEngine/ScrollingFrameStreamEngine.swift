@@ -24,7 +24,7 @@ public struct ScrollingStreamConfig: Sendable, Equatable {
         self.sourceRect = sourceRect
         self.fps = min(60, max(15, fps))
         self.queueDepth = min(8, max(3, queueDepth))
-        self.ringCapacity = min(16, max(1, ringCapacity))
+        self.ringCapacity = min(24, max(1, ringCapacity))
     }
 }
 

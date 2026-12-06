@@ -205,6 +205,14 @@ struct UIInvariantTests {
         #expect(model.phase == .capturing)
         #expect(model.confidencePercent == 96)
 
+        let recoveringProg = ScrollingStitchProgress(
+            status: .recovering(confidence: 0.55, missCount: 1), totalHeight: 1000, width: 600, confidence: 0.96,
+            stripCount: 2, safeBand: 0...799, spilledToDisk: false, isPaused: false
+        )
+        model.applyProgress(recoveringProg, thumbnailImage: nil)
+        #expect(model.phase == .recovering)
+        #expect(!model.isWarning)
+
         let tooFastProg = ScrollingStitchProgress(
             status: .tooFast(confidence: 0.42), totalHeight: 1000, width: 600, confidence: 0.42,
             stripCount: 2, safeBand: 0...799, spilledToDisk: false, isPaused: true

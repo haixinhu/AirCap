@@ -23,6 +23,7 @@ public struct ScrollingCaptureTarget: Sendable, Equatable {
 public enum ScrollingCapturePhase: Sendable, Equatable {
     case idle
     case capturing
+    case recovering
     case pausedTooFast
     case pausedRollback
     case lowTexture
@@ -46,7 +47,7 @@ final class ScrollingHUDModel: ObservableObject {
     }
 
     var isWarning: Bool {
-        phase == .pausedTooFast || phase == .pausedRollback || phase == .lowTexture || phase == .heightLimitReached
+        phase == .pausedTooFast || phase == .pausedRollback || phase == .heightLimitReached
     }
 
     func applyProgress(_ progress: ScrollingStitchProgress, thumbnailImage: CGImage?) {
@@ -64,15 +65,18 @@ final class ScrollingHUDModel: ObservableObject {
         }
 
         switch progress.status {
+        case .recovering:
+            phase = .recovering
+            statusHint = "正在对齐画面…"
         case .tooFast:
             phase = .pausedTooFast
-            statusHint = "滚得太快，请缓慢向下滚动"
+            statusHint = "滚动稍快，请缓慢向下滚动"
         case .rolledBack:
             phase = .pausedRollback
-            statusHint = "请勿回滚，向下滚动继续"
+            statusHint = "检测到回滚，请继续向下滚动"
         case .lowTexture:
             phase = .lowTexture
-            statusHint = "内容较单一，继续缓慢向下滚动"
+            statusHint = "纯色区域较多，继续向下滚动"
         case .heightLimitReached:
             phase = .heightLimitReached
             statusHint = "已达最大高度，请点击完成"
@@ -310,7 +314,7 @@ public final class ScrollingCaptureCoordinator {
                 sourceRect: target.localCGRect,
                 fps: 60,
                 queueDepth: 6,
-                ringCapacity: 12
+                ringCapacity: 16
             )
             let startInfo = try await streamEngine.start(config: streamConfig)
             let stitch = ScrollingStitcher(config: ScrollingStitchConfig(scale: startInfo.scale))
@@ -329,12 +333,21 @@ public final class ScrollingCaptureCoordinator {
             consumerTask = Task.detached(priority: .userInitiated) { [weak self] in
                 var lastThumbTime = ContinuousClock.now - .seconds(1)
                 while !Task.isCancelled {
-                    guard let frame = await startInfo.ring.nextFrame() else { break }
-                    let activeFrame = startInfo.ring.stats.bufferedCount > 8 ? (startInfo.ring.popLatest() ?? frame) : frame
+                    guard let popped = await startInfo.ring.nextFrameWithBackpressure() else { break }
+                    let active = popped.remainingBuffered >= 10
+                        ? (startInfo.ring.popAdaptiveCatchUp(maxSkip: 1) ?? popped)
+                        : popped
+                    let hadDrop = popped.droppedBeforeFrame > 0 || active.droppedBeforeFrame > 0
                     do {
-                        let progress: ScrollingStitchProgress = try activeFrame.bgraPixels.withUnsafeBytes { raw in
+                        let progress: ScrollingStitchProgress = try active.frame.bgraPixels.withUnsafeBytes { raw in
                             guard let base = raw.baseAddress else { throw ScrollingStitchError.invalidImage }
-                            return try stitch.appendBGRA(base, width: activeFrame.width, height: activeFrame.height, bytesPerRow: activeFrame.bytesPerRow)
+                            return try stitch.appendBGRA(
+                                base,
+                                width: active.frame.width,
+                                height: active.frame.height,
+                                bytesPerRow: active.frame.bytesPerRow,
+                                hadBackpressureDrop: hadDrop
+                            )
                         }
                         let now = ContinuousClock.now
                         let shouldRefreshThumb: Bool

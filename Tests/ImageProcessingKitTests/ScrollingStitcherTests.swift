@@ -225,6 +225,27 @@ func guardsAgainstStationaryRollbackTooFastAndLowTextureWithRecovery() async thr
         Issue.record("Expected .appended, got \(p1.status)")
     }
 
+    // Too fast (no overlap): 2 recovering grace frames, then 3rd escalates to .tooFast
+    let fFar = try cropTopDown(master, y: 1100, height: 500)
+    let pGrace1 = try stitcher.append(image: fFar)
+    if case .recovering(_, let miss1) = pGrace1.status {
+        #expect(miss1 == 1 && !pGrace1.isPaused)
+    } else {
+        Issue.record("Expected .recovering(missCount: 1), got \(pGrace1.status)")
+    }
+    let pGrace2 = try stitcher.append(image: fFar)
+    if case .recovering(_, let miss2) = pGrace2.status {
+        #expect(miss2 == 2 && !pGrace2.isPaused)
+    } else {
+        Issue.record("Expected .recovering(missCount: 2), got \(pGrace2.status)")
+    }
+    let pFar = try stitcher.append(image: fFar)
+    if case .tooFast = pFar.status {
+        #expect(pFar.isPaused)
+    } else {
+        Issue.record("Expected .tooFast on 3rd miss, got \(pFar.status)")
+    }
+
     // Rollback (user scrolled back up)
     let fBack = try cropTopDown(master, y: 40, height: 500)
     let pBack = try stitcher.append(image: fBack)
@@ -232,15 +253,6 @@ func guardsAgainstStationaryRollbackTooFastAndLowTextureWithRecovery() async thr
         #expect(pBack.isPaused)
     } else {
         Issue.record("Expected .rolledBack, got \(pBack.status)")
-    }
-
-    // Too fast (no overlap)
-    let fFar = try cropTopDown(master, y: 1100, height: 500)
-    let pFar = try stitcher.append(image: fFar)
-    if case .tooFast = pFar.status {
-        #expect(pFar.isPaused)
-    } else {
-        Issue.record("Expected .tooFast, got \(pFar.status)")
     }
 
     // Low texture (blank white frame)
@@ -348,5 +360,137 @@ func manualScrollPerFrameLatencyMeetsRealtimeBudget() async throws {
     let perFrameMs = (Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15) / Double(frames.count)
     print("[benchmark] scrolling.stitch perFrame=\(String(format: "%.2f", perFrameMs))ms frames=\(frames.count)")
     #expect(perFrameMs < 33.0)
+    stitcher.cancel()
+}
+
+private func overlayAnimatedPatch(on frame: CGImage, rect: CGRect, phase: Int) throws -> CGImage {
+    let w = frame.width, h = frame.height
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let ctx = try #require(CGContext(
+        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.draw(frame, in: CGRect(x: 0, y: 0, width: w, height: h))
+    let r = 0.2 + 0.7 * abs(sin(Double(phase) * 0.9))
+    let g = 0.2 + 0.7 * abs(cos(Double(phase) * 1.3))
+    let b = 0.2 + 0.7 * abs(sin(Double(phase) * 1.7 + 0.8))
+    ctx.setFillColor(CGColor(srgbRed: r, green: g, blue: b, alpha: 1))
+    ctx.fill(rect)
+    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.9))
+    ctx.fill(CGRect(x: rect.minX + CGFloat((phase * 17) % max(10, Int(rect.width) - 24)), y: rect.midY - 8, width: 16, height: 16))
+    return try #require(ctx.makeImage())
+}
+
+@Test
+func animatedGIFDoesNotCauseFalseAppendsOrCorruptScroll() async throws {
+    let width = 640
+    let viewportH = 600
+    let master = try makeRichPageMaster(width: width, height: 1800)
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
+
+    let base = try cropTopDown(master, y: 0, height: viewportH)
+    #expect(try stitcher.append(image: base).status == .initialized)
+
+    // Stationary page with 6 animating GIF frames in a 160x160 corner patch
+    let gifRect = CGRect(x: 40, y: 220, width: 160, height: 160)
+    for phase in 1...6 {
+        let animFrame = try overlayAnimatedPatch(on: base, rect: gifRect, phase: phase)
+        let p = try stitcher.append(image: animFrame)
+        #expect(p.status == .stationary)
+        #expect(p.totalHeight == viewportH)
+    }
+
+    // Scroll 4 steps while GIF continues animating
+    let offsets = [140, 280, 420, 560]
+    for (i, off) in offsets.enumerated() {
+        let raw = try cropTopDown(master, y: off, height: viewportH)
+        let anim = try overlayAnimatedPatch(on: raw, rect: gifRect, phase: i + 10)
+        let p = try stitcher.append(image: anim)
+        if case .appended(let delta, _, _) = p.status {
+            #expect(abs(delta - 140) <= 2)
+        } else {
+            Issue.record("Expected .appended with animated GIF, got \(p.status)")
+        }
+    }
+    let stitched = try stitcher.finalize()
+    #expect(abs(stitched.height - (viewportH + 560)) <= 2)
+}
+
+@Test
+func repeatedLayoutTableDisambiguatesAndPurePeriodicStripesDoNotHallucinate() async throws {
+    let width = 600
+    let totalH = 1800
+    let viewportH = 600
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    // 1. Repeated-layout UI table: identical 80px row chrome, unique subtle marker per row
+    let tableCtx = try #require(CGContext(
+        data: nil, width: width, height: totalH, bitsPerComponent: 8, bytesPerRow: width * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    tableCtx.setFillColor(CGColor(srgbRed: 0.97, green: 0.97, blue: 0.98, alpha: 1))
+    tableCtx.fill(CGRect(x: 0, y: 0, width: width, height: totalH))
+    for row in 0..<(totalH / 80) {
+        let cgY = totalH - (row + 1) * 80
+        tableCtx.setFillColor(CGColor(srgbRed: 0.88, green: 0.90, blue: 0.93, alpha: 1))
+        tableCtx.fill(CGRect(x: 24, y: cgY + 2, width: width - 48, height: 2))
+        tableCtx.setFillColor(CGColor(srgbRed: 0.25, green: 0.30, blue: 0.38, alpha: 1))
+        tableCtx.fill(CGRect(x: 36, y: cgY + 28, width: 80, height: 14))
+        // Unique row-specific payload on the right half
+        tableCtx.setFillColor(CGColor(srgbRed: 0.15, green: 0.45, blue: 0.85, alpha: 1))
+        tableCtx.fill(CGRect(x: 220 + ((row * 37) % 240), y: cgY + 26, width: 32 + (row % 5) * 14, height: 18))
+    }
+    let tableMaster = try #require(tableCtx.makeImage())
+    let tableStitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
+    for off in [0, 160, 320, 480, 640, 800] {
+        _ = try tableStitcher.append(image: try cropTopDown(tableMaster, y: off, height: viewportH))
+    }
+    let tableOut = try tableStitcher.finalize()
+    #expect(abs(tableOut.height - (viewportH + 800)) <= 2)
+
+    // 2. Pure identical periodic stripes (period = 40px): never hallucinate wild append
+    let stripeCtx = try #require(CGContext(
+        data: nil, width: width, height: totalH, bitsPerComponent: 8, bytesPerRow: width * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    stripeCtx.setFillColor(.white)
+    stripeCtx.fill(CGRect(x: 0, y: 0, width: width, height: totalH))
+    for row in 0..<(totalH / 40) {
+        let cgY = totalH - (row + 1) * 40
+        stripeCtx.setFillColor(CGColor(srgbRed: 0.2, green: 0.25, blue: 0.35, alpha: 1))
+        stripeCtx.fill(CGRect(x: 40, y: cgY + 8, width: width - 80, height: 12))
+    }
+    let stripeMaster = try #require(stripeCtx.makeImage())
+    let stripeStitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
+    _ = try stripeStitcher.append(image: try cropTopDown(stripeMaster, y: 0, height: viewportH))
+    let pStripe = try stripeStitcher.append(image: try cropTopDown(stripeMaster, y: 120, height: viewportH))
+    if case .appended = pStripe.status {
+        Issue.record("Pure identical periodic stripes should not commit an unverified ambiguous append")
+    }
+    stripeStitcher.cancel()
+}
+
+@Test
+func multiAnchorRecoveryMatchesEarlierAnchorWhenLatestIsSkipped() async throws {
+    let width = 480
+    let viewportH = 520
+    let master = try makeRichPageMaster(width: width, height: 2200)
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
+
+    _ = try stitcher.append(image: try cropTopDown(master, y: 0, height: viewportH))
+    _ = try stitcher.append(image: try cropTopDown(master, y: 140, height: viewportH))
+    // Frame 2 scrolls to y=280; then a transient far frame occurs (recovering), then a frame matching y=340 (still well overlapped with both anchor 1 and 2)
+    _ = try stitcher.append(image: try cropTopDown(master, y: 280, height: viewportH))
+    let pMiss = try stitcher.append(image: try cropTopDown(master, y: 1500, height: viewportH))
+    if case .recovering = pMiss.status {} else {
+        Issue.record("Expected .recovering on transient far frame, got \(pMiss.status)")
+    }
+    let pRecovered = try stitcher.append(image: try cropTopDown(master, y: 340, height: viewportH))
+    if case .appended(let delta, _, let totalH) = pRecovered.status {
+        #expect(abs(delta - 60) <= 2)
+        #expect(abs(totalH - (viewportH + 340)) <= 2)
+    } else {
+        Issue.record("Expected recovery append, got \(pRecovered.status)")
+    }
     stitcher.cancel()
 }

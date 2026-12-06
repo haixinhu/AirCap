@@ -39,6 +39,12 @@ public struct ScrollingFrameRingStats: Sendable, Equatable {
     public let bufferedCount: Int
 }
 
+public struct ScrollingPoppedFrame: Sendable {
+    public let frame: ScrollingCapturedFrame
+    public let droppedBeforeFrame: UInt64
+    public let remainingBuffered: Int
+}
+
 public final class ScrollingCaptureFrameRing: @unchecked Sendable {
     private struct Waiter {
         let id: UUID
@@ -51,6 +57,7 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
         var pushedCount: UInt64 = 0
         var poppedCount: UInt64 = 0
         var droppedCount: UInt64 = 0
+        var lastReportedDroppedCount: UInt64 = 0
         var isFinished = false
     }
 
@@ -58,7 +65,7 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
     public init(capacity: Int = 4) {
-        self.capacity = min(16, max(1, capacity))
+        self.capacity = min(24, max(1, capacity))
     }
 
     public var stats: ScrollingFrameRingStats {
@@ -158,6 +165,39 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
                 return state.waiters.remove(at: idx).continuation
             }
             cancelled?.resume(returning: nil)
+        }
+    }
+
+    public func nextFrameWithBackpressure() async -> ScrollingPoppedFrame? {
+        guard let frame = await nextFrame() else { return nil }
+        return lock.withLock { state in
+            let droppedDelta = state.droppedCount - state.lastReportedDroppedCount
+            state.lastReportedDroppedCount = state.droppedCount
+            return ScrollingPoppedFrame(
+                frame: frame,
+                droppedBeforeFrame: droppedDelta,
+                remainingBuffered: state.buffer.count
+            )
+        }
+    }
+
+    public func popAdaptiveCatchUp(maxSkip: Int = 1) -> ScrollingPoppedFrame? {
+        lock.withLock { state in
+            guard !state.buffer.isEmpty else { return nil }
+            let clampedSkip = max(0, min(maxSkip, state.buffer.count - 1))
+            if clampedSkip > 0 {
+                state.buffer.removeFirst(clampedSkip)
+                state.droppedCount += UInt64(clampedSkip)
+            }
+            let frame = state.buffer.removeFirst()
+            state.poppedCount += 1
+            let droppedDelta = state.droppedCount - state.lastReportedDroppedCount
+            state.lastReportedDroppedCount = state.droppedCount
+            return ScrollingPoppedFrame(
+                frame: frame,
+                droppedBeforeFrame: droppedDelta,
+                remainingBuffered: state.buffer.count
+            )
         }
     }
 

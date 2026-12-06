@@ -185,7 +185,11 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     var onQuickFinish: ((NSRect) -> Void)?, onHoverSelecting: (() -> Void)?, onEnterInlineEdit: ((NSRect) -> Void)?
     var onCompleteOutcome: ((InteractiveCaptureOutcome) -> Void)?, onWindowSelect: (() -> Void)?, onCancel: (() -> Void)?
     var hoveredWindowRect: NSRect?
-    var useRGBFormat = false
+    var useRGBFormat = false {
+        didSet {
+            if oldValue != useRGBFormat { updateLoupeOverlay() }
+        }
+    }
 
     private var tracking: NSTrackingArea?
     private var start: NSPoint?
@@ -196,6 +200,8 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     private var toolbarHost: NSHostingView<InlineSelectionToolbar>?, qrTask: Task<Void, Never>?, cancellables: Set<AnyCancellable> = []
     private let loupeModel = LoupeCardModel()
     private var loupeHost: PassthroughLoupeHost?
+    private let sizeBadgeModel = SizeBadgeModel()
+    private var sizeBadgeHost: PassthroughSizeBadgeHost?
     private let liveTextController = LiveTextOverlayController()
     private var hoveredTranslationBlockID: UUID?
     private enum DragMode { case none, move(NSPoint, NSRect), resize(SelectionEdgeHandle, NSPoint, NSRect) }
@@ -267,7 +273,6 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
                     let dot = NSBezierPath(ovalIn: NSRect(x: c.x - 3.5, y: c.y - 3.5, width: 7, height: 7))
                     NSColor.white.setFill(); dot.fill(); NSColor.black.withAlphaComponent(0.35).setStroke(); dot.lineWidth = 0.8; dot.stroke()
                 }
-                if case .none = dragMode {} else { drawSelectionSizeBadge(for: selection) }
             }
             return
         }
@@ -409,6 +414,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     func teardownInlineAnnotation() {
         cancellables.removeAll(); qrTask?.cancel(); qrTask = nil; liveTextController.tearDown(); textSession.close(); interactionEngine.reset()
         editor?.onCommitInlineText = nil; editor?.onCancelInlineText = nil; toolbarHost?.removeFromSuperview(); toolbarHost = nil
+        sizeBadgeHost?.removeFromSuperview(); sizeBadgeHost = nil
     }
 
     func handleKeyboardShortcut(event: NSEvent) -> Bool {
@@ -469,8 +475,8 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         guard let selection, let editor, !editor.isIntelligenceActive else { return }
         let local = convert(event.locationInWindow, from: nil)
         switch dragMode {
-        case .move(let sm, let sr): let next = SelectionRectGeometry.move(sr, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds); self.selection = next; layoutToolbar(for: next); needsDisplay = true; return
-        case .resize(let h, let sm, let sr): let next = SelectionRectGeometry.resize(sr, handle: h, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds); self.selection = next; layoutToolbar(for: next); needsDisplay = true; return
+        case .move(let sm, let sr): let next = SelectionRectGeometry.move(sr, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds); self.selection = next; layoutToolbar(for: next); updateSizeBadgeOverlay(for: next); needsDisplay = true; return
+        case .resize(let h, let sm, let sr): let next = SelectionRectGeometry.resize(sr, handle: h, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds); self.selection = next; layoutToolbar(for: next); updateSizeBadgeOverlay(for: next); needsDisplay = true; return
         case .none: break
         }
         interactionEngine.update(to: docPoint(local, in: selection, docSize: editor.document.canvasSize), square: event.modifierFlags.contains(.shift), in: editor)
@@ -480,7 +486,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     private func handleAnnotatingMouseUp() {
         guard let editor, let selection, !editor.isIntelligenceActive else { return }
         if case .none = dragMode { interactionEngine.finish(in: editor, isInlineTextActive: textSession.isActive); layoutToolbar(for: selection); needsDisplay = true; return }
-        dragMode = .none; applyRecroppedSelection(selection); layoutToolbar(for: selection); window?.invalidateCursorRects(for: self); needsDisplay = true
+        dragMode = .none; updateSizeBadgeOverlay(for: nil); applyRecroppedSelection(selection); layoutToolbar(for: selection); window?.invalidateCursorRects(for: self); needsDisplay = true
     }
 
     private func applyRecroppedSelection(_ rect: NSRect) {
@@ -495,14 +501,35 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
          (.bottomRight, .init(x: r.maxX, y: r.minY)), (.bottom, .init(x: r.midX, y: r.minY)), (.bottomLeft, .init(x: r.minX, y: r.minY)), (.left, .init(x: r.minX, y: r.midY))]
     }
 
-    private func drawSelectionSizeBadge(for rect: NSRect) {
-        let label = "\(Int((rect.width * snapshot.scale).rounded())) × \(Int((rect.height * snapshot.scale).rounded())) px" as NSString
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.white]
-        let sz = label.size(withAttributes: attrs), bw = sz.width + 14, bh = sz.height + 6
-        var y = rect.maxY + 6; if y + bh > bounds.height - 6 { y = max(6, rect.maxY - bh - 6) }
-        let badge = NSRect(x: max(6, min(bounds.width - bw - 6, rect.minX)), y: y, width: bw, height: bh)
-        NSColor.black.withAlphaComponent(0.72).setFill(); NSBezierPath(roundedRect: badge, xRadius: 5, yRadius: 5).fill()
-        label.draw(at: NSPoint(x: badge.minX + 7, y: badge.minY + 3), withAttributes: attrs)
+    private func updateSizeBadgeOverlay(for rect: NSRect?) {
+        guard isAnnotating, let rect else {
+            sizeBadgeHost?.isHidden = true
+            return
+        }
+        if case .none = dragMode {
+            sizeBadgeHost?.isHidden = true
+            return
+        }
+        sizeBadgeModel.label = "\(Int((rect.width * snapshot.scale).rounded())) × \(Int((rect.height * snapshot.scale).rounded())) px"
+        let host: PassthroughSizeBadgeHost
+        if let existing = sizeBadgeHost {
+            host = existing
+        } else {
+            let created = PassthroughSizeBadgeHost(rootView: SelectionSizeBadgeGlassView(model: sizeBadgeModel))
+            created.wantsLayer = true
+            created.layer?.backgroundColor = NSColor.clear.cgColor
+            addSubview(created)
+            sizeBadgeHost = created
+            host = created
+        }
+        host.layoutSubtreeIfNeeded()
+        let fit = host.fittingSize
+        let bw = max(72, fit.width), bh = max(24, fit.height)
+        var y = rect.maxY + 6
+        if y + bh > bounds.height - 6 { y = max(6, rect.maxY - bh - 6) }
+        let x = max(6, min(bounds.width - bw - 6, rect.minX))
+        host.frame = NSRect(x: x, y: y, width: bw, height: bh)
+        host.isHidden = false
     }
 
     private func updateLoupeOverlay() {
@@ -576,36 +603,48 @@ private struct LoupeGlassCardView: View {
                     Image(decorative: cg, scale: 1.0)
                         .interpolation(.none)
                         .resizable()
-                        .frame(width: 112, height: 112)
+                        .frame(width: 110, height: 110)
                 } else {
                     Color.black.opacity(0.2)
-                        .frame(width: 112, height: 112)
+                        .frame(width: 110, height: 110)
                 }
 
-                // Clean crosshair reticle without dense grid lines
-                Canvas { context, size in
-                    let midX = size.width / 2, midY = size.height / 2
-                    let boxHalf: CGFloat = 5.5
-                    let armGap: CGFloat = 7.0
-                    let armLen: CGFloat = 18.0
+                // Optical-precision crosshair reticle aligned to 11x11 sampled pixels (10pt per pixel)
+                Canvas { context, _ in
+                    let left: CGFloat = 0, right: CGFloat = 110
+                    let top: CGFloat = 0, bottom: CGFloat = 110
+                    let midX: CGFloat = 55, midY: CGFloat = 55
+                    let boxMin: CGFloat = 50, boxMax: CGFloat = 60
 
-                    var arms = Path()
-                    arms.move(to: CGPoint(x: midX - armGap - armLen, y: midY))
-                    arms.addLine(to: CGPoint(x: midX - armGap, y: midY))
-                    arms.move(to: CGPoint(x: midX + armGap, y: midY))
-                    arms.addLine(to: CGPoint(x: midX + armGap + armLen, y: midY))
-                    arms.move(to: CGPoint(x: midX, y: midY - armGap - armLen))
-                    arms.addLine(to: CGPoint(x: midX, y: midY - armGap))
-                    arms.move(to: CGPoint(x: midX, y: midY + armGap))
-                    arms.addLine(to: CGPoint(x: midX, y: midY + armGap + armLen))
+                    let segments: [(CGPoint, CGPoint)] = [
+                        (CGPoint(x: left, y: midY), CGPoint(x: boxMin, y: midY)),
+                        (CGPoint(x: right, y: midY), CGPoint(x: boxMax, y: midY)),
+                        (CGPoint(x: midX, y: top), CGPoint(x: midX, y: boxMin)),
+                        (CGPoint(x: midX, y: bottom), CGPoint(x: midX, y: boxMax))
+                    ]
+                    for (start, end) in segments {
+                        var path = Path()
+                        path.move(to: start)
+                        path.addLine(to: end)
+                        let darkGrad = GraphicsContext.Shading.linearGradient(
+                            Gradient(colors: [.black.opacity(0.06), .black.opacity(0.20)]),
+                            startPoint: start,
+                            endPoint: end
+                        )
+                        let lightGrad = GraphicsContext.Shading.linearGradient(
+                            Gradient(colors: [.white.opacity(0.06), .white.opacity(0.85)]),
+                            startPoint: start,
+                            endPoint: end
+                        )
+                        context.stroke(path, with: darkGrad, lineWidth: 1.5)
+                        context.stroke(path, with: lightGrad, lineWidth: 0.5)
+                    }
 
-                    let box = Path(roundedRect: CGRect(x: midX - boxHalf, y: midY - boxHalf, width: boxHalf * 2, height: boxHalf * 2), cornerRadius: 2)
-                    context.stroke(arms, with: .color(.black.opacity(0.55)), lineWidth: 2.0)
-                    context.stroke(arms, with: .color(.white.opacity(0.95)), lineWidth: 1.0)
-                    context.stroke(box, with: .color(.black.opacity(0.65)), lineWidth: 2.2)
-                    context.stroke(box, with: .color(.white), lineWidth: 1.2)
+                    let box = Path(CGRect(x: boxMin, y: boxMin, width: 10, height: 10))
+                    context.stroke(box, with: .color(.black.opacity(0.55)), lineWidth: 1.5)
+                    context.stroke(box, with: .color(.white.opacity(0.95)), lineWidth: 1.0)
                 }
-                .frame(width: 112, height: 112)
+                .frame(width: 110, height: 110)
             }
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay(
@@ -634,5 +673,27 @@ private struct LoupeGlassCardView: View {
         }
         .padding(8)
         .glassEffect(.regular, in: .rect(cornerRadius: 14))
+    }
+}
+
+@MainActor
+private final class SizeBadgeModel: ObservableObject {
+    @Published var label: String = ""
+}
+
+private final class PassthroughSizeBadgeHost: NSHostingView<SelectionSizeBadgeGlassView> {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private struct SelectionSizeBadgeGlassView: View {
+    @ObservedObject var model: SizeBadgeModel
+
+    var body: some View {
+        Text(model.label)
+            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .glassEffect(.regular, in: .capsule)
     }
 }

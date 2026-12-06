@@ -202,3 +202,30 @@ func endToEndBGRARingToScrollingStitcherProducesExactStitchedImage() async throw
     #expect(stitched.width == width)
     #expect(stitched.height == totalH)
 }
+
+@Test
+func backpressurePopAndAdaptiveCatchUpReportAccurateDrops() async throws {
+    let ring = ScrollingCaptureFrameRing(capacity: 4)
+    for i in 1...6 {
+        ring.push(ScrollingCapturedFrame(
+            sequence: UInt64(i),
+            timestampSeconds: Double(i) * 0.016,
+            width: 32,
+            height: 32,
+            bytesPerRow: 128,
+            scale: 2.0,
+            bgraPixels: Data(count: 32 * 128)
+        ))
+    }
+    // Capacity 4 evicted 1 & 2 -> buffer has [3, 4, 5, 6], droppedBeforeFrame = 2
+    let first = try #require(await ring.nextFrameWithBackpressure())
+    #expect(first.frame.sequence == 3)
+    #expect(first.droppedBeforeFrame == 2)
+    #expect(first.remainingBuffered == 3)
+
+    // Bounded catch-up (maxSkip: 1) skips 4, returns 5, leaving [6]
+    let catchUp = try #require(ring.popAdaptiveCatchUp(maxSkip: 1))
+    #expect(catchUp.frame.sequence == 5)
+    #expect(catchUp.droppedBeforeFrame == 1)
+    #expect(catchUp.remainingBuffered == 1)
+}

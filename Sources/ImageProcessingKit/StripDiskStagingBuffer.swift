@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import Darwin
 import Foundation
@@ -89,6 +90,10 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     public var stripCount: Int {
         lock.withLock { $0.strips.count }
+    }
+
+    public var lastStripHeight: Int? {
+        lock.withLock { $0.strips.last?.height }
     }
 
     public var spilledStripCount: Int {
@@ -431,13 +436,34 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         for idx in inMemoryIndices.prefix(spillCount) {
             guard case .memory(let data) = state.strips[idx].payload else { continue }
             let fileURL = stagingDirectoryURL.appendingPathComponent("\(state.strips[idx].id.uuidString).rgba")
-            do {
-                try data.write(to: fileURL, options: .atomic)
-                _ = chmod(fileURL.path, 0o600)
-                state.strips[idx].payload = .disk(fileURL, byteCount: data.count)
-            } catch {
+            let fd = open(fileURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+            guard fd >= 0 else {
                 throw StripStagingError.diskWriteFailed
             }
+            var writeOK = true
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else {
+                    writeOK = false
+                    return
+                }
+                var written = 0
+                let total = data.count
+                while written < total {
+                    let n = Darwin.write(fd, base.advanced(by: written), total - written)
+                    if n <= 0 {
+                        if errno == EINTR { continue }
+                        writeOK = false
+                        break
+                    }
+                    written += n
+                }
+            }
+            close(fd)
+            guard writeOK else {
+                try? FileManager.default.removeItem(at: fileURL)
+                throw StripStagingError.diskWriteFailed
+            }
+            state.strips[idx].payload = .disk(fileURL, byteCount: data.count)
         }
     }
 
@@ -504,42 +530,28 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     private func makeThumbnailSlice(from rgbaPixels: Data, sourceHeight: Int) -> ThumbnailSlice? {
         let thumbW = min(maxThumbnailWidth, width)
         let thumbH = max(1, Int((Double(sourceHeight) * Double(thumbW) / Double(width)).rounded()))
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let provider = CGDataProvider(data: rgbaPixels as CFData),
-              let srcImage = CGImage(
-                  width: width,
-                  height: sourceHeight,
-                  bitsPerComponent: 8,
-                  bitsPerPixel: 32,
-                  bytesPerRow: bytesPerRow,
-                  space: colorSpace,
-                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                  provider: provider,
-                  decode: nil,
-                  shouldInterpolate: true,
-                  intent: .defaultIntent
-              ) else {
-            return nil
-        }
-
         var out = Data(count: thumbW * thumbH * 4)
-        let ok = out.withUnsafeMutableBytes { outRaw -> Bool in
-            guard let ctx = CGContext(
-                data: outRaw.baseAddress,
-                width: thumbW,
-                height: thumbH,
-                bitsPerComponent: 8,
-                bytesPerRow: thumbW * 4,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else {
-                return false
+        let err: vImage_Error = rgbaPixels.withUnsafeBytes { srcRaw in
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let srcBase = srcRaw.baseAddress, let dstBase = dstRaw.baseAddress else {
+                    return kvImageMemoryAllocationError
+                }
+                var srcBuf = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: srcBase),
+                    height: vImagePixelCount(sourceHeight),
+                    width: vImagePixelCount(width),
+                    rowBytes: bytesPerRow
+                )
+                var dstBuf = vImage_Buffer(
+                    data: dstBase,
+                    height: vImagePixelCount(thumbH),
+                    width: vImagePixelCount(thumbW),
+                    rowBytes: thumbW * 4
+                )
+                return vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
             }
-            ctx.interpolationQuality = .medium
-            ctx.draw(srcImage, in: CGRect(x: 0, y: 0, width: thumbW, height: thumbH))
-            return true
         }
-        return ok ? ThumbnailSlice(pixels: out, width: thumbW, height: thumbH) : nil
+        return err == kvImageNoError ? ThumbnailSlice(pixels: out, width: thumbW, height: thumbH) : nil
     }
 
     private func makeSRGBImage(from data: Data, width: Int, height: Int) throws -> CGImage {
