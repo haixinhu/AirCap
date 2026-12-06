@@ -4,12 +4,22 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-Scripts/verify-stage1.sh
-Scripts/verify-stage2.sh
-Scripts/verify-intelligence.sh
-Scripts/verify-delay.sh
-Scripts/verify-pin.sh
-Scripts/verify-advanced-editor.sh
-Scripts/verify-phaseb.sh
+Scripts/lint-ui-invariants.sh
+Scripts/test.sh
 
-printf 'All automated unit and integration checks passed.\n'
+Scripts/verify-intelligence.sh
+sleep 1
+Scripts/verify-delay.sh
+sleep 1
+Scripts/verify-pin.sh
+sleep 1
+Scripts/verify-advanced-editor.sh
+sleep 1
+Scripts/verify-phaseb.sh
+sleep 1
+
+# Always rebuild clean non-verify production app and verify strict signature
+Scripts/build-app.sh
+codesign --verify --deep --strict Build/AirCap.app
+
+printf 'All automated unit, lint, and integration checks passed.\n'

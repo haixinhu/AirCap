@@ -79,6 +79,17 @@ let package = Package(
         .testTarget(
             name: "ImageProcessingKitTests",
             dependencies: ["ImageProcessingKit"]
+        ),
+        .testTarget(
+            name: "AirCapCoreTests",
+            dependencies: [
+                "AirCapCore",
+                "AnnotationEditorKit",
+                "CoreFoundationKit",
+                "OutputAndCloudKit",
+                "ImageProcessingKit"
+            ],
+            swiftSettings: [.defaultIsolation(MainActor.self)]
         )
     ]
 )

@@ -1,0 +1,84 @@
+#!/bin/bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+fail=0
+ban_pattern() {
+    local desc="$1"
+    local pattern="$2"
+    shift 2
+    local matches
+    matches=$(grep -rnE "$pattern" "$@" 2>/dev/null || true)
+    if [[ -n "$matches" ]]; then
+        printf '[LINT FAIL] %s:\n%s\n' "$desc" "$matches" >&2
+        fail=1
+    fi
+}
+
+# 1. Unified native / Liquid Glass UI controls (no segmented picker, gray Stepper, bordered bar buttons, raw sliders, HoverMenuRow, or NSColorPanel)
+ban_pattern "Disallowed .pickerStyle(.segmented) in Sources" '\.pickerStyle\(\.segmented\)' Sources
+ban_pattern "Disallowed gray Stepper( in Sources (use LiquidGlassCounterStepper)" '\bStepper\(' Sources
+ban_pattern "Disallowed .buttonStyle(.bordered) in accessory/floating bars" '\.buttonStyle\(\.bordered\)' \
+    Sources/AirCapCore/EditorView.swift \
+    Sources/AirCapCore/AnnotationAttributesBar.swift \
+    Sources/OutputAndCloudKit/SharedIntelligenceUI.swift \
+    Sources/AirCapCore/InlineSelectionToolbar.swift
+ban_pattern "Disallowed raw Slider( outside LiquidGlassStyles.swift (use LiquidGlassCompactSlider)" '\bSlider\(' \
+    Sources/AirCapCore/EditorView.swift \
+    Sources/AirCapCore/AnnotationAttributesBar.swift \
+    Sources/AirCapCore/InlineSelectionToolbar.swift \
+    Sources/OutputAndCloudKit/SharedIntelligenceUI.swift \
+    Sources/OutputAndCloudKit/PinnedWindowManager.swift
+ban_pattern "Disallowed HoverMenuRow or NSColorPanel in Sources" 'HoverMenuRow|NSColorPanel' Sources
+
+# 2. Toolbar items must stay independent via ToolbarItemGroup + ToolbarSpacer
+if grep -nE 'ToolbarItem\(' Sources/AirCapCore/EditorView.swift | grep -v 'placement: \.confirmationAction' >/dev/null 2>&1; then
+    printf '[LINT FAIL] EditorView.swift uses non-confirmation ToolbarItem( instead of ToolbarItemGroup\n' >&2
+    fail=1
+fi
+
+# 3. Unified Text Intelligence flow (no legacy split/duplicate controls)
+ban_pattern "Disallowed legacy intelligence symbols (eye.slash, photo.on.rectangle, finishQuickOCR)" \
+    'eye\.slash|photo\.on\.rectangle|finishQuickOCR' \
+    Sources/OutputAndCloudKit/SharedIntelligenceUI.swift \
+    Sources/AirCapCore/EditorView.swift \
+    Sources/AirCapCore/InlineSelectionToolbar.swift \
+    Sources/AirCapCore/CaptureSessionController.swift
+
+# 4. Menu items must use native keyEquivalent, not glyphs embedded in titles
+if grep -rnE 'addItem\([^)]*[⌘⌥⌃]' Sources/AirCapCore/AirCapDelegate.swift >/dev/null 2>&1; then
+    printf '[LINT FAIL] Hardcoded modifier glyphs found in AirCapDelegate menu item titles\n' >&2
+    fail=1
+fi
+
+# 5. Relative links in README.md must resolve to existing files
+if [[ -f README.md ]]; then
+    while IFS= read -r target; do
+        target="${target%%#*}"
+        if [[ -n "$target" && "$target" != http* && ! -e "$target" ]]; then
+            printf '[LINT FAIL] Broken relative link in README.md: %s\n' "$target" >&2
+            fail=1
+        fi
+    done < <(grep -oE '\]\([^)]+\)' README.md | sed -E 's/^\]\((.*)\)$/\1/' || true)
+fi
+
+# 6. Ban duplicated 3-way shape kind predicates (centralize on AnnotationKind instead)
+dup_shape=$( (grep -rnE '\.rectangle.*\|\|.*\.ellipse.*\|\|.*\.arrow' Sources 2>/dev/null || true) | wc -l | tr -d ' ' )
+if [[ "${dup_shape:-0}" -ge 2 ]]; then
+    printf '[LINT FAIL] Duplicated 3-way shape predicate (.rectangle || .ellipse || .arrow) found %s times; centralize on AnnotationKind.\n' "$dup_shape" >&2
+    fail=1
+fi
+
+# 7. No stray verify_ui or PNG artifacts inside Sources/ or Tests/
+stray=$(find Sources Tests -maxdepth 4 \( -name "*.png" -o -name "verify_ui*" \) 2>/dev/null || true)
+if [[ -n "$stray" ]]; then
+    printf '[LINT FAIL] Stray UI verification artifacts inside Sources/ or Tests/:\n%s\n' "$stray" >&2
+    fail=1
+fi
+
+if [[ "$fail" -ne 0 ]]; then
+    exit 1
+fi
+printf '[lint] UI and architecture invariants passed.\n'
