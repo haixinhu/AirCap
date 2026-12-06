@@ -193,3 +193,112 @@ func textPillVisualBoundsAndHitTestCoverPillPadding() {
     #expect(pill.visualBounds.width > pill.bounds.width)
     #expect(pill.hitTest(CGPoint(x: 92, y: 116)))
 }
+
+@Test
+func adaptiveContrastHaloSeparatesSameColorAnnotationsFromBackground() async throws {
+    let redCG = CGColor(srgbRed: RGBAColor.red.red, green: RGBAColor.red.green, blue: RGBAColor.red.blue, alpha: 1.0)
+    let redBase = try solidImage(width: 400, height: 240, color: redCG)
+
+    // 1. Red arrow on identical solid red background -> white translucent halo band separates shaft from background
+    let arrowDoc = AnnotationDocument(
+        image: redBase,
+        scale: 2,
+        annotations: [Annotation(
+            kind: .arrow,
+            start: CGPoint(x: 20, y: 60),
+            end: CGPoint(x: 180, y: 60),
+            color: .red,
+            lineWidth: 5
+        )]
+    )
+    let arrowImg = try await AnnotationRenderer.renderOffscreen(document: arrowDoc)
+    let arrowBytes = try #require(CFDataGetBytePtr(try #require(arrowImg.dataProvider?.data)))
+    let bpr = arrowImg.bytesPerRow
+    // Scan vertically at x = 220px (logical x = 110pt) across y = 100..140px (logical y = 50..70pt)
+    var maxHaloGreen = UInt8(0)
+    var maxHaloBlue = UInt8(0)
+    for py in 100...140 {
+        let off = py * bpr + 220 * 4
+        maxHaloGreen = max(maxHaloGreen, arrowBytes[off + 1])
+        maxHaloBlue = max(maxHaloBlue, arrowBytes[off + 2])
+    }
+    #expect(maxHaloGreen > 120)
+    #expect(maxHaloBlue > 120)
+
+    // 2. Red hollow rectangle & red plain text on identical solid red background
+    let rectAndTextDoc = AnnotationDocument(
+        image: redBase,
+        scale: 2,
+        annotations: [
+            Annotation(kind: .rectangle, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 90, y: 70), color: .red, lineWidth: 4),
+            Annotation(kind: .text, start: CGPoint(x: 105, y: 24), end: CGPoint(x: 190, y: 64), color: .red, text: "HELLO", textSize: 22)
+        ]
+    )
+    let rtImg = try await AnnotationRenderer.renderOffscreen(document: rectAndTextDoc)
+    let rtBytes = try #require(CFDataGetBytePtr(try #require(rtImg.dataProvider?.data)))
+    let rtBpr = rtImg.bytesPerRow
+
+    var rectHasBrightHalo = false
+    for py in 30...50 {
+        let off = py * rtBpr + 110 * 4
+        if rtBytes[off + 1] > 110 && rtBytes[off + 2] > 110 {
+            rectHasBrightHalo = true
+            break
+        }
+    }
+    #expect(rectHasBrightHalo)
+
+    var textHasBrightHalo = false
+    for py in 48...120 {
+        for px in 210...370 {
+            let off = py * rtBpr + px * 4
+            if rtBytes[off + 1] > 110 && rtBytes[off + 2] > 110 {
+                textHasBrightHalo = true
+                break
+            }
+        }
+        if textHasBrightHalo { break }
+    }
+    #expect(textHasBrightHalo)
+
+    // 3. White arrow on pure white background -> adaptive dark hairline + soft drop shadow
+    let white = RGBAColor(red: 1, green: 1, blue: 1)
+    #expect(AnnotationRenderer.contrastHaloStyle(for: white, zoom: 1.0).strokeColor.red < 0.1)
+
+    let whiteBase = try solidImage(width: 400, height: 240, color: .white)
+    let whiteArrowDoc = AnnotationDocument(
+        image: whiteBase,
+        scale: 2,
+        annotations: [Annotation(kind: .arrow, start: CGPoint(x: 20, y: 60), end: CGPoint(x: 180, y: 60), color: white, lineWidth: 5)]
+    )
+    let whiteImg = try await AnnotationRenderer.renderOffscreen(document: whiteArrowDoc)
+    let whiteBytes = try #require(CFDataGetBytePtr(try #require(whiteImg.dataProvider?.data)))
+    let wBpr = whiteImg.bytesPerRow
+    var minPerimeterLuminance = UInt8(255)
+    for py in 100...140 {
+        let off = py * wBpr + 220 * 4
+        minPerimeterLuminance = min(minPerimeterLuminance, whiteBytes[off])
+    }
+    #expect(minPerimeterLuminance < 235)
+
+    // 4. Red arrow on pure white background -> subtle elevation shadow below shaft (never heavy black)
+    let redOnWhiteDoc = AnnotationDocument(
+        image: whiteBase,
+        scale: 2,
+        annotations: [Annotation(kind: .arrow, start: CGPoint(x: 20, y: 60), end: CGPoint(x: 180, y: 60), color: .red, lineWidth: 5)]
+    )
+    let rowImg = try await AnnotationRenderer.renderOffscreen(document: redOnWhiteDoc)
+    let rowBytes = try #require(CFDataGetBytePtr(try #require(rowImg.dataProvider?.data)))
+    let rBpr = rowImg.bytesPerRow
+    // Scan 2..6px below shaft (py = 128..136) at px = 220; shadow softly tints white without crushing to black
+    var foundSoftShadow = false
+    for py in 128...136 {
+        let off = py * rBpr + 220 * 4
+        let r = rowBytes[off], g = rowBytes[off + 1], b = rowBytes[off + 2]
+        if r < 252 && r > 160 && g > 160 && b > 160 {
+            foundSoftShadow = true
+            break
+        }
+    }
+    #expect(foundSoftShadow)
+}
