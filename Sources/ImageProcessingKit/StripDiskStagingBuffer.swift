@@ -138,6 +138,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 if let thumbSlice { state.tailThumbnailSlices.append(thumbSlice) }
             }
             state.totalHeight += height
+            compactThumbnailSlicesIfNeeded(&state.tailThumbnailSlices, keepTrailing: max(2, maxInMemoryReferenceStrips))
+            compactThumbnailSlicesIfNeeded(&state.headThumbnailSlices, keepTrailing: max(1, maxInMemoryReferenceStrips))
             try spillOldestIfNeeded(&state)
             let lastEntry = isHead ? state.headStrips.last : state.tailStrips.last
             let isSpilled: Bool = if let lastEntry, case .disk = lastEntry.payload { true } else { false }
@@ -199,13 +201,13 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             let updated = StripEntry(id: entry.id, height: newHeight, payload: .memory(remaining))
             if useHead {
                 state.headStrips[idx] = updated
-                if idx < state.headThumbnailSlices.count, let rebuilt = makeThumbnailSlice(from: remaining, sourceHeight: newHeight) {
-                    state.headThumbnailSlices[idx] = rebuilt
+                if !state.headThumbnailSlices.isEmpty, let rebuilt = makeThumbnailSlice(from: remaining, sourceHeight: newHeight) {
+                    state.headThumbnailSlices[state.headThumbnailSlices.count - 1] = rebuilt
                 }
             } else {
                 state.tailStrips[idx] = updated
-                if idx < state.tailThumbnailSlices.count, let rebuilt = makeThumbnailSlice(from: remaining, sourceHeight: newHeight) {
-                    state.tailThumbnailSlices[idx] = rebuilt
+                if !state.tailThumbnailSlices.isEmpty, let rebuilt = makeThumbnailSlice(from: remaining, sourceHeight: newHeight) {
+                    state.tailThumbnailSlices[state.tailThumbnailSlices.count - 1] = rebuilt
                 }
             }
             state.totalHeight -= count
@@ -299,7 +301,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             guard state.tailStrips.count > 1, let removed = state.tailStrips.popLast() else { return false }
             if case .disk(let url, _) = removed.payload { try? FileManager.default.removeItem(at: url) }
             state.totalHeight -= removed.height
-            if state.tailThumbnailSlices.count > state.tailStrips.count { state.tailThumbnailSlices.removeLast() }
+            if !state.tailThumbnailSlices.isEmpty { state.tailThumbnailSlices.removeLast() }
             return true
         }
     }
@@ -402,19 +404,113 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         if let dirToDelete { try? FileManager.default.removeItem(at: dirToDelete) }
     }
 
+    private func inMemoryHeight(_ state: State) -> Int {
+        state.headStrips.reduce(into: 0) { if case .memory = $1.payload { $0 += $1.height } }
+            + state.tailStrips.reduce(into: 0) { if case .memory = $1.payload { $0 += $1.height } }
+    }
+
+    private func compactThumbnailSlicesIfNeeded(_ slices: inout [ThumbnailSlice], keepTrailing: Int) {
+        let prefixCount = slices.count - keepTrailing
+        guard prefixCount > 12 else { return }
+        let prefix = slices[0..<prefixCount]
+        guard let thumbW = prefix.first?.width, thumbW > 0 else { return }
+        let rawH = prefix.reduce(0) { $0 + $1.height }
+        guard rawH > 0 else { return }
+
+        var mergedData = Data(capacity: thumbW * rawH * 4)
+        for s in prefix {
+            mergedData.append(s.pixels)
+        }
+        let compacted: ThumbnailSlice
+        if rawH > maxThumbnailHeight * 2 {
+            let targetH = max(1, rawH / 2)
+            var scaled = Data(count: thumbW * targetH * 4)
+            let err: vImage_Error = mergedData.withUnsafeBytes { srcRaw in
+                scaled.withUnsafeMutableBytes { dstRaw in
+                    guard let srcBase = srcRaw.baseAddress, let dstBase = dstRaw.baseAddress else { return kvImageMemoryAllocationError }
+                    var srcBuf = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: srcBase), height: vImagePixelCount(rawH), width: vImagePixelCount(thumbW), rowBytes: thumbW * 4)
+                    var dstBuf = vImage_Buffer(data: dstBase, height: vImagePixelCount(targetH), width: vImagePixelCount(thumbW), rowBytes: thumbW * 4)
+                    return vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
+                }
+            }
+            compacted = err == kvImageNoError
+                ? ThumbnailSlice(pixels: scaled, width: thumbW, height: targetH)
+                : ThumbnailSlice(pixels: mergedData, width: thumbW, height: rawH)
+        } else {
+            compacted = ThumbnailSlice(pixels: mergedData, width: thumbW, height: rawH)
+        }
+        slices.replaceSubrange(0..<prefixCount, with: [compacted])
+    }
+
     private func spillOldestIfNeeded(_ state: inout State) throws {
-        guard state.totalHeight > spillThresholdPixels else { return }
-        let keepTail = max(1, maxInMemoryReferenceStrips - (state.headStrips.isEmpty ? 0 : 1))
+        guard inMemoryHeight(state) > spillThresholdPixels else { return }
+        let keepTail = max(2, maxInMemoryReferenceStrips)
         let keepHead = max(1, maxInMemoryReferenceStrips / 2)
+
         let tailMem = state.tailStrips.indices.filter { if case .memory = state.tailStrips[$0].payload { return true }; return false }
         if tailMem.count > keepTail {
             try ensureStagingDirectory(&state)
-            for idx in tailMem.prefix(tailMem.count - keepTail) { try spillStripEntry(&state.tailStrips[idx]) }
+            try coalesceAndSpill(&state.tailStrips, memIndices: Array(tailMem.prefix(tailMem.count - keepTail)))
         }
+
         let headMem = state.headStrips.indices.filter { if case .memory = state.headStrips[$0].payload { return true }; return false }
         if headMem.count > keepHead {
             try ensureStagingDirectory(&state)
-            for idx in headMem.prefix(headMem.count - keepHead) { try spillStripEntry(&state.headStrips[idx]) }
+            try coalesceAndSpill(&state.headStrips, memIndices: Array(headMem.prefix(headMem.count - keepHead)))
+        }
+    }
+
+    private func coalesceAndSpill(_ strips: inout [StripEntry], memIndices: [Int]) throws {
+        guard !memIndices.isEmpty else { return }
+        // Group contiguous indices in reverse order so subrange replacement doesn't shift earlier indices
+        var runs: [ClosedRange<Int>] = []
+        var runStart = memIndices[0]
+        var runEnd = memIndices[0]
+        for idx in memIndices.dropFirst() {
+            if idx == runEnd + 1 {
+                runEnd = idx
+            } else {
+                runs.append(runStart...runEnd)
+                runStart = idx
+                runEnd = idx
+            }
+        }
+        runs.append(runStart...runEnd)
+
+        for run in runs.reversed() {
+            if run.count == 1 {
+                try spillStripEntry(&strips[run.lowerBound])
+                continue
+            }
+            let mergedID = UUID()
+            let fileURL = stagingDirectoryURL.appendingPathComponent("\(mergedID.uuidString).rgba")
+            let fd = open(fileURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+            guard fd >= 0 else { throw StripStagingError.diskWriteFailed }
+
+            var totalBytes = 0
+            var totalH = 0
+            var writeOK = true
+            for idx in run {
+                guard case .memory(let data) = strips[idx].payload else { continue }
+                totalH += strips[idx].height
+                totalBytes += data.count
+                data.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { writeOK = false; return }
+                    var written = 0
+                    while written < data.count {
+                        let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
+                        if n <= 0 { if errno == EINTR { continue }; writeOK = false; break }
+                        written += n
+                    }
+                }
+                if !writeOK { break }
+            }
+            close(fd)
+            guard writeOK else {
+                try? FileManager.default.removeItem(at: fileURL)
+                throw StripStagingError.diskWriteFailed
+            }
+            strips.replaceSubrange(run, with: [StripEntry(id: mergedID, height: totalH, payload: .disk(fileURL, byteCount: totalBytes))])
         }
     }
 

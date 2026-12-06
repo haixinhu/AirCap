@@ -634,3 +634,60 @@ func stitchesThinTextWithWideMarginsAndIrregularNonMultipleOf4Steps() async thro
     let mae = try meanAbsoluteError(result, groundTruth, insetX: 0)
     #expect(mae < 2.5)
 }
+
+@Test
+func longScrollWithDynamicMidScreenWidgetAndSlowSubStrideNeverTriggersFalseTooFast() async throws {
+    let width = 1000
+    let totalH = 8000
+    let viewportH = 800
+    let master = try makeRichPageMaster(width: width, height: totalH)
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(
+        scale: 2.0,
+        spillThresholdPixels: 2048,
+        minCommitStridePixels: 48
+    ))
+
+    // Dynamic 120x36 widget inside top 30% of viewport (y=180..216 in top-down = CG y=584..620)
+    let widgetRect = CGRect(x: 80, y: 584, width: 120, height: 36)
+
+    // 130+ slow frames (12..18 px/frame) -> brisk frames (140..580 px, including ~82% step = 650px) -> 22px final step + 4 still frames
+    var offsets: [Int] = [0]
+    var cur = 0
+    for i in 0..<130 {
+        cur += 12 + (i % 7)
+        offsets.append(cur)
+    }
+    for step in [140, 220, 340, 480, 650, 280, 190] {
+        cur += step
+        offsets.append(cur)
+    }
+    let finalOffset = cur + 22
+    offsets.append(contentsOf: [finalOffset, finalOffset, finalOffset, finalOffset])
+
+    var lastSafeBand: ClosedRange<Int> = 0...0
+    for (idx, off) in offsets.enumerated() {
+        let raw = try cropTopDown(master, y: off, height: viewportH)
+        let frame = try overlayAnimatedPatch(on: raw, rect: widgetRect, phase: idx + 1)
+        let progress = try stitcher.append(image: frame)
+        lastSafeBand = progress.safeBand
+        switch progress.status {
+        case .tooFast, .recovering:
+            Issue.record("Unexpected miss status \(progress.status) at step \(idx) offset \(off)")
+        default:
+            break
+        }
+    }
+
+    #expect(lastSafeBand.lowerBound == 0)
+    #expect(lastSafeBand.upperBound >= viewportH - 1)
+    #expect(stitcher.hasSpilledToDisk)
+    let stagingDir = try #require(stitcher.stagingDirectoryURL)
+    let spilledFiles = try FileManager.default.contentsOfDirectory(atPath: stagingDir.path).filter { $0.hasSuffix(".rgba") }
+    #expect(spilledFiles.count <= 12)
+
+    let thumb = try #require(stitcher.previewThumbnail())
+    #expect(thumb.height <= 600)
+
+    let result = try stitcher.finalize()
+    #expect(abs(result.height - (finalOffset + viewportH)) <= 4)
+}

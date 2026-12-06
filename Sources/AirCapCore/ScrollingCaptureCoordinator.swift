@@ -123,7 +123,7 @@ final class ScrollingHUDModel: ObservableObject {
             statusHint = "正在对齐画面…"
         case .tooFast:
             phase = .pausedTooFast
-            statusHint = "滚动稍快，请缓慢滚动"
+            statusHint = "滚动太快已断开，请稍微回滚后缓慢滚动"
         case .rolledBack:
             phase = .pausedRollback
             statusHint = "检测到回滚，请继续向下滚动"
@@ -441,7 +441,12 @@ public final class ScrollingCaptureCoordinator {
                 deliveryMode: .zeroCopyPixelBuffer
             )
             let startInfo = try await streamEngine.start(config: streamConfig)
-            let stitch = ScrollingStitcher(config: ScrollingStitchConfig(scale: startInfo.scale, spillThresholdPixels: 4096))
+            let stitch = ScrollingStitcher(config: ScrollingStitchConfig(
+                scale: startInfo.scale,
+                spillThresholdPixels: 4096,
+                recoveryGraceFrames: 4,
+                minCommitStridePixels: 48
+            ))
             self.stitcher = stitch
 
             model.pixelWidth = startInfo.pixelWidth
@@ -463,6 +468,9 @@ public final class ScrollingCaptureCoordinator {
                 }
 
                 var lastThumbTime = ContinuousClock.now - .seconds(1)
+                var lastDispatchedHeight = -1
+                var lastDispatchedPaused = false
+                var lastDispatchedTag = ""
                 while !Task.isCancelled {
                     let step: FrameStep = await {
                         guard let popped = await startInfo.ring.nextFrameWithBackpressure() else { return .finished }
@@ -495,6 +503,18 @@ public final class ScrollingCaptureCoordinator {
                     case .stitched(let p):
                         progress = p
                     }
+                    let statusTag: String = switch progress.status {
+                    case .initialized: "init"
+                    case .appended: "appended"
+                    case .prepended: "prepended"
+                    case .inCapturedRange: "inRange"
+                    case .stationary: "stationary"
+                    case .recovering: "recovering"
+                    case .rolledBack: "rolledBack"
+                    case .tooFast: "tooFast"
+                    case .lowTexture: "lowTexture"
+                    case .heightLimitReached: "limit"
+                    }
                     let now = ContinuousClock.now
                     let shouldRefreshThumb: Bool
                     switch progress.status {
@@ -507,8 +527,17 @@ public final class ScrollingCaptureCoordinator {
                     }
                     if shouldRefreshThumb { lastThumbTime = now }
                     let thumb = shouldRefreshThumb ? stitch.previewThumbnail() : nil
-                    Task { @MainActor [weak self] in
-                        self?.applyUIUpdate(progress: progress, thumbnail: thumb)
+                    let shouldDispatchUI = thumb != nil
+                        || progress.totalHeight != lastDispatchedHeight
+                        || statusTag != lastDispatchedTag
+                        || progress.isPaused != lastDispatchedPaused
+                    if shouldDispatchUI {
+                        lastDispatchedHeight = progress.totalHeight
+                        lastDispatchedTag = statusTag
+                        lastDispatchedPaused = progress.isPaused
+                        Task { @MainActor [weak self] in
+                            self?.applyUIUpdate(progress: progress, thumbnail: thumb)
+                        }
                     }
                 }
             }
