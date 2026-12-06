@@ -88,64 +88,45 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
         return (clamped, pixelW, pixelH)
     }
 
+    private static func copyTightBGRA(from srcBase: UnsafeRawPointer, srcBytesPerRow: Int, into dstBase: UnsafeMutableRawPointer, width: Int, height: Int) {
+        let tightBPR = width * 4
+        if srcBytesPerRow == tightBPR {
+            memcpy(dstBase, srcBase, tightBPR * height)
+        } else {
+            for row in 0..<height {
+                memcpy(dstBase.advanced(by: row * tightBPR), srcBase.advanced(by: row * srcBytesPerRow), tightBPR)
+            }
+        }
+    }
+
     public static func extractTightBGRA(from pixelBuffer: CVPixelBuffer, into pool: ScrollingFrameBufferPool) -> (pooled: PooledBGRABuffer, width: Int, height: Int, bytesPerRow: Int)? {
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        guard width > 0, height > 0 else { return nil }
-        let lockResult = CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-        guard lockResult == kCVReturnSuccess else { return nil }
+        let width = CVPixelBufferGetWidth(pixelBuffer), height = CVPixelBufferGetHeight(pixelBuffer)
+        guard width > 0, height > 0, CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
         guard let srcBase = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
-        let srcBytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        let tightBytesPerRow = width * 4
-        guard srcBytesPerRow >= tightBytesPerRow,
-              let pooled = pool.acquire(byteCount: tightBytesPerRow * height) else { return nil }
-
-        let dstBase = pooled.pointer
-        if srcBytesPerRow == tightBytesPerRow {
-            memcpy(dstBase, srcBase, tightBytesPerRow * height)
-        } else {
-            for row in 0..<height {
-                memcpy(
-                    dstBase.advanced(by: row * tightBytesPerRow),
-                    srcBase.advanced(by: row * srcBytesPerRow),
-                    tightBytesPerRow
-                )
-            }
-        }
-        return (pooled, width, height, tightBytesPerRow)
+        let srcBPR = CVPixelBufferGetBytesPerRow(pixelBuffer), tightBPR = width * 4
+        guard srcBPR >= tightBPR, let pooled = pool.acquire(byteCount: tightBPR * height) else { return nil }
+        copyTightBGRA(from: srcBase, srcBytesPerRow: srcBPR, into: pooled.pointer, width: width, height: height)
+        return (pooled, width, height, tightBPR)
     }
 
     public static func extractTightBGRA(from pixelBuffer: CVPixelBuffer) -> (data: Data, width: Int, height: Int, bytesPerRow: Int)? {
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        guard width > 0, height > 0 else { return nil }
-        let lockResult = CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-        guard lockResult == kCVReturnSuccess else { return nil }
+        let width = CVPixelBufferGetWidth(pixelBuffer), height = CVPixelBufferGetHeight(pixelBuffer)
+        guard width > 0, height > 0, CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
         guard let srcBase = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
-        let srcBytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        let tightBytesPerRow = width * 4
-        guard srcBytesPerRow >= tightBytesPerRow else { return nil }
+        let srcBPR = CVPixelBufferGetBytesPerRow(pixelBuffer), tightBPR = width * 4
+        guard srcBPR >= tightBPR else { return nil }
 
-        var out = Data(count: tightBytesPerRow * height)
+        var out = Data(count: tightBPR * height)
         out.withUnsafeMutableBytes { dstRaw in
-            guard let dstBase = dstRaw.baseAddress else { return }
-            if srcBytesPerRow == tightBytesPerRow {
-                memcpy(dstBase, srcBase, tightBytesPerRow * height)
-            } else {
-                for row in 0..<height {
-                    memcpy(
-                        dstBase.advanced(by: row * tightBytesPerRow),
-                        srcBase.advanced(by: row * srcBytesPerRow),
-                        tightBytesPerRow
-                    )
-                }
+            if let dstBase = dstRaw.baseAddress {
+                copyTightBGRA(from: srcBase, srcBytesPerRow: srcBPR, into: dstBase, width: width, height: height)
             }
         }
-        return (out, width, height, tightBytesPerRow)
+        return (out, width, height, tightBPR)
     }
 
     public static func convertCGImageToTightBGRA(_ image: CGImage) -> (data: Data, width: Int, height: Int, bytesPerRow: Int)? {
@@ -213,7 +194,9 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
         streamConfig.scalesToFit = false
 
         let ring = ScrollingCaptureFrameRing(capacity: config.ringCapacity)
-        let pool = ScrollingFrameBufferPool(capacity: max(8, min(16, config.ringCapacity)))
+        let pool: ScrollingFrameBufferPool? = config.deliveryMode == .bufferPool
+            ? ScrollingFrameBufferPool(capacity: max(3, min(6, config.ringCapacity)))
+            : nil
         let stream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
 
@@ -240,7 +223,7 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
 
         // Guarantee fast initial frame if display is stationary when stream starts
         Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(180))
+            try? await Task.sleep(for: .milliseconds(60))
             guard let self else { return }
             let needsSeed: Bool = self.lock.withLock { $0.isActive && ($0.ring?.stats.pushedCount ?? 0) == 0 }
             if needsSeed {

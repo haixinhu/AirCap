@@ -123,7 +123,7 @@ public final class CaptureStore: ObservableObject {
             if !isEditorWindowVisible && pinnedCount == 0 { PixelColorSampler.clearCache() }
         case .copy(let img, let ed): present(img, existingEditor: ed); await copyImage()
         case .save(let img, let ed): present(img, existingEditor: ed); await saveImage()
-        case .pin(let img, let ed): present(img, existingEditor: ed); await pinCurrentImage()
+        case .pin(let img, let ed, let screenRect): present(img, existingEditor: ed); await pinCurrentImage(anchorRect: screenRect.isEmpty ? nil : screenRect)
         case .deepEdit(let img, let ed, let qr): present(img, existingEditor: ed, barcodes: qr); showMainWindow()
         case .startScrolling(let target):
             do {
@@ -151,9 +151,9 @@ public final class CaptureStore: ObservableObject {
         } catch ImageOutputError.saveCancelled { status = "已取消保存" }
         catch { status = "保存失败：\(error.localizedDescription)" }
     }
-    func pinCurrentImage() async {
+    func pinCurrentImage(anchorRect: NSRect? = nil) async {
         await performOutput(prepareStatus: "正在后台合成并置顶图片", errorPrefix: "置顶失败") { img, scale in
-            pinnedManager.pin(image: img, scale: scale); return "已置顶编辑后的图片；双击或点右上角 × 关闭，右键更多操作"
+            pinnedManager.present(image: img, scale: scale, anchorRect: anchorRect, mode: .standard); return "已置顶编辑后的图片；双击或点左上角 × 关闭，右键更多操作"
         }
     }
 

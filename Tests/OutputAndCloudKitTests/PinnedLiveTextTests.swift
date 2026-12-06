@@ -115,6 +115,33 @@ func translationComplexBackgroundUsesFrostedScrimDenseLayoutAvoidsOverlapAndFilt
 }
 
 @Test @MainActor
+func pinnedPanelAnchorsInPlaceForNormalSelectionsAndScalesOversized() throws {
+    let sv = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+    let smallCtx = try #require(CGContext(
+        data: nil, width: 200, height: 140, bitsPerComponent: 8, bytesPerRow: 800,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    let smallImg = try #require(smallCtx.makeImage())
+    let anchor = NSRect(x: sv.minX + 120, y: sv.minY + 140, width: 200, height: 140)
+    let panel = PinnedImagePanel(image: smallImg, scale: 1, anchorRect: anchor, mode: .standard)
+    #expect(abs(panel.frame.origin.x - anchor.origin.x) < 1.0)
+    #expect(abs(panel.frame.origin.y - anchor.origin.y) < 1.0)
+    #expect(abs(panel.frame.width - 200) < 1.0)
+    panel.close()
+
+    let hugeW = Int(sv.width * 2), hugeH = Int(sv.height * 2)
+    let hugeCtx = try #require(CGContext(
+        data: nil, width: hugeW, height: hugeH, bitsPerComponent: 8, bytesPerRow: hugeW * 4,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    let hugeImg = try #require(hugeCtx.makeImage())
+    let hugePanel = PinnedImagePanel(image: hugeImg, scale: 1, anchorRect: sv, mode: .standard)
+    #expect(hugePanel.frame.width <= sv.width * 0.93)
+    #expect(hugePanel.frame.height <= sv.height * 0.91)
+    hugePanel.close()
+}
+
+@Test @MainActor
 func translationOverlayRendererSamplesBackgroundAndCompositesSafely() throws {
     let width = 320
     let height = 160

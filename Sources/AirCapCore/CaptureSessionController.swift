@@ -11,7 +11,7 @@ import VisionIntelKit
 import VisionKit
 
 enum InteractiveCaptureOutcome {
-    case copy(CapturedImage, EditorStore), save(CapturedImage, EditorStore), pin(CapturedImage, EditorStore)
+    case copy(CapturedImage, EditorStore), save(CapturedImage, EditorStore), pin(CapturedImage, EditorStore, NSRect)
     case deepEdit(CapturedImage, EditorStore, [BarcodeResult]), startScrolling(ScrollingCaptureTarget), copiedColor(String), cancelled
 }
 
@@ -458,7 +458,17 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         editor = store
         let toolbar = InlineSelectionToolbar(
             editor: store, model: toolbarModel,
-            onPin: { [weak self] in self?.finishInline { .pin($0, $1) } }, onSave: { [weak self] in self?.finishInline { .save($0, $1) } },
+            onPin: { [weak self] in
+                self?.finishInline { img, ed in
+                    let screenRect: NSRect
+                    if let rect = self?.selection, let scr = self?.window?.screen ?? NSScreen.main {
+                        screenRect = NSRect(x: scr.frame.origin.x + rect.origin.x, y: scr.frame.origin.y + rect.origin.y, width: rect.width, height: rect.height)
+                    } else {
+                        screenRect = .zero
+                    }
+                    return .pin(img, ed, screenRect)
+                }
+            }, onSave: { [weak self] in self?.finishInline { .save($0, $1) } },
             onOpenDeepEditor: { [weak self] in guard let self else { return }; self.finishInline { .deepEdit($0, $1, self.toolbarModel.qrResults) } },
             onCopyAndClose: { [weak self] in self?.finishInline { .copy($0, $1) } }, onCancel: { [weak self] in self?.textSession.cancel(); self?.onCancel?() },
             onStartScrolling: { [weak self] in

@@ -349,11 +349,12 @@ public final class ScrollingCaptureCoordinator {
                 displayID: target.displayID,
                 sourceRect: target.localCGRect,
                 fps: 60,
-                queueDepth: 6,
-                ringCapacity: 16
+                queueDepth: 3,
+                ringCapacity: 3,
+                deliveryMode: .zeroCopyPixelBuffer
             )
             let startInfo = try await streamEngine.start(config: streamConfig)
-            let stitch = ScrollingStitcher(config: ScrollingStitchConfig(scale: startInfo.scale))
+            let stitch = ScrollingStitcher(config: ScrollingStitchConfig(scale: startInfo.scale, spillThresholdPixels: 2048))
             self.stitcher = stitch
 
             model.pixelWidth = startInfo.pixelWidth
@@ -370,7 +371,7 @@ public final class ScrollingCaptureCoordinator {
                 var lastThumbTime = ContinuousClock.now - .seconds(1)
                 while !Task.isCancelled {
                     guard let popped = await startInfo.ring.nextFrameWithBackpressure() else { break }
-                    let active = popped.remainingBuffered >= 10
+                    let active = popped.remainingBuffered >= 2
                         ? (startInfo.ring.popAdaptiveCatchUp(maxSkip: 1) ?? popped)
                         : popped
                     let hadDrop = popped.droppedBeforeFrame > 0 || active.droppedBeforeFrame > 0
@@ -391,7 +392,7 @@ public final class ScrollingCaptureCoordinator {
                         case .initialized:
                             shouldRefreshThumb = true
                         case .appended, .prepended:
-                            shouldRefreshThumb = lastThumbTime.duration(to: now) >= .milliseconds(100)
+                            shouldRefreshThumb = lastThumbTime.duration(to: now) >= .milliseconds(180)
                         default:
                             shouldRefreshThumb = false
                         }
@@ -411,9 +412,12 @@ public final class ScrollingCaptureCoordinator {
     }
 
     private func applyUIUpdate(progress: ScrollingStitchProgress, thumbnail: CGImage?) {
+        let prevPhase = hudModel?.phase
         hudModel?.applyProgress(progress, thumbnailImage: thumbnail)
         borderPanel?.borderView.isWarning = hudModel?.isWarning ?? false
-        repositionHUDIfNeeded()
+        if thumbnail != nil || hudModel?.phase != prevPhase {
+            repositionHUDIfNeeded()
+        }
     }
 
     private func repositionHUDIfNeeded() {

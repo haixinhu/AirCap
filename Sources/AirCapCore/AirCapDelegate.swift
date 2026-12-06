@@ -4,12 +4,17 @@ import VisionIntelKit
 @MainActor
 open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?, closeAllPinnedItem: NSMenuItem?
+    private var appearanceObservation: NSKeyValueObservation?
     public var launchSelfTestHandler: (([String]) -> Bool)?
 
     public override init() { super.init() }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular); configureStatusItem()
+        syncAppIconForAppearance()
+        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in self?.syncAppIconForAppearance() }
+        }
         let args = CommandLine.arguments
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             if self?.launchSelfTestHandler?(args) == true { return }
@@ -24,6 +29,15 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if CaptureStore.shared.isEditorWindowVisible && !CaptureStore.shared.hasCompletedCurrentSession { CaptureStore.shared.showMainWindow() }
         else { Task { await CaptureStore.shared.captureArea() } }
         return true
+    }
+
+    private func syncAppIconForAppearance() {
+        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let name = isDark ? "AppIconDark" : "AppIcon"
+        if let url = Bundle.main.url(forResource: name, withExtension: "icns") ?? Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let icon = NSImage(contentsOf: url) {
+            NSApp.applicationIconImage = icon
+        }
     }
 
     private func configureStatusItem() {

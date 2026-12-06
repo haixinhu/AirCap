@@ -338,7 +338,9 @@ public final class PinnedImagePanel: NSPanel {
         let logical = NSSize(width: Double(image.width) / max(scale, 0.01), height: Double(image.height) / max(scale, 0.01))
         let sv = NSScreen.screens.first { scr in anchorRect.map { $0.intersects(scr.visibleFrame) } ?? false }?.visibleFrame
             ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let fit = min(1, (anchorRect != nil ? sv.width * 0.82 : 720) / max(logical.width, 1), (anchorRect != nil ? sv.height * 0.78 : 480) / max(logical.height, 1))
+        let fit = anchorRect != nil
+            ? min(1.0, (sv.width * 0.92) / max(logical.width, 1), (sv.height * 0.90) / max(logical.height, 1))
+            : min(1.0, 720.0 / max(logical.width, 1), 480.0 / max(logical.height, 1))
         baseContentSize = NSSize(width: logical.width * fit, height: logical.height * fit)
 
         super.init(contentRect: NSRect(origin: .zero, size: baseContentSize), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -362,8 +364,13 @@ public final class PinnedImagePanel: NSPanel {
         }
         contentView = content
         if let anchorRect, !anchorRect.isEmpty {
-            setFrameOrigin(NSPoint(x: max(sv.minX + 12, min(sv.maxX - baseContentSize.width - 12, anchorRect.midX - baseContentSize.width / 2)),
-                                   y: max(sv.minY + 56, min(sv.maxY - baseContentSize.height - 12, anchorRect.midY - baseContentSize.height / 2))))
+            let bottomPad: CGFloat = mode == .standard ? 4 : 52
+            let rawX = fit < 0.999 ? (anchorRect.midX - baseContentSize.width / 2) : anchorRect.minX
+            let rawY = fit < 0.999 ? (anchorRect.midY - baseContentSize.height / 2) : anchorRect.minY
+            setFrameOrigin(NSPoint(
+                x: max(sv.minX + 4, min(sv.maxX - baseContentSize.width - 4, rawX)),
+                y: max(sv.minY + bottomPad, min(sv.maxY - baseContentSize.height - 4, rawY))
+            ))
         } else { center() }
 
         Publishers.Merge3(intelligenceStore.$blocks.map { _ in () }, intelligenceStore.$showingOriginal.map { _ in () }, intelligenceStore.$isRunning.map { _ in () })
@@ -507,7 +514,7 @@ public final class PinnedImagePanel: NSPanel {
             onCopyFullText: { [weak self] in guard let self else { return }; Task { await self.intelligenceStore.copyFullSourceText(from: self.sourceImage) } },
             onSelectDirection: { [weak self] dir in guard let self else { return }; Task { await self.intelligenceStore.setDirection(dir, image: self.sourceImage) } },
             onDownloadLanguagePack: { [weak self] in guard let self else { return }; Task { await self.intelligenceStore.prepareTranslationDownload(image: self.sourceImage) } },
-            onOpenEditor: onOpenEditor == nil ? nil : { [weak self] in self?.handoffToEditor() },
+            onOpenEditor: nil,
             onClose: { [weak self] in guard let self else { return }; if self.initialMode == .standard { self.setMode(liveText: false, translation: false) } else { self.close() } }
         )
         .padding(.horizontal, 10).padding(.vertical, 5).glassEffect(.regular, in: .capsule).padding(4).fixedSize()
