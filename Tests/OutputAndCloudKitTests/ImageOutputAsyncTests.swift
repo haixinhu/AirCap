@@ -18,6 +18,41 @@ struct ImageOutputAsyncTests {
         #expect(NSPasteboard.general.data(forType: .tiff)?.isEmpty == false)
     }
 
+    @MainActor
+    @Test
+    func lazyPasteboardDefersEncodingUntilPasteAndReleasesOnOverwrite() throws {
+        let image = try makeImage()
+        var renderCalls = 0
+        var evicted = false
+
+        try ImageOutputService.copyLazilyToPasteboard(
+            pixelWidth: image.width,
+            pixelHeight: image.height,
+            scale: 2,
+            onEvicted: { evicted = true },
+            produceImage: {
+                renderCalls += 1
+                return (image, 2)
+            }
+        )
+
+        // Immediately after copy, zero rendering/encoding has occurred
+        #expect(renderCalls == 0)
+        #expect(ImageOutputService.hasActiveLazyPasteboardPromise)
+
+        // Reading PNG simulates ⌘V in a receiving app -> triggers on-demand render & encode
+        let png = try #require(NSPasteboard.general.data(forType: .png))
+        #expect(renderCalls == 1)
+        try requirePNGDimensionsAndDPI(png)
+
+        // Overwriting pasteboard evicts and releases the promise
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("overwrite", forType: .string)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        #expect(evicted)
+        #expect(!ImageOutputService.hasActiveLazyPasteboardPromise)
+    }
+
     @Test
     func asynchronousSaveWritesReadablePNG() async throws {
         let url = URL(fileURLWithPath: "/tmp/prismshot-automated-output-test.png")

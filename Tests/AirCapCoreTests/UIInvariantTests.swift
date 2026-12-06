@@ -867,6 +867,40 @@ struct UIInvariantTests {
     }
 
     @Test
+    func ghostFootprintReleasesEditorCachesAndSessionStateImmediatelyAfterLazyCopy() async throws {
+        let img = try makeTestImage(width: 1200, height: 800)
+        let editor = EditorStore(document: AnnotationDocument(
+            image: img,
+            scale: 1,
+            annotations: [
+                Annotation(kind: .blur, start: CGPoint(x: 40, y: 40), end: CGPoint(x: 200, y: 140)),
+                Annotation(kind: .arrow, start: CGPoint(x: 300, y: 200), end: CGPoint(x: 500, y: 200))
+            ]
+        ))
+        CaptureStore.shared.editor = editor
+        CaptureStore.shared.canCopyOrSave = true
+
+        await CaptureStore.shared.copyImage()
+
+        // Editor & session state immediately released; lazy promise is registered without upfront render
+        #expect(CaptureStore.shared.editor == nil)
+        #expect(!CaptureStore.shared.canCopyOrSave)
+        #expect(ImageOutputService.hasActiveLazyPasteboardPromise)
+        #expect(ImageOutputService.lastLazyProvideCallCount == 0)
+
+        // Pasting PNG renders & encodes on demand
+        let png = try #require(NSPasteboard.general.data(forType: .png))
+        #expect(!png.isEmpty)
+        #expect(ImageOutputService.lastLazyProvideCallCount == 1)
+
+        // Overwriting pasteboard clears the active promise
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("done", forType: .string)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!ImageOutputService.hasActiveLazyPasteboardPromise)
+    }
+
+    @Test
     func curvedArrowMidpointHandleAndDoubleClickStraighten() throws {
         let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 400, height: 300), scale: 1))
         let arrow = Annotation(kind: .arrow, start: CGPoint(x: 50, y: 150), end: CGPoint(x: 250, y: 150))

@@ -216,7 +216,8 @@ final class CaptureSessionController {
         clearPanels(); snapshots = []; windows = []; hoveredWindow = nil
     }
     private func clearPanels() {
-        panels.forEach { $0.close() }; panels = []; areaViews = []
+        areaViews.forEach { $0.teardownForDealloc() }
+        panels.forEach { $0.contentView = nil; $0.close() }; panels = []; areaViews = []
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
         if let flagsMonitor { NSEvent.removeMonitor(flagsMonitor); self.flagsMonitor = nil }
         NSApp.presentationOptions = []
@@ -622,6 +623,16 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         cancellables.removeAll(); qrTask?.cancel(); qrTask = nil; liveTextController.tearDown(); translationInspector.close(); textSession.close(); interactionEngine.reset(clearFreehandMemory: true)
         editor?.onCommitInlineText = nil; editor?.onCancelInlineText = nil; toolbarHost?.removeFromSuperview(); toolbarHost = nil
         sizeBadgeHost?.removeFromSuperview(); sizeBadgeHost = nil
+    }
+    func teardownForDealloc() {
+        teardownInlineAnnotation()
+        snapshotLayerView.layer?.contents = nil
+        loupeModel.patchImage = nil
+        loupeHost?.removeFromSuperview(); loupeHost = nil
+        windowShadowBadgeHost?.removeFromSuperview(); windowShadowBadgeHost = nil
+        delayedHintHost?.removeFromSuperview(); delayedHintHost = nil
+        editor = nil
+        capturedResult = nil
     }
 
     func handleKeyboardShortcut(event: NSEvent) -> Bool {

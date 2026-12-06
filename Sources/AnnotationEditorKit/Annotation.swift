@@ -42,6 +42,21 @@ public struct Annotation: Identifiable, Sendable, Equatable {
     public var extraStrokes: [[CGPoint]]
     public var freehandStyle: FreehandStrokeStyle
 
+    /// Semantic Z-ordering tier:
+    /// - 0: Pixel redaction (`.blur`)
+    /// - 1: Base highlights & shapes (`.rectangle`, `.ellipse`, `.magnifier`, `.freehand(.smooth)`)
+    /// - 2: Action & callouts (`.spotlight`, `.arrow`, `.freehand(.crispPolyline/.sculptedCross)`)
+    /// - 3: Privileged information core (`.text`, `.counter`) — always on top
+    public var semanticZIndex: Int {
+        switch kind {
+        case .blur: 0
+        case .rectangle, .ellipse, .magnifier: 1
+        case .freehand: freehandStyle == .smooth ? 1 : 2
+        case .spotlight, .arrow: 2
+        case .text, .counter: 3
+        }
+    }
+
     public init(
         id: UUID = UUID(), kind: AnnotationKind, start: CGPoint, end: CGPoint,
         color: RGBAColor = .red, lineWidth: Double = 4, text: String = "", textSize: Double = 24,

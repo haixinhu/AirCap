@@ -166,6 +166,7 @@ public enum BackdropPalette {
 
     private struct PaletteResult: Sendable { let primary, secondary: BackdropColor; let luminance: Double }
     private static let paletteCache = LRUCache<ObjectIdentifier, PaletteResult>(capacity: 16)
+    public static func clearCache() { paletteCache.removeAll() }
 
     private static func samplePalette(from image: CGImage) -> (BackdropColor, BackdropColor, Double) {
         let res = paletteCache.getOrInsert(ObjectIdentifier(image)) {
@@ -201,7 +202,10 @@ public enum BackdropRenderer {
     }
 
     private static let renderCache = LRUCache<RenderCacheKey, CGImage>(capacity: 8)
-    public static func clearCache() { renderCache.removeAll() }
+    public static func clearCache() {
+        renderCache.removeAll()
+        BackdropPalette.clearCache()
+    }
 
     public static func draw(image: CGImage, logicalSize: CGSize, config: BackdropConfig, in rect: NSRect, zoom: Double) {
         if let cg = NSGraphicsContext.current?.cgContext {

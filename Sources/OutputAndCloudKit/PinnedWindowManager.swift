@@ -291,6 +291,14 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
         translationInspector.close()
     }
 
+    func tearDown() {
+        translationInspector.close()
+        liveTextController.tearDown()
+        overlayHUDHost.removeFromSuperview()
+        onResizeDrag = nil
+        onPinchZoom = nil
+    }
+
     func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect { CGRect(x: 0, y: 0, width: 1, height: 1) }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -419,8 +427,18 @@ public final class PinnedImagePanel: NSPanel {
     public override var canBecomeKey: Bool { true }
     public override func setFrame(_ frameRect: NSRect, display flag: Bool, animate animateFlag: Bool) { super.setFrame(frameRect, display: flag, animate: animateFlag); repositionChildBar() }
     public override func close() {
-        (contentView as? PinnedImageContentView)?.hideTranslationInspector()
-        if let child = childBarPanel { removeChildWindow(child); child.close(); childBarPanel = nil }
+        cancellables.removeAll()
+        intelligenceStore.reset()
+        (contentView as? PinnedImageContentView)?.tearDown()
+        onCloseAll = nil
+        onOpenEditor = nil
+        if let child = childBarPanel {
+            removeChildWindow(child)
+            child.contentView = nil
+            child.close()
+            childBarPanel = nil
+        }
+        contentView = nil
         super.close()
     }
     public override func scrollWheel(with event: NSEvent) { applyScrollZoom(delta: event.scrollingDeltaY) }

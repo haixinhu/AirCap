@@ -38,16 +38,29 @@ public struct AnnotationDocument: Sendable {
         return CGRect(origin: CGPoint(x: inset, y: inset), size: baseCanvasSize)
     }
 
+    public var annotationsInSemanticDrawOrder: [Annotation] {
+        annotations.enumerated().sorted { lhs, rhs in
+            let lz = lhs.element.semanticZIndex
+            let rz = rhs.element.semanticZIndex
+            if lz != rz { return lz < rz }
+            let lSpot = lhs.element.kind == .spotlight ? 0 : 1
+            let rSpot = rhs.element.kind == .spotlight ? 0 : 1
+            if lSpot != rSpot { return lSpot < rSpot }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
     public func hitTestAnnotation(at point: CGPoint, matching kind: AnnotationKind? = nil) -> Annotation? {
         if backdrop != nil, !contentBounds.contains(point) { return nil }
-        if let kind { return annotations.reversed().first { $0.kind == kind && $0.hitTest(point) } }
-        return annotations.reversed().first { $0.kind != .spotlight && $0.hitTest(point) }
-            ?? annotations.reversed().first { $0.kind == .spotlight && $0.hitTest(point) }
+        let ordered = annotationsInSemanticDrawOrder.reversed()
+        if let kind { return ordered.first { $0.kind == kind && $0.hitTest(point) } }
+        return ordered.first { $0.kind != .spotlight && $0.hitTest(point) }
+            ?? ordered.first { $0.kind == .spotlight && $0.hitTest(point) }
     }
 
     public func hitTestForegroundAnnotation(at point: CGPoint) -> Annotation? {
         if backdrop != nil, !contentBounds.contains(point) { return nil }
-        return annotations.reversed().first { !$0.kind.isBackgroundEffect && $0.hitTest(point) }
+        return annotationsInSemanticDrawOrder.reversed().first { !$0.kind.isBackgroundEffect && $0.hitTest(point) }
     }
 
     public func nextCounterNumber() -> Int {

@@ -418,4 +418,17 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
             waiter.continuation.resume(returning: nil)
         }
     }
+
+    public func clearAndFinish() {
+        let pendingWaiters: [Waiter] = lock.withLock { state in
+            state.buffer.removeAll(keepingCapacity: false)
+            state.isFinished = true
+            let w = state.waiters
+            state.waiters.removeAll()
+            return w
+        }
+        for waiter in pendingWaiters {
+            waiter.continuation.resume(returning: nil)
+        }
+    }
 }

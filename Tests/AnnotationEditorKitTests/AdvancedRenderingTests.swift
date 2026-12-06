@@ -389,3 +389,95 @@ func counterBadgeHaloSmoothBezierAndSculptedCrossRenderCleanly() async throws {
     }
     #expect(crossHasOuterHalo)
 }
+
+@Test
+func semanticZOrderingAlwaysPlacesTextAndCountersAboveArrowsAndShapes() async throws {
+    let base = try solidImage(width: 240, height: 180, color: .white)
+    let blueCounter = Annotation(
+        kind: .counter,
+        start: CGPoint(x: 40, y: 40),
+        end: CGPoint(x: 80, y: 80),
+        color: RGBAColor(red: 0.1, green: 0.35, blue: 0.95),
+        counterNumber: 1
+    )
+    let blackText = Annotation(
+        kind: .text,
+        start: CGPoint(x: 110, y: 46),
+        end: CGPoint(x: 190, y: 76),
+        color: RGBAColor(red: 0.05, green: 0.05, blue: 0.08),
+        text: "TOP",
+        textSize: 22
+    )
+    let redArrow = Annotation(
+        kind: .arrow,
+        start: CGPoint(x: 30, y: 120),
+        end: CGPoint(x: 200, y: 120),
+        color: .red,
+        lineWidth: 6
+    )
+    // Added LAST, overlapping all 3 earlier annotations!
+    let yellowFillRect = Annotation(
+        kind: .rectangle,
+        start: CGPoint(x: 20, y: 20),
+        end: CGPoint(x: 220, y: 150),
+        color: RGBAColor(red: 0.98, green: 0.88, blue: 0.12),
+        lineWidth: 4,
+        isFilled: true
+    )
+
+    let doc = AnnotationDocument(
+        image: base,
+        scale: 1,
+        annotations: [blueCounter, blackText, redArrow, yellowFillRect]
+    )
+
+    // Semantic hit-test: overlapping point at (60, 60) hits blueCounter (Z=3), NOT newer yellowFillRect (Z=1)
+    #expect(doc.hitTestForegroundAnnotation(at: CGPoint(x: 60, y: 60))?.id == blueCounter.id)
+    // Overlapping point on arrow shaft (120, 120) hits redArrow (Z=2), NOT newer yellowFillRect (Z=1)
+    #expect(doc.hitTestForegroundAnnotation(at: CGPoint(x: 120, y: 120))?.id == redArrow.id)
+
+    let rendered = try await AnnotationRenderer.renderOffscreen(document: doc)
+    let bytes = try #require(CFDataGetBytePtr(try #require(rendered.dataProvider?.data)))
+    let bpr = rendered.bytesPerRow
+
+    // Counter circle body at (48, 60) (left of centered white "1") must remain distinctly blue (not covered by yellow)
+    let counterOff = 60 * bpr + 48 * 4
+    #expect(bytes[counterOff + 2] > 170)
+    #expect(bytes[counterOff] < 90)
+
+    // Arrow shaft at (140, 120) must remain distinctly red (not covered by yellow)
+    let arrowOff = 120 * bpr + 140 * 4
+    #expect(bytes[arrowOff] > 180)
+    #expect(bytes[arrowOff + 1] < 90)
+}
+
+@Test
+func trueRetinaLoupeSamplingMetricsAndLanczosRendering() async throws {
+    let w = 240, h = 240
+    let ctx = try #require(CGContext(
+        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(.white)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    ctx.setFillColor(CGColor(red: 0.1, green: 0.2, blue: 0.9, alpha: 1))
+    ctx.fill(CGRect(x: 112, y: 112, width: 16, height: 16))
+    let retinaImg = try #require(ctx.makeImage())
+
+    let mag2x = Annotation(kind: .magnifier, start: CGPoint(x: 30, y: 30), end: CGPoint(x: 90, y: 90), magnification: 2.0)
+    let doc2x = AnnotationDocument(image: retinaImg, scale: 2.0, annotations: [mag2x])
+    let metrics1to1 = AnnotationRenderer.magnifierSamplingMetrics(for: mag2x, document: doc2x, zoom: 1.0)
+    #expect(abs(metrics1to1.effectiveRetinaRatio - 1.0) < 1e-6)
+    #expect(!metrics1to1.usesMetalLanczosUpscale)
+
+    let mag3x = Annotation(kind: .magnifier, start: CGPoint(x: 30, y: 30), end: CGPoint(x: 90, y: 90), magnification: 3.0)
+    let doc3x = AnnotationDocument(image: retinaImg, scale: 2.0, annotations: [mag3x])
+    let metricsLanczos = AnnotationRenderer.magnifierSamplingMetrics(for: mag3x, document: doc3x, zoom: 1.0)
+    #expect(metricsLanczos.effectiveRetinaRatio > 1.4)
+    #expect(metricsLanczos.usesMetalLanczosUpscale)
+
+    let rendered = try await AnnotationRenderer.renderOffscreen(document: doc3x)
+    let bytes = try #require(CFDataGetBytePtr(try #require(rendered.dataProvider?.data)))
+    let centerOff = 120 * rendered.bytesPerRow + 120 * 4
+    #expect(bytes[centerOff + 2] > 150)
+}

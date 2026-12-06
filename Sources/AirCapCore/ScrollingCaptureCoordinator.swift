@@ -735,8 +735,12 @@ public final class ScrollingCaptureCoordinator {
             stitcher?.cancel()
         }
         stitcher = nil
+        streamEngine.onStreamStopped = nil
+        hudModel?.thumbnail = nil
+        borderPanel?.contentView = nil
         borderPanel?.close()
         borderPanel = nil
+        hudPanel?.contentView = nil
         hudPanel?.close()
         hudPanel = nil
         hudModel = nil

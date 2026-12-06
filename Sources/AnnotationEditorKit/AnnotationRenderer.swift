@@ -45,6 +45,7 @@ internal enum SharedRenderResources {
     static func clear() {
         blurCache.removeAll()
         tileCache.removeAll()
+        ciContext.clearCaches()
     }
 }
 
@@ -189,6 +190,30 @@ public enum AnnotationRenderer {
 
         NSGraphicsContext.saveGraphicsState()
         clipPath.addClip()
+        // Z = 0: Pixel redactions (.blur)
+        let activeBlurs = document.annotations.filter { $0.kind == .blur && $0.id != hiddenID }
+        for blurAnnotation in activeBlurs {
+            if let cullRect, !appRect(blurAnnotation.visualBounds, canvasRect: rect, zoom: zoom).intersects(cullRect) {
+                continue
+            }
+            drawBlur(blurAnnotation, document: document, canvasRect: rect, zoom: zoom)
+        }
+
+        let isVisibleInCull: (Annotation) -> Bool = { annotation in
+            guard let cullRect else { return true }
+            let r = appRect(annotation.visualBounds, canvasRect: rect, zoom: zoom)
+            let pad = max(16.0, annotation.lineWidth * 4.5 * zoom)
+            let padded = NSRect(x: r.minX - pad, y: r.minY - pad, width: r.width + pad * 2, height: r.height + pad * 2)
+            return padded.intersects(cullRect)
+        }
+
+        // Z = 1: Base highlights & shapes (rectangle, ellipse, magnifier, smooth freehand)
+        for annotation in document.annotations where annotation.semanticZIndex == 1 && annotation.id != hiddenID {
+            guard isVisibleInCull(annotation) else { continue }
+            draw(annotation, document: document, activeBlurs: activeBlurs, canvasRect: rect, zoom: zoom)
+        }
+
+        // Z = 2 (veil): Spotlight dimming sits above Z=1 base shapes, below Z=2 callouts & Z=3 text/counters
         let spotlights = document.annotations.filter { $0.kind == .spotlight && $0.id != hiddenID }
         if !spotlights.isEmpty {
             let path = NSBezierPath(rect: visibleRect ?? rect)
@@ -205,20 +230,16 @@ public enum AnnotationRenderer {
             NSColor.black.withAlphaComponent(spotlights.map(\.dimOpacity).max() ?? 0.55).setFill()
             path.fill()
         }
-        let activeBlurs = document.annotations.filter { $0.kind == .blur && $0.id != hiddenID }
-        for blurAnnotation in activeBlurs {
-            if let cullRect, !appRect(blurAnnotation.visualBounds, canvasRect: rect, zoom: zoom).intersects(cullRect) {
-                continue
-            }
-            drawBlur(blurAnnotation, document: document, canvasRect: rect, zoom: zoom)
+
+        // Z = 2 (foreground): Action & callouts (arrow, crisp recognized lines/checkmarks/crosses)
+        for annotation in document.annotations where annotation.semanticZIndex == 2 && annotation.kind != .spotlight && annotation.id != hiddenID {
+            guard isVisibleInCull(annotation) else { continue }
+            draw(annotation, document: document, activeBlurs: activeBlurs, canvasRect: rect, zoom: zoom)
         }
-        for annotation in document.annotations where annotation.kind != .spotlight && annotation.kind != .blur && annotation.id != hiddenID {
-            let r = appRect(annotation.visualBounds, canvasRect: rect, zoom: zoom)
-            let pad = max(16.0, annotation.lineWidth * 4.5 * zoom)
-            let padded = NSRect(x: r.minX - pad, y: r.minY - pad, width: r.width + pad * 2, height: r.height + pad * 2)
-            if let cullRect, !padded.intersects(cullRect) {
-                continue
-            }
+
+        // Z = 3: Privileged information core (text, counter) — always on absolute top
+        for annotation in document.annotations where annotation.semanticZIndex == 3 && annotation.id != hiddenID {
+            guard isVisibleInCull(annotation) else { continue }
             draw(annotation, document: document, activeBlurs: activeBlurs, canvasRect: rect, zoom: zoom)
         }
         NSGraphicsContext.restoreGraphicsState()
@@ -556,9 +577,23 @@ public enum AnnotationRenderer {
         drawCGImage(outputImage, in: appRect(drawRect, canvasRect: canvasRect, zoom: zoom), fallbackSize: drawRect.size)
     }
 
-    private static func drawMagnifier(_ annotation: Annotation, document: AnnotationDocument, activeBlurs: [Annotation], canvasRect: NSRect, zoom: Double) {
-        let rect = appRect(annotation.bounds, canvasRect: canvasRect, zoom: zoom)
-        guard rect.width >= 8, rect.height >= 8 else { return }
+    public struct MagnifierSamplingMetrics: Sendable, Equatable {
+        public let sourcePixelRect: CGRect
+        public let effectiveRetinaRatio: Double
+        public let usesMetalLanczosUpscale: Bool
+
+        public init(sourcePixelRect: CGRect, effectiveRetinaRatio: Double, usesMetalLanczosUpscale: Bool) {
+            self.sourcePixelRect = sourcePixelRect
+            self.effectiveRetinaRatio = effectiveRetinaRatio
+            self.usesMetalLanczosUpscale = usesMetalLanczosUpscale
+        }
+    }
+
+    public static func magnifierSamplingMetrics(
+        for annotation: Annotation,
+        document: AnnotationDocument,
+        zoom: Double
+    ) -> MagnifierSamplingMetrics {
         let padding = document.backdrop?.padding ?? 0
         let baseCenter = CGPoint(x: annotation.bounds.midX - padding, y: annotation.bounds.midY - padding)
         let m = max(1.5, min(4.0, annotation.magnification))
@@ -566,13 +601,30 @@ public enum AnnotationRenderer {
         let halfSrcH = (annotation.bounds.height / m) / 2.0
         let srcDocRect = CGRect(x: baseCenter.x - halfSrcW, y: baseCenter.y - halfSrcH, width: halfSrcW * 2.0, height: halfSrcH * 2.0)
 
-        let scale = document.scale
+        let scale = max(1.0, document.scale)
         let imgW = Double(document.image.width), imgH = Double(document.image.height)
         let cropMinX = max(0, Int(floor(srcDocRect.minX * scale)))
         let cropMinY = max(0, Int(floor(srcDocRect.minY * scale)))
         let cropMaxX = min(Int(imgW), Int(ceil(srcDocRect.maxX * scale)))
         let cropMaxY = min(Int(imgH), Int(ceil(srcDocRect.maxY * scale)))
-        let cropPixelRect = CGRect(x: cropMinX, y: cropMinY, width: max(0, cropMaxX - cropMinX), height: max(0, cropMaxY - cropMinY))
+        let sourcePixelRect = CGRect(x: cropMinX, y: cropMinY, width: max(0, cropMaxX - cropMinX), height: max(0, cropMaxY - cropMinY))
+        let effectiveRetinaRatio = (zoom * m) / scale
+        return MagnifierSamplingMetrics(
+            sourcePixelRect: sourcePixelRect,
+            effectiveRetinaRatio: effectiveRetinaRatio,
+            usesMetalLanczosUpscale: effectiveRetinaRatio > 1.01
+        )
+    }
+
+    private static func drawMagnifier(_ annotation: Annotation, document: AnnotationDocument, activeBlurs: [Annotation], canvasRect: NSRect, zoom: Double) {
+        let rect = appRect(annotation.bounds, canvasRect: canvasRect, zoom: zoom)
+        guard rect.width >= 8, rect.height >= 8 else { return }
+        let padding = document.backdrop?.padding ?? 0
+        let baseCenter = CGPoint(x: annotation.bounds.midX - padding, y: annotation.bounds.midY - padding)
+        let m = max(1.5, min(4.0, annotation.magnification))
+        let metrics = magnifierSamplingMetrics(for: annotation, document: document, zoom: zoom)
+        let cropPixelRect = metrics.sourcePixelRect
+        let scale = max(1.0, document.scale)
 
         let cr = min(14.0 * zoom, min(rect.width, rect.height) * 0.25)
         let lensPath: NSBezierPath = annotation.effectShape == .oval
@@ -631,27 +683,49 @@ public enum AnnotationRenderer {
                 }
             }
 
+            if metrics.usesMetalLanczosUpscale, cropPixelRect.width >= 2, cropPixelRect.height >= 2 {
+                let lanczosScale = min(4.0, max(1.05, metrics.effectiveRetinaRatio))
+                if let lanczos = CIFilter(name: "CILanczosScaleTransform") {
+                    lanczos.setValue(CIImage(cgImage: patchImage), forKey: kCIInputImageKey)
+                    lanczos.setValue(lanczosScale, forKey: kCIInputScaleKey)
+                    lanczos.setValue(1.0, forKey: kCIInputAspectRatioKey)
+                    if var upscaled = lanczos.outputImage {
+                        if let sharpen = CIFilter(name: "CISharpenLuminance") {
+                            sharpen.setValue(upscaled.clampedToExtent(), forKey: kCIInputImageKey)
+                            sharpen.setValue(0.25, forKey: kCIInputSharpnessKey)
+                            sharpen.setValue(1.0, forKey: kCIInputRadiusKey)
+                            if let crisp = sharpen.outputImage?.cropped(to: upscaled.extent) {
+                                upscaled = crisp
+                            }
+                        }
+                        if let cgUpscaled = SharedRenderResources.ciContext.createCGImage(upscaled, from: upscaled.extent) {
+                            patchImage = cgUpscaled
+                        }
+                    }
+                }
+            }
+
             let drawLeft = rect.midX + (cropPixelRect.minX / scale - baseCenter.x) * zoom * m
             let drawBottom = rect.midY + (baseCenter.y - cropPixelRect.maxY / scale) * zoom * m
             let drawRect = NSRect(x: drawLeft, y: drawBottom, width: (cropPixelRect.width / scale) * zoom * m, height: (cropPixelRect.height / scale) * zoom * m)
             drawCGImage(patchImage, in: drawRect, fallbackSize: cropPixelRect.size)
         }
         if let gloss = NSGradient(colorsAndLocations:
-            (NSColor.white.withAlphaComponent(0.18), 0.0),
+            (NSColor.white.withAlphaComponent(0.20), 0.0),
             (NSColor.white.withAlphaComponent(0.04), 0.28),
             (NSColor.clear, 0.44),
             (NSColor.clear, 0.88),
             (NSColor.white.withAlphaComponent(0.07), 1.0)
         ) {
-            gloss.draw(in: rect, angle: -90)
+            gloss.draw(in: rect, angle: -55)
         }
-        NSColor.white.withAlphaComponent(0.42).setStroke()
-        lensPath.lineWidth = max(1.0, 1.5 * zoom)
+        NSColor(white: 0.85, alpha: 0.24).setStroke()
+        lensPath.lineWidth = max(1.0, 1.25 * zoom)
         lensPath.stroke()
         NSGraphicsContext.restoreGraphicsState()
 
-        NSColor.black.withAlphaComponent(0.12).setStroke()
-        lensPath.lineWidth = max(0.5, 0.6 * zoom)
+        NSColor.black.withAlphaComponent(0.20).setStroke()
+        lensPath.lineWidth = max(0.5, 0.65 * zoom)
         lensPath.stroke()
     }
 

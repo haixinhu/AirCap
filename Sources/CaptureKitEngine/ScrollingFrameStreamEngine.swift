@@ -57,6 +57,7 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
         var pixelHeight: Int = 0
         var sequence: UInt64 = 0
         var isActive = false
+        var fallbackSeedTask: Task<Void, Never>?
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: ActiveState())
@@ -222,13 +223,16 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
         }
 
         // Guarantee fast initial frame if display is stationary when stream starts
-        Task { [weak self] in
+        let seedTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
-            guard let self else { return }
+            guard !Task.isCancelled, let self else { return }
             let needsSeed: Bool = self.lock.withLock { $0.isActive && ($0.ring?.stats.pushedCount ?? 0) == 0 }
             if needsSeed {
                 _ = try? await self.captureFallbackFrame(onlyIfEmpty: true)
             }
+        }
+        lock.withLock { state in
+            state.fallbackSeedTask = seedTask
         }
 
         return ScrollingStreamStartInfo(
@@ -300,21 +304,24 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
 
     @concurrent
     public func stop() async {
-        let (stream, ring): (SCStream?, ScrollingCaptureFrameRing?) = lock.withLock { state in
+        let (stream, ring, seedTask): (SCStream?, ScrollingCaptureFrameRing?, Task<Void, Never>?) = lock.withLock { state in
             let s = state.stream
             let r = state.ring
+            let t = state.fallbackSeedTask
             state.stream = nil
             state.filter = nil
             state.ring = nil
             state.bufferPool = nil
+            state.fallbackSeedTask = nil
             state.isActive = false
-            return (s, r)
+            return (s, r, t)
         }
+        seedTask?.cancel()
         if let stream {
             try? stream.removeStreamOutput(self, type: .screen)
             try? await stream.stopCapture()
         }
-        ring?.finish()
+        ring?.clearAndFinish()
     }
 
     // MARK: - SCStreamOutput & SCStreamDelegate
@@ -393,11 +400,14 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
 
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {
         let callback = onStreamStopped
-        let ring: ScrollingCaptureFrameRing? = lock.withLock { state in
+        let (ring, seedTask): (ScrollingCaptureFrameRing?, Task<Void, Never>?) = lock.withLock { state in
+            let t = state.fallbackSeedTask
+            state.fallbackSeedTask = nil
             state.isActive = false
-            return state.ring
+            return (state.ring, t)
         }
-        ring?.finish()
+        seedTask?.cancel()
+        ring?.clearAndFinish()
         callback?(error)
     }
 }

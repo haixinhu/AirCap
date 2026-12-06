@@ -310,3 +310,18 @@ func pushIfEmptySucceedsOnceAndRejectsStaleFallbackAfterLiveFrame() throws {
     #expect(ring.stats.bufferedCount == 1)
     #expect(ring.popNext()?.sequence == 1)
 }
+
+@Test
+func clearAndFinishDropsBufferedFramesAndWakesWaiters() async {
+    let ring = ScrollingCaptureFrameRing(capacity: 3)
+    ring.push(ScrollingCapturedFrame(
+        sequence: 1, timestampSeconds: 0.1, width: 16, height: 16,
+        bytesPerRow: 64, scale: 2.0, bgraPixels: Data(count: 16 * 64)
+    ))
+    #expect(ring.stats.bufferedCount == 1)
+
+    ring.clearAndFinish()
+    #expect(ring.stats.bufferedCount == 0)
+    let next = await ring.nextFrame()
+    #expect(next == nil)
+}

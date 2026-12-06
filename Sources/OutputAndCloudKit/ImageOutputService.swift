@@ -139,7 +139,96 @@ public enum ImageOutputError: LocalizedError {
     }
 }
 
+@MainActor
+private final class LazyImagePasteboardProvider: NSObject, NSPasteboardItemDataProvider {
+    private var producer: (@MainActor () -> (image: CGImage, scale: Double)?)?
+    private var onEvicted: (@MainActor () -> Void)?
+    private(set) var provideCallCount = 0
+
+    init(
+        producer: @escaping @MainActor () -> (image: CGImage, scale: Double)?,
+        onEvicted: (@MainActor () -> Void)?
+    ) {
+        self.producer = producer
+        self.onEvicted = onEvicted
+        super.init()
+    }
+
+    private func handleProvide(_ item: NSPasteboardItem, type: NSPasteboard.PasteboardType) {
+        provideCallCount += 1
+        ImageOutputService.recordLazyProvideCall(count: provideCallCount)
+        guard let (image, scale) = producer?() else { return }
+        if type == .png {
+            if let data = try? ImageOutputService.pngData(image: image, scale: scale) {
+                item.setData(data, forType: .png)
+            }
+        } else if type == .tiff {
+            let logical = ScreenCoordinateMapper.logicalSize(pixelWidth: image.width, pixelHeight: image.height, scale: scale)
+            let nsImage = NSImage(cgImage: image, size: NSSize(width: logical.width, height: logical.height))
+            if let tiff = nsImage.tiffRepresentation {
+                item.setData(tiff, forType: .tiff)
+            }
+        }
+    }
+
+    private func handleFinished() {
+        producer = nil
+        let evictedCallback = onEvicted
+        onEvicted = nil
+        ImageOutputService.clearActiveLazyProviderIfMatching(self)
+        evictedCallback?()
+    }
+
+    private struct UncheckedPasteboardItemBox: @unchecked Sendable {
+        let item: NSPasteboardItem
+    }
+
+    nonisolated func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+        let box = UncheckedPasteboardItemBox(item: item)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.handleProvide(box.item, type: type)
+            }
+        } else {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    self.handleProvide(box.item, type: type)
+                }
+            }
+        }
+    }
+
+    nonisolated func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.handleFinished()
+            }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.handleFinished()
+                }
+            }
+        }
+    }
+}
+
 public enum ImageOutputService {
+    @MainActor private static var activeLazyProvider: LazyImagePasteboardProvider?
+    @MainActor public private(set) static var lastLazyProvideCallCount: Int = 0
+    @MainActor public static var hasActiveLazyPasteboardPromise: Bool { activeLazyProvider != nil }
+
+    @MainActor
+    fileprivate static func recordLazyProvideCall(count: Int) {
+        lastLazyProvideCallCount = count
+    }
+
+    @MainActor
+    fileprivate static func clearActiveLazyProviderIfMatching(_ provider: LazyImagePasteboardProvider) {
+        if activeLazyProvider === provider {
+            activeLazyProvider = nil
+        }
+    }
     public static func pngData(image: CGImage, scale: Double) throws -> Data {
         try encodedData(image: image, scale: scale, format: .png, quality: 1.0).data
     }
@@ -209,18 +298,38 @@ public enum ImageOutputService {
     }
 
     @MainActor
-    public static func copyToPasteboard(image: CGImage, scale: Double) async throws {
-        let route = ImageExportRoutingPolicy.resolve(pixelWidth: image.width, pixelHeight: image.height, scale: scale, requestedFormat: .png)
-        let png = try await encodedPNG(image: image, scale: scale)
+    public static func copyLazilyToPasteboard(
+        pixelWidth: Int,
+        pixelHeight: Int,
+        scale: Double,
+        onEvicted: (@MainActor () -> Void)? = nil,
+        produceImage: @escaping @MainActor () -> (image: CGImage, scale: Double)?
+    ) throws {
+        let route = ImageExportRoutingPolicy.resolve(
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            scale: scale,
+            requestedFormat: .png
+        )
+        let types: [NSPasteboard.PasteboardType] = route.includeTIFFInPasteboard ? [.png, .tiff] : [.png]
+        let provider = LazyImagePasteboardProvider(producer: produceImage, onEvicted: onEvicted)
         let item = NSPasteboardItem()
-        item.setData(png, forType: .png)
-        if route.includeTIFFInPasteboard {
-            let logical = ScreenCoordinateMapper.logicalSize(pixelWidth: image.width, pixelHeight: image.height, scale: scale)
-            let nsImage = NSImage(cgImage: image, size: NSSize(width: logical.width, height: logical.height))
-            if let tiff = nsImage.tiffRepresentation { item.setData(tiff, forType: .tiff) }
-        }
+        item.setDataProvider(provider, forTypes: types)
+
+        lastLazyProvideCallCount = 0
+        activeLazyProvider = provider
         NSPasteboard.general.clearContents()
-        guard NSPasteboard.general.writeObjects([item]) else { throw ImageOutputError.pasteboardWriteFailed }
+        guard NSPasteboard.general.writeObjects([item]) else {
+            activeLazyProvider = nil
+            throw ImageOutputError.pasteboardWriteFailed
+        }
+    }
+
+    @MainActor
+    public static func copyToPasteboard(image: CGImage, scale: Double) async throws {
+        try copyLazilyToPasteboard(pixelWidth: image.width, pixelHeight: image.height, scale: scale) {
+            (image, scale)
+        }
     }
 
     @MainActor

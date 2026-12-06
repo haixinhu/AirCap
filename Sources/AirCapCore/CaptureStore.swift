@@ -27,6 +27,7 @@ public final class CaptureStore: ObservableObject {
     public let pinnedManager = PinnedWindowManager()
     private let editorWindow = EditorWindowController()
     private let hotKeys = HotKeyManager()
+    private var barcodeScanTask: Task<Void, Never>?
     private(set) var hasCompletedCurrentSession = false
 
     private init() {
@@ -152,13 +153,13 @@ public final class CaptureStore: ObservableObject {
     private func handleScrollingOutcome(_ outcome: ScrollingCaptureOutcome) async {
         switch outcome {
         case .copy(let result):
-            present(result)
+            present(result, scanBarcodes: false)
             await copyImage()
             if !isEditorWindowVisible && !hasCompletedCurrentSession {
                 handleEditorSessionEnded()
             }
         case .save(let result):
-            present(result)
+            present(result, scanBarcodes: false)
             await saveImage()
             if !isEditorWindowVisible && !hasCompletedCurrentSession {
                 handleEditorSessionEnded()
@@ -177,9 +178,9 @@ public final class CaptureStore: ObservableObject {
         case .copiedColor(let text):
             status = "已复制色值 \(text) 到剪贴板"
             if !isEditorWindowVisible && pinnedCount == 0 { PixelColorSampler.clearCache() }
-        case .copy(let img, let ed): present(img, existingEditor: ed); await copyImage()
-        case .save(let img, let ed): present(img, existingEditor: ed); await saveImage()
-        case .pin(let img, let ed, let screenRect): present(img, existingEditor: ed); await pinCurrentImage(anchorRect: screenRect.isEmpty ? nil : screenRect)
+        case .copy(let img, let ed): present(img, existingEditor: ed, scanBarcodes: false); await copyImage()
+        case .save(let img, let ed): present(img, existingEditor: ed, scanBarcodes: false); await saveImage()
+        case .pin(let img, let ed, let screenRect): present(img, existingEditor: ed, scanBarcodes: false); await pinCurrentImage(anchorRect: screenRect.isEmpty ? nil : screenRect)
         case .deepEdit(let img, let ed, let qr): present(img, existingEditor: ed, barcodes: qr); showMainWindow()
         case .startScrolling(let target):
             do {
@@ -194,8 +195,50 @@ public final class CaptureStore: ObservableObject {
     }
 
     func copyImage() async {
-        await performOutput(prepareStatus: "正在后台合成并复制图片", errorPrefix: "复制失败") { img, scale in
-            try await ImageOutputService.copyToPasteboard(image: img, scale: scale); return "已复制编辑后的真实图片到剪贴板"
+        do {
+            if let editor {
+                editor.commitPendingInlineTextIfNeeded()
+                let doc = editor.document
+                let translationSnapshot: (blocks: [TranslatedTextBlock], inset: Double, scale: Double)?
+                if editor.isTranslationActive, !editor.translationStore.showingOriginal, !editor.translationStore.blocks.isEmpty {
+                    translationSnapshot = (editor.translationStore.blocks, doc.backdrop?.padding ?? 0, doc.scale)
+                } else {
+                    translationSnapshot = nil
+                }
+                let pixelW = max(1, Int((doc.canvasSize.width * doc.scale).rounded()))
+                let pixelH = max(1, Int((doc.canvasSize.height * doc.scale).rounded()))
+                try ImageOutputService.copyLazilyToPasteboard(
+                    pixelWidth: pixelW,
+                    pixelHeight: pixelH,
+                    scale: doc.scale,
+                    onEvicted: { AnnotationRenderer.clearRenderCaches() },
+                    produceImage: {
+                        defer { AnnotationRenderer.clearRenderCaches() }
+                        guard var rendered = AnnotationRenderer.render(document: doc) else { return nil }
+                        if let tr = translationSnapshot,
+                           let composited = try? TranslationOverlayRenderer.renderCompositeImage(base: rendered, blocks: tr.blocks, imageInset: tr.inset, scale: tr.scale) {
+                            rendered = composited
+                        }
+                        return (rendered, doc.scale)
+                    }
+                )
+            } else if let captured {
+                let img = captured.image, scale = captured.scale
+                try ImageOutputService.copyLazilyToPasteboard(
+                    pixelWidth: img.width,
+                    pixelHeight: img.height,
+                    scale: scale,
+                    produceImage: { (img, scale) }
+                )
+            } else {
+                return
+            }
+            hasCompletedCurrentSession = true
+            hideMainWindow()
+            handleEditorSessionEnded()
+            status = "已复制到剪贴板（按需渲染）"
+        } catch {
+            status = "复制失败：\(error.localizedDescription)"
         }
     }
     func saveImage() async {
@@ -249,13 +292,21 @@ public final class CaptureStore: ObservableObject {
     func openScreenRecordingSettings() { if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") { NSWorkspace.shared.open(url) } }
     public func showMainWindow() { hasCompletedCurrentSession = false; editorWindow.show(store: self) }
 
-    private func present(_ result: CapturedImage, existingEditor: EditorStore? = nil, barcodes: [BarcodeResult]? = nil) {
+    private func present(_ result: CapturedImage, existingEditor: EditorStore? = nil, barcodes: [BarcodeResult]? = nil, scanBarcodes: Bool = true) {
+        barcodeScanTask?.cancel()
+        barcodeScanTask = nil
         hasCompletedCurrentSession = false; captured = result
         if let existingEditor { existingEditor.resetZoomToFit(); editor = existingEditor } else { editor = EditorStore(document: AnnotationDocument(image: result.image, scale: result.scale)) }
         canCopyOrSave = true; status = "\(result.sourceName)：\(result.image.width)×\(result.image.height) px"
         if let barcodes { detectedBarcodes = barcodes; return }
-        detectedBarcodes = []; let img = result.image
-        Task { @MainActor [weak self] in let found = (try? await BarcodeService.detect(image: img)) ?? []; if self?.captured?.image === img { self?.detectedBarcodes = found } }
+        detectedBarcodes = []
+        guard scanBarcodes else { return }
+        let img = result.image
+        barcodeScanTask = Task { @MainActor [weak self] in
+            let found = (try? await BarcodeService.detect(image: img)) ?? []
+            guard !Task.isCancelled else { return }
+            if self?.captured?.image === img { self?.detectedBarcodes = found }
+        }
     }
 
     private func ensurePermission() throws {
@@ -268,6 +319,8 @@ public final class CaptureStore: ObservableObject {
     private func hideMainWindow() { editorWindow.hide(); NSApp.windows.filter { !($0 is NSPanel) }.forEach { $0.orderOut(nil) } }
 
     func handleEditorSessionEnded() {
+        barcodeScanTask?.cancel()
+        barcodeScanTask = nil
         editor = nil
         captured = nil
         detectedBarcodes = []
