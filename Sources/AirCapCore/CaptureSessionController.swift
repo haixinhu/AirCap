@@ -30,9 +30,10 @@ final class CaptureSessionController {
     }
     private var quickCont: CheckedContinuation<QuickRegionResult, Error>?
     private var scrollingCont: CheckedContinuation<ScrollingCaptureTarget, Error>?
+    private var delayedCont: CheckedContinuation<DelayedCaptureTarget, Error>?
     private var interactiveCont: CheckedContinuation<InteractiveCaptureOutcome, Error>?
 
-    private func ensureIdle() throws { guard quickCont == nil && scrollingCont == nil && interactiveCont == nil else { throw CaptureError.sessionAlreadyActive } }
+    private func ensureIdle() throws { guard quickCont == nil && scrollingCont == nil && delayedCont == nil && interactiveCont == nil else { throw CaptureError.sessionAlreadyActive } }
 
     func captureInteractiveSession() async throws -> InteractiveCaptureOutcome {
         try ensureIdle()
@@ -60,9 +61,17 @@ final class CaptureSessionController {
         return try await withCheckedThrowingContinuation { scrollingCont = $0; showPanels(mode: .quickArea) }
     }
 
+    func captureDelayedTarget(seconds: Int) async throws -> DelayedCaptureTarget {
+        try ensureIdle()
+        async let s = CaptureService.captureAllDisplays(); async let w = CaptureService.availableWindows()
+        (snapshots, windows) = try await (s, w)
+        return try await withCheckedThrowingContinuation { delayedCont = $0; showPanels(mode: .delayedArea(seconds: seconds)) }
+    }
+
     func cancel() {
         if quickCont != nil { resumeQuick(.failure(CaptureError.cancelled)) }
         else if scrollingCont != nil { resumeScrolling(.failure(CaptureError.cancelled)) }
+        else if delayedCont != nil { resumeDelayed(.failure(CaptureError.cancelled)) }
         else if interactiveCont != nil { resumeInteractive(.success(.cancelled)) }
     }
 
@@ -82,8 +91,15 @@ final class CaptureSessionController {
             return view
         }
         guard !areaViews.isEmpty else {
-            if mode == .interactiveArea { resumeInteractive(.failure(CaptureError.noDisplay)) } else { resumeQuick(.failure(CaptureError.noDisplay)) }
+            if mode == .interactiveArea { resumeInteractive(.failure(CaptureError.noDisplay)) }
+            else if case .delayedArea = mode { resumeDelayed(.failure(CaptureError.noDisplay)) }
+            else { resumeQuick(.failure(CaptureError.noDisplay)) }
             return
+        }
+        if case .delayedArea(let seconds) = mode {
+            let mouse = NSEvent.mouseLocation
+            let targetView = areaViews.first(where: { $0.window?.frame.contains(mouse) == true }) ?? areaViews.first
+            targetView?.showDelayedModeHint(seconds: seconds)
         }
         NSApp.presentationOptions = [.disableScreenCornerInteractions]
         panels.first?.makeKeyAndOrderFront(nil)
@@ -97,6 +113,14 @@ final class CaptureSessionController {
                 self.cancel(); return nil
             }
             if let a = self.activeAnnotatingView { return a.isEditingHexField ? event : (a.handleKeyboardShortcut(event: event) ? nil : event) }
+            if self.delayedCont != nil, (event.keyCode == 49 || event.keyCode == 36 || event.keyCode == 76) {
+                let mouse = NSEvent.mouseLocation
+                let snap = self.areaViews.first(where: { $0.window?.frame.contains(mouse) == true })?.snapshot ?? self.snapshots.first
+                if let snap {
+                    self.resumeDelayed(.success(DelayedCaptureTarget(displayID: snap.displayID, localCGRect: nil, screenRect: nil, scale: snap.scale)))
+                }
+                return nil
+            }
             if event.keyCode == 8, event.modifierFlags.intersection([.command, .control, .option]).isEmpty, self.copyHoveredPixelColor() { return nil }
             if event.keyCode == 48 { self.useRGBColorFormat.toggle(); self.areaViews.forEach { $0.useRGBFormat = self.useRGBColorFormat; $0.needsDisplay = true }; return nil }
             let delta: CGPoint? = switch event.keyCode { case 13: CGPoint(x: 0, y: 1); case 1: CGPoint(x: 0, y: -1); case 0: CGPoint(x: -1, y: 0); case 2: CGPoint(x: 1, y: 0); default: nil }
@@ -158,6 +182,10 @@ final class CaptureSessionController {
             resumeScrolling(.success(ScrollingCaptureTarget(displayID: snapshot.displayID, localCGRect: local, screenRect: global, scale: snapshot.scale)))
             return
         }
+        if delayedCont != nil {
+            resumeDelayed(.success(DelayedCaptureTarget(displayID: snapshot.displayID, localCGRect: local, screenRect: global, scale: snapshot.scale)))
+            return
+        }
         do { resumeQuick(.success(QuickRegionResult(captured: try CaptureService.crop(snapshot: snapshot, localRect: local), screenRect: global))) }
         catch { resumeQuick(.failure(error)) }
     }
@@ -176,6 +204,9 @@ final class CaptureSessionController {
     }
     private func resumeScrolling(_ result: Result<ScrollingCaptureTarget, Error>) {
         guard let c = scrollingCont else { return }; scrollingCont = nil; cleanupSession(); c.resume(with: result)
+    }
+    private func resumeDelayed(_ result: Result<DelayedCaptureTarget, Error>) {
+        guard let c = delayedCont else { return }; delayedCont = nil; cleanupSession(); c.resume(with: result)
     }
     private func resumeInteractive(_ result: Result<InteractiveCaptureOutcome, Error>) {
         guard let c = interactiveCont else { return }; interactiveCont = nil; cleanupSession(); c.resume(with: result)
@@ -204,7 +235,12 @@ private final class CapturePanel: NSPanel {
 
 @MainActor
 private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
-    enum Mode { case quickArea, interactiveArea, window }
+    enum Mode: Equatable { case quickArea, interactiveArea, window, delayedArea(seconds: Int) }
+
+    private var isDelayedMode: Bool {
+        if case .delayedArea = mode { return true }
+        return false
+    }
 
     let snapshot: DisplaySnapshot
     private let mode: Mode
@@ -242,6 +278,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     private var sizeBadgeHost: PassthroughSizeBadgeHost?
     private let windowShadowBadgeModel = WindowShadowBadgeModel()
     private var windowShadowBadgeHost: PassthroughWindowShadowBadgeHost?
+    private var delayedHintHost: PassthroughDelayedHintHost?
     private let liveTextController = LiveTextOverlayController()
     private var hoveredTranslationBlockID: UUID?
     private enum DragMode { case none, move(NSPoint, NSRect), resize(SelectionEdgeHandle, NSPoint, NSRect) }
@@ -368,7 +405,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
 
         let shade = CGMutablePath()
         shade.addRect(bounds)
-        if let active = selection ?? (start == nil && mode == .interactiveArea ? hoveredWindowRect?.intersection(bounds) : nil) {
+        if let active = selection ?? (start == nil && (mode == .interactiveArea || isDelayedMode) ? hoveredWindowRect?.intersection(bounds) : nil) {
             shade.addRect(active)
         }
         dimMaskLayer.path = shade
@@ -405,7 +442,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             selectionBorderLayer.path = CGPath(rect: selection, transform: nil)
             selectionBorderLayer.strokeColor = NSColor.systemBlue.cgColor
             selectionBorderLayer.lineWidth = 2
-        } else if mode == .interactiveArea, start == nil, let h = hoveredWindowRect?.intersection(bounds) {
+        } else if (mode == .interactiveArea || isDelayedMode), start == nil, let h = hoveredWindowRect?.intersection(bounds) {
             selectionBorderLayer.path = CGPath(rect: h, transform: nil)
             selectionBorderLayer.strokeColor = NSColor.systemBlue.cgColor
             selectionBorderLayer.lineWidth = 2.5
@@ -478,8 +515,10 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         if let selection, selection.width >= 4, selection.height >= 4 {
             self.selection = selection; if mode == .interactiveArea { onEnterInlineEdit?(selection) } else { onQuickFinish?(selection) }; return
         }
-        if mode == .interactiveArea, let h = hoveredWindowRect?.intersection(bounds), h.width >= 8, h.height >= 8 {
-            selection = h; onEnterInlineEdit?(h); return
+        if (mode == .interactiveArea || isDelayedMode), let h = hoveredWindowRect?.intersection(bounds), h.width >= 8, h.height >= 8 {
+            selection = h
+            if mode == .interactiveArea { onEnterInlineEdit?(h) } else { onQuickFinish?(h) }
+            return
         }
         start = nil; selection = nil; syncSelectionLayers()
     }
@@ -789,6 +828,21 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         host.frame = NSRect(x: x, y: y, width: bw, height: bh)
         host.isHidden = false
     }
+
+    func showDelayedModeHint(seconds: Int) {
+        delayedHintHost?.removeFromSuperview()
+        let host = PassthroughDelayedHintHost(rootView: DelayedModeHintGlassView(seconds: seconds))
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor.clear.cgColor
+        addSubview(host)
+        host.layoutSubtreeIfNeeded()
+        let fit = host.fittingSize
+        let w = max(260, fit.width), h = max(32, fit.height)
+        let x = max(12, (bounds.width - w) / 2)
+        let y = max(12, bounds.height - h - 48)
+        host.frame = NSRect(x: x, y: y, width: w, height: h)
+        delayedHintHost = host
+    }
 }
 
 @MainActor
@@ -947,6 +1001,28 @@ private struct WindowShadowBadgeGlassView: View {
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 5)
+        .glassEffect(.regular, in: .capsule)
+    }
+}
+
+private final class PassthroughDelayedHintHost: NSHostingView<DelayedModeHintGlassView> {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private struct DelayedModeHintGlassView: View {
+    let seconds: Int
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "timer")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+            Text("框选区域后开始 \(seconds) 秒倒计时 · 按 空格 截取全屏 · Esc 取消")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.primary)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
         .glassEffect(.regular, in: .capsule)
     }
 }

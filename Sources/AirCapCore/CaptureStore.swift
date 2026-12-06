@@ -65,7 +65,6 @@ public final class CaptureStore: ObservableObject {
         switch action {
         case .captureArea: await captureArea()
         case .quickOCR: await captureQuickOCR(autoTranslate: false)
-        case .quickTranslate: await captureQuickOCR(autoTranslate: true)
         case .captureFullScreen: await captureFullScreen()
         case .captureWindow: await captureWindow()
         case .captureScrolling: await captureScrolling()
@@ -95,9 +94,24 @@ public final class CaptureStore: ObservableObject {
     }
 
     func captureDelayed(seconds: Int? = nil) async {
-        let target = seconds ?? delaySeconds; delaySeconds = target
-        guard let scr = activeCursorScreen() else { status = "无法确定延时截图的目标显示器"; return }
-        await performCapture { [delayedCapture] in try await delayedCapture.capture(after: target, screen: scr) }
+        let targetSec = seconds ?? delaySeconds; delaySeconds = targetSec
+        await runCaptureSession(prepareStatus: "请框选延时截图区域（按空格全屏）…", cancelStatus: "已取消延时截图", showMainWindowAfter: false) {
+            let target = try await session.captureDelayedTarget(seconds: targetSec)
+            let scr = NSScreen.screens.first(where: {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == target.displayID
+            }) ?? activeCursorScreen()
+            guard let scr else { throw CaptureError.noDisplay }
+            status = target.localCGRect != nil ? "\(targetSec) 秒后截取选中区域…" : "\(targetSec) 秒后截取全屏…"
+            let result = try await delayedCapture.capture(
+                after: targetSec,
+                screen: scr,
+                displayID: target.displayID,
+                localRect: target.localCGRect,
+                selectionScreenRect: target.screenRect
+            )
+            present(result)
+            showMainWindow()
+        }
     }
 
     func captureWindow() async {

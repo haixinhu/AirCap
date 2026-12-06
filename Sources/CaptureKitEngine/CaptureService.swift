@@ -42,11 +42,20 @@ public enum CaptureService {
 
     @concurrent
     public static func captureDisplay(id: CGDirectDisplayID) async throws -> CapturedImage {
+        try await captureDisplayRegion(id: id, localRect: nil)
+    }
+
+    @concurrent
+    public static func captureDisplayRegion(id: CGDirectDisplayID, localRect: ScreenRect?) async throws -> CapturedImage {
         try ensurePermission()
         let content = try await sharedContent()
         guard let display = content.displays.first(where: { $0.displayID == id }) else { throw CaptureError.displayNotFound }
         let snap = try await snapshot(display: display, excludingApplications: ownApplications(in: content))
-        return CapturedImage(image: snap.image, scale: snap.scale, displayID: snap.displayID, sourceName: "全屏截图", elapsed: snap.elapsed)
+        if let localRect {
+            let cropped = try crop(snapshot: snap, localRect: localRect)
+            return CapturedImage(image: cropped.image, scale: cropped.scale, displayID: cropped.displayID, sourceName: "延时区域截图", elapsed: snap.elapsed)
+        }
+        return CapturedImage(image: snap.image, scale: snap.scale, displayID: snap.displayID, sourceName: "延时全屏截图", elapsed: snap.elapsed)
     }
 
     @concurrent

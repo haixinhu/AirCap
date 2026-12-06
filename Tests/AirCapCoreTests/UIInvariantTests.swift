@@ -1,5 +1,6 @@
 import AppKit
 import AnnotationEditorKit
+import CaptureKitEngine
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
@@ -618,6 +619,10 @@ struct UIInvariantTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let prefs = AppPreferences(defaults: defaults, manageSystemServices: false)
+        #expect(HotKeyAction.configurableActions.count == 5)
+        #expect(HotKeyAction.quickOCR.displayTitle == "截图识字 / 翻译")
+        #expect(prefs.hotKeys[.captureArea]?.displayString == "⌃⌥⌘P")
+        #expect(prefs.hotKeys[.quickOCR]?.displayString == "⌃⌥⌘O")
         #expect(prefs.hotKeys[.captureScrolling]?.displayString == "⌃⌥⌘L")
         #expect(prefs.filenameTemplate == "截图 {date} {time}")
         #expect(prefs.filenameNamingPreset == .dateTime)
@@ -655,5 +660,26 @@ struct UIInvariantTests {
         #expect(win.title == "截图与导出")
         controller.selectTab(.general, animated: false)
         #expect(win.title == "通用")
+    }
+
+    @Test
+    func delayedCaptureHudPlacesOutsideSelectionAndCentersForFullScreen() {
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let hudSize = NSSize(width: 190, height: 52)
+
+        // Centered when selection is nil (full screen)
+        let fullOrigin = DelayedCaptureCoordinator.hudOrigin(hudSize: hudSize, selectionRect: nil, visibleFrame: visible)
+        #expect(abs(fullOrigin.x - (visible.midX - hudSize.width / 2)) < 1e-6)
+        #expect(abs(fullOrigin.y - (visible.midY - hudSize.height / 2)) < 1e-6)
+
+        // Placed above selection when space exists above
+        let midSel = NSRect(x: 300, y: 200, width: 400, height: 300)
+        let aboveOrigin = DelayedCaptureCoordinator.hudOrigin(hudSize: hudSize, selectionRect: midSel, visibleFrame: visible)
+        #expect(aboveOrigin.y >= midSel.maxY)
+
+        // Falls back below selection when selection is near top edge
+        let topSel = NSRect(x: 300, y: 650, width: 400, height: 230)
+        let belowOrigin = DelayedCaptureCoordinator.hudOrigin(hudSize: hudSize, selectionRect: topSel, visibleFrame: visible)
+        #expect(belowOrigin.y + hudSize.height <= topSel.minY)
     }
 }

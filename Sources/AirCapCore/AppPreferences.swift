@@ -247,7 +247,6 @@ public final class AppPreferences: ObservableObject {
         return [
             .captureArea: HotKeyBinding(keyCode: UInt32(kVK_ANSI_P), carbonModifiers: mods),
             .quickOCR: HotKeyBinding(keyCode: UInt32(kVK_ANSI_O), carbonModifiers: mods),
-            .quickTranslate: HotKeyBinding(keyCode: UInt32(kVK_ANSI_T), carbonModifiers: mods),
             .captureScrolling: HotKeyBinding(keyCode: UInt32(kVK_ANSI_L), carbonModifiers: mods)
         ]
     }

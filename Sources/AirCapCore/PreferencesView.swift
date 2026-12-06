@@ -34,7 +34,7 @@ public enum PreferencesTab: String, CaseIterable, Identifiable, Sendable {
     public var contentSize: NSSize {
         switch self {
         case .general: NSSize(width: 520, height: 265)
-        case .hotKeys: NSSize(width: 520, height: 375)
+        case .hotKeys: NSSize(width: 520, height: 340)
         case .captureAndExport: NSSize(width: 520, height: 410)
         }
     }

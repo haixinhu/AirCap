@@ -51,13 +51,31 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func loadMenuBarIcon() -> NSImage? {
+        let targetSize = NSSize(width: 18, height: 18)
+        let composite = NSImage(size: targetSize)
+        for name in ["MenuBarIcon", "MenuBarIcon@2x", "MenuBarIcon@3x"] {
+            if let url = Bundle.main.url(forResource: name, withExtension: "png"),
+               let data = try? Data(contentsOf: url),
+               let rep = NSBitmapImageRep(data: data) {
+                rep.size = targetSize
+                composite.addRepresentation(rep)
+            }
+        }
+        if !composite.representations.isEmpty {
+            composite.isTemplate = true
+            composite.accessibilityDescription = "AirCap 轻截"
+            return composite
+        }
+        return NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "AirCap 轻截")
+    }
+
     private func configureStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "AirCap 轻截")
+        item.button?.image = loadMenuBarIcon()
         let menu = NSMenu(); menu.delegate = self
         hotKeyMenuItems[.captureArea] = addItem(menu, "区域截图（含取色）", "crop", #selector(captureArea))
-        hotKeyMenuItems[.quickOCR] = addItem(menu, "截图识字 (OCR)", "text.viewfinder", #selector(captureQuickOCR))
-        hotKeyMenuItems[.quickTranslate] = addItem(menu, "截图翻译", "translate", #selector(captureQuickTranslate))
+        hotKeyMenuItems[.quickOCR] = addItem(menu, "截图识字 / 翻译", "text.viewfinder", #selector(captureQuickOCR))
         menu.addItem(.separator())
         hotKeyMenuItems[.captureFullScreen] = addItem(menu, "全屏截图", "display", #selector(captureFullScreen))
         hotKeyMenuItems[.captureWindow] = addItem(menu, "窗口截图", "macwindow.on.rectangle", #selector(captureWindow))
@@ -111,7 +129,6 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func closeAllPinned() { CaptureStore.shared.closeAllPinned() }
     @objc private func captureArea() { Task { await CaptureStore.shared.captureArea() } }
     @objc private func captureQuickOCR() { Task { await CaptureStore.shared.captureQuickOCR(autoTranslate: false) } }
-    @objc private func captureQuickTranslate() { Task { await CaptureStore.shared.captureQuickOCR(autoTranslate: true) } }
     @objc private func captureFullScreen() { Task { await CaptureStore.shared.captureFullScreen() } }
     @objc private func captureWindow() { Task { await CaptureStore.shared.captureWindow() } }
     @objc private func captureScrolling() { Task { await CaptureStore.shared.captureScrolling() } }
