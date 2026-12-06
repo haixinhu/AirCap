@@ -188,6 +188,8 @@ struct UIInvariantTests {
         let model = ScrollingHUDModel()
         #expect(model.phase == .idle)
         #expect(model.statusBadgeText == "准备中")
+        #expect(!model.hasExtendedContent)
+        #expect(!model.canComplete)
 
         model.phase = .preparing
         #expect(model.statusBadgeText == "准备中")
@@ -201,6 +203,15 @@ struct UIInvariantTests {
         #expect(model.phase == .capturing)
         #expect(model.statusBadgeText == "拼接中")
         #expect(!model.isWarning)
+        #expect(model.canComplete)
+        #expect(!model.hasExtendedContent)
+
+        let stationaryProg = ScrollingStitchProgress(
+            status: .stationary, totalHeight: 800, width: 600, confidence: 1.0,
+            stripCount: 1, safeBand: 0...799, spilledToDisk: false, isPaused: false
+        )
+        model.applyProgress(stationaryProg, thumbnailImage: nil)
+        #expect(!model.hasExtendedContent)
 
         let appendedProg = ScrollingStitchProgress(
             status: .appended(deltaY: 200, confidence: 0.96, totalHeight: 1000),
@@ -210,6 +221,17 @@ struct UIInvariantTests {
         model.applyProgress(appendedProg, thumbnailImage: nil)
         #expect(model.phase == .capturing)
         #expect(model.confidencePercent == 96)
+        #expect(model.hasExtendedContent)
+
+        let prependedModel = ScrollingHUDModel()
+        prependedModel.applyProgress(initProg, thumbnailImage: nil)
+        #expect(!prependedModel.hasExtendedContent)
+        prependedModel.applyProgress(ScrollingStitchProgress(
+            status: .prepended(deltaY: 160, confidence: 0.95, totalHeight: 960),
+            totalHeight: 960, width: 600, confidence: 0.95,
+            stripCount: 2, safeBand: 0...799, spilledToDisk: false, isPaused: false
+        ), thumbnailImage: nil)
+        #expect(prependedModel.hasExtendedContent)
 
         let inRangeProg = ScrollingStitchProgress(
             status: .inCapturedRange(viewportY: 120, confidence: 0.95),

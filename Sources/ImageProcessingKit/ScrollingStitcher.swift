@@ -121,7 +121,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
     private struct AnchorFrame {
         let originY: Int
         let fullResSamples: [UInt8]
-        let ds2Samples: [UInt8]
+        let ds2Luma: [UInt8]
         let probeGrid: [UInt8]
         let col4Energies: [[Float]]
     }
@@ -178,7 +178,10 @@ public final class ScrollingStitcher: @unchecked Sendable {
         var curFullResSamples: [UInt8] = []
         var fullResXByteOffsets: [Int] = []
         var cachedFullResWidth = 0, cachedFullResInsetX = -1, cachedFullResActiveW = 0
-        var curDS2Samples: [UInt8] = []
+        var curDS2Luma: [UInt8] = []
+        var curDS4Luma: [UInt8] = []
+        var ds2XByteOffsets0: [Int] = [], ds2XByteOffsets1: [Int] = []
+        var cachedDS2W = 0, cachedDS2InsetX = -1, cachedDS2ActiveW = 0
         var curProbeGrid: [UInt8] = [UInt8](repeating: 0, count: 48 * 24)
         var curCol4Energies: [[Float]] = Array(repeating: [], count: 5)
         var rowSamples: [Int] = [Int](repeating: 0, count: 64)
@@ -203,7 +206,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
 
     private struct FrameGeometry {
         let width, height, insetX, activeWidth: Int
-        let vScale2, vScale4, vScaleTotal4, ds2H, ds4H: Int
+        let vScale2, vScale4, vScaleTotal4, ds2W, ds2H, ds4W, ds4H: Int
     }
 
     private static let maxRecentAnchors = 4
@@ -302,10 +305,12 @@ public final class ScrollingStitcher: @unchecked Sendable {
         let vScale2 = height >= 400 ? 2 : 1
         let ds2H = max(32, height / vScale2)
         let vScale4 = ds2H >= 160 ? 2 : 1
+        let ds2W = min(240, max(40, activeWidth / 4))
+        let ds4W = max(20, ds2W / 2)
         return FrameGeometry(
             width: width, height: height, insetX: insetX, activeWidth: activeWidth,
             vScale2: vScale2, vScale4: vScale4, vScaleTotal4: vScale2 * vScale4,
-            ds2H: ds2H, ds4H: max(16, ds2H / vScale4)
+            ds2W: ds2W, ds2H: ds2H, ds4W: ds4W, ds4H: max(16, ds2H / vScale4)
         )
     }
 
@@ -321,8 +326,8 @@ public final class ScrollingStitcher: @unchecked Sendable {
                     let buf = StripDiskStagingBuffer(width: width, spillThresholdPixels: config.spillThresholdPixels)
                     try buf.appendStrip(rgbaPixels: initialRGBA, height: height)
                     fillProbeGrid(ptr: ptrBox.raw, bytesPerRow: bytesPerRow, geom: geom, dst: &scratch.curProbeGrid)
-                    extractSinglePassFeatures(ptr: ptrBox.raw, bytesPerRow: bytesPerRow, isBGRA: isBGRA, geom: geom)
-                    let first = AnchorFrame(originY: 0, fullResSamples: scratch.curFullResSamples, ds2Samples: scratch.curDS2Samples, probeGrid: scratch.curProbeGrid, col4Energies: scratch.curCol4Energies)
+                    extractFeatures(ptr: ptrBox.raw, bytesPerRow: bytesPerRow, isBGRA: isBGRA, geom: geom)
+                    let first = AnchorFrame(originY: 0, fullResSamples: scratch.curFullResSamples, ds2Luma: scratch.curDS2Luma, probeGrid: scratch.curProbeGrid, col4Energies: scratch.curCol4Energies)
                     state.width = width; state.height = height; state.staging = buf
                     state.viewportY = 0; state.capturedMinY = 0; state.capturedMaxY = height
                     state.currentAnchor = first; state.recentAnchors = [first]
@@ -352,8 +357,8 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 }
             }
 
-            // 2. Single-pass BGRA sampling -> L1-resident ds2 + 5-col 1D gradient pyramid
-            extractSinglePassFeatures(ptr: ptr, bytesPerRow: bytesPerRow, isBGRA: isBGRA, geom: geom)
+            // 2. Extract 60-col full-res strip + anti-aliased 2D ds2/ds4 pyramid + 5-col 1D gradient energies
+            extractFeatures(ptr: ptr, bytesPerRow: bytesPerRow, isBGRA: isBGRA, geom: geom)
 
             // 3. Sparse 128-row motion confirmation
             if isSparseRowsStationary(prevSamples: snapshot.anchor.fullResSamples, curSamples: scratch.curFullResSamples, height: height) {
@@ -556,7 +561,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
 
         let tailExtension = min(safeH, max(0, (resolvedViewportY + refinedBottom) - (capturedMaxY - plannedFooterTrim)))
         let headExtension = config.allowBidirectional ? min(safeH, max(0, (capturedMinY + plannedHeaderTrim) - (resolvedViewportY + refinedTop))) : 0
-        let newAnchor = AnchorFrame(originY: resolvedViewportY, fullResSamples: scratch.curFullResSamples, ds2Samples: scratch.curDS2Samples, probeGrid: scratch.curProbeGrid, col4Energies: scratch.curCol4Energies)
+        let newAnchor = AnchorFrame(originY: resolvedViewportY, fullResSamples: scratch.curFullResSamples, ds2Luma: scratch.curDS2Luma, probeGrid: scratch.curProbeGrid, col4Energies: scratch.curCol4Energies)
 
         // Case A / Case B: Extension at Tail (down) or Head (up)
         if tailExtension > 2 || headExtension > 2 {
@@ -801,7 +806,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
         return changedRows < 2 && rowP85s[min(rows - 1, Int(Double(rows) * 0.90))] <= 2
     }
 
-    private nonisolated func extractSinglePassFeatures(ptr: UnsafeRawPointer, bytesPerRow: Int, isBGRA: Bool, geom: FrameGeometry) {
+    private nonisolated func extractFeatures(ptr: UnsafeRawPointer, bytesPerRow: Int, isBGRA: Bool, geom: FrameGeometry) {
         let cols = Self.fullResCols
         if scratch.cachedFullResWidth != geom.width || scratch.cachedFullResInsetX != geom.insetX || scratch.cachedFullResActiveW != geom.activeWidth {
             scratch.fullResXByteOffsets = [Int](repeating: 0, count: cols)
@@ -816,11 +821,27 @@ public final class ScrollingStitcher: @unchecked Sendable {
             scratch.cachedFullResWidth = geom.width; scratch.cachedFullResInsetX = geom.insetX; scratch.cachedFullResActiveW = geom.activeWidth
         }
 
-        let fullCount = geom.height * cols, ds2Count = geom.ds2H * cols
-        if scratch.curFullResSamples.count != fullCount { scratch.curFullResSamples = [UInt8](repeating: 0, count: fullCount) }
-        if scratch.curDS2Samples.count != ds2Count { scratch.curDS2Samples = [UInt8](repeating: 0, count: ds2Count) }
+        if scratch.cachedDS2W != geom.ds2W || scratch.cachedDS2InsetX != geom.insetX || scratch.cachedDS2ActiveW != geom.activeWidth {
+            scratch.ds2XByteOffsets0 = [Int](repeating: 0, count: geom.ds2W)
+            scratch.ds2XByteOffsets1 = [Int](repeating: 0, count: geom.ds2W)
+            let scaleX = Double(geom.activeWidth) / Double(geom.ds2W)
+            let maxX = geom.insetX + geom.activeWidth - 1
+            for dx in 0..<geom.ds2W {
+                let x0 = min(maxX, geom.insetX + Int(Double(dx) * scaleX))
+                let x1 = min(maxX, geom.insetX + Int((Double(dx) + 0.5) * scaleX))
+                scratch.ds2XByteOffsets0[dx] = x0 * 4
+                scratch.ds2XByteOffsets1[dx] = x1 * 4
+            }
+            scratch.cachedDS2W = geom.ds2W; scratch.cachedDS2InsetX = geom.insetX; scratch.cachedDS2ActiveW = geom.activeWidth
+        }
 
-        // Single pass over BGRA frame -> 60-col full-res luma strip
+        let fullCount = geom.height * cols
+        let ds2Count = geom.ds2W * geom.ds2H
+        let ds4Count = geom.ds4W * geom.ds4H
+        if scratch.curFullResSamples.count != fullCount { scratch.curFullResSamples = [UInt8](repeating: 0, count: fullCount) }
+        if scratch.curDS2Luma.count != ds2Count { scratch.curDS2Luma = [UInt8](repeating: 0, count: ds2Count) }
+        if scratch.curDS4Luma.count != ds4Count { scratch.curDS4Luma = [UInt8](repeating: 0, count: ds4Count) }
+
         let bytes = ptr.assumingMemoryBound(to: UInt8.self)
         scratch.fullResXByteOffsets.withUnsafeBufferPointer { xOffPtr in
             scratch.curFullResSamples.withUnsafeMutableBufferPointer { dstPtr in
@@ -832,37 +853,63 @@ public final class ScrollingStitcher: @unchecked Sendable {
             }
         }
 
-        // Derive L1-cache-resident ds2Samples (~42 KB) & 5-col ds4 gradient energies directly from curFullResSamples
-        scratch.curFullResSamples.withUnsafeBufferPointer { fullBuf in
-            scratch.curDS2Samples.withUnsafeMutableBufferPointer { ds2Buf in
-                guard let full = fullBuf.baseAddress, let ds2 = ds2Buf.baseAddress else { return }
-                for dy in 0..<geom.ds2H {
-                    let y0 = min(geom.height - 1, dy * geom.vScale2)
-                    let y1 = min(geom.height - 1, y0 + geom.vScale2 - 1)
-                    let r0 = full.advanced(by: y0 * cols), r1 = full.advanced(by: y1 * cols), out = ds2.advanced(by: dy * cols)
-                    for i in 0..<cols { out[i] = UInt8((Int(r0[i]) + Int(r1[i])) >> 1) }
+        // Anti-aliased 2D ds2 luma (2x2 tap average per pixel)
+        scratch.ds2XByteOffsets0.withUnsafeBufferPointer { off0Ptr in
+            scratch.ds2XByteOffsets1.withUnsafeBufferPointer { off1Ptr in
+                scratch.curDS2Luma.withUnsafeMutableBufferPointer { ds2Ptr in
+                    guard let off0 = off0Ptr.baseAddress, let off1 = off1Ptr.baseAddress, let ds2 = ds2Ptr.baseAddress else { return }
+                    for dy in 0..<geom.ds2H {
+                        let y0 = min(geom.height - 1, dy * geom.vScale2)
+                        let y1 = min(geom.height - 1, y0 + geom.vScale2 - 1)
+                        let rowBase0 = y0 * bytesPerRow, rowBase1 = y1 * bytesPerRow
+                        let dstRow = ds2.advanced(by: dy * geom.ds2W)
+                        for dx in 0..<geom.ds2W {
+                            let l0 = rawLuma(bytes, offset: rowBase0 + off0[dx], isBGRA: isBGRA)
+                            let l1 = rawLuma(bytes, offset: rowBase1 + off1[dx], isBGRA: isBGRA)
+                            dstRow[dx] = UInt8((l0 + l1) >> 1)
+                        }
+                    }
+                }
+            }
+        }
+
+        // True 2x2 box-averaged ds4 luma + 5-col 1D gradient energies (no row-skipping aliasing)
+        scratch.curDS2Luma.withUnsafeBufferPointer { ds2Buf in
+            scratch.curDS4Luma.withUnsafeMutableBufferPointer { ds4Buf in
+                guard let ds2 = ds2Buf.baseAddress, let ds4 = ds4Buf.baseAddress else { return }
+                let ds2W = geom.ds2W, ds2H = geom.ds2H, ds4W = geom.ds4W, ds4H = geom.ds4H
+                for y4 in 0..<ds4H {
+                    let y2a = min(ds2H - 1, y4 * geom.vScale4)
+                    let y2b = min(ds2H - 1, y2a + geom.vScale4 - 1)
+                    let rowA = ds2.advanced(by: y2a * ds2W), rowB = ds2.advanced(by: y2b * ds2W)
+                    let outRow = ds4.advanced(by: y4 * ds4W)
+                    for x4 in 0..<ds4W {
+                        let x2a = min(ds2W - 1, x4 * 2), x2b = min(ds2W - 1, x2a + 1)
+                        outRow[x4] = UInt8((Int(rowA[x2a]) + Int(rowA[x2b]) + Int(rowB[x2a]) + Int(rowB[x2b])) >> 2)
+                    }
                 }
 
+                let colW = max(3, ds4W / 5)
                 for col in 0..<5 {
-                    if scratch.curCol4Energies[col].count != geom.ds4H {
-                        scratch.curCol4Energies[col] = [Float](repeating: 0, count: geom.ds4H)
+                    if scratch.curCol4Energies[col].count != ds4H {
+                        scratch.curCol4Energies[col] = [Float](repeating: 0, count: ds4H)
                     } else {
                         scratch.curCol4Energies[col][0] = 0
-                        if geom.ds4H > 1 { scratch.curCol4Energies[col][geom.ds4H - 1] = 0 }
+                        if ds4H > 1 { scratch.curCol4Energies[col][ds4H - 1] = 0 }
                     }
-                    let colBase = col * 12
+                    let xBegin = max(1, col * colW)
+                    let xEnd = col == 4 ? (ds4W - 1) : min(ds4W - 1, (col + 1) * colW)
+                    guard xEnd > xBegin else { continue }
+                    let invW = 1.0 / Float(xEnd - xBegin)
                     scratch.curCol4Energies[col].withUnsafeMutableBufferPointer { outBuf in
                         guard let out = outBuf.baseAddress else { return }
-                        for y4 in 1..<(geom.ds4H - 1) {
-                            let y2 = min(geom.ds2H - 2, max(1, y4 * geom.vScale4))
-                            let rCur = ds2.advanced(by: y2 * cols + colBase)
-                            let rPrev = ds2.advanced(by: (y2 - 1) * cols + colBase)
-                            let rNext = ds2.advanced(by: (y2 + 1) * cols + colBase)
+                        for y in 1..<(ds4H - 1) {
+                            let row = y * ds4W, prevRow = (y - 1) * ds4W, nextRow = (y + 1) * ds4W
                             var sum = 0
-                            for s in 1..<11 {
-                                sum += abs(Int(rCur[s + 1]) - Int(rCur[s - 1])) + abs(Int(rNext[s]) - Int(rPrev[s]))
+                            for x in xBegin..<xEnd {
+                                sum += abs(Int(ds4[row + x + 1]) - Int(ds4[row + x - 1])) + abs(Int(ds4[nextRow + x]) - Int(ds4[prevRow + x]))
                             }
-                            out[y4] = Float(sum) * 0.1
+                            out[y] = Float(sum) * invW
                         }
                     }
                 }
@@ -979,6 +1026,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
         let safeTop2 = safeTop / geom.vScale2
         let safeBottom2 = min(geom.ds2H, (safeBottom + geom.vScale2 - 1) / geom.vScale2)
         let safeH2 = safeBottom2 - safeTop2
+        let col2Width = max(4, geom.ds2W / 5)
         let minSep2 = max(4, 10 / geom.vScale2)
 
         var ds2Candidates: [(shiftDS: Int, score: Double)] = []
@@ -987,10 +1035,10 @@ public final class ScrollingStitcher: @unchecked Sendable {
             let center2 = shift4 * geom.vScale4
             for shift2 in (center2 - 1)...(center2 + 1) {
                 guard safeH2 - abs(shift2) >= max(8, safeH2 / 5) else { continue }
-                let znccScore = multiColumnZNCC(
-                    prevSamples: anchor.ds2Samples, curSamples: scratch.curDS2Samples,
-                    safeTop: safeTop2, safeHeight: safeH2, deltaY: shift2,
-                    activeWidth: geom.activeWidth, strideY: safeH2 > 260 ? 2 : 1
+                let znccScore = multiColumnZNCC2D(
+                    prevDS: anchor.ds2Luma, curDS: scratch.curDS2Luma,
+                    width: geom.ds2W, safeTop2: safeTop2, safeH2: safeH2,
+                    shiftY: shift2, columnCount: 5, colWidth: col2Width
                 )
                 ds2Candidates.append((shift2, znccScore))
             }
@@ -1023,7 +1071,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
             var bestDelta = centerFull, bestScore = -1.0
             for delta in (centerFull - 2)...(centerFull + 2) {
                 guard safeH - abs(delta) >= max(16, safeH / 5) else { continue }
-                let score = multiColumnZNCC(prevSamples: anchor.fullResSamples, curSamples: scratch.curFullResSamples, safeTop: safeTop, safeHeight: safeH, deltaY: delta, activeWidth: geom.activeWidth, strideY: 1)
+                let score = multiColumnZNCCFullRes(prevSamples: anchor.fullResSamples, curSamples: scratch.curFullResSamples, safeTop: safeTop, safeHeight: safeH, deltaY: delta, activeWidth: geom.activeWidth)
                 if score > bestScore { bestScore = score; bestDelta = delta }
             }
             if bestScore > -0.5 {
@@ -1064,7 +1112,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
     private nonisolated func verifyZeroShiftDirect(anchor: AnchorFrame, safeTop: Int, safeBottom: Int) -> (confidence: Double, p60MAD: Double) {
         let safeH = safeBottom - safeTop
         guard safeH >= 16 else { return (0, 999) }
-        let zncc = multiColumnZNCC(prevSamples: anchor.fullResSamples, curSamples: scratch.curFullResSamples, safeTop: safeTop, safeHeight: safeH, deltaY: 0, activeWidth: 400, strideY: 1)
+        let zncc = multiColumnZNCCFullRes(prevSamples: anchor.fullResSamples, curSamples: scratch.curFullResSamples, safeTop: safeTop, safeHeight: safeH, deltaY: 0, activeWidth: 400)
         computeAlignedRowMADs(prevSamples: anchor.fullResSamples, curSamples: scratch.curFullResSamples, safeTop: safeTop, safeBottom: safeBottom, deltaY: 0, out: &scratch.alignedResiduals)
         return (max(0, min(1, zncc)), percentileMADs(scratch.alignedResiduals).p60)
     }
@@ -1089,13 +1137,65 @@ public final class ScrollingStitcher: @unchecked Sendable {
         }
     }
 
-    private nonisolated func multiColumnZNCC(prevSamples: [UInt8], curSamples: [UInt8], safeTop: Int, safeHeight: Int, deltaY: Int, activeWidth: Int, strideY: Int) -> Double {
+    private nonisolated func multiColumnZNCC2D(
+        prevDS: [UInt8], curDS: [UInt8], width: Int,
+        safeTop2: Int, safeH2: Int, shiftY: Int, columnCount: Int, colWidth: Int
+    ) -> Double {
+        let overlapH = safeH2 - abs(shiftY)
+        guard overlapH >= 8 else { return -1 }
+        let pRowStart = safeTop2 + (shiftY >= 0 ? shiftY : 0)
+        let cRowStart = safeTop2 + (shiftY >= 0 ? 0 : -shiftY)
+
+        var colScores: [Double] = []
+        colScores.reserveCapacity(columnCount)
+        let strideX = max(2, colWidth / 10)
+        let strideY = overlapH > 260 ? 2 : 1
+        let sampledCols = (colWidth + strideX - 1) / strideX
+        let sampledRows = (overlapH + strideY - 1) / strideY
+        let n = sampledRows * sampledCols
+        scratch.ensureFloatCapacity(n)
+
+        prevDS.withUnsafeBufferPointer { prevBuf in
+            curDS.withUnsafeBufferPointer { curBuf in
+                guard let prevBase = prevBuf.baseAddress, let curBase = curBuf.baseAddress else { return }
+                for col in 0..<columnCount {
+                    let x0 = col * colWidth
+                    let cw = min(colWidth, width - x0)
+                    guard cw >= 2 else { continue }
+                    var idx = 0
+                    scratch.vecA.withUnsafeMutableBufferPointer { vecABuf in
+                        scratch.vecB.withUnsafeMutableBufferPointer { vecBBuf in
+                            guard let vA = vecABuf.baseAddress, let vB = vecBBuf.baseAddress else { return }
+                            var y = 0
+                            while y < overlapH {
+                                let pBase = (pRowStart + y) * width + x0
+                                let cBase = (cRowStart + y) * width + x0
+                                var x = 0
+                                while x < cw && idx < n {
+                                    vA[idx] = Float(prevBase[pBase + x])
+                                    vB[idx] = Float(curBase[cBase + x])
+                                    idx += 1; x += strideX
+                                }
+                                y += strideY
+                            }
+                        }
+                    }
+                    if idx >= 8, let zncc = vectorZNCCScratch(count: idx, minStdDev: 2.5) { colScores.append(zncc) }
+                }
+            }
+        }
+        guard !colScores.isEmpty else { return -1 }
+        colScores.sort(by: >)
+        let keep = max(1, Int(ceil(Double(colScores.count) * 0.6)))
+        return 0.85 * (colScores.prefix(keep).reduce(0, +) / Double(keep)) + 0.15 * (colScores.reduce(0, +) / Double(colScores.count))
+    }
+
+    private nonisolated func multiColumnZNCCFullRes(prevSamples: [UInt8], curSamples: [UInt8], safeTop: Int, safeHeight: Int, deltaY: Int, activeWidth: Int) -> Double {
         let overlapH = safeHeight - abs(deltaY)
         guard overlapH >= 8 else { return -1 }
         let pRowStart = safeTop + (deltaY >= 0 ? deltaY : 0)
         let cRowStart = safeTop + (deltaY >= 0 ? 0 : -deltaY)
-        let sampledRows = (overlapH + strideY - 1) / strideY
-        scratch.ensureFloatCapacity(sampledRows * 3)
+        scratch.ensureFloatCapacity(overlapH * 6)
 
         var colScores: [Double] = []
         colScores.reserveCapacity(5)
@@ -1109,14 +1209,16 @@ public final class ScrollingStitcher: @unchecked Sendable {
                     scratch.vecA.withUnsafeMutableBufferPointer { vABuf in
                         scratch.vecB.withUnsafeMutableBufferPointer { vBBuf in
                             guard let vA = vABuf.baseAddress, let vB = vBBuf.baseAddress else { return }
-                            var y = 0
-                            while y < overlapH {
+                            for y in 0..<overlapH {
                                 let pRow = prevBasePtr.advanced(by: (pRowStart + y) * Self.fullResCols + colOffset)
                                 let cRow = curBasePtr.advanced(by: (cRowStart + y) * Self.fullResCols + colOffset)
                                 vA[idx] = Float(pRow[0]); vB[idx] = Float(cRow[0])
-                                vA[idx + 1] = Float(pRow[4]); vB[idx + 1] = Float(cRow[4])
-                                vA[idx + 2] = Float(pRow[8]); vB[idx + 2] = Float(cRow[8])
-                                idx += 3; y += strideY
+                                vA[idx + 1] = Float(pRow[2]); vB[idx + 1] = Float(cRow[2])
+                                vA[idx + 2] = Float(pRow[4]); vB[idx + 2] = Float(cRow[4])
+                                vA[idx + 3] = Float(pRow[6]); vB[idx + 3] = Float(cRow[6])
+                                vA[idx + 4] = Float(pRow[8]); vB[idx + 4] = Float(cRow[8])
+                                vA[idx + 5] = Float(pRow[10]); vB[idx + 5] = Float(cRow[10])
+                                idx += 6
                             }
                         }
                     }
@@ -1124,7 +1226,10 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 }
             }
         }
-        guard colScores.count >= (activeWidth >= 200 ? 2 : 1) else { return -1 }
+        guard !colScores.isEmpty else { return -1 }
+        if colScores.count == 1 && activeWidth >= 200 {
+            return colScores[0] >= 0.88 ? colScores[0] : -1
+        }
         colScores.sort(by: >)
         let keep = max(1, Int(ceil(Double(colScores.count) * 0.6)))
         return 0.85 * (colScores.prefix(keep).reduce(0, +) / Double(keep)) + 0.15 * (colScores.reduce(0, +) / Double(colScores.count))

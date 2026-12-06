@@ -287,3 +287,26 @@ func bufferPoolReusesSlotsHandlesExhaustionAndMatchesZeroCopyPixelBuffer() throw
     #expect(zcByte0 == 0x42 && poolByte0 == 0x42)
     poolFrame.pooledBuffer?.release()
 }
+
+@Test
+func pushIfEmptySucceedsOnceAndRejectsStaleFallbackAfterLiveFrame() throws {
+    let ring = ScrollingCaptureFrameRing(capacity: 3)
+    let f1 = ScrollingCapturedFrame(
+        sequence: 1, timestampSeconds: 0.1, width: 16, height: 16,
+        bytesPerRow: 64, scale: 2.0, bgraPixels: Data(count: 16 * 64), isFallbackSnapshot: true
+    )
+    let f2 = ScrollingCapturedFrame(
+        sequence: 2, timestampSeconds: 0.2, width: 16, height: 16,
+        bytesPerRow: 64, scale: 2.0, bgraPixels: Data(count: 16 * 64), isFallbackSnapshot: true
+    )
+
+    #expect(ring.pushIfEmpty(f1))
+    #expect(ring.stats.pushedCount == 1)
+    #expect(ring.stats.bufferedCount == 1)
+
+    // Subsequent pushIfEmpty must reject stale fallback frame once any frame has arrived
+    #expect(!ring.pushIfEmpty(f2))
+    #expect(ring.stats.pushedCount == 1)
+    #expect(ring.stats.bufferedCount == 1)
+    #expect(ring.popNext()?.sequence == 1)
+}

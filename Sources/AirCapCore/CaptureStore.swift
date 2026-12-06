@@ -85,9 +85,8 @@ public final class CaptureStore: ObservableObject {
     func captureScrolling() async {
         await runCaptureSession(prepareStatus: "请框选需要滚动长截图的区域…", cancelStatus: "已取消滚动长截图", showMainWindowAfter: false) {
             let target = try await session.captureScrollingRegion()
-            let result = try await scrollingCoordinator.capture(target: target, hotKeyManager: hotKeys)
-            present(result)
-            showMainWindow()
+            let outcome = try await scrollingCoordinator.capture(target: target, hotKeyManager: hotKeys)
+            await handleScrollingOutcome(outcome)
         }
     }
 
@@ -113,6 +112,20 @@ public final class CaptureStore: ObservableObject {
         }
     }
 
+    private func handleScrollingOutcome(_ outcome: ScrollingCaptureOutcome) async {
+        switch outcome {
+        case .finish(let result):
+            present(result)
+            showMainWindow()
+        case .save(let result):
+            present(result)
+            await saveImage()
+            if !isEditorWindowVisible && !hasCompletedCurrentSession {
+                handleEditorSessionEnded()
+            }
+        }
+    }
+
     private func handleInteractiveOutcome(_ outcome: InteractiveCaptureOutcome) async {
         switch outcome {
         case .cancelled:
@@ -127,9 +140,8 @@ public final class CaptureStore: ObservableObject {
         case .deepEdit(let img, let ed, let qr): present(img, existingEditor: ed, barcodes: qr); showMainWindow()
         case .startScrolling(let target):
             do {
-                let result = try await scrollingCoordinator.capture(target: target, hotKeyManager: hotKeys)
-                present(result)
-                showMainWindow()
+                let outcome = try await scrollingCoordinator.capture(target: target, hotKeyManager: hotKeys)
+                await handleScrollingOutcome(outcome)
             } catch CaptureError.cancelled {
                 status = "已取消滚动长截图"
             } catch {

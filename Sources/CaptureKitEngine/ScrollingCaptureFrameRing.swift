@@ -276,6 +276,37 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    public func pushIfEmpty(_ frame: ScrollingCapturedFrame) -> Bool {
+        enum Action {
+            case ignore
+            case deliver(CheckedContinuation<ScrollingCapturedFrame?, Never>)
+            case buffered
+        }
+
+        let action: Action = lock.withLock { state in
+            guard !state.isFinished, state.pushedCount == 0 else { return .ignore }
+            state.pushedCount += 1
+            if !state.waiters.isEmpty {
+                let waiter = state.waiters.removeFirst()
+                state.poppedCount += 1
+                return .deliver(waiter.continuation)
+            }
+            state.buffer.append(frame)
+            return .buffered
+        }
+
+        switch action {
+        case .ignore:
+            return false
+        case .deliver(let continuation):
+            continuation.resume(returning: frame)
+            return true
+        case .buffered:
+            return true
+        }
+    }
+
     public func popNext() -> ScrollingCapturedFrame? {
         lock.withLock { state in
             guard !state.buffer.isEmpty else { return nil }

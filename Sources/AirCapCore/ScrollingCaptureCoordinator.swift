@@ -6,6 +6,11 @@ import Foundation
 import ImageProcessingKit
 import SwiftUI
 
+public enum ScrollingCaptureOutcome: Sendable {
+    case finish(CapturedImage)
+    case save(CapturedImage)
+}
+
 public struct ScrollingCaptureTarget: Sendable, Equatable {
     public let displayID: CGDirectDisplayID
     public let localCGRect: ScreenRect
@@ -36,13 +41,19 @@ public enum ScrollingCapturePhase: Sendable, Equatable {
 @MainActor
 final class ScrollingHUDModel: ObservableObject {
     @Published var phase: ScrollingCapturePhase = .idle
+    @Published var initialHeight: Int = 0
     @Published var totalHeight: Int = 0
     @Published var pixelWidth: Int = 0
     @Published var confidence: Double = 1.0
     @Published var stripCount: Int = 0
     @Published var spilledToDisk: Bool = false
+    @Published var hasExtendedContent: Bool = false
     @Published var thumbnail: NSImage?
     @Published var statusHint: String = "正在准备捕捉…"
+
+    var canComplete: Bool {
+        phase != .finalizing && totalHeight > 0
+    }
 
     var confidencePercent: Int {
         Int((min(1.0, max(0.0, confidence)) * 100.0).rounded())
@@ -78,11 +89,23 @@ final class ScrollingHUDModel: ObservableObject {
     }
 
     func applyProgress(_ progress: ScrollingStitchProgress, thumbnailImage: CGImage?) {
+        if initialHeight == 0 && progress.totalHeight > 0 {
+            initialHeight = progress.totalHeight
+        }
         totalHeight = progress.totalHeight
         pixelWidth = progress.width
         confidence = progress.confidence
         stripCount = progress.stripCount
         spilledToDisk = progress.spilledToDisk
+
+        switch progress.status {
+        case .appended, .prepended:
+            hasExtendedContent = true
+        default:
+            if progress.stripCount > 1 || (initialHeight > 0 && progress.totalHeight > initialHeight) {
+                hasExtendedContent = true
+            }
+        }
 
         if let thumbnailImage {
             thumbnail = NSImage(
@@ -113,15 +136,79 @@ final class ScrollingHUDModel: ObservableObject {
         case .initialized, .appended, .prepended, .stationary:
             if !progress.isPaused {
                 phase = .capturing
-                statusHint = "上下滚动即可延展，完成后点击 ✓"
+                statusHint = "上下滚动即可延展，完成后点 ✓ 或保存"
             }
         }
+    }
+}
+
+private struct ScrollingFinishButton: View {
+    let isHighlighted: Bool
+    let isDisabled: Bool
+    let action: () -> Void
+    @State private var isHovering = false
+
+    private var activeAccentColor: Color {
+        let srgb = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? NSColor.systemBlue
+        return Color(red: srgb.redComponent, green: srgb.greenComponent, blue: srgb.blueComponent)
+    }
+
+    private var fillColor: Color {
+        if isDisabled {
+            return Color.primary.opacity(0.08)
+        }
+        if isHighlighted {
+            return activeAccentColor.opacity(isHovering ? 1.0 : 0.90)
+        }
+        return Color.primary.opacity(isHovering ? 0.16 : 0.11)
+    }
+
+    private var foregroundColor: Color {
+        if isDisabled {
+            return Color.primary.opacity(0.32)
+        }
+        if isHighlighted {
+            return .white
+        }
+        return Color.primary.opacity(0.85)
+    }
+
+    private var borderColor: Color {
+        if isDisabled {
+            return Color.primary.opacity(0.06)
+        }
+        if isHighlighted {
+            return Color.white.opacity(0.24)
+        }
+        return Color.primary.opacity(0.14)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 12.5, weight: .bold))
+                Text("完成")
+                    .font(.system(size: 12.5, weight: .semibold))
+            }
+            .foregroundStyle(foregroundColor)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(Capsule().fill(fillColor))
+            .overlay(Capsule().strokeBorder(borderColor, lineWidth: 0.75))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .onHover { isHovering = $0 }
+        .animation(.easeInOut(duration: 0.2), value: isHighlighted)
     }
 }
 
 private struct ScrollingCaptureHUDView: View {
     @ObservedObject var model: ScrollingHUDModel
     let onCancel: () -> Void
+    let onSave: () -> Void
     let onFinish: () -> Void
 
     var body: some View {
@@ -193,28 +280,27 @@ private struct ScrollingCaptureHUDView: View {
                         symbol: "xmark",
                         help: "取消 (Esc)",
                         isDisabled: model.phase == .finalizing,
-                        size: 32,
+                        size: 30,
                         height: 30,
-                        iconSize: 13.5,
+                        iconSize: 13,
                         action: onCancel
                     )
+                    LiquidGlassIconButton(
+                        symbol: "square.and.arrow.down",
+                        help: "保存为 PNG 图片",
+                        isDisabled: !model.canComplete,
+                        size: 30,
+                        height: 30,
+                        iconSize: 13.5,
+                        action: onSave
+                    )
                     Spacer(minLength: 4)
-                    Button(action: onFinish) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 13, weight: .bold))
-                            Text("完成")
-                                .font(.system(size: 12.5, weight: .semibold))
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .frame(height: 32)
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(model.phase == .finalizing || model.totalHeight <= 0)
-                    .glassEffect(.regular.tint(.accentColor).interactive(), in: .capsule)
-                    .help("完成长截图")
+                    ScrollingFinishButton(
+                        isHighlighted: model.hasExtendedContent,
+                        isDisabled: !model.canComplete,
+                        action: onFinish
+                    )
+                    .help(model.hasExtendedContent ? "完成长截图并进入编辑" : "滚动页面以延展内容，也可直接完成")
                 }
             }
             .padding(12)
@@ -278,7 +364,7 @@ public final class ScrollingCaptureCoordinator {
     private let streamEngine = ScrollingFrameStreamEngine()
     private var stitcher: ScrollingStitcher?
     private var consumerTask: Task<Void, Never>?
-    private var continuation: CheckedContinuation<CapturedImage, Error>?
+    private var continuation: CheckedContinuation<ScrollingCaptureOutcome, Error>?
     private var borderPanel: ScrollingBorderOverlayPanel?
     private var hudPanel: ScrollingFloatingHUDPanel?
     private var hudModel: ScrollingHUDModel?
@@ -300,7 +386,7 @@ public final class ScrollingCaptureCoordinator {
         return NSRect(x: x, y: y, width: hudSize.width, height: hudSize.height)
     }
 
-    func capture(target: ScrollingCaptureTarget, hotKeyManager: HotKeyManager) async throws -> CapturedImage {
+    func capture(target: ScrollingCaptureTarget, hotKeyManager: HotKeyManager) async throws -> ScrollingCaptureOutcome {
         guard continuation == nil else {
             throw CaptureError.sessionAlreadyActive
         }
@@ -321,6 +407,7 @@ public final class ScrollingCaptureCoordinator {
         let hudView = ScrollingCaptureHUDView(
             model: model,
             onCancel: { [weak self] in self?.cancel() },
+            onSave: { [weak self] in self?.save() },
             onFinish: { [weak self] in self?.finish() }
         )
         let screenVisible = (NSScreen.screens.first(where: { $0.frame.intersects(target.screenRect) }) ?? NSScreen.main)?.visibleFrame
@@ -349,15 +436,16 @@ public final class ScrollingCaptureCoordinator {
                 displayID: target.displayID,
                 sourceRect: target.localCGRect,
                 fps: 60,
-                queueDepth: 3,
-                ringCapacity: 3,
+                queueDepth: 8,
+                ringCapacity: 5,
                 deliveryMode: .zeroCopyPixelBuffer
             )
             let startInfo = try await streamEngine.start(config: streamConfig)
-            let stitch = ScrollingStitcher(config: ScrollingStitchConfig(scale: startInfo.scale, spillThresholdPixels: 2048))
+            let stitch = ScrollingStitcher(config: ScrollingStitchConfig(scale: startInfo.scale, spillThresholdPixels: 4096))
             self.stitcher = stitch
 
             model.pixelWidth = startInfo.pixelWidth
+            model.initialHeight = startInfo.pixelHeight
             model.totalHeight = startInfo.pixelHeight
 
             streamEngine.onStreamStopped = { [weak self] error in
@@ -368,41 +456,59 @@ public final class ScrollingCaptureCoordinator {
             }
 
             consumerTask = Task.detached(priority: .userInitiated) { [weak self] in
+                enum FrameStep {
+                    case finished
+                    case invalid
+                    case stitched(ScrollingStitchProgress)
+                }
+
                 var lastThumbTime = ContinuousClock.now - .seconds(1)
                 while !Task.isCancelled {
-                    guard let popped = await startInfo.ring.nextFrameWithBackpressure() else { break }
-                    let active = popped.remainingBuffered >= 2
-                        ? (startInfo.ring.popAdaptiveCatchUp(maxSkip: 1) ?? popped)
-                        : popped
-                    let hadDrop = popped.droppedBeforeFrame > 0 || active.droppedBeforeFrame > 0
-                    do {
-                        let progress: ScrollingStitchProgress = try active.frame.withBGRABytes { base, bpr in
-                            try stitch.appendBGRA(
-                                base,
-                                width: active.frame.width,
-                                height: active.frame.height,
-                                bytesPerRow: bpr,
-                                hadBackpressureDrop: hadDrop
-                            )
+                    let step: FrameStep = await {
+                        guard let popped = await startInfo.ring.nextFrameWithBackpressure() else { return .finished }
+                        let active = popped.remainingBuffered >= 4
+                            ? (startInfo.ring.popAdaptiveCatchUp(maxSkip: 1) ?? popped)
+                            : popped
+                        let hadDrop = popped.droppedBeforeFrame > 0 || active.droppedBeforeFrame > 0
+                        defer { active.frame.pooledBuffer?.release() }
+                        do {
+                            let progress = try active.frame.withBGRABytes { base, bpr in
+                                try stitch.appendBGRA(
+                                    base,
+                                    width: active.frame.width,
+                                    height: active.frame.height,
+                                    bytesPerRow: bpr,
+                                    hadBackpressureDrop: hadDrop
+                                )
+                            }
+                            return .stitched(progress)
+                        } catch {
+                            return .invalid
                         }
-                        active.frame.pooledBuffer?.release()
-                        let now = ContinuousClock.now
-                        let shouldRefreshThumb: Bool
-                        switch progress.status {
-                        case .initialized:
-                            shouldRefreshThumb = true
-                        case .appended, .prepended:
-                            shouldRefreshThumb = lastThumbTime.duration(to: now) >= .milliseconds(180)
-                        default:
-                            shouldRefreshThumb = false
-                        }
-                        if shouldRefreshThumb { lastThumbTime = now }
-                        let thumb = shouldRefreshThumb ? stitch.previewThumbnail() : nil
-                        Task { @MainActor [weak self] in
-                            self?.applyUIUpdate(progress: progress, thumbnail: thumb)
-                        }
-                    } catch {
-                        // Ignore isolated invalid frame; stream continues
+                    }()
+                    let progress: ScrollingStitchProgress
+                    switch step {
+                    case .finished:
+                        return
+                    case .invalid:
+                        continue
+                    case .stitched(let p):
+                        progress = p
+                    }
+                    let now = ContinuousClock.now
+                    let shouldRefreshThumb: Bool
+                    switch progress.status {
+                    case .initialized:
+                        shouldRefreshThumb = true
+                    case .appended, .prepended:
+                        shouldRefreshThumb = lastThumbTime.duration(to: now) >= .milliseconds(180)
+                    default:
+                        shouldRefreshThumb = false
+                    }
+                    if shouldRefreshThumb { lastThumbTime = now }
+                    let thumb = shouldRefreshThumb ? stitch.previewThumbnail() : nil
+                    Task { @MainActor [weak self] in
+                        self?.applyUIUpdate(progress: progress, thumbnail: thumb)
                     }
                 }
             }
@@ -434,6 +540,14 @@ public final class ScrollingCaptureCoordinator {
     }
 
     func finish() {
+        complete(saveDirectly: false)
+    }
+
+    func save() {
+        complete(saveDirectly: true)
+    }
+
+    private func complete(saveDirectly: Bool) {
         guard let stitcher, hudModel?.phase != .finalizing else { return }
         hudModel?.phase = .finalizing
         hudModel?.statusHint = "正在合成长截图…"
@@ -462,7 +576,7 @@ public final class ScrollingCaptureCoordinator {
                 let cont = self.continuation
                 self.continuation = nil
                 self.teardownUIAndState(cancelStitcher: false)
-                cont?.resume(returning: result)
+                cont?.resume(returning: saveDirectly ? .save(result) : .finish(result))
             } catch {
                 self.failAndCleanup(error: error)
             }

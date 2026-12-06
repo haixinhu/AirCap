@@ -223,11 +223,11 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
 
         // Guarantee fast initial frame if display is stationary when stream starts
         Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(60))
+            try? await Task.sleep(for: .milliseconds(120))
             guard let self else { return }
             let needsSeed: Bool = self.lock.withLock { $0.isActive && ($0.ring?.stats.pushedCount ?? 0) == 0 }
             if needsSeed {
-                _ = try? await self.captureFallbackFrame()
+                _ = try? await self.captureFallbackFrame(onlyIfEmpty: true)
             }
         }
 
@@ -242,7 +242,7 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
 
     @concurrent
     @discardableResult
-    public func captureFallbackFrame() async throws -> ScrollingCapturedFrame {
+    public func captureFallbackFrame(onlyIfEmpty: Bool = false) async throws -> ScrollingCapturedFrame {
         let snap = lock.withLock { state in
             (state.filter, state.ring, state.clampedSourceRect, state.scale, state.pixelWidth, state.pixelHeight, state.isActive)
         }
@@ -270,7 +270,9 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
             height: snap.5
         )
         let cropped = fullImage.cropping(to: cropRect) ?? fullImage
-        guard let bgra = Self.convertCGImageToTightBGRA(cropped) else {
+        guard let bgra = Self.convertCGImageToTightBGRA(cropped),
+              bgra.width == snap.4,
+              bgra.height == snap.5 else {
             throw CaptureError.missingImage
         }
 
@@ -288,7 +290,11 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
             bgraPixels: bgra.data,
             isFallbackSnapshot: true
         )
-        ring.push(frame)
+        if onlyIfEmpty {
+            _ = ring.pushIfEmpty(frame)
+        } else {
+            ring.push(frame)
+        }
         return frame
     }
 

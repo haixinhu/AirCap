@@ -577,3 +577,60 @@ func oddPixelDimensionsStitchCleanly() async throws {
     #expect(out.width == width)
     #expect(abs(out.height - height) <= 2)
 }
+
+@Test
+func stitchesThinTextWithWideMarginsAndIrregularNonMultipleOf4Steps() async throws {
+    let width = 1200
+    let totalH = 2400
+    let viewportH = 900
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let ctx = try #require(CGContext(
+        data: nil, width: width, height: totalH, bitsPerComponent: 8, bytesPerRow: width * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 0.99, green: 0.99, blue: 0.99, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: totalH))
+
+    // Left-aligned 2px thin text-like strokes occupying <40% width, leaving >55% right whitespace
+    var y = 16
+    var lineIdx = 0
+    while y < totalH - 24 {
+        let cgY = totalH - y - 4
+        ctx.setFillColor(CGColor(srgbRed: 0.10, green: 0.12, blue: 0.16, alpha: 1))
+        let wordCount = 3 + (lineIdx % 4)
+        var x = 48 + ((lineIdx * 23) % 40)
+        for w in 0..<wordCount {
+            let wordW = 18 + ((lineIdx * 17 + w * 29) % 52)
+            ctx.fill(CGRect(x: x, y: cgY, width: wordW, height: 2))
+            if (lineIdx + w) % 2 == 0 {
+                ctx.fill(CGRect(x: x + 4, y: cgY - 6, width: 2, height: 8))
+            }
+            x += wordW + 10
+        }
+        y += 19
+        lineIdx += 1
+    }
+
+    let master = try #require(ctx.makeImage())
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
+    let offsets = [0, 17, 59, 113, 182, 267, 361, 478, 603, 745, 902, 1089, 1277, 1463]
+
+    for (idx, off) in offsets.enumerated() {
+        let frame = try cropTopDown(master, y: off, height: viewportH)
+        let progress = try stitcher.append(image: frame)
+        if idx == 0 {
+            #expect(progress.status == .initialized)
+        } else if case .appended(let delta, _, _) = progress.status {
+            let expectedDelta = off - offsets[idx - 1]
+            #expect(abs(delta - expectedDelta) <= 2)
+        } else {
+            Issue.record("Expected .appended at step \(idx) (offset \(off)), got \(progress.status)")
+        }
+    }
+
+    let result = try stitcher.finalize()
+    #expect(abs(result.height - (1463 + viewportH)) <= 2)
+    let groundTruth = try cropTopDown(master, y: 0, height: result.height)
+    let mae = try meanAbsoluteError(result, groundTruth, insetX: 0)
+    #expect(mae < 2.5)
+}
