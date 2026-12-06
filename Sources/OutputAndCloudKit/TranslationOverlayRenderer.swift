@@ -326,8 +326,7 @@ public enum TranslationOverlayRenderer {
         }
         if let hoveredItem {
             drawSingleBlock(hoveredItem, hovered: true)
-            if (hoveredItem.font.pointSize <= 12.0 || hoveredItem.isExpanded || hoveredItem.isTightlyFitted),
-               imageRect.width >= 200, imageRect.height >= 120 {
+            if imageRect.width >= 140, imageRect.height >= 90 {
                 drawBilingualHoverPopover(for: hoveredItem, in: imageRect)
             }
         }
