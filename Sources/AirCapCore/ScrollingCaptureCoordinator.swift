@@ -51,6 +51,7 @@ final class ScrollingHUDModel: ObservableObject {
     @Published var hasExtendedContent: Bool = false
     @Published var thumbnail: NSImage?
     @Published var previewIsCroppedTop: Bool = false
+    @Published var previewIsCroppedBottom: Bool = false
     @Published var statusHint: String = "正在准备捕捉…"
 
     var canComplete: Bool {
@@ -90,7 +91,7 @@ final class ScrollingHUDModel: ObservableObject {
         }
     }
 
-    func applyProgress(_ progress: ScrollingStitchProgress, thumbnailImage: CGImage?, isCroppedTop: Bool = false) {
+    func applyProgress(_ progress: ScrollingStitchProgress, thumbnailImage: CGImage?, isCroppedTop: Bool = false, isCroppedBottom: Bool = false) {
         if initialHeight == 0 && progress.totalHeight > 0 {
             initialHeight = progress.totalHeight
         }
@@ -115,6 +116,7 @@ final class ScrollingHUDModel: ObservableObject {
                 size: NSSize(width: thumbnailImage.width, height: thumbnailImage.height)
             )
             previewIsCroppedTop = isCroppedTop
+            previewIsCroppedBottom = isCroppedBottom
         }
 
         switch progress.status {
@@ -270,7 +272,7 @@ private struct ScrollingCaptureHUDView: View {
                             .resizable()
                             .aspectRatio(contentMode: .fit)
                             .frame(width: 190)
-                            .frame(maxHeight: 320, alignment: .bottom)
+                            .frame(maxHeight: 320, alignment: model.previewIsCroppedBottom ? .top : .bottom)
                         Group {
                             if model.previewIsCroppedTop {
                                 baseImage.mask(
@@ -279,6 +281,18 @@ private struct ScrollingCaptureHUDView: View {
                                             .init(color: .clear, location: 0.0),
                                             .init(color: .black, location: 0.14),
                                             .init(color: .black, location: 1.0)
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                            } else if model.previewIsCroppedBottom {
+                                baseImage.mask(
+                                    LinearGradient(
+                                        stops: [
+                                            .init(color: .black, location: 0.0),
+                                            .init(color: .black, location: 0.86),
+                                            .init(color: .clear, location: 1.0)
                                         ],
                                         startPoint: .top,
                                         endPoint: .bottom
@@ -511,6 +525,7 @@ public final class ScrollingCaptureCoordinator {
 
                 var lastThumbTime = ContinuousClock.now - .seconds(1)
                 var thumbDirty = false
+                var activeFocusEdge: PreviewFocusEdge = .bottom
                 var lastDispatchedHeight = -1
                 var lastDispatchedPaused = false
                 var lastDispatchedTag = ""
@@ -564,7 +579,12 @@ public final class ScrollingCaptureCoordinator {
                     case .initialized:
                         thumbDirty = true
                         shouldRefreshThumb = true
-                    case .appended, .prepended:
+                    case .appended:
+                        activeFocusEdge = .bottom
+                        thumbDirty = true
+                        shouldRefreshThumb = lastThumbTime.duration(to: now) >= .milliseconds(160)
+                    case .prepended:
+                        activeFocusEdge = .top
                         thumbDirty = true
                         shouldRefreshThumb = lastThumbTime.duration(to: now) >= .milliseconds(160)
                     case .stationary, .inCapturedRange, .heightLimitReached:
@@ -576,7 +596,7 @@ public final class ScrollingCaptureCoordinator {
                         lastThumbTime = now
                         thumbDirty = false
                     }
-                    let preview = shouldRefreshThumb ? stitch.previewTailImage(maxWidth: 380, maxHeight: 640) : nil
+                    let preview = shouldRefreshThumb ? stitch.previewTailImage(maxWidth: 380, maxHeight: 640, focusEdge: activeFocusEdge) : nil
                     let shouldDispatchUI = preview != nil
                         || progress.totalHeight != lastDispatchedHeight
                         || statusTag != lastDispatchedTag
@@ -586,7 +606,12 @@ public final class ScrollingCaptureCoordinator {
                         lastDispatchedTag = statusTag
                         lastDispatchedPaused = progress.isPaused
                         Task { @MainActor [weak self] in
-                            self?.applyUIUpdate(progress: progress, thumbnail: preview?.image, isCroppedTop: preview?.isCroppedTop ?? false)
+                            self?.applyUIUpdate(
+                                progress: progress,
+                                thumbnail: preview?.image,
+                                isCroppedTop: preview?.isCroppedTop ?? false,
+                                isCroppedBottom: preview?.isCroppedBottom ?? false
+                            )
                         }
                     }
                 }
@@ -596,10 +621,10 @@ public final class ScrollingCaptureCoordinator {
         }
     }
 
-    private func applyUIUpdate(progress: ScrollingStitchProgress, thumbnail: CGImage?, isCroppedTop: Bool) {
+    private func applyUIUpdate(progress: ScrollingStitchProgress, thumbnail: CGImage?, isCroppedTop: Bool, isCroppedBottom: Bool) {
         let prevPhase = hudModel?.phase
         let prevExtended = hudModel?.hasExtendedContent ?? false
-        hudModel?.applyProgress(progress, thumbnailImage: thumbnail, isCroppedTop: isCroppedTop)
+        hudModel?.applyProgress(progress, thumbnailImage: thumbnail, isCroppedTop: isCroppedTop, isCroppedBottom: isCroppedBottom)
         borderPanel?.borderView.isWarning = hudModel?.isWarning ?? false
         if prevPhase != .heightLimitReached, hudModel?.phase == .heightLimitReached {
             HapticFeedback.levelChange()

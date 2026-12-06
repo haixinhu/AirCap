@@ -10,6 +10,11 @@ public struct StagedStripMetadata: Sendable, Equatable {
     public let isSpilledToDisk: Bool
 }
 
+public enum PreviewFocusEdge: Sendable, Equatable {
+    case top
+    case bottom
+}
+
 public enum StripStagingError: LocalizedError {
     case invalidDimensions
     case stripOutOfRange
@@ -378,11 +383,12 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     public func makeTailPreviewImage(
         maxWidth: Int = 380,
         maxHeight: Int = 640,
+        focusEdge: PreviewFocusEdge = .bottom,
         prependingHeader headerRGBA: Data? = nil,
         headerHeight: Int = 0,
         appendingFooter footerRGBA: Data? = nil,
         footerHeight: Int = 0
-    ) -> (image: CGImage, isCroppedTop: Bool)? {
+    ) -> (image: CGImage, isCroppedTop: Bool, isCroppedBottom: Bool)? {
         let validHeaderH = (headerRGBA != nil && headerHeight > 0 && headerRGBA?.count == headerHeight * bytesPerRow) ? headerHeight : 0
         let validFooterH = (footerRGBA != nil && footerHeight > 0 && footerRGBA?.count == footerHeight * bytesPerRow) ? footerHeight : 0
         let (orderedStrips, totalStripHeight) = lock.withLock {
@@ -409,16 +415,31 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         let targetW = max(1, min(width, maxWidth))
         let scale = Double(targetW) / Double(width)
         let maxSourceRows = max(1, Int(ceil(Double(maxHeight) / max(scale, 0.001))))
-        let isCroppedTop = finalHeight > maxSourceRows
-        let cropStartY = max(0, finalHeight - maxSourceRows)
-        let cropH = finalHeight - cropStartY
+        let isCropped = finalHeight > maxSourceRows
+        let cropStartY: Int
+        let cropEndY: Int
+        let isCroppedTop: Bool
+        let isCroppedBottom: Bool
+        switch focusEdge {
+        case .bottom:
+            cropStartY = max(0, finalHeight - maxSourceRows)
+            cropEndY = finalHeight
+            isCroppedTop = isCropped
+            isCroppedBottom = false
+        case .top:
+            cropStartY = 0
+            cropEndY = min(finalHeight, maxSourceRows)
+            isCroppedTop = false
+            isCroppedBottom = isCropped
+        }
+        let cropH = cropEndY - cropStartY
 
         var rawSlice = Data(count: cropH * bytesPerRow)
         let copiedOK: Bool = (try? rawSlice.withUnsafeMutableBytes { outRaw in
             guard let dstBase = outRaw.baseAddress else { return false }
             for span in spans {
                 let overlapStart = max(cropStartY, span.startY)
-                let overlapEnd = min(finalHeight, span.startY + span.height)
+                let overlapEnd = min(cropEndY, span.startY + span.height)
                 guard overlapEnd > overlapStart else { continue }
                 try copyPayloadSlice(
                     span.payload,
@@ -433,7 +454,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
         if targetW == width {
             guard let img = try? makeSRGBImage(from: rawSlice, width: width, height: cropH) else { return nil }
-            return (img, isCroppedTop)
+            return (img, isCroppedTop, isCroppedBottom)
         }
 
         let outH = min(maxHeight, max(1, Int((Double(cropH) * scale).rounded())))
@@ -459,7 +480,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         guard err == kvImageNoError, let img = try? makeSRGBImage(from: scaled, width: targetW, height: outH) else {
             return nil
         }
-        return (img, isCroppedTop)
+        return (img, isCroppedTop, isCroppedBottom)
     }
 
     private func orderedSpans(headerRGBA: Data?, headerHeight: Int, footerRGBA: Data?, footerHeight: Int) throws -> (spans: [RowSpan], totalHeight: Int) {

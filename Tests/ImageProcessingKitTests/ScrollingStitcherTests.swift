@@ -785,10 +785,36 @@ func tailPreviewKeepsFullTargetWidthAndFlagsTopCropOnTallScroll() throws {
     let tallResult = try #require(tallBuf.makeTailPreviewImage(maxWidth: 380, maxHeight: 640))
     #expect(tallResult.image.width == 380)
     #expect(tallResult.image.height == 640)
-    #expect(tallResult.isCroppedTop)
+    #expect(tallResult.isCroppedTop && !tallResult.isCroppedBottom)
+
+    // Prepend a distinct bright-red top strip and verify focusEdge: .top updates the top preview
+    var redTopStrip = Data(count: 1000 * 600 * 4)
+    redTopStrip.withUnsafeMutableBytes { raw in
+        guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+        for i in stride(from: 0, to: 1000 * 600 * 4, by: 4) {
+            base[i] = 250
+            base[i + 1] = 20
+            base[i + 2] = 20
+            base[i + 3] = 255
+        }
+    }
+    _ = try tallBuf.prependStrip(rgbaPixels: redTopStrip, height: 600)
+    let topResult = try #require(tallBuf.makeTailPreviewImage(maxWidth: 380, maxHeight: 640, focusEdge: .top))
+    #expect(topResult.image.width == 380)
+    #expect(topResult.image.height == 640)
+    #expect(!topResult.isCroppedTop && topResult.isCroppedBottom)
+
+    var pixel = [UInt8](repeating: 0, count: 4)
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let ctx = try #require(CGContext(
+        data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.draw(topResult.image, in: CGRect(x: 0, y: -Double(topResult.image.height - 10), width: Double(topResult.image.width), height: Double(topResult.image.height)))
+    #expect(pixel[0] > 200 && pixel[1] < 80)
     tallBuf.purge()
 
-    // 2. Short 1000 x 600 -> full 380px width, < 640px height, cropped top = false
+    // 2. Short 1000 x 600 -> full 380px width, < 640px height, no cropping
     let shortBuf = StripDiskStagingBuffer(width: 1000, spillThresholdPixels: 2048)
     let shortStrip = Data(repeating: 0xCD, count: 1000 * 600 * 4)
     _ = try shortBuf.appendStrip(rgbaPixels: shortStrip, height: 600)
@@ -796,6 +822,6 @@ func tailPreviewKeepsFullTargetWidthAndFlagsTopCropOnTallScroll() throws {
     let shortResult = try #require(shortBuf.makeTailPreviewImage(maxWidth: 380, maxHeight: 640))
     #expect(shortResult.image.width == 380)
     #expect(shortResult.image.height < 640)
-    #expect(!shortResult.isCroppedTop)
+    #expect(!shortResult.isCroppedTop && !shortResult.isCroppedBottom)
     shortBuf.purge()
 }
