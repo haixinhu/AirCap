@@ -87,6 +87,19 @@ func arrowResizePreservesDirectionAndEndpointDragWorks() {
     )
     #expect(movedEnd.start == CGPoint(x: 10, y: 100))
     #expect(movedEnd.end == CGPoint(x: 200, y: 50))
+
+    // Bending via midpoint sets controlPoint so curve midpoint matches target, and snaps straight near chord
+    let bent = AnnotationResizeGeometry.moveArrowMidpoint(movedEnd, to: CGPoint(x: 105, y: 30))
+    #expect(!bent.snappedStraight)
+    let actualMid = ArrowGeometry.curveMidpoint(start: bent.annotation.start, controlPoint: bent.annotation.controlPoint, end: bent.annotation.end)
+    #expect(abs(actualMid.x - 105) < 0.01 && abs(actualMid.y - 30) < 0.01)
+
+    let endpointShifted = AnnotationResizeGeometry.moveArrowEndpoint(bent.annotation, isStart: false, to: CGPoint(x: 200, y: 100))
+    #expect(endpointShifted.controlPoint != nil)
+
+    let snapped = AnnotationResizeGeometry.moveArrowMidpoint(bent.annotation, to: CGPoint(x: 105, y: 76), snapThreshold: 6.0)
+    #expect(snapped.snappedStraight)
+    #expect(snapped.annotation.controlPoint == nil)
 }
 
 @Test

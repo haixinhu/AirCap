@@ -3,17 +3,22 @@ import AppKit
 
 @MainActor
 final class CanvasInteractionEngine {
+    private enum ArrowHandle { case start, end, midpoint }
+
     private let supportsCropAndEffects: Bool
     private let docToView: (CGPoint) -> NSPoint
     private let docRectToView: (CGRect) -> NSRect
     private let zoomProvider: () -> Double
+    private let onCanvasNeedsDisplay: (() -> Void)?
 
+    var dwellDelay: Duration = .milliseconds(450)
     private var dragStart, dragLast: CGPoint?
     private(set) var draggingID: UUID?
     private var activeResizeHandle: ResizeHandle?
     private var resizeOriginAnnotation: Annotation?
     private var dragOriginAnnotation: Annotation?
-    private var draggingArrowEndpoint: Bool?
+    private var draggingArrowHandle: ArrowHandle?
+    private var arrowWasSnappedStraight = false
     private(set) var creating = false
     private var changed = false
     var dragRect: CGRect?
@@ -22,15 +27,31 @@ final class CanvasInteractionEngine {
     private var lastSnappedY: Double?
     private var lastDragTimestamp: ContinuousClock.Instant?
     private var smoothedDragSpeed: Double = 0
+    private var dwellTask: Task<Void, Never>?
+    private var dwellAnchorViewPoint: NSPoint?
+    private var smartShapeSnapped = false
+    private var preSnapDocument: AnnotationDocument?
+    private var lastFreehandStroke: (id: UUID, timestamp: ContinuousClock.Instant)?
 
-    init(supportsCropAndEffects: Bool, docToView: @escaping (CGPoint) -> NSPoint, docRectToView: @escaping (CGRect) -> NSRect, zoomProvider: @escaping () -> Double) {
+    init(
+        supportsCropAndEffects: Bool,
+        docToView: @escaping (CGPoint) -> NSPoint,
+        docRectToView: @escaping (CGRect) -> NSRect,
+        zoomProvider: @escaping () -> Double,
+        onCanvasNeedsDisplay: (() -> Void)? = nil
+    ) {
         self.supportsCropAndEffects = supportsCropAndEffects
         self.docToView = docToView; self.docRectToView = docRectToView; self.zoomProvider = zoomProvider
+        self.onCanvasNeedsDisplay = onCanvasNeedsDisplay
     }
 
-    func reset() {
+    func reset(clearFreehandMemory: Bool = false) {
+        dwellTask?.cancel(); dwellTask = nil
+        dwellAnchorViewPoint = nil; smartShapeSnapped = false; preSnapDocument = nil
+        if clearFreehandMemory { lastFreehandStroke = nil }
         dragStart = nil; dragLast = nil; draggingID = nil; activeResizeHandle = nil
-        resizeOriginAnnotation = nil; dragOriginAnnotation = nil; draggingArrowEndpoint = nil
+        resizeOriginAnnotation = nil; dragOriginAnnotation = nil; draggingArrowHandle = nil
+        arrowWasSnappedStraight = false
         creating = false; changed = false; dragRect = nil
         activeSnapGuides = []; lastSnappedX = nil; lastSnappedY = nil
         lastDragTimestamp = nil; smoothedDragSpeed = 0
@@ -57,10 +78,13 @@ final class CanvasInteractionEngine {
         store.beginGesture(); changed = false; dragStart = point; dragLast = point
         lastDragTimestamp = .now; smoothedDragSpeed = 0
 
-        if store.tool != .crop, let sel = store.document.annotations.first(where: { $0.id == store.selectedID }) {
+        if store.tool != .crop && store.tool != .freehand, let sel = store.document.annotations.first(where: { $0.id == store.selectedID }) {
             let vpt = docToView(point)
-            if sel.kind == .arrow, let isStart = arrowEndpointHandle(at: vpt, for: sel) {
-                draggingArrowEndpoint = isStart; draggingID = sel.id; return
+            if sel.kind == .arrow, let handle = arrowHandle(at: vpt, for: sel) {
+                draggingArrowHandle = handle
+                arrowWasSnappedStraight = (sel.controlPoint == nil)
+                draggingID = sel.id
+                return
             }
             if sel.kind != .arrow, let handle = resizeHandle(at: vpt, for: sel) {
                 activeResizeHandle = handle; resizeOriginAnnotation = sel; draggingID = sel.id; return
@@ -97,6 +121,10 @@ final class CanvasInteractionEngine {
         case .freehand:
             let ann = Annotation(kind: .freehand, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, points: [point])
             store.document.annotations.append(ann); store.selectedID = ann.id; draggingID = ann.id; creating = true
+            dwellTask?.cancel(); dwellTask = nil
+            dwellAnchorViewPoint = docToView(point)
+            smartShapeSnapped = false
+            preSnapDocument = nil
         case .arrow, .rectangle, .ellipse:
             if let hit = store.document.hitTestForegroundAnnotation(at: point) {
                 selectOrOptionClone(hit, optionClone: optionClone, in: store)
@@ -130,8 +158,22 @@ final class CanvasInteractionEngine {
             let clamped = normalizedRect(from: dragStart, to: point, square: square).intersection(imageBounds)
             dragRect = clamped.isNull ? nil : clamped; return
         }
-        if let isStart = draggingArrowEndpoint, let draggingID, let i = store.document.annotations.firstIndex(where: { $0.id == draggingID }) {
-            store.document.annotations[i] = AnnotationResizeGeometry.moveArrowEndpoint(store.document.annotations[i], isStart: isStart, to: point)
+        if let arrowHandle = draggingArrowHandle, let draggingID, let i = store.document.annotations.firstIndex(where: { $0.id == draggingID }) {
+            let current = store.document.annotations[i]
+            switch arrowHandle {
+            case .start:
+                store.document.annotations[i] = AnnotationResizeGeometry.moveArrowEndpoint(current, isStart: true, to: point)
+            case .end:
+                store.document.annotations[i] = AnnotationResizeGeometry.moveArrowEndpoint(current, isStart: false, to: point)
+            case .midpoint:
+                let threshold = bypassSnap ? 0.0 : (6.0 / max(0.25, zoomProvider()))
+                let result = AnnotationResizeGeometry.moveArrowMidpoint(current, to: point, snapThreshold: threshold)
+                store.document.annotations[i] = result.annotation
+                if result.snappedStraight && !arrowWasSnappedStraight {
+                    HapticFeedback.alignment()
+                }
+                arrowWasSnappedStraight = result.snappedStraight
+            }
             changed = true; return
         }
         if let h = activeResizeHandle, let origin = resizeOriginAnnotation, let draggingID, let i = store.document.annotations.firstIndex(where: { $0.id == draggingID }) {
@@ -154,10 +196,16 @@ final class CanvasInteractionEngine {
             return
         }
         if creating, store.tool == .freehand {
+            if smartShapeSnapped { return }
             let last = store.document.annotations[i].points.last
             let threshold = max(1.0, 1.5 / max(0.25, zoomProvider()))
             if last == nil || hypot(point.x - last!.x, point.y - last!.y) >= threshold {
                 store.document.annotations[i].points.append(point); store.document.annotations[i].end = point; changed = true
+            }
+            let vpt = docToView(point)
+            if dwellAnchorViewPoint == nil || hypot(vpt.x - dwellAnchorViewPoint!.x, vpt.y - dwellAnchorViewPoint!.y) >= 4.0 {
+                dwellAnchorViewPoint = vpt
+                scheduleDwellRecognition(annotationID: draggingID, in: store)
             }
             return
         }
@@ -216,16 +264,126 @@ final class CanvasInteractionEngine {
 
     func finish(in store: EditorStore, isInlineTextActive: Bool) {
         if isInlineTextActive && draggingID == nil && !creating { return }
+        dwellTask?.cancel(); dwellTask = nil
         if supportsCropAndEffects, store.tool == .crop { store.pendingCrop = dragRect; dragRect = nil }
         if creating, let draggingID, let ann = store.document.annotations.first(where: { $0.id == draggingID }) {
             let tooSmall = ann.kind != .arrow && ann.kind != .counter && (ann.kind == .magnifier
                 ? (ann.bounds.width < 16 || ann.bounds.height < 16)
                 : (ann.bounds.width < 2 && ann.bounds.height < 2))
-            if tooSmall { store.document.annotations.removeAll { $0.id == draggingID }; store.deselectAfterCancelledDraft() }
-            else if ann.kind == .counter { changed = false }
-            else { changed = true }
+            if tooSmall {
+                store.document.annotations.removeAll { $0.id == draggingID }
+                store.deselectAfterCancelledDraft()
+                lastFreehandStroke = nil
+            } else if ann.kind == .counter {
+                changed = false
+                lastFreehandStroke = nil
+            } else {
+                changed = true
+                if ann.kind == .freehand && ann.extraStrokes.isEmpty && ann.points.count >= 2 {
+                    lastFreehandStroke = (id: ann.id, timestamp: .now)
+                } else {
+                    lastFreehandStroke = nil
+                }
+            }
+        } else {
+            lastFreehandStroke = nil
         }
-        store.endGesture(changed: changed); reset()
+        store.endGesture(changed: changed, intermediateUndoSnapshot: preSnapDocument)
+        reset()
+    }
+
+    func handleDoubleClick(at point: CGPoint, in store: EditorStore) -> Bool {
+        guard store.tool != .crop,
+              let sel = store.document.annotations.first(where: { $0.id == store.selectedID }),
+              sel.kind == .arrow,
+              sel.controlPoint != nil,
+              arrowHandle(at: docToView(point), for: sel) == .midpoint else {
+            return false
+        }
+        store.straightenArrow(id: sel.id)
+        HapticFeedback.alignment()
+        return true
+    }
+
+    private func scheduleDwellRecognition(annotationID: UUID, in store: EditorStore) {
+        dwellTask?.cancel()
+        let delay = dwellDelay
+        dwellTask = Task { @MainActor [weak self, weak store] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self, let store else { return }
+            self.attemptSmartShapeSnap(annotationID: annotationID, in: store)
+        }
+    }
+
+    private func attemptSmartShapeSnap(annotationID: UUID, in store: EditorStore) {
+        guard creating, draggingID == annotationID, !smartShapeSnapped,
+              let idx = store.document.annotations.firstIndex(where: { $0.id == annotationID }) else { return }
+        let current = store.document.annotations[idx]
+        guard current.kind == .freehand else { return }
+
+        var previousStrokePoints: [CGPoint]?
+        var previousStrokeID: UUID?
+        if let prev = lastFreehandStroke,
+           prev.id != annotationID,
+           prev.timestamp.duration(to: .now) <= .milliseconds(1800),
+           let prevAnn = store.document.annotations.first(where: { $0.id == prev.id }),
+           prevAnn.kind == .freehand,
+           prevAnn.extraStrokes.isEmpty,
+           prevAnn.color == current.color {
+            previousStrokePoints = prevAnn.points
+            previousStrokeID = prevAnn.id
+        }
+
+        guard let result = FreehandShapeRecognizer.recognize(points: current.points, previousStroke: previousStrokePoints) else {
+            return
+        }
+
+        preSnapDocument = store.document
+        var snapped = current
+        switch result.shape {
+        case .line(let s, let e):
+            snapped.kind = .freehand
+            snapped.start = s
+            snapped.end = e
+            snapped.points = [s, e]
+            snapped.extraStrokes = []
+        case .rectangle(let rect):
+            snapped.kind = .rectangle
+            snapped.start = rect.origin
+            snapped.end = CGPoint(x: rect.maxX, y: rect.maxY)
+            snapped.points = []
+            snapped.extraStrokes = []
+            snapped.isFilled = false
+        case .circle(let rect), .ellipse(let rect):
+            snapped.kind = .ellipse
+            snapped.start = rect.origin
+            snapped.end = CGPoint(x: rect.maxX, y: rect.maxY)
+            snapped.points = []
+            snapped.extraStrokes = []
+            snapped.isFilled = false
+        case .checkmark(let pts):
+            snapped.kind = .freehand
+            snapped.points = pts
+            snapped.extraStrokes = []
+            snapped.start = pts.first ?? current.start
+            snapped.end = pts.last ?? current.end
+        case .cross(let firstStroke, let secondStroke):
+            snapped.kind = .freehand
+            snapped.points = firstStroke
+            snapped.extraStrokes = [secondStroke]
+            snapped.start = firstStroke.first ?? current.start
+            snapped.end = secondStroke.last ?? current.end
+        }
+
+        store.document.annotations[idx] = snapped
+        if result.mergedPreviousStroke, let previousStrokeID {
+            store.document.annotations.removeAll { $0.id == previousStrokeID }
+        }
+        smartShapeSnapped = true
+        changed = true
+        HapticFeedback.alignment()
+        store.bumpRevision()
+        onCanvasNeedsDisplay?()
     }
 
     func drawHandles(for store: EditorStore) {
@@ -253,7 +411,15 @@ final class CanvasInteractionEngine {
         guard let sel = store.document.annotations.first(where: { $0.id == store.selectedID }) else { return }
         NSColor.controlAccentColor.setFill()
         if sel.kind == .arrow {
-            for pt in [docToView(sel.start), docToView(sel.end)] {
+            let s = docToView(sel.start), e = docToView(sel.end)
+            if hypot(e.x - s.x, e.y - s.y) >= 24 || sel.controlPoint != nil {
+                let mid = docToView(ArrowGeometry.curveMidpoint(start: sel.start, controlPoint: sel.controlPoint, end: sel.end))
+                let mp = NSBezierPath(ovalIn: NSRect(x: mid.x - 5, y: mid.y - 5, width: 10, height: 10))
+                NSColor.white.setFill(); mp.fill()
+                NSColor.controlAccentColor.setStroke(); mp.lineWidth = 1.75; mp.stroke()
+            }
+            NSColor.controlAccentColor.setFill()
+            for pt in [s, e] {
                 let p = NSBezierPath(ovalIn: NSRect(x: pt.x - 5, y: pt.y - 5, width: 10, height: 10))
                 p.fill(); NSColor.white.setStroke(); p.lineWidth = 1.5; p.stroke()
             }
@@ -274,10 +440,15 @@ final class CanvasInteractionEngine {
         ]
     }
 
-    private func arrowEndpointHandle(at pt: NSPoint, for ann: Annotation) -> Bool? {
+    private func arrowHandle(at pt: NSPoint, for ann: Annotation) -> ArrowHandle? {
         let s = docToView(ann.start), e = docToView(ann.end)
-        if hypot(e.x - pt.x, e.y - pt.y) <= 12 { return false }
-        return hypot(s.x - pt.x, s.y - pt.y) <= 12 ? true : nil
+        if hypot(e.x - pt.x, e.y - pt.y) <= 12 { return .end }
+        if hypot(s.x - pt.x, s.y - pt.y) <= 12 { return .start }
+        if hypot(e.x - s.x, e.y - s.y) >= 24 || ann.controlPoint != nil {
+            let mid = docToView(ArrowGeometry.curveMidpoint(start: ann.start, controlPoint: ann.controlPoint, end: ann.end))
+            if hypot(mid.x - pt.x, mid.y - pt.y) <= 12 { return .midpoint }
+        }
+        return nil
     }
 
     private func resizeHandle(at pt: NSPoint, for ann: Annotation) -> ResizeHandle? {

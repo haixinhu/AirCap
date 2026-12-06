@@ -8,8 +8,52 @@ public enum ResizeHandle: String, Sendable, CaseIterable {
 public enum AnnotationResizeGeometry {
     public static func moveArrowEndpoint(_ annotation: Annotation, isStart: Bool, to point: CGPoint) -> Annotation {
         var updated = annotation
+        let oldStart = annotation.start
+        let oldEnd = annotation.end
         if isStart { updated.start = point } else { updated.end = point }
+
+        if let cp = annotation.controlPoint {
+            let vx = oldEnd.x - oldStart.x
+            let vy = oldEnd.y - oldStart.y
+            let oldLenSq = vx * vx + vy * vy
+            let nvx = updated.end.x - updated.start.x
+            let nvy = updated.end.y - updated.start.y
+            let newLenSq = nvx * nvx + nvy * nvy
+            if oldLenSq > 1.0 && newLenSq > 1.0 {
+                let dx = cp.x - oldStart.x
+                let dy = cp.y - oldStart.y
+                let alpha = (dx * vx + dy * vy) / oldLenSq
+                let beta = (dx * (-vy) + dy * vx) / oldLenSq
+                updated.controlPoint = CGPoint(
+                    x: updated.start.x + alpha * nvx + beta * (-nvy),
+                    y: updated.start.y + alpha * nvy + beta * nvx
+                )
+            } else {
+                updated.controlPoint = nil
+            }
+        }
         return updated
+    }
+
+    public static func moveArrowMidpoint(
+        _ annotation: Annotation,
+        to midpoint: CGPoint,
+        snapThreshold: Double = 6.0
+    ) -> (annotation: Annotation, snappedStraight: Bool) {
+        var updated = annotation
+        let dx = annotation.end.x - annotation.start.x
+        let dy = annotation.end.y - annotation.start.y
+        let len = hypot(dx, dy)
+        if snapThreshold > 0 && len > 1.0 {
+            let perp = abs((midpoint.x - annotation.start.x) * dy - (midpoint.y - annotation.start.y) * dx) / len
+            let t = ((midpoint.x - annotation.start.x) * dx + (midpoint.y - annotation.start.y) * dy) / (len * len)
+            if perp <= snapThreshold && t >= -0.25 && t <= 1.25 {
+                updated.controlPoint = nil
+                return (updated, true)
+            }
+        }
+        updated.controlPoint = ArrowGeometry.controlPoint(forMidpoint: midpoint, start: annotation.start, end: annotation.end)
+        return (updated, false)
     }
 
     public static func resizeFromVisualPoint(_ annotation: Annotation, handle: ResizeHandle, to visualPoint: CGPoint) -> Annotation {
@@ -64,10 +108,20 @@ public enum AnnotationResizeGeometry {
         }
 
         if annotation.kind == .arrow {
-            let startLeft = annotation.start.x <= annotation.end.x
-            let startTop = annotation.start.y <= annotation.end.y
-            updated.start = CGPoint(x: startLeft ? rect.minX : rect.maxX, y: startTop ? rect.minY : rect.maxY)
-            updated.end = CGPoint(x: startLeft ? rect.maxX : rect.minX, y: startTop ? rect.maxY : rect.minY)
+            if let cp = annotation.controlPoint {
+                let xs = rect.width / max(orig.width, 1), ys = rect.height / max(orig.height, 1)
+                let map: (CGPoint) -> CGPoint = { pt in
+                    CGPoint(x: rect.minX + (pt.x - orig.minX) * xs, y: rect.minY + (pt.y - orig.minY) * ys)
+                }
+                updated.start = map(annotation.start)
+                updated.end = map(annotation.end)
+                updated.controlPoint = map(cp)
+            } else {
+                let startLeft = annotation.start.x <= annotation.end.x
+                let startTop = annotation.start.y <= annotation.end.y
+                updated.start = CGPoint(x: startLeft ? rect.minX : rect.maxX, y: startTop ? rect.minY : rect.maxY)
+                updated.end = CGPoint(x: startLeft ? rect.maxX : rect.minX, y: startTop ? rect.maxY : rect.minY)
+            }
         } else {
             updated.start = rect.origin
             updated.end = CGPoint(x: rect.maxX, y: rect.maxY)
@@ -77,7 +131,9 @@ public enum AnnotationResizeGeometry {
             updated.textSize = min(144, max(8, annotation.textSize * rect.height / max(orig.height, 1)))
         } else if annotation.kind == .freehand {
             let xs = rect.width / max(orig.width, 1), ys = rect.height / max(orig.height, 1)
-            updated.points = annotation.points.map { CGPoint(x: rect.minX + ($0.x - orig.minX) * xs, y: rect.minY + ($0.y - orig.minY) * ys) }
+            let map: (CGPoint) -> CGPoint = { CGPoint(x: rect.minX + ($0.x - orig.minX) * xs, y: rect.minY + ($0.y - orig.minY) * ys) }
+            updated.points = annotation.points.map(map)
+            updated.extraStrokes = annotation.extraStrokes.map { $0.map(map) }
         }
         return updated
     }

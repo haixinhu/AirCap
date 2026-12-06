@@ -145,7 +145,20 @@ public final class EditorStore: ObservableObject {
     private func reapplyAutoFitIfNeeded() { if isAutoFitZoom, lastViewportSize.width > 40, lastViewportSize.height > 40 { updateAutoFit(for: lastViewportSize) } }
 
     func beginGesture() { gestureStart = document }
-    func endGesture(changed: Bool) { if changed, let gestureStart { history.push(gestureStart) }; gestureStart = nil; bumpRevision() }
+    func endGesture(changed: Bool, intermediateUndoSnapshot: AnnotationDocument? = nil) {
+        if changed, let gestureStart {
+            history.push(gestureStart)
+            if let intermediate = intermediateUndoSnapshot, intermediate.annotations != document.annotations {
+                history.push(intermediate)
+            }
+        }
+        gestureStart = nil
+        bumpRevision()
+    }
+    public func straightenArrow(id: UUID) {
+        guard let i = document.annotations.firstIndex(where: { $0.id == id && $0.kind == .arrow && $0.controlPoint != nil }) else { return }
+        commit { document.annotations[i].controlPoint = nil }
+    }
     public func commitPendingInlineTextIfNeeded() { if isEditingInlineText { onCommitInlineText?() } }
     func cancelPendingInlineTextIfNeeded() { if isEditingInlineText { onCancelInlineText?() } }
 

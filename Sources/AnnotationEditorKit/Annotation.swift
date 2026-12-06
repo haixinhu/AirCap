@@ -32,13 +32,16 @@ public struct Annotation: Identifiable, Sendable, Equatable {
     public var effectShape: EffectShape
     public var isFilled: Bool
     public var textBackground: RGBAColor?
+    public var controlPoint: CGPoint?
+    public var extraStrokes: [[CGPoint]]
 
     public init(
         id: UUID = UUID(), kind: AnnotationKind, start: CGPoint, end: CGPoint,
         color: RGBAColor = .red, lineWidth: Double = 4, text: String = "", textSize: Double = 24,
         points: [CGPoint] = [], dimOpacity: Double = 0.55, counterNumber: Int = 1,
         blurIntensity: Double = 1.0, magnification: Double = 2.0, effectShape: EffectShape? = nil,
-        isFilled: Bool = false, textBackground: RGBAColor? = nil
+        isFilled: Bool = false, textBackground: RGBAColor? = nil,
+        controlPoint: CGPoint? = nil, extraStrokes: [[CGPoint]] = []
     ) {
         self.id = id; self.kind = kind; self.start = start; self.end = end; self.color = color
         self.lineWidth = lineWidth; self.text = text; self.textSize = textSize; self.points = points
@@ -47,14 +50,25 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         self.effectShape = effectShape ?? (kind == .magnifier ? .oval : .roundedRect)
         self.isFilled = isFilled
         self.textBackground = textBackground
+        self.controlPoint = controlPoint
+        self.extraStrokes = extraStrokes
     }
 
     public var bounds: CGRect {
+        if kind == .arrow, controlPoint != nil {
+            return ArrowGeometry.bezierBounds(start: start, controlPoint: controlPoint, end: end)
+        }
         var minX = min(start.x, end.x), minY = min(start.y, end.y), maxX = max(start.x, end.x), maxY = max(start.y, end.y)
         if kind == .freehand {
             for pt in points {
                 minX = min(minX, pt.x); minY = min(minY, pt.y)
                 maxX = max(maxX, pt.x); maxY = max(maxY, pt.y)
+            }
+            for stroke in extraStrokes {
+                for pt in stroke {
+                    minX = min(minX, pt.x); minY = min(minY, pt.y)
+                    maxX = max(maxX, pt.x); maxY = max(maxY, pt.y)
+                }
             }
         }
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
@@ -73,7 +87,12 @@ public struct Annotation: Identifiable, Sendable, Equatable {
     public func hitTest(_ point: CGPoint) -> Bool {
         switch kind {
         case .arrow:
-            return Self.segmentDistance(point, start, end) <= max(8, lineWidth + 4)
+            let tol = max(8, lineWidth + 4)
+            guard controlPoint != nil else {
+                return Self.segmentDistance(point, start, end) <= tol
+            }
+            let samples = ArrowGeometry.sampleCurve(start: start, controlPoint: controlPoint, end: end, steps: 24)
+            return zip(samples, samples.dropFirst()).contains { Self.segmentDistance(point, $0.0, $0.1) <= tol }
         case .rectangle:
             if isFilled { return bounds.insetBy(dx: -6, dy: -6).contains(point) }
             let tol = max(8.0, lineWidth / 2 + 5), outer = bounds.insetBy(dx: -tol, dy: -tol), inner = bounds.insetBy(dx: tol, dy: tol)
@@ -90,8 +109,13 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         case .counter:
             return hypot(point.x - bounds.midX, point.y - bounds.midY) <= max(bounds.width, bounds.height) / 2 + 6
         case .freehand:
-            guard !points.isEmpty else { return false }
-            return zip(points, points.dropFirst()).contains { Self.segmentDistance(point, $0.0, $0.1) <= max(8, lineWidth + 4) }
+            let tol = max(8, lineWidth + 4)
+            let hitStroke: ([CGPoint]) -> Bool = { stroke in
+                guard !stroke.isEmpty else { return false }
+                if stroke.count == 1 { return hypot(point.x - stroke[0].x, point.y - stroke[0].y) <= tol }
+                return zip(stroke, stroke.dropFirst()).contains { Self.segmentDistance(point, $0.0, $0.1) <= tol }
+            }
+            return hitStroke(points) || extraStrokes.contains(where: hitStroke)
         case .magnifier, .spotlight:
             if effectShape == .oval {
                 let rx = max(1.0, bounds.width / 2 + 6), ry = max(1.0, bounds.height / 2 + 6)
@@ -107,7 +131,11 @@ public struct Annotation: Identifiable, Sendable, Equatable {
     public mutating func translate(by delta: CGVector) {
         start = CGPoint(x: start.x + delta.dx, y: start.y + delta.dy)
         end = CGPoint(x: end.x + delta.dx, y: end.y + delta.dy)
+        if let cp = controlPoint {
+            controlPoint = CGPoint(x: cp.x + delta.dx, y: cp.y + delta.dy)
+        }
         points = points.map { CGPoint(x: $0.x + delta.dx, y: $0.y + delta.dy) }
+        extraStrokes = extraStrokes.map { $0.map { CGPoint(x: $0.x + delta.dx, y: $0.y + delta.dy) } }
     }
 
     public func duplicated(newID: UUID = UUID(), counterNumber overrideCounter: Int? = nil) -> Annotation {
@@ -127,7 +155,9 @@ public struct Annotation: Identifiable, Sendable, Equatable {
             magnification: magnification,
             effectShape: effectShape,
             isFilled: isFilled,
-            textBackground: textBackground
+            textBackground: textBackground,
+            controlPoint: controlPoint,
+            extraStrokes: extraStrokes
         )
     }
 

@@ -177,7 +177,10 @@ public enum AnnotationRenderer {
             drawBlur(blurAnnotation, document: document, canvasRect: rect, zoom: zoom)
         }
         for annotation in document.annotations where annotation.kind != .spotlight && annotation.kind != .blur && annotation.id != hiddenID {
-            if let cullRect, !appRect(annotation.visualBounds, canvasRect: rect, zoom: zoom).intersects(cullRect) {
+            let r = appRect(annotation.visualBounds, canvasRect: rect, zoom: zoom)
+            let pad = max(16.0, annotation.lineWidth * 4.5 * zoom)
+            let padded = NSRect(x: r.minX - pad, y: r.minY - pad, width: r.width + pad * 2, height: r.height + pad * 2)
+            if let cullRect, !padded.intersects(cullRect) {
                 continue
             }
             draw(annotation, document: document, activeBlurs: activeBlurs, canvasRect: rect, zoom: zoom)
@@ -213,14 +216,21 @@ public enum AnnotationRenderer {
         case .arrow:
             let start = appPoint(annotation.start, canvasRect: canvasRect, zoom: zoom)
             let end = appPoint(annotation.end, canvasRect: canvasRect, zoom: zoom)
-            guard let head = ArrowGeometry.head(start: start, end: end, length: max(12, annotation.lineWidth * 4) * zoom) else { return }
-            color.setStroke()
+            let control = annotation.controlPoint.map { appPoint($0, canvasRect: canvasRect, zoom: zoom) }
+            guard let outline = ArrowGeometry.taperedOutline(
+                start: start,
+                controlPoint: control,
+                end: end,
+                lineWidth: annotation.lineWidth * zoom
+            ), let first = outline.contour.first else { return }
             let path = NSBezierPath()
-            path.lineWidth = annotation.lineWidth * zoom
-            path.lineCapStyle = .round
-            path.move(to: start); path.line(to: end)
-            path.move(to: head.left); path.line(to: end); path.line(to: head.right)
-            path.stroke()
+            path.move(to: first)
+            for pt in outline.contour.dropFirst() {
+                path.line(to: pt)
+            }
+            path.close()
+            color.setFill()
+            path.fill()
 
         case .rectangle, .ellipse:
             let r = appRect(annotation.bounds, canvasRect: canvasRect, zoom: zoom)
@@ -272,14 +282,30 @@ public enum AnnotationRenderer {
         case .blur:
             drawBlur(annotation, document: document, canvasRect: canvasRect, zoom: zoom)
         case .freehand:
-            guard !annotation.points.isEmpty else { return }
+            let hasPoints = !annotation.points.isEmpty
+            let hasExtras = annotation.extraStrokes.contains { !$0.isEmpty }
+            guard hasPoints || hasExtras else { return }
             color.setStroke()
             let path = NSBezierPath()
             path.lineWidth = annotation.lineWidth * zoom
             path.lineCapStyle = .round
             path.lineJoinStyle = .round
-            path.move(to: appPoint(annotation.points[0], canvasRect: canvasRect, zoom: zoom))
-            annotation.points.dropFirst().forEach { path.line(to: appPoint($0, canvasRect: canvasRect, zoom: zoom)) }
+            let appendStroke: ([CGPoint]) -> Void = { stroke in
+                guard let first = stroke.first else { return }
+                let p0 = appPoint(first, canvasRect: canvasRect, zoom: zoom)
+                path.move(to: p0)
+                if stroke.count == 1 {
+                    path.line(to: p0)
+                } else {
+                    for pt in stroke.dropFirst() {
+                        path.line(to: appPoint(pt, canvasRect: canvasRect, zoom: zoom))
+                    }
+                }
+            }
+            if hasPoints { appendStroke(annotation.points) }
+            for stroke in annotation.extraStrokes where !stroke.isEmpty {
+                appendStroke(stroke)
+            }
             path.stroke()
         case .magnifier:
             drawMagnifier(annotation, document: document, activeBlurs: activeBlurs, canvasRect: canvasRect, zoom: zoom)

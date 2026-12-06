@@ -702,4 +702,100 @@ struct UIInvariantTests {
         #expect(store.canResetCrop)
         #expect(store.document.baseCanvasSize == CGSize(width: 200, height: 150))
     }
+
+    @Test
+    func freehandDwellSnapsSmartShapeWithTwoStepUndoAndCrossMerge() async throws {
+        let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 400, height: 300), scale: 1))
+        store.selectTool(.freehand)
+        let engine = CanvasInteractionEngine(
+            supportsCropAndEffects: true,
+            docToView: { NSPoint(x: $0.x, y: 300 - $0.y) },
+            docRectToView: { NSRect(x: $0.minX, y: 300 - $0.maxY, width: $0.width, height: $0.height) },
+            zoomProvider: { 1.0 }
+        )
+        engine.dwellDelay = .milliseconds(25)
+
+        // 1. Circle stroke dwell -> snaps to .ellipse with equal width/height -> 1st undo reverts to raw .freehand -> 2nd undo removes
+        let circlePts = (0...40).map { idx -> CGPoint in
+            let theta = (Double(idx) / 40.0) * 2.0 * Double.pi
+            return CGPoint(x: 150 + cos(theta) * 45, y: 150 + sin(theta) * 44)
+        }
+        engine.begin(at: circlePts[0], in: store) { _ in }
+        for pt in circlePts.dropFirst() {
+            engine.update(to: pt, square: false, in: store)
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        engine.finish(in: store, isInlineTextActive: false)
+
+        #expect(store.document.annotations.count == 1)
+        let snappedCircle = try #require(store.document.annotations.first)
+        #expect(snappedCircle.kind == .ellipse)
+        #expect(abs(snappedCircle.bounds.width - snappedCircle.bounds.height) < 1e-6)
+
+        store.undo()
+        #expect(store.document.annotations.count == 1)
+        #expect(store.document.annotations[0].kind == .freehand)
+
+        store.undo()
+        #expect(store.document.annotations.isEmpty)
+
+        // 2. Two-stroke Cross (✕) merges previous stroke; 1st undo restores both raw strokes
+        let s1Start = CGPoint(x: 60, y: 60), s1End = CGPoint(x: 140, y: 140)
+        engine.begin(at: s1Start, in: store) { _ in }
+        for step in 1...10 {
+            let t = Double(step) / 10.0
+            engine.update(to: CGPoint(x: s1Start.x + (s1End.x - s1Start.x) * t, y: s1Start.y + (s1End.y - s1Start.y) * t), square: false, in: store)
+        }
+        engine.finish(in: store, isInlineTextActive: false)
+        #expect(store.document.annotations.count == 1)
+
+        let s2Start = CGPoint(x: 140, y: 60), s2End = CGPoint(x: 60, y: 140)
+        engine.begin(at: s2Start, in: store) { _ in }
+        for step in 1...10 {
+            let t = Double(step) / 10.0
+            engine.update(to: CGPoint(x: s2Start.x + (s2End.x - s2Start.x) * t, y: s2Start.y + (s2End.y - s2Start.y) * t), square: false, in: store)
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        engine.finish(in: store, isInlineTextActive: false)
+
+        #expect(store.document.annotations.count == 1)
+        #expect(store.document.annotations[0].kind == .freehand)
+        #expect(store.document.annotations[0].extraStrokes.count == 1)
+
+        store.undo()
+        #expect(store.document.annotations.count == 2)
+    }
+
+    @Test
+    func curvedArrowMidpointHandleAndDoubleClickStraighten() throws {
+        let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 400, height: 300), scale: 1))
+        let arrow = Annotation(kind: .arrow, start: CGPoint(x: 50, y: 150), end: CGPoint(x: 250, y: 150))
+        store.addAnnotation(arrow)
+        store.selectTool(.select)
+        store.selectAnnotation(id: arrow.id)
+
+        let engine = CanvasInteractionEngine(
+            supportsCropAndEffects: true,
+            docToView: { NSPoint(x: $0.x, y: 300 - $0.y) },
+            docRectToView: { NSRect(x: $0.minX, y: 300 - $0.maxY, width: $0.width, height: $0.height) },
+            zoomProvider: { 1.0 }
+        )
+
+        // Drag midpoint upward to y=90
+        engine.begin(at: CGPoint(x: 150, y: 150), in: store) { _ in }
+        engine.update(to: CGPoint(x: 150, y: 90), square: false, in: store)
+        engine.finish(in: store, isInlineTextActive: false)
+
+        let bent = try #require(store.document.annotations.first)
+        #expect(bent.controlPoint != nil)
+
+        // Double-click at curved midpoint (150, 90) straightens it
+        let handled = engine.handleDoubleClick(at: CGPoint(x: 150, y: 90), in: store)
+        #expect(handled)
+        #expect(store.document.annotations[0].controlPoint == nil)
+
+        // Undo restores curved state
+        store.undo()
+        #expect(store.document.annotations[0].controlPoint != nil)
+    }
 }

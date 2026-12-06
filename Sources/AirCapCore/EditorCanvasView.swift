@@ -95,7 +95,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     private var tiledBaseView: TiledBaseImageView?
     private var vectorOverlayView: ViewportVectorOverlayView?
     private var boundsObserver: NSObjectProtocol?
-    private lazy var interactionEngine = CanvasInteractionEngine(supportsCropAndEffects: true, docToView: { [weak self] in self?.viewPoint($0) ?? .zero }, docRectToView: { [weak self] in self?.viewRect($0) ?? .zero }, zoomProvider: { [weak self] in self?.store?.zoom ?? 1.0 })
+    private lazy var interactionEngine = CanvasInteractionEngine(supportsCropAndEffects: true, docToView: { [weak self] in self?.viewPoint($0) ?? .zero }, docRectToView: { [weak self] in self?.viewRect($0) ?? .zero }, zoomProvider: { [weak self] in self?.store?.zoom ?? 1.0 }, onCanvasNeedsDisplay: { [weak self] in self?.invalidateCanvas() })
     private lazy var textSession = InlineTextSession(hostView: self, storeProvider: { [weak self] in self?.store }, docToView: { [weak self] in self?.viewPoint($0) ?? .zero }, containerBounds: { [weak self] in self?.bounds ?? .zero }, zoomProvider: { [weak self] in self?.store?.zoom ?? 1.0 }, onNeedsDisplay: { [weak self] in self?.invalidateCanvas() })
 
     isolated deinit {
@@ -268,6 +268,9 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         let pt = documentPoint(event)
         if event.clickCount == 2, store.tool != .crop, let text = store.document.hitTestAnnotation(at: pt, matching: .text) {
             store.selectAnnotation(id: text.id); textSession.begin(text, isDraft: false); return
+        }
+        if event.clickCount == 2, interactionEngine.handleDoubleClick(at: pt, in: store) {
+            invalidateCanvas(); return
         }
         interactionEngine.begin(at: pt, in: store, optionClone: event.modifierFlags.contains(.option)) { [weak self] in self?.textSession.begin($0, isDraft: true) }
         needsDisplay = true

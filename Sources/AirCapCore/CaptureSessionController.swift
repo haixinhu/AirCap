@@ -307,7 +307,8 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         supportsCropAndEffects: false,
         docToView: { [weak self] p in guard let self, let s = self.selection else { return .zero }; return NSPoint(x: s.minX + p.x, y: s.maxY - p.y) },
         docRectToView: { [weak self] r in guard let self, let s = self.selection else { return .zero }; return NSRect(x: s.minX + r.minX, y: s.maxY - r.maxY, width: r.width, height: r.height) },
-        zoomProvider: { 1.0 }
+        zoomProvider: { 1.0 },
+        onCanvasNeedsDisplay: { [weak self] in self?.invalidateAnnotationOverlay() }
     )
     private lazy var textSession = InlineTextSession(
         hostView: self, storeProvider: { [weak self] in self?.editor },
@@ -618,7 +619,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         guard let captured = capturedResult, let editor else { return }; textSession.commit(); onCompleteOutcome?(make(captured, editor))
     }
     func teardownInlineAnnotation() {
-        cancellables.removeAll(); qrTask?.cancel(); qrTask = nil; liveTextController.tearDown(); translationInspector.close(); textSession.close(); interactionEngine.reset()
+        cancellables.removeAll(); qrTask?.cancel(); qrTask = nil; liveTextController.tearDown(); translationInspector.close(); textSession.close(); interactionEngine.reset(clearFreehandMemory: true)
         editor?.onCommitInlineText = nil; editor?.onCancelInlineText = nil; toolbarHost?.removeFromSuperview(); toolbarHost = nil
         sizeBadgeHost?.removeFromSuperview(); sizeBadgeHost = nil
     }
@@ -692,6 +693,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         let pt = docPoint(local, in: selection, docSize: editor.document.canvasSize)
         if event.clickCount == 2 {
             if let textAnn = editor.document.hitTestAnnotation(at: pt, matching: .text) { editor.selectAnnotation(id: textAnn.id); textSession.begin(textAnn, isDraft: false); return }
+            if interactionEngine.handleDoubleClick(at: pt, in: editor) { invalidateAnnotationOverlay(); return }
             if editor.tool == .select { onCompleteOutcome?(.copy(capturedResult, editor)); return }
         }
         interactionEngine.begin(at: pt, in: editor, optionClone: event.modifierFlags.contains(.option)) { [weak self] in self?.textSession.begin($0, isDraft: true) }

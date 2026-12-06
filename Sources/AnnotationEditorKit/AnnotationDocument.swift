@@ -105,7 +105,9 @@ public struct AnnotationDocument: Sendable {
                 copy.start = CGPoint(x: oldSize.height - ann.start.y, y: ann.start.x)
                 copy.end = CGPoint(x: oldSize.height - ann.end.y, y: ann.end.x)
             }
+            copy.controlPoint = ann.controlPoint.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) }
             copy.points = ann.points.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) }
+            copy.extraStrokes = ann.extraStrokes.map { $0.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) } }
             return copy
         }
         image = rotated
@@ -127,31 +129,61 @@ public struct AnnotationDocument: Sendable {
         annotations = annotations.flatMap { ann -> [Annotation] in
             switch ann.kind {
             case .freehand:
-                guard !ann.points.isEmpty else { return [] }
-                if ann.points.count == 1 {
-                    guard rect.contains(ann.points[0]) else { return [] }
-                    var c = ann; c.translate(by: delta); return [c]
-                }
-                var segments: [[CGPoint]] = [], run: [CGPoint] = []
-                for idx in 0..<(ann.points.count - 1) {
-                    if let clipped = Self.clipSegment(ann.points[idx], ann.points[idx + 1], to: rect) {
-                        if let last = run.last, hypot(last.x - clipped.0.x, last.y - clipped.0.y) < 0.001 {
-                            run.append(clipped.1)
-                        } else {
-                            if run.count >= 2 { segments.append(run) }
-                            run = [clipped.0, clipped.1]
-                        }
-                    } else {
-                        if run.count >= 2 { segments.append(run) }
-                        run = []
+                if ann.extraStrokes.isEmpty {
+                    guard !ann.points.isEmpty else { return [] }
+                    if ann.points.count == 1 {
+                        guard rect.contains(ann.points[0]) else { return [] }
+                        var c = ann; c.translate(by: delta); return [c]
                     }
-                }
-                if run.count >= 2 { segments.append(run) }
-                return segments.enumerated().map { idx, pts in
-                    let t = pts.map { CGPoint(x: $0.x + delta.dx, y: $0.y + delta.dy) }
-                    return Annotation(id: idx == 0 ? ann.id : UUID(), kind: .freehand, start: t[0], end: t[t.count - 1], color: ann.color, lineWidth: ann.lineWidth, text: ann.text, textSize: ann.textSize, points: t, dimOpacity: ann.dimOpacity, counterNumber: ann.counterNumber, blurIntensity: ann.blurIntensity, magnification: ann.magnification, effectShape: ann.effectShape, textBackground: ann.textBackground)
+                    let segments = Self.clipPolyline(ann.points, to: rect, delta: delta)
+                    return segments.enumerated().map { idx, t in
+                        Annotation(id: idx == 0 ? ann.id : UUID(), kind: .freehand, start: t[0], end: t[t.count - 1], color: ann.color, lineWidth: ann.lineWidth, text: ann.text, textSize: ann.textSize, points: t, dimOpacity: ann.dimOpacity, counterNumber: ann.counterNumber, blurIntensity: ann.blurIntensity, magnification: ann.magnification, effectShape: ann.effectShape, textBackground: ann.textBackground)
+                    }
+                } else {
+                    let allStrokes = ([ann.points] + ann.extraStrokes).filter { !$0.isEmpty }
+                    let surviving = allStrokes.flatMap { stroke -> [[CGPoint]] in
+                        if stroke.count == 1 {
+                            return rect.contains(stroke[0]) ? [[CGPoint(x: stroke[0].x + delta.dx, y: stroke[0].y + delta.dy)]] : []
+                        }
+                        return Self.clipPolyline(stroke, to: rect, delta: delta)
+                    }
+                    guard let firstStroke = surviving.first, let firstPt = firstStroke.first, let lastPt = surviving.last?.last else { return [] }
+                    var c = ann
+                    c.points = firstStroke
+                    c.extraStrokes = Array(surviving.dropFirst())
+                    c.start = firstPt
+                    c.end = lastPt
+                    return [c]
                 }
             case .arrow:
+                if let cp = ann.controlPoint {
+                    let steps = 64
+                    let samples = ArrowGeometry.sampleCurve(start: ann.start, controlPoint: cp, end: ann.end, steps: steps)
+                    var tMin: Double?
+                    var tMax: Double?
+                    for idx in 0..<steps {
+                        let p0 = samples[idx], p1 = samples[idx + 1]
+                        guard let clipped = Self.clipSegment(p0, p1, to: rect) else { continue }
+                        let segDx = p1.x - p0.x, segDy = p1.y - p0.y
+                        let segLenSq = segDx * segDx + segDy * segDy
+                        let u0 = segLenSq > 1e-12 ? max(0, min(1, ((clipped.0.x - p0.x) * segDx + (clipped.0.y - p0.y) * segDy) / segLenSq)) : 0
+                        let u1 = segLenSq > 1e-12 ? max(0, min(1, ((clipped.1.x - p0.x) * segDx + (clipped.1.y - p0.y) * segDy) / segLenSq)) : 1
+                        let gt0 = (Double(idx) + u0) / Double(steps)
+                        let gt1 = (Double(idx) + u1) / Double(steps)
+                        tMin = tMin.map { min($0, gt0) } ?? gt0
+                        tMax = tMax.map { max($0, gt1) } ?? gt1
+                    }
+                    guard let a = tMin, let b = tMax, b > a + 1e-4 else { return [] }
+                    let sub = ArrowGeometry.subcurve(start: ann.start, controlPoint: cp, end: ann.end, t0: a, t1: b)
+                    let clampedStart = CGPoint(x: max(rect.minX, min(rect.maxX, sub.start.x)), y: max(rect.minY, min(rect.maxY, sub.start.y)))
+                    let clampedEnd = CGPoint(x: max(rect.minX, min(rect.maxX, sub.end.x)), y: max(rect.minY, min(rect.maxY, sub.end.y)))
+                    guard hypot(clampedEnd.x - clampedStart.x, clampedEnd.y - clampedStart.y) >= 1.0 else { return [] }
+                    var c = ann
+                    c.start = CGPoint(x: clampedStart.x + delta.dx, y: clampedStart.y + delta.dy)
+                    c.controlPoint = CGPoint(x: sub.controlPoint.x + delta.dx, y: sub.controlPoint.y + delta.dy)
+                    c.end = CGPoint(x: clampedEnd.x + delta.dx, y: clampedEnd.y + delta.dy)
+                    return [c]
+                }
                 guard let clipped = Self.clipSegment(ann.start, ann.end, to: rect), hypot(clipped.1.x - clipped.0.x, clipped.1.y - clipped.0.y) >= 1.0 else { return [] }
                 var c = ann
                 c.start = CGPoint(x: clipped.0.x + delta.dx, y: clipped.0.y + delta.dy)
@@ -208,6 +240,28 @@ public struct AnnotationDocument: Sendable {
         image = src.image
         backdrop = adaptedBackdrop
         uncroppedSource = nil
+    }
+
+    private static func clipPolyline(_ pts: [CGPoint], to rect: CGRect, delta: CGVector) -> [[CGPoint]] {
+        guard pts.count >= 2 else { return [] }
+        var segments: [[CGPoint]] = [], run: [CGPoint] = []
+        for idx in 0..<(pts.count - 1) {
+            if let clipped = clipSegment(pts[idx], pts[idx + 1], to: rect) {
+                if let last = run.last, hypot(last.x - clipped.0.x, last.y - clipped.0.y) < 0.001 {
+                    run.append(clipped.1)
+                } else {
+                    if run.count >= 2 { segments.append(run) }
+                    run = [clipped.0, clipped.1]
+                }
+            } else {
+                if run.count >= 2 { segments.append(run) }
+                run = []
+            }
+        }
+        if run.count >= 2 { segments.append(run) }
+        return segments.map { seg in
+            seg.map { CGPoint(x: $0.x + delta.dx, y: $0.y + delta.dy) }
+        }
     }
 
     private static func clipSegment(_ p0: CGPoint, _ p1: CGPoint, to rect: CGRect) -> (CGPoint, CGPoint)? {
