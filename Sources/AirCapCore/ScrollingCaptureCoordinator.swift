@@ -563,8 +563,15 @@ public final class ScrollingCaptureCoordinator {
 
     private func applyUIUpdate(progress: ScrollingStitchProgress, thumbnail: CGImage?) {
         let prevPhase = hudModel?.phase
+        let prevExtended = hudModel?.hasExtendedContent ?? false
         hudModel?.applyProgress(progress, thumbnailImage: thumbnail)
         borderPanel?.borderView.isWarning = hudModel?.isWarning ?? false
+        if !prevExtended, hudModel?.hasExtendedContent == true {
+            HapticFeedback.alignment()
+        }
+        if prevPhase != .heightLimitReached, hudModel?.phase == .heightLimitReached {
+            HapticFeedback.levelChange()
+        }
         if thumbnail != nil || hudModel?.phase != prevPhase {
             repositionHUDIfNeeded()
         }

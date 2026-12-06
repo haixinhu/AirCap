@@ -107,8 +107,12 @@ final class CaptureSessionController {
     }
 
     private func updateHoveredWindow() {
+        let prevID = hoveredWindow?.id
         let mouse = NSEvent.mouseLocation, ph = NSScreen.screens.first?.frame.height ?? 0, pt = CGPoint(x: mouse.x, y: ph - mouse.y)
         hoveredWindow = windows.first { CGRect(x: $0.frame.x, y: $0.frame.y, width: $0.frame.width, height: $0.frame.height).contains(pt) }
+        if let nextID = hoveredWindow?.id, nextID != prevID {
+            HapticFeedback.alignment()
+        }
         for view in areaViews {
             view.hoveredWindowRect = hoveredWindow.map { NSRect(x: $0.frame.x - view.snapshot.cgFrame.x, y: view.snapshot.cgFrame.height - ($0.frame.y - view.snapshot.cgFrame.y) - $0.frame.height, width: $0.frame.width, height: $0.frame.height) }
             view.useRGBFormat = useRGBColorFormat; view.needsDisplay = true
@@ -536,9 +540,25 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         if event.keyCode == 36 || event.keyCode == 76 { onCompleteOutcome?(.copy(capturedResult, editor)); return true }
         if event.modifierFlags.contains(.command), let chars = event.charactersIgnoringModifiers?.lowercased() {
             if chars == "z" { if event.modifierFlags.contains(.shift) { editor.redo() } else { editor.undo() }; invalidateAnnotationOverlay(); return true }
+            if chars == "d" { _ = editor.duplicateSelectedAnnotation(); invalidateAnnotationOverlay(); return true }
             if chars == "s" { onCompleteOutcome?(.save(capturedResult, editor)); return true }
         }
         if event.keyCode == 51 || event.keyCode == 117 { editor.deleteSelected(); invalidateAnnotationOverlay(); return true }
+        if editor.selectedID != nil {
+            let step = event.modifierFlags.contains(.shift) ? 10.0 : 1.0
+            let delta: (Double, Double)? = switch event.keyCode {
+            case 123: (-step, 0)
+            case 124: (step, 0)
+            case 125: (0, step)
+            case 126: (0, -step)
+            default: nil
+            }
+            if let delta {
+                editor.nudgeSelectedAnnotation(dx: delta.0, dy: delta.1)
+                invalidateAnnotationOverlay()
+                return true
+            }
+        }
         if canAdjustSelection, let selection {
             let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
             let delta: CGPoint? = switch event.keyCode { case 123, 0: CGPoint(x: -step, y: 0); case 124, 2: CGPoint(x: step, y: 0); case 125, 1: CGPoint(x: 0, y: -step); case 126, 13: CGPoint(x: 0, y: step); default: nil }
@@ -585,7 +605,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             if let textAnn = editor.document.hitTestAnnotation(at: pt, matching: .text) { editor.selectAnnotation(id: textAnn.id); textSession.begin(textAnn, isDraft: false); return }
             if editor.tool == .select { onCompleteOutcome?(.copy(capturedResult, editor)); return }
         }
-        interactionEngine.begin(at: pt, in: editor) { [weak self] in self?.textSession.begin($0, isDraft: true) }
+        interactionEngine.begin(at: pt, in: editor, optionClone: event.modifierFlags.contains(.option)) { [weak self] in self?.textSession.begin($0, isDraft: true) }
         layoutToolbar(for: selection, recomputeSize: true); invalidateAnnotationOverlay()
     }
 
@@ -601,7 +621,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             self.selection = next; layoutToolbar(for: next, recomputeSize: false); updateSizeBadgeOverlay(for: next); syncSelectionLayers(redrawAnnotations: false); return
         case .none: break
         }
-        interactionEngine.update(to: docPoint(local, in: selection, docSize: editor.document.canvasSize), square: event.modifierFlags.contains(.shift), in: editor)
+        interactionEngine.update(to: docPoint(local, in: selection, docSize: editor.document.canvasSize), square: event.modifierFlags.contains(.shift), bypassSnap: event.modifierFlags.contains(.command), in: editor)
         invalidateAnnotationOverlay()
     }
 

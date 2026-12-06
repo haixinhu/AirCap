@@ -477,4 +477,57 @@ struct UIInvariantTests {
         store.applyLiveShapeFill()
         #expect(store.document.annotations.first(where: { $0.id == hollow.id })?.isFilled == true)
     }
+
+    @Test
+    func annotationDuplicateOptionCloneAndKeyboardNudgeSupportUndo() throws {
+        let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 500, height: 400), scale: 1))
+        store.selectTool(.counter)
+        let c1 = store.addCounter(at: CGPoint(x: 60, y: 60))
+        #expect(c1.counterNumber == 1)
+
+        // Duplicate selected counter (⌘D) -> increments counter number, offsets (+16,+16), selects copy, supports Undo
+        store.selectAnnotation(id: c1.id)
+        let c2 = try #require(store.duplicateSelectedAnnotation())
+        #expect(c2.id != c1.id)
+        #expect(c2.counterNumber == 2)
+        #expect(abs(c2.bounds.minX - (c1.bounds.minX + 16)) < 1e-6)
+        #expect(store.selectedID == c2.id)
+
+        store.undo()
+        #expect(store.document.annotations.count == 1)
+        #expect(store.document.annotations.first?.id == c1.id)
+
+        // Keyboard nudge (1pt & Shift 10pt) + Undo
+        store.selectAnnotation(id: c1.id)
+        store.nudgeSelectedAnnotation(dx: 1, dy: 0)
+        #expect(abs((store.document.annotations.first?.bounds.minX ?? 0) - (c1.bounds.minX + 1)) < 1e-6)
+        store.nudgeSelectedAnnotation(dx: -10, dy: 10)
+        #expect(abs((store.document.annotations.first?.bounds.minX ?? 0) - (c1.bounds.minX - 9)) < 1e-6)
+        store.undo()
+        #expect(abs((store.document.annotations.first?.bounds.minX ?? 0) - (c1.bounds.minX + 1)) < 1e-6)
+
+        // Option + drag cloning via CanvasInteractionEngine
+        let rect = Annotation(kind: .rectangle, start: CGPoint(x: 150, y: 100), end: CGPoint(x: 230, y: 160))
+        store.addAnnotation(rect)
+        store.selectTool(.select)
+        let engine = CanvasInteractionEngine(
+            supportsCropAndEffects: true,
+            docToView: { NSPoint(x: $0.x, y: 400 - $0.y) },
+            docRectToView: { NSRect(x: $0.minX, y: 400 - $0.maxY, width: $0.width, height: $0.height) },
+            zoomProvider: { 1.0 }
+        )
+        let countBeforeClone = store.document.annotations.count
+        engine.begin(at: CGPoint(x: 170, y: 100), in: store, optionClone: true) { _ in }
+        engine.update(to: CGPoint(x: 230, y: 150), square: false, bypassSnap: true, in: store)
+        engine.finish(in: store, isInlineTextActive: false)
+
+        #expect(store.document.annotations.count == countBeforeClone + 1)
+        #expect(store.document.annotations.first(where: { $0.id == rect.id })?.start == CGPoint(x: 150, y: 100))
+        let clonedRect = try #require(store.document.annotations.last)
+        #expect(clonedRect.id != rect.id)
+        #expect(abs(clonedRect.start.x - 210) < 1e-6 && abs(clonedRect.start.y - 150) < 1e-6)
+
+        store.undo()
+        #expect(store.document.annotations.count == countBeforeClone)
+    }
 }

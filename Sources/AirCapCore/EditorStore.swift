@@ -75,6 +75,7 @@ public final class EditorStore: ObservableObject {
     private var isSyncingSelection = false
     public private(set) var isAutoFitZoom = true
     private var lastViewportSize: CGSize = .zero
+    private var lastZoomHapticTime: ContinuousClock.Instant?
 
     public var isTallImage: Bool { document.image.height > 8192 || document.image.width > 8192 }
     var maxAutoFitZoom: Double { min(3.0, max(2.0, document.scale * 1.5)) }
@@ -125,7 +126,20 @@ public final class EditorStore: ObservableObject {
     }
 
     func stepZoom(by delta: Double) { setZoom(zoom + delta) }
-    func setZoom(_ value: Double) { isAutoFitZoom = false; zoom = min(4.0, max(0.25, value)); bumpRevision() }
+    func setZoom(_ value: Double) {
+        let prev = zoom
+        let clamped = min(4.0, max(0.25, value))
+        isAutoFitZoom = false
+        zoom = clamped
+        if (prev < 1.0 && clamped >= 1.0) || (prev > 1.0 && clamped <= 1.0) {
+            let now = ContinuousClock.now
+            if lastZoomHapticTime == nil || lastZoomHapticTime!.duration(to: now) >= .milliseconds(250) {
+                lastZoomHapticTime = now
+                HapticFeedback.alignment()
+            }
+        }
+        bumpRevision()
+    }
     public func setZoomPercentage(_ percent: Double) { setZoom(percent / 100.0) }
     public func multiplyZoom(by factor: Double) { setZoom(zoom * factor) }
     private func reapplyAutoFitIfNeeded() { if isAutoFitZoom, lastViewportSize.width > 40, lastViewportSize.height > 40 { updateAutoFit(for: lastViewportSize) } }
@@ -485,6 +499,43 @@ public final class EditorStore: ObservableObject {
         nextCounterValue = next
         if let b = document.backdrop { backdropPadding = b.padding } else { isBackdropPanelActive = false }
         reapplyAutoFitIfNeeded(); bumpRevision()
+    }
+
+    @discardableResult
+    public func duplicateSelectedAnnotation(offset: CGVector = CGVector(dx: 16, dy: 16)) -> Annotation? {
+        commitPendingInlineTextIfNeeded()
+        guard let sel = selectedAnnotation else { return nil }
+        let nextNum = sel.kind == .counter ? document.nextCounterNumber() : sel.counterNumber
+        var clone = sel.duplicated(counterNumber: nextNum)
+        let canvas = CGRect(origin: .zero, size: document.canvasSize)
+        let b = sel.bounds
+        let dx = (b.maxX + offset.dx > canvas.maxX && b.minX - offset.dx >= canvas.minX) ? -offset.dx : offset.dx
+        let dy = (b.maxY + offset.dy > canvas.maxY && b.minY - offset.dy >= canvas.minY) ? -offset.dy : offset.dy
+        let clampedDX = max(canvas.minX - b.minX, min(canvas.maxX - b.maxX, dx))
+        let clampedDY = max(canvas.minY - b.minY, min(canvas.maxY - b.maxY, dy))
+        clone.translate(by: CGVector(dx: clampedDX, dy: clampedDY))
+
+        commit {
+            document.annotations.append(clone)
+            if clone.kind == .counter {
+                pendingNextCounterValue = document.nextCounterNumber()
+            }
+        }
+        selectAnnotation(id: clone.id)
+        HapticFeedback.levelChange()
+        return clone
+    }
+
+    public func nudgeSelectedAnnotation(dx: Double, dy: Double) {
+        guard dx != 0 || dy != 0, let id = selectedID, let i = document.annotations.firstIndex(where: { $0.id == id }) else { return }
+        let canvas = CGRect(origin: .zero, size: document.canvasSize)
+        let b = document.annotations[i].bounds
+        let clampedDX = max(canvas.minX - b.minX, min(canvas.maxX - b.maxX, dx))
+        let clampedDY = max(canvas.minY - b.minY, min(canvas.maxY - b.maxY, dy))
+        guard clampedDX != 0 || clampedDY != 0 else { return }
+        commit {
+            document.annotations[i].translate(by: CGVector(dx: clampedDX, dy: clampedDY))
+        }
     }
 
     public func renderedImage() throws -> CGImage {

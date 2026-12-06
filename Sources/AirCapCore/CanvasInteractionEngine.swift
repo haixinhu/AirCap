@@ -12,10 +12,14 @@ final class CanvasInteractionEngine {
     private(set) var draggingID: UUID?
     private var activeResizeHandle: ResizeHandle?
     private var resizeOriginAnnotation: Annotation?
+    private var dragOriginAnnotation: Annotation?
     private var draggingArrowEndpoint: Bool?
     private(set) var creating = false
     private var changed = false
     var dragRect: CGRect?
+    private(set) var activeSnapGuides: [SnapGuideLine] = []
+    private var lastSnappedX: Double?
+    private var lastSnappedY: Double?
 
     init(supportsCropAndEffects: Bool, docToView: @escaping (CGPoint) -> NSPoint, docRectToView: @escaping (CGRect) -> NSRect, zoomProvider: @escaping () -> Double) {
         self.supportsCropAndEffects = supportsCropAndEffects
@@ -24,10 +28,29 @@ final class CanvasInteractionEngine {
 
     func reset() {
         dragStart = nil; dragLast = nil; draggingID = nil; activeResizeHandle = nil
-        resizeOriginAnnotation = nil; draggingArrowEndpoint = nil; creating = false; changed = false; dragRect = nil
+        resizeOriginAnnotation = nil; dragOriginAnnotation = nil; draggingArrowEndpoint = nil
+        creating = false; changed = false; dragRect = nil
+        activeSnapGuides = []; lastSnappedX = nil; lastSnappedY = nil
     }
 
-    func begin(at point: CGPoint, in store: EditorStore, onStartDraftText: (Annotation) -> Void) {
+    private func selectOrOptionClone(_ hit: Annotation, optionClone: Bool, in store: EditorStore) {
+        if optionClone {
+            let nextNum = hit.kind == .counter ? store.document.nextCounterNumber() : hit.counterNumber
+            let clone = hit.duplicated(counterNumber: nextNum)
+            store.document.annotations.append(clone)
+            store.selectAnnotation(id: clone.id)
+            draggingID = clone.id
+            dragOriginAnnotation = clone
+            changed = true
+            HapticFeedback.levelChange()
+        } else {
+            store.selectAnnotation(id: hit.id)
+            draggingID = hit.id
+            dragOriginAnnotation = hit
+        }
+    }
+
+    func begin(at point: CGPoint, in store: EditorStore, optionClone: Bool = false, onStartDraftText: (Annotation) -> Void) {
         guard !store.isBackdropPanelActive else { return }
         store.beginGesture(); changed = false; dragStart = point; dragLast = point
 
@@ -42,12 +65,16 @@ final class CanvasInteractionEngine {
         }
 
         if store.tool == .select {
-            let hit = store.document.hitTestAnnotation(at: point)
-            store.selectAnnotation(id: hit?.id); draggingID = hit?.id; return
+            if let hit = store.document.hitTestAnnotation(at: point) {
+                selectOrOptionClone(hit, optionClone: optionClone, in: store)
+                return
+            }
+            store.selectAnnotation(id: nil); draggingID = nil; return
         }
         if store.tool == .text {
             if let hit = store.document.hitTestForegroundAnnotation(at: point) {
-                store.selectAnnotation(id: hit.id); draggingID = hit.id; return
+                selectOrOptionClone(hit, optionClone: optionClone, in: store)
+                return
             }
             store.endGesture(changed: false)
             draggingID = nil; onStartDraftText(store.beginDraftTextAnnotation(at: point)); return
@@ -57,7 +84,8 @@ final class CanvasInteractionEngine {
         case .select, .text: break
         case .counter:
             if let hit = store.document.hitTestForegroundAnnotation(at: point) {
-                store.selectAnnotation(id: hit.id); draggingID = hit.id; return
+                selectOrOptionClone(hit, optionClone: optionClone, in: store)
+                return
             }
             store.endGesture(changed: false)
             draggingID = store.addCounter(at: point).id; creating = true
@@ -68,7 +96,8 @@ final class CanvasInteractionEngine {
             store.document.annotations.append(ann); store.selectedID = ann.id; draggingID = ann.id; creating = true
         case .arrow, .rectangle, .ellipse:
             if let hit = store.document.hitTestForegroundAnnotation(at: point) {
-                store.selectAnnotation(id: hit.id); draggingID = hit.id; return
+                selectOrOptionClone(hit, optionClone: optionClone, in: store)
+                return
             }
             let kind: AnnotationKind = switch store.tool {
             case .arrow: .arrow; case .rectangle: .rectangle; default: .ellipse
@@ -81,7 +110,8 @@ final class CanvasInteractionEngine {
             case .blur: .blur; case .magnifier: .magnifier; default: .spotlight
             }
             if let hit = store.document.hitTestAnnotation(at: point, matching: kind) {
-                store.selectAnnotation(id: hit.id); draggingID = hit.id; return
+                selectOrOptionClone(hit, optionClone: optionClone, in: store)
+                return
             }
             let shape: EffectShape? = kind == .magnifier ? store.magnifierShape : (kind == .spotlight ? store.spotlightShape : nil)
             let ann = Annotation(kind: kind, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, dimOpacity: store.spotlightDimOpacity, blurIntensity: store.blurIntensity, magnification: store.magnification, effectShape: shape)
@@ -89,7 +119,7 @@ final class CanvasInteractionEngine {
         }
     }
 
-    func update(to point: CGPoint, square: Bool, in store: EditorStore) {
+    func update(to point: CGPoint, square: Bool, bypassSnap: Bool = false, in store: EditorStore) {
         defer { dragLast = point }
         if supportsCropAndEffects, store.tool == .crop, let dragStart {
             let inset = store.document.backdrop?.padding ?? 0
@@ -135,6 +165,30 @@ final class CanvasInteractionEngine {
                 end = CGPoint(x: dragStart.x + (point.x >= dragStart.x ? side : -side), y: dragStart.y + (point.y >= dragStart.y ? side : -side))
             }
             store.document.annotations[i].end = end
+        } else if let origin = dragOriginAnnotation, let dragStart {
+            var moved = origin
+            moved.translate(by: CGVector(dx: point.x - dragStart.x, dy: point.y - dragStart.y))
+            if !bypassSnap {
+                let inset = store.document.backdrop?.padding ?? 0
+                let contentRect = CGRect(origin: CGPoint(x: inset, y: inset), size: store.document.baseCanvasSize)
+                let otherBounds = store.document.annotations.compactMap { $0.id == draggingID ? nil : $0.visualBounds }
+                let threshold = 6.0 / max(0.25, zoomProvider())
+                let snap = CanvasSnapGeometry.snapTranslation(for: moved.visualBounds, contentRect: contentRect, otherBounds: otherBounds, threshold: threshold)
+                moved.translate(by: snap.delta)
+                activeSnapGuides = snap.guides
+                let snapX = snap.guides.first(where: { $0.axis == .vertical })?.position
+                let snapY = snap.guides.first(where: { $0.axis == .horizontal })?.position
+                if (snapX != nil && snapX != lastSnappedX) || (snapY != nil && snapY != lastSnappedY) {
+                    HapticFeedback.alignment()
+                }
+                lastSnappedX = snapX
+                lastSnappedY = snapY
+            } else {
+                activeSnapGuides = []
+                lastSnappedX = nil
+                lastSnappedY = nil
+            }
+            store.document.annotations[i] = moved
         } else if let dragLast {
             store.document.annotations[i].translate(by: CGVector(dx: point.x - dragLast.x, dy: point.y - dragLast.y))
         }
@@ -156,6 +210,27 @@ final class CanvasInteractionEngine {
     }
 
     func drawHandles(for store: EditorStore) {
+        if !activeSnapGuides.isEmpty {
+            NSGraphicsContext.saveGraphicsState()
+            for guide in activeSnapGuides {
+                let p = NSBezierPath()
+                switch guide.axis {
+                case .vertical:
+                    p.move(to: docToView(CGPoint(x: guide.position, y: guide.start)))
+                    p.line(to: docToView(CGPoint(x: guide.position, y: guide.end)))
+                case .horizontal:
+                    p.move(to: docToView(CGPoint(x: guide.start, y: guide.position)))
+                    p.line(to: docToView(CGPoint(x: guide.end, y: guide.position)))
+                }
+                p.lineWidth = 1.0
+                if !guide.isCanvasCenter {
+                    p.setLineDash([4, 3], count: 2, phase: 0)
+                }
+                NSColor.controlAccentColor.withAlphaComponent(guide.isCanvasCenter ? 0.85 : 0.65).setStroke()
+                p.stroke()
+            }
+            NSGraphicsContext.restoreGraphicsState()
+        }
         guard let sel = store.document.annotations.first(where: { $0.id == store.selectedID }) else { return }
         NSColor.controlAccentColor.setFill()
         if sel.kind == .arrow {

@@ -258,13 +258,13 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         if event.clickCount == 2, store.tool != .crop, let text = store.document.hitTestAnnotation(at: pt, matching: .text) {
             store.selectAnnotation(id: text.id); textSession.begin(text, isDraft: false); return
         }
-        interactionEngine.begin(at: pt, in: store) { [weak self] in self?.textSession.begin($0, isDraft: true) }
+        interactionEngine.begin(at: pt, in: store, optionClone: event.modifierFlags.contains(.option)) { [weak self] in self?.textSession.begin($0, isDraft: true) }
         needsDisplay = true
     }
 
     public override func mouseDragged(with event: NSEvent) {
         guard !store.isLiveTextActive && !store.isTranslationActive else { return }
-        interactionEngine.update(to: documentPoint(event), square: event.modifierFlags.contains(.shift), in: store); invalidateCanvas()
+        interactionEngine.update(to: documentPoint(event), square: event.modifierFlags.contains(.shift), bypassSnap: event.modifierFlags.contains(.command), in: store); invalidateCanvas()
     }
     public override func mouseUp(with event: NSEvent) {
         guard !store.isLiveTextActive && !store.isTranslationActive else { return }
@@ -297,6 +297,20 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
 
     public override func keyDown(with event: NSEvent) {
         if textSession.isActive { return }
+        if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "d" {
+            _ = store.duplicateSelectedAnnotation(); invalidateCanvas(); return
+        }
+        if store.selectedID != nil {
+            let step = event.modifierFlags.contains(.shift) ? 10.0 : 1.0
+            let delta: (Double, Double)? = switch event.keyCode {
+            case 123: (-step, 0)
+            case 124: (step, 0)
+            case 125: (0, step)
+            case 126: (0, -step)
+            default: nil
+            }
+            if let delta { store.nudgeSelectedAnnotation(dx: delta.0, dy: delta.1); invalidateCanvas(); return }
+        }
         if let sel = store.document.annotations.first(where: { $0.id == store.selectedID }), sel.kind == .spotlight, let ch = event.charactersIgnoringModifiers, ch.count == 1, let key = Int(ch) {
             store.applySpotlightOpacity(key); return
         }

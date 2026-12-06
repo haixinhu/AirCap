@@ -110,6 +110,27 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         points = points.map { CGPoint(x: $0.x + delta.dx, y: $0.y + delta.dy) }
     }
 
+    public func duplicated(newID: UUID = UUID(), counterNumber overrideCounter: Int? = nil) -> Annotation {
+        Annotation(
+            id: newID,
+            kind: kind,
+            start: start,
+            end: end,
+            color: color,
+            lineWidth: lineWidth,
+            text: text,
+            textSize: textSize,
+            points: points,
+            dimOpacity: dimOpacity,
+            counterNumber: overrideCounter ?? counterNumber,
+            blurIntensity: blurIntensity,
+            magnification: magnification,
+            effectShape: effectShape,
+            isFilled: isFilled,
+            textBackground: textBackground
+        )
+    }
+
     private static func segmentDistance(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> Double {
         let dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy
         if len2 == 0 { return hypot(p.x - a.x, p.y - a.y) }
