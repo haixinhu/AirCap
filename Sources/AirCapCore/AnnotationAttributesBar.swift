@@ -85,9 +85,13 @@ struct AnnotationAttributesBar: View {
                     store.applyLiveMagnification(isEditing: $0)
                 }
                 LiquidGlassDivider()
-                GlassActionPillButton(symbol: "rectangle", title: "矩形", help: store.magnifierShape == .roundedRect ? "切换为圆形 / 椭圆放大镜" : "切换为圆角矩形放大镜", isLit: store.magnifierShape == .roundedRect) {
-                    store.magnifierShape = store.magnifierShape == .roundedRect ? .oval : .roundedRect
-                    store.applyLiveMagnifierShape()
+                GlassValueMenu(title: store.magnifierShape == .oval ? "圆形" : "矩形", help: "放大镜形状") {
+                    Button { store.magnifierShape = .oval; store.applyLiveMagnifierShape() } label: {
+                        if store.magnifierShape == .oval { Label("圆形 / 椭圆", systemImage: "checkmark") } else { Text("圆形 / 椭圆") }
+                    }
+                    Button { store.magnifierShape = .roundedRect; store.applyLiveMagnifierShape() } label: {
+                        if store.magnifierShape == .roundedRect { Label("圆角矩形", systemImage: "checkmark") } else { Text("圆角矩形") }
+                    }
                 }
 
             case .spotlight:
@@ -95,9 +99,13 @@ struct AnnotationAttributesBar: View {
                     store.applyLiveSpotlightOpacity(isEditing: $0)
                 }
                 LiquidGlassDivider()
-                GlassActionPillButton(symbol: "circle", title: "圆形", help: store.spotlightShape == .oval ? "切换为圆角矩形聚光灯" : "切换为圆形 / 椭圆聚光灯", isLit: store.spotlightShape == .oval) {
-                    store.spotlightShape = store.spotlightShape == .oval ? .roundedRect : .oval
-                    store.applyLiveSpotlightShape()
+                GlassValueMenu(title: store.spotlightShape == .oval ? "圆形" : "矩形", help: "聚光灯形状") {
+                    Button { store.spotlightShape = .roundedRect; store.applyLiveSpotlightShape() } label: {
+                        if store.spotlightShape == .roundedRect { Label("圆角矩形", systemImage: "checkmark") } else { Text("圆角矩形") }
+                    }
+                    Button { store.spotlightShape = .oval; store.applyLiveSpotlightShape() } label: {
+                        if store.spotlightShape == .oval { Label("圆形 / 椭圆", systemImage: "checkmark") } else { Text("圆形 / 椭圆") }
+                    }
                 }
 
             case .shape:

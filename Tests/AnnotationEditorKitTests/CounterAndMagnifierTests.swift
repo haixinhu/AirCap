@@ -179,9 +179,9 @@ func magnifierAndSpotlightSupportOvalAndRoundedRectShapes() async throws {
     let ovalBytes = try #require(CFDataGetBytePtr(#require(ovalMagImg.dataProvider?.data)))
     let rectBytes = try #require(CFDataGetBytePtr(#require(rectMagImg.dataProvider?.data)))
 
-    // Corner-near point (x = 24, y = 34) lies inside roundedRect rim/interior, outside oval rim
-    let cornerOff = 34 * ovalMagImg.bytesPerRow + 24 * 4
-    #expect(rectBytes[cornerOff] >= ovalBytes[cornerOff])
+    // Borderless floating lens on dark background must NOT draw a bright white rim at the edge
+    let edgeOff = 60 * ovalMagImg.bytesPerRow + 21 * 4
+    #expect(ovalBytes[edgeOff] < 90 && rectBytes[edgeOff] < 90)
 
     let rectSpot = Annotation(kind: .spotlight, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 100, y: 100), dimOpacity: 0.6)
     #expect(rectSpot.effectShape == .roundedRect)

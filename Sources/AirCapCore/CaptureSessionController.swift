@@ -194,6 +194,8 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     private var isAnnotating = false
     private var capturedResult: CapturedImage?, editor: EditorStore?, toolbarModel = InlineSelectionToolbarModel()
     private var toolbarHost: NSHostingView<InlineSelectionToolbar>?, qrTask: Task<Void, Never>?, cancellables: Set<AnyCancellable> = []
+    private let loupeModel = LoupeCardModel()
+    private var loupeHost: PassthroughLoupeHost?
     private let liveTextController = LiveTextOverlayController()
     private var hoveredTranslationBlockID: UUID?
     private enum DragMode { case none, move(NSPoint, NSRect), resize(SelectionEdgeHandle, NSPoint, NSRect) }
@@ -271,7 +273,10 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         }
         if let selection { NSColor.systemBlue.setStroke(); let b = NSBezierPath(rect: selection); b.lineWidth = 2; b.stroke() }
         else if mode == .interactiveArea, start == nil, let h = hoveredWindowRect?.intersection(bounds) { NSColor.systemBlue.setStroke(); let b = NSBezierPath(rect: h); b.lineWidth = 2.5; b.stroke() }
-        if let cursorPoint, window?.frame.contains(NSEvent.mouseLocation) == true { drawLoupe(at: cursorPoint) }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if !isAnnotating { loupeHost?.isHidden = true }
     }
 
     override func mouseMoved(with event: NSEvent) { handleHover(event) }
@@ -294,13 +299,13 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             if h != hoveredHandle || inside != isInsideSelection { hoveredHandle = h; isInsideSelection = inside; window?.invalidateCursorRects(for: self) }
             return
         }
-        cursorPoint = local; onHoverSelecting?(); needsDisplay = true
+        cursorPoint = local; onHoverSelecting?(); updateLoupeOverlay(); needsDisplay = true
     }
 
     override func mouseDown(with event: NSEvent) {
         if mode == .window { onWindowSelect?(); return }
         if isAnnotating { handleAnnotatingMouseDown(event); return }
-        start = convert(event.locationInWindow, from: nil); cursorPoint = start; selection = nil; needsDisplay = true
+        start = convert(event.locationInWindow, from: nil); cursorPoint = start; selection = nil; updateLoupeOverlay(); needsDisplay = true
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -311,6 +316,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         var w = abs(cur.x - start.x), h = abs(cur.y - start.y)
         if event.modifierFlags.contains(.shift) { w = max(w, h); h = w }
         selection = NSRect(x: cur.x >= start.x ? start.x : start.x - w, y: cur.y >= start.y ? start.y : start.y - h, width: w, height: h).intersection(bounds)
+        updateLoupeOverlay()
         needsDisplay = true
     }
 
@@ -338,6 +344,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
 
     func beginInlineAnnotation(captured: CapturedImage, rect: NSRect) {
         isAnnotating = true; capturedResult = captured; selection = rect
+        loupeHost?.isHidden = true
         let store = EditorStore(document: AnnotationDocument(image: captured.image, scale: captured.scale))
         store.zoom = 1.0; store.onCommitInlineText = { [weak self] in self?.textSession.commit() }; store.onCancelInlineText = { [weak self] in self?.textSession.cancel() }
         editor = store
@@ -359,11 +366,11 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         addSubview(host); toolbarHost = host; layoutToolbar(for: rect); window?.invalidateCursorRects(for: self); needsDisplay = true
 
         cancellables.removeAll()
-        store.$renderRevision.receive(on: RunLoop.main).sink { [weak self] _ in
+        store.$renderRevision.sink { [weak self] _ in
             self?.textSession.syncLifecycle(); self?.syncLiveTextOverlay(); self?.needsDisplay = true
         }.store(in: &cancellables)
         Publishers.Merge4(store.$tool.map { _ in () }, store.$selectedID.map { _ in () }, store.$isLiveTextActive.map { _ in () }, store.$isTranslationActive.map { _ in () })
-            .receive(on: RunLoop.main).sink { [weak self] in
+            .sink { [weak self] in
                 guard let self else { return }
                 if self.editor?.isTranslationActive != true { self.hoveredTranslationBlockID = nil }
                 self.textSession.syncLifecycle(); self.syncLiveTextOverlay(); self.window?.invalidateCursorRects(for: self); self.needsDisplay = true
@@ -498,104 +505,134 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         label.draw(at: NSPoint(x: badge.minX + 7, y: badge.minY + 3), withAttributes: attrs)
     }
 
-    private func drawLoupe(at point: NSPoint) {
+    private func updateLoupeOverlay() {
+        guard !isAnnotating, mode != .window,
+              let point = cursorPoint,
+              window?.frame.contains(NSEvent.mouseLocation) == true else {
+            loupeHost?.isHidden = true
+            return
+        }
         let sampled = sampleColorAtCursor() ?? SampledPixelColor(red: 0, green: 0, blue: 0)
-        let isDraggingSelection = selection != nil
+        let isDragging = selection != nil
         let label = selection.map { "\(Int(($0.width * snapshot.scale).rounded())) × \(Int(($0.height * snapshot.scale).rounded())) px" }
             ?? (useRGBFormat ? sampled.rgbString : sampled.hexString)
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let primaryInk = isDark ? NSColor.white : NSColor(white: 0.08, alpha: 1)
-        let secondaryInk = isDark ? NSColor.white.withAlphaComponent(0.62) : NSColor.black.withAlphaComponent(0.54)
+        let px = Int((point.x * snapshot.scale).rounded(.down))
+        let py = Int(((snapshot.cgFrame.height - point.y) * snapshot.scale).rounded(.down))
+        var patchImage: CGImage?
+        if let loupe = SelectionRectGeometry.loupeSample(pixelX: px, pixelY: py, imageWidth: snapshot.image.width, imageHeight: snapshot.image.height, radius: 5) {
+            patchImage = snapshot.image.cropping(to: CGRect(x: loupe.cropX, y: loupe.cropY, width: loupe.sampleWidth, height: loupe.sampleHeight))
+        }
 
-        let labelAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold), .foregroundColor: primaryInk]
-        let hintText = "C 复制 · Tab 切换" as NSString
-        let hintAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 9.5, weight: .medium), .foregroundColor: secondaryInk]
-        let labelSize = (label as NSString).size(withAttributes: labelAttrs)
-        let hintSize = hintText.size(withAttributes: hintAttrs)
+        loupeModel.patchImage = patchImage
+        loupeModel.swatchColor = Color(.sRGB, red: Double(sampled.red) / 255, green: Double(sampled.green) / 255, blue: Double(sampled.blue) / 255, opacity: 1)
+        loupeModel.label = label
+        loupeModel.showHint = !isDragging
 
-        let pad: CGFloat = 8
-        let lensSide: CGFloat = 112
-        let footerH: CGFloat = isDraggingSelection ? 24 : 38
-        let cardW = max(lensSide + pad * 2, ceil(max(labelSize.width + 24, hintSize.width)) + pad * 2)
-        let cardH = pad + lensSide + 6 + footerH + pad * 0.75
-
+        let host: PassthroughLoupeHost
+        if let existing = loupeHost {
+            host = existing
+        } else {
+            let created = PassthroughLoupeHost(rootView: LoupeGlassCardView(model: loupeModel))
+            created.wantsLayer = true
+            created.layer?.backgroundColor = NSColor.clear.cgColor
+            addSubview(created)
+            loupeHost = created
+            host = created
+        }
+        host.layoutSubtreeIfNeeded()
+        let fit = host.fittingSize
+        let cardW = max(132, fit.width), cardH = max(140, fit.height)
         var ox = point.x + 18, oy = point.y - cardH - 18
         if ox + cardW > bounds.width - 8 { ox = point.x - cardW - 18 }
         if oy < 8 { oy = point.y + 18 }
-
-        let cardRect = NSRect(x: ox, y: oy, width: cardW, height: cardH)
-        let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: 14, yRadius: 14)
-
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.44 : 0.22)
-        shadow.shadowBlurRadius = 16
-        shadow.shadowOffset = NSSize(width: 0, height: -4)
-
-        NSGraphicsContext.saveGraphicsState()
-        shadow.set()
-        (isDark ? NSColor(white: 0.14, alpha: 0.84) : NSColor(white: 0.98, alpha: 0.86)).setFill()
-        cardPath.fill()
-        NSGraphicsContext.restoreGraphicsState()
-
-        (isDark ? NSColor.white.withAlphaComponent(0.22) : NSColor.black.withAlphaComponent(0.10)).setStroke()
-        cardPath.lineWidth = 0.75
-        cardPath.stroke()
-
-        // Top rounded-square pixel grid (matches pixel geometry without circular clipping)
-        let lensRect = NSRect(x: cardRect.midX - lensSide / 2, y: cardRect.maxY - pad - lensSide, width: lensSide, height: lensSide)
-        let lensPath = NSBezierPath(roundedRect: lensRect, xRadius: 9, yRadius: 9)
-        let px = Int((point.x * snapshot.scale).rounded(.down)), py = Int(((snapshot.cgFrame.height - point.y) * snapshot.scale).rounded(.down))
-
-        NSGraphicsContext.saveGraphicsState()
-        lensPath.addClip()
-        if let loupe = SelectionRectGeometry.loupeSample(pixelX: px, pixelY: py, imageWidth: snapshot.image.width, imageHeight: snapshot.image.height, radius: 5) {
-            if let patch = snapshot.image.cropping(to: CGRect(x: loupe.cropX, y: loupe.cropY, width: loupe.sampleWidth, height: loupe.sampleHeight)), let cg = NSGraphicsContext.current?.cgContext {
-                cg.saveGState(); cg.interpolationQuality = .none; cg.draw(patch, in: lensRect); cg.restoreGState()
-            }
-            let cw = lensSide / CGFloat(loupe.sampleWidth), ch = lensSide / CGFloat(loupe.sampleHeight)
-            let grid = NSBezierPath()
-            for col in 1..<loupe.sampleWidth {
-                let x = lensRect.minX + CGFloat(col) * cw
-                grid.move(to: NSPoint(x: x, y: lensRect.minY)); grid.line(to: NSPoint(x: x, y: lensRect.maxY))
-            }
-            for row in 1..<loupe.sampleHeight {
-                let y = lensRect.minY + CGFloat(row) * ch
-                grid.move(to: NSPoint(x: lensRect.minX, y: y)); grid.line(to: NSPoint(x: lensRect.maxX, y: y))
-            }
-            (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(0.12)).setStroke()
-            grid.lineWidth = 0.5; grid.stroke()
-
-            let crossRect = NSRect(x: lensRect.minX + CGFloat(loupe.crosshairCol) * cw, y: lensRect.minY + CGFloat(loupe.crosshairRowFromBottom) * ch, width: cw, height: ch)
-            let cross = NSBezierPath(roundedRect: crossRect, xRadius: 1.5, yRadius: 1.5)
-            NSColor.black.withAlphaComponent(0.70).setStroke(); cross.lineWidth = 2.4; cross.stroke()
-            NSColor.white.setStroke(); cross.lineWidth = 1.4; cross.stroke()
-        }
-        NSGraphicsContext.restoreGraphicsState()
-
-        (isDark ? NSColor.white.withAlphaComponent(0.24) : NSColor.black.withAlphaComponent(0.14)).setStroke()
-        lensPath.lineWidth = 0.75
-        lensPath.stroke()
-
-        // Integrated footer inside the same glass card
-        let primaryRowY = isDraggingSelection ? cardRect.minY + pad * 0.75 + 4 : cardRect.minY + pad * 0.75 + 18
-        let swatchSize: CGFloat = 11
-        let rowWidth = swatchSize + 6 + labelSize.width
-        let rowStartX = cardRect.midX - rowWidth / 2
-        let swatchRect = NSRect(x: rowStartX, y: primaryRowY + (labelSize.height - swatchSize) / 2, width: swatchSize, height: swatchSize)
-        let swatchPath = NSBezierPath(ovalIn: swatchRect)
-        NSColor(srgbRed: Double(sampled.red) / 255, green: Double(sampled.green) / 255, blue: Double(sampled.blue) / 255, alpha: 1).setFill()
-        swatchPath.fill()
-        (isDark ? NSColor.white.withAlphaComponent(0.35) : NSColor.black.withAlphaComponent(0.20)).setStroke()
-        swatchPath.lineWidth = 0.75; swatchPath.stroke()
-
-        (label as NSString).draw(at: NSPoint(x: swatchRect.maxX + 6, y: primaryRowY), withAttributes: labelAttrs)
-
-        if !isDraggingSelection {
-            hintText.draw(at: NSPoint(x: cardRect.midX - hintSize.width / 2, y: cardRect.minY + pad * 0.75 + 1), withAttributes: hintAttrs)
-        }
+        host.frame = NSRect(x: ox, y: oy, width: cardW, height: cardH)
+        host.isHidden = false
     }
 
     private func docPoint(_ pt: NSPoint, in selection: NSRect, docSize: CGSize) -> CGPoint {
         CGPoint(x: max(0, min(docSize.width, pt.x - selection.minX)), y: max(0, min(docSize.height, selection.maxY - pt.y)))
+    }
+}
+
+@MainActor
+private final class LoupeCardModel: ObservableObject {
+    @Published var patchImage: CGImage?
+    @Published var swatchColor: Color = .black
+    @Published var label: String = "#000000"
+    @Published var showHint: Bool = true
+}
+
+private final class PassthroughLoupeHost: NSHostingView<LoupeGlassCardView> {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private struct LoupeGlassCardView: View {
+    @ObservedObject var model: LoupeCardModel
+
+    var body: some View {
+        VStack(spacing: 7) {
+            ZStack {
+                if let cg = model.patchImage {
+                    Image(decorative: cg, scale: 1.0)
+                        .interpolation(.none)
+                        .resizable()
+                        .frame(width: 112, height: 112)
+                } else {
+                    Color.black.opacity(0.2)
+                        .frame(width: 112, height: 112)
+                }
+
+                // Clean crosshair reticle without dense grid lines
+                Canvas { context, size in
+                    let midX = size.width / 2, midY = size.height / 2
+                    let boxHalf: CGFloat = 5.5
+                    let armGap: CGFloat = 7.0
+                    let armLen: CGFloat = 18.0
+
+                    var arms = Path()
+                    arms.move(to: CGPoint(x: midX - armGap - armLen, y: midY))
+                    arms.addLine(to: CGPoint(x: midX - armGap, y: midY))
+                    arms.move(to: CGPoint(x: midX + armGap, y: midY))
+                    arms.addLine(to: CGPoint(x: midX + armGap + armLen, y: midY))
+                    arms.move(to: CGPoint(x: midX, y: midY - armGap - armLen))
+                    arms.addLine(to: CGPoint(x: midX, y: midY - armGap))
+                    arms.move(to: CGPoint(x: midX, y: midY + armGap))
+                    arms.addLine(to: CGPoint(x: midX, y: midY + armGap + armLen))
+
+                    let box = Path(roundedRect: CGRect(x: midX - boxHalf, y: midY - boxHalf, width: boxHalf * 2, height: boxHalf * 2), cornerRadius: 2)
+                    context.stroke(arms, with: .color(.black.opacity(0.55)), lineWidth: 2.0)
+                    context.stroke(arms, with: .color(.white.opacity(0.95)), lineWidth: 1.0)
+                    context.stroke(box, with: .color(.black.opacity(0.65)), lineWidth: 2.2)
+                    context.stroke(box, with: .color(.white), lineWidth: 1.2)
+                }
+                .frame(width: 112, height: 112)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+            )
+
+            VStack(spacing: 2) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(model.swatchColor)
+                        .frame(width: 11, height: 11)
+                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.24), lineWidth: 0.75))
+                    Text(model.label)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                if model.showHint {
+                    Text("C 复制 · Tab 切换")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(8)
+        .glassEffect(.regular, in: .rect(cornerRadius: 14))
     }
 }

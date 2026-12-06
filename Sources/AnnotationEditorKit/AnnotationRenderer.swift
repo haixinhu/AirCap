@@ -49,7 +49,7 @@ internal enum SharedRenderResources {
             x: Int(pixelRect.minX.rounded()), y: Int(pixelRect.minY.rounded()),
             width: Int(pixelRect.width.rounded()), height: Int(pixelRect.height.rounded()),
             quantizedScale: Int((max(1.0, scale) * 10).rounded()),
-            quantizedIntensity: Int((intensity * 20).rounded())
+            quantizedIntensity: Int((intensity * 40).rounded())
         )
         return blurCache.getOrInsert(key, produce: produce)
     }
@@ -74,7 +74,7 @@ internal enum SharedRenderResources {
             return BlurSpecKey(
                 x: Int(minX.rounded()), y: Int(minY.rounded()),
                 width: Int((maxX - minX).rounded()), height: Int((maxY - minY).rounded()),
-                quantizedIntensity: Int((clampedIntensity * 20).rounded())
+                quantizedIntensity: Int((clampedIntensity * 40).rounded())
             )
         }
         let key = SanitizedBaseKey(
@@ -377,7 +377,7 @@ public enum AnnotationRenderer {
         let effectiveScale = max(1.0, scale)
         let clampedIntensity = min(2.5, max(0.25, intensity))
         let t = max(0.0, min(1.15, (clampedIntensity - 0.25) / 1.95))
-        let blockSize = (6.0 + 14.0 * pow(t, 1.3)) * effectiveScale
+        let blockSize = (5.0 + 19.0 * pow(t, 2.2)) * effectiveScale
         let downW = max(1, Int((pixelRect.width / blockSize).rounded(.down)))
         let downH = max(1, Int((pixelRect.height / blockSize).rounded(.down)))
 
@@ -423,7 +423,7 @@ public enum AnnotationRenderer {
             scaleX: pixelRect.width / Double(downW),
             y: pixelRect.height / Double(downH)
         ))
-        let radius = min(72.0 * effectiveScale, (6.0 + 32.0 * pow(t, 1.8)) * effectiveScale)
+        let radius = min(96.0 * effectiveScale, (4.5 + 43.5 * pow(t, 2.4)) * effectiveScale)
         guard let filter = CIFilter(name: "CIGaussianBlur") else { return nil }
         filter.setValue(scaledInput.clampedToExtent(), forKey: kCIInputImageKey)
         filter.setValue(radius, forKey: kCIInputRadiusKey)
@@ -460,7 +460,7 @@ public enum AnnotationRenderer {
             ? NSBezierPath(ovalIn: shadowRect)
             : NSBezierPath(roundedRect: shadowRect, xRadius: max(0, cr - shadowInset), yRadius: max(0, cr - shadowInset))
 
-        withShadow(blur: max(3, 6.0 * zoom), offsetY: -2 * zoom, opacity: 0.28) {
+        withShadow(blur: max(3, 8.0 * zoom), offsetY: -2 * zoom, opacity: 0.24) {
             NSColor.black.setFill()
             shadowPath.fill()
         }
@@ -474,19 +474,6 @@ public enum AnnotationRenderer {
         }
         drawCGImage(sourceImage, in: magRect, fallbackSize: document.baseCanvasSize)
         NSGraphicsContext.restoreGraphicsState()
-
-        let rimWidth = max(2.0, 2.5 * zoom)
-        NSColor.white.setStroke()
-        lensPath.lineWidth = rimWidth
-        lensPath.stroke()
-
-        let outerRect = rect.insetBy(dx: -rimWidth / 2, dy: -rimWidth / 2)
-        let outerPath: NSBezierPath = annotation.effectShape == .oval
-            ? NSBezierPath(ovalIn: outerRect)
-            : NSBezierPath(roundedRect: outerRect, xRadius: cr + rimWidth / 2, yRadius: cr + rimWidth / 2)
-        NSColor.black.withAlphaComponent(0.18).setStroke()
-        outerPath.lineWidth = max(0.5, 0.75 * zoom)
-        outerPath.stroke()
     }
 
     public static func fittedTextBounds(text: String, textSize: Double, origin: CGPoint, maxWidth: Double = 600) -> CGRect {

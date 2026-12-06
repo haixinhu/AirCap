@@ -213,22 +213,22 @@ func blurIrreversiblyDestroysHighFrequencyStripesAtMinimumIntensityAndPreservesO
 
 @Test
 func blurMidAndHighIntensitiesProduceClearlyDistinctStrength() async throws {
-    let base = try splitImage(width: 120, height: 120)
-    let midDoc = AnnotationDocument(
+    let base = try splitImage(width: 140, height: 140)
+    let seventyDoc = AnnotationDocument(
         image: base,
         scale: 1,
-        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 110, y: 110), blurIntensity: 1.0)]
+        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 130, y: 130), blurIntensity: 1.55)]
     )
     let maxDoc = AnnotationDocument(
         image: base,
         scale: 1,
-        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 110, y: 110), blurIntensity: 2.2)]
+        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 130, y: 130), blurIntensity: 2.2)]
     )
-    let mid = try await AnnotationRenderer.renderOffscreen(document: midDoc)
+    let seventy = try await AnnotationRenderer.renderOffscreen(document: seventyDoc)
     let high = try await AnnotationRenderer.renderOffscreen(document: maxDoc)
-    let midBytes = try #require(CFDataGetBytePtr(#require(mid.dataProvider?.data)))
+    let seventyBytes = try #require(CFDataGetBytePtr(#require(seventy.dataProvider?.data)))
     let highBytes = try #require(CFDataGetBytePtr(#require(high.dataProvider?.data)))
-    // At x = 35 (25px left of seam x=60), max blur spreads red significantly further than 45% mid blur
-    let off = 60 * mid.bytesPerRow + 35 * 4
-    #expect(highBytes[off] > midBytes[off] + 15)
+    // At x = 35 (35px left of seam x=70), 100% blur spreads red significantly further than 70% blur
+    let off = 70 * seventy.bytesPerRow + 35 * 4
+    #expect(highBytes[off] > seventyBytes[off] + 15)
 }

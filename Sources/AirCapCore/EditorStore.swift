@@ -271,7 +271,13 @@ public final class EditorStore: ObservableObject {
         }
     }
     func applyLiveLineWidth(isEditing: Bool) { let v = lineWidth; mutateSelectedStyle(isEditing: isEditing) { guard $0.lineWidth != v else { return false }; $0.lineWidth = v; return true } }
-    func applyLiveBlurIntensity(isEditing: Bool) { let v = blurIntensity; mutateSelectedStyle(matching: { $0.kind == .blur }, isEditing: isEditing) { guard $0.blurIntensity != v else { return false }; $0.blurIntensity = v; return true } }
+    func applyLiveBlurIntensity(isEditing: Bool) {
+        let indices = selectedID.flatMap { id in document.annotations.firstIndex { $0.id == id && $0.kind == .blur }.map { [$0] } }
+            ?? (tool == .blur ? document.annotations.lastIndex { $0.kind == .blur }.map { [$0] } ?? [] : [])
+        guard !indices.isEmpty else { return }
+        let v = blurIntensity
+        mutateStyleIndices(indices, isEditing: isEditing) { guard $0.blurIntensity != v else { return false }; $0.blurIntensity = v; return true }
+    }
 
     private func magnifierTargetIndex() -> Int? {
         selectedID.flatMap { id in document.annotations.firstIndex { $0.id == id && $0.kind == .magnifier } }

@@ -61,12 +61,20 @@ struct LiquidGlassCompactSlider: View {
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: symbol).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
-            Slider(value: $value, in: range) { editing in
+            Slider(
+                value: Binding(
+                    get: { value },
+                    set: { newValue in
+                        value = newValue
+                        onUpdate(true)
+                    }
+                ),
+                in: range
+            ) { editing in
                 isDraggingSlider = editing
-                onUpdate(editing)
+                if !editing { onUpdate(false) }
             }
             .controlSize(.small)
-            .onChange(of: value) { _, _ in if isDraggingSlider { onUpdate(true) } }
             .frame(width: sliderWidth)
             Text(readoutText)
                 .font(.system(size: 11.5, weight: .medium).monospacedDigit())
