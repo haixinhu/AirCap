@@ -50,6 +50,7 @@ final class ScrollingHUDModel: ObservableObject {
     @Published var spilledToDisk: Bool = false
     @Published var hasExtendedContent: Bool = false
     @Published var thumbnail: NSImage?
+    @Published var previewIsCroppedTop: Bool = false
     @Published var statusHint: String = "正在准备捕捉…"
 
     var canComplete: Bool {
@@ -89,7 +90,7 @@ final class ScrollingHUDModel: ObservableObject {
         }
     }
 
-    func applyProgress(_ progress: ScrollingStitchProgress, thumbnailImage: CGImage?) {
+    func applyProgress(_ progress: ScrollingStitchProgress, thumbnailImage: CGImage?, isCroppedTop: Bool = false) {
         if initialHeight == 0 && progress.totalHeight > 0 {
             initialHeight = progress.totalHeight
         }
@@ -113,6 +114,7 @@ final class ScrollingHUDModel: ObservableObject {
                 cgImage: thumbnailImage,
                 size: NSSize(width: thumbnailImage.width, height: thumbnailImage.height)
             )
+            previewIsCroppedTop = isCroppedTop
         }
 
         switch progress.status {
@@ -133,11 +135,11 @@ final class ScrollingHUDModel: ObservableObject {
             statusHint = "纯色区域较多，继续滚动"
         case .heightLimitReached:
             phase = .heightLimitReached
-            statusHint = "已达最大高度，请点击完成"
+            statusHint = "已达最大高度，请点击复制"
         case .initialized, .appended, .prepended, .stationary:
             if !progress.isPaused {
                 phase = .capturing
-                statusHint = "上下滚动即可延展，点 ✓ 直接复制"
+                statusHint = "向下滚动页面以延展内容"
             }
         }
     }
@@ -189,7 +191,7 @@ private struct ScrollingFinishButton: View {
             HStack(spacing: 4) {
                 Image(systemName: "checkmark")
                     .font(.system(size: 12.5, weight: .bold))
-                Text("完成")
+                Text("复制")
                     .font(.system(size: 12.5, weight: .semibold))
             }
             .foregroundStyle(foregroundColor)
@@ -236,37 +238,57 @@ private struct ScrollingCaptureHUDView: View {
                     .background(model.statusBadgeColor.opacity(0.14), in: Capsule())
                 }
 
-                Text("\(model.pixelWidth) × \(model.totalHeight) px")
-                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                Text("\(String(model.pixelWidth)) × \(String(model.totalHeight)) px")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
 
-                Text(model.statusHint)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(model.isWarning ? .orange : .secondary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        (model.isWarning ? Color.orange.opacity(0.14) : Color.primary.opacity(0.06)),
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    )
+                if model.isWarning {
+                    Text(model.statusHint)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            Color.orange.opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                } else if !model.hasExtendedContent {
+                    Text(model.statusHint)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .transition(.opacity)
+                }
 
                 Group {
                     if let thumbnail = model.thumbnail {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color.primary.opacity(0.04))
-                            Image(nsImage: thumbnail)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(maxWidth: 180, maxHeight: 356)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        let baseImage = Image(nsImage: thumbnail)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 190)
+                            .frame(maxHeight: 320, alignment: .bottom)
+                        Group {
+                            if model.previewIsCroppedTop {
+                                baseImage.mask(
+                                    LinearGradient(
+                                        stops: [
+                                            .init(color: .clear, location: 0.0),
+                                            .init(color: .black, location: 0.14),
+                                            .init(color: .black, location: 1.0)
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                            } else {
+                                baseImage
+                            }
                         }
-                        .frame(width: 184)
-                        .frame(maxHeight: 360)
-                        .fixedSize(horizontal: true, vertical: true)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
@@ -275,7 +297,7 @@ private struct ScrollingCaptureHUDView: View {
                     } else {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(Color.primary.opacity(0.05))
-                            .frame(width: 184, height: 120)
+                            .frame(width: 190, height: 120)
                             .overlay {
                                 ProgressView()
                                     .controlSize(.small)
@@ -294,6 +316,7 @@ private struct ScrollingCaptureHUDView: View {
                         iconSize: 12.5,
                         action: onCancel
                     )
+                    Spacer(minLength: 6)
                     LiquidGlassIconButton(
                         symbol: "slider.horizontal.3",
                         help: "在编辑器中标注",
@@ -312,17 +335,17 @@ private struct ScrollingCaptureHUDView: View {
                         iconSize: 13,
                         action: onSave
                     )
-                    Spacer(minLength: 4)
                     ScrollingFinishButton(
                         isHighlighted: model.hasExtendedContent,
                         isDisabled: !model.canComplete,
                         action: onFinish
                     )
-                    .help(model.hasExtendedContent ? "完成并复制到剪贴板" : "滚动页面延展内容后点此复制，也可直接复制")
+                    .help(model.hasExtendedContent ? "复制到剪贴板并完成" : "滚动页面延展内容后复制，也可直接复制")
                 }
             }
             .padding(12)
             .frame(width: 214)
+            .animation(.easeOut(duration: 0.22), value: model.hasExtendedContent)
             .glassEffect(.regular, in: .rect(cornerRadius: 16))
         }
         .padding(8)
@@ -553,8 +576,8 @@ public final class ScrollingCaptureCoordinator {
                         lastThumbTime = now
                         thumbDirty = false
                     }
-                    let thumb = shouldRefreshThumb ? stitch.previewThumbnail() : nil
-                    let shouldDispatchUI = thumb != nil
+                    let preview = shouldRefreshThumb ? stitch.previewTailImage(maxWidth: 380, maxHeight: 640) : nil
+                    let shouldDispatchUI = preview != nil
                         || progress.totalHeight != lastDispatchedHeight
                         || statusTag != lastDispatchedTag
                         || progress.isPaused != lastDispatchedPaused
@@ -563,7 +586,7 @@ public final class ScrollingCaptureCoordinator {
                         lastDispatchedTag = statusTag
                         lastDispatchedPaused = progress.isPaused
                         Task { @MainActor [weak self] in
-                            self?.applyUIUpdate(progress: progress, thumbnail: thumb)
+                            self?.applyUIUpdate(progress: progress, thumbnail: preview?.image, isCroppedTop: preview?.isCroppedTop ?? false)
                         }
                     }
                 }
@@ -573,14 +596,15 @@ public final class ScrollingCaptureCoordinator {
         }
     }
 
-    private func applyUIUpdate(progress: ScrollingStitchProgress, thumbnail: CGImage?) {
+    private func applyUIUpdate(progress: ScrollingStitchProgress, thumbnail: CGImage?, isCroppedTop: Bool) {
         let prevPhase = hudModel?.phase
-        hudModel?.applyProgress(progress, thumbnailImage: thumbnail)
+        let prevExtended = hudModel?.hasExtendedContent ?? false
+        hudModel?.applyProgress(progress, thumbnailImage: thumbnail, isCroppedTop: isCroppedTop)
         borderPanel?.borderView.isWarning = hudModel?.isWarning ?? false
         if prevPhase != .heightLimitReached, hudModel?.phase == .heightLimitReached {
             HapticFeedback.levelChange()
         }
-        if thumbnail != nil || hudModel?.phase != prevPhase {
+        if thumbnail != nil || hudModel?.phase != prevPhase || hudModel?.hasExtendedContent != prevExtended {
             repositionHUDIfNeeded()
         }
     }

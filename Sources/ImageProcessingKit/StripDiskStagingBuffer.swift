@@ -375,6 +375,93 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         return ctx.makeImage()
     }
 
+    public func makeTailPreviewImage(
+        maxWidth: Int = 380,
+        maxHeight: Int = 640,
+        prependingHeader headerRGBA: Data? = nil,
+        headerHeight: Int = 0,
+        appendingFooter footerRGBA: Data? = nil,
+        footerHeight: Int = 0
+    ) -> (image: CGImage, isCroppedTop: Bool)? {
+        let validHeaderH = (headerRGBA != nil && headerHeight > 0 && headerRGBA?.count == headerHeight * bytesPerRow) ? headerHeight : 0
+        let validFooterH = (footerRGBA != nil && footerHeight > 0 && footerRGBA?.count == footerHeight * bytesPerRow) ? footerHeight : 0
+        let (orderedStrips, totalStripHeight) = lock.withLock {
+            (Array($0.headStrips.reversed()) + $0.tailStrips, $0.totalHeight)
+        }
+        let finalHeight = validHeaderH + totalStripHeight + validFooterH
+        guard width > 0, finalHeight > 0, maxWidth > 0, maxHeight > 0 else { return nil }
+
+        var spans: [RowSpan] = []
+        spans.reserveCapacity(orderedStrips.count + 2)
+        var y = 0
+        if validHeaderH > 0, let headerRGBA {
+            spans.append(RowSpan(startY: y, height: validHeaderH, payload: .memory(headerRGBA)))
+            y += validHeaderH
+        }
+        for entry in orderedStrips {
+            spans.append(RowSpan(startY: y, height: entry.height, payload: entry.payload))
+            y += entry.height
+        }
+        if validFooterH > 0, let footerRGBA {
+            spans.append(RowSpan(startY: y, height: validFooterH, payload: .memory(footerRGBA)))
+        }
+
+        let targetW = max(1, min(width, maxWidth))
+        let scale = Double(targetW) / Double(width)
+        let maxSourceRows = max(1, Int(ceil(Double(maxHeight) / max(scale, 0.001))))
+        let isCroppedTop = finalHeight > maxSourceRows
+        let cropStartY = max(0, finalHeight - maxSourceRows)
+        let cropH = finalHeight - cropStartY
+
+        var rawSlice = Data(count: cropH * bytesPerRow)
+        let copiedOK: Bool = (try? rawSlice.withUnsafeMutableBytes { outRaw in
+            guard let dstBase = outRaw.baseAddress else { return false }
+            for span in spans {
+                let overlapStart = max(cropStartY, span.startY)
+                let overlapEnd = min(finalHeight, span.startY + span.height)
+                guard overlapEnd > overlapStart else { continue }
+                try copyPayloadSlice(
+                    span.payload,
+                    byteOffset: (overlapStart - span.startY) * bytesPerRow,
+                    byteCount: (overlapEnd - overlapStart) * bytesPerRow,
+                    into: dstBase.advanced(by: (overlapStart - cropStartY) * bytesPerRow)
+                )
+            }
+            return true
+        }) ?? false
+        guard copiedOK else { return nil }
+
+        if targetW == width {
+            guard let img = try? makeSRGBImage(from: rawSlice, width: width, height: cropH) else { return nil }
+            return (img, isCroppedTop)
+        }
+
+        let outH = min(maxHeight, max(1, Int((Double(cropH) * scale).rounded())))
+        var scaled = Data(count: targetW * outH * 4)
+        let err: vImage_Error = rawSlice.withUnsafeBytes { srcRaw in
+            scaled.withUnsafeMutableBytes { dstRaw in
+                guard let srcBase = srcRaw.baseAddress, let dstBase = dstRaw.baseAddress else { return kvImageMemoryAllocationError }
+                var srcBuf = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: srcBase),
+                    height: vImagePixelCount(cropH),
+                    width: vImagePixelCount(width),
+                    rowBytes: bytesPerRow
+                )
+                var dstBuf = vImage_Buffer(
+                    data: dstBase,
+                    height: vImagePixelCount(outH),
+                    width: vImagePixelCount(targetW),
+                    rowBytes: targetW * 4
+                )
+                return vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageHighQualityResampling))
+            }
+        }
+        guard err == kvImageNoError, let img = try? makeSRGBImage(from: scaled, width: targetW, height: outH) else {
+            return nil
+        }
+        return (img, isCroppedTop)
+    }
+
     private func orderedSpans(headerRGBA: Data?, headerHeight: Int, footerRGBA: Data?, footerHeight: Int) throws -> (spans: [RowSpan], totalHeight: Int) {
         if hasProvisionalStrips { try? commitProvisionalQueue() }
         let validHeaderH = (headerRGBA != nil && headerHeight > 0 && headerRGBA?.count == headerHeight * bytesPerRow) ? headerHeight : 0

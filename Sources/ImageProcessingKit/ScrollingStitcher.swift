@@ -285,6 +285,20 @@ public final class ScrollingStitcher: @unchecked Sendable {
         return staging?.makeThumbnailImage(prependingHeader: hData, headerHeight: hH, appendingFooter: fData, footerHeight: fH)
     }
 
+    public nonisolated func previewTailImage(maxWidth: Int = 380, maxHeight: Int = 640) -> (image: CGImage, isCroppedTop: Bool)? {
+        let (staging, hData, hH, fData, fH) = stateLock.withLock {
+            ($0.staging, $0.pendingHeaderRGBA, $0.pendingHeaderHeight, $0.pendingFooterRGBA, $0.pendingFooterHeight)
+        }
+        return staging?.makeTailPreviewImage(
+            maxWidth: maxWidth,
+            maxHeight: maxHeight,
+            prependingHeader: hData,
+            headerHeight: hH,
+            appendingFooter: fData,
+            footerHeight: fH
+        )
+    }
+
     public nonisolated func finalize() throws -> CGImage {
         let (staging, hData, hH, fData, fH) = stateLock.withLock { ($0.staging, $0.pendingHeaderRGBA, $0.pendingHeaderHeight, $0.pendingFooterRGBA, $0.pendingFooterHeight) }
         guard let staging else { throw ScrollingStitchError.emptySession }

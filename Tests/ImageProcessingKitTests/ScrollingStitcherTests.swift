@@ -773,3 +773,29 @@ func thumbnailPreservesUniformFullPageOverviewAcrossVeryTallCapture() async thro
 
     stitcher.cancel()
 }
+
+@Test
+func tailPreviewKeepsFullTargetWidthAndFlagsTopCropOnTallScroll() throws {
+    // 1. Tall 1000 x 6000 -> full 380px width, 640px height, cropped top = true
+    let tallBuf = StripDiskStagingBuffer(width: 1000, spillThresholdPixels: 2048)
+    let tallStrip = Data(repeating: 0xAB, count: 1000 * 3000 * 4)
+    _ = try tallBuf.appendStrip(rgbaPixels: tallStrip, height: 3000)
+    _ = try tallBuf.appendStrip(rgbaPixels: tallStrip, height: 3000)
+
+    let tallResult = try #require(tallBuf.makeTailPreviewImage(maxWidth: 380, maxHeight: 640))
+    #expect(tallResult.image.width == 380)
+    #expect(tallResult.image.height == 640)
+    #expect(tallResult.isCroppedTop)
+    tallBuf.purge()
+
+    // 2. Short 1000 x 600 -> full 380px width, < 640px height, cropped top = false
+    let shortBuf = StripDiskStagingBuffer(width: 1000, spillThresholdPixels: 2048)
+    let shortStrip = Data(repeating: 0xCD, count: 1000 * 600 * 4)
+    _ = try shortBuf.appendStrip(rgbaPixels: shortStrip, height: 600)
+
+    let shortResult = try #require(shortBuf.makeTailPreviewImage(maxWidth: 380, maxHeight: 640))
+    #expect(shortResult.image.width == 380)
+    #expect(shortResult.image.height < 640)
+    #expect(!shortResult.isCroppedTop)
+    shortBuf.purge()
+}
