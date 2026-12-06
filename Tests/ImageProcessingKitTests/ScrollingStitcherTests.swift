@@ -691,3 +691,85 @@ func longScrollWithDynamicMidScreenWidgetAndSlowSubStrideNeverTriggersFalseTooFa
     let result = try stitcher.finalize()
     #expect(abs(result.height - (finalOffset + viewportH)) <= 4)
 }
+
+@Test
+func thumbnailPreservesUniformFullPageOverviewAcrossVeryTallCapture() async throws {
+    let width = 1000
+    let totalH = 15000
+    let viewportH = 900
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let ctx = try #require(CGContext(
+        data: nil, width: width, height: totalH, bitsPerComponent: 8, bytesPerRow: width * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    // Top 1/3 red-tinted, middle 1/3 green-tinted, bottom 1/3 blue-tinted
+    let bandH = totalH / 3
+    ctx.setFillColor(CGColor(srgbRed: 0.92, green: 0.25, blue: 0.25, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: totalH - bandH, width: width, height: bandH))
+    ctx.setFillColor(CGColor(srgbRed: 0.25, green: 0.88, blue: 0.30, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: totalH - 2 * bandH, width: width, height: bandH))
+    ctx.setFillColor(CGColor(srgbRed: 0.25, green: 0.32, blue: 0.92, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: bandH))
+
+    // Unique high-contrast text-like stripes along full height so every step registers cleanly
+    var y = 16
+    var idx = 0
+    while y < totalH - 24 {
+        let cgY = totalH - y - 10
+        ctx.setFillColor(CGColor(srgbRed: 0.10, green: 0.10, blue: 0.12, alpha: 0.85))
+        let barW = 140 + ((idx * 67) % 420)
+        let xOff = 40 + ((idx * 89) % 300)
+        ctx.fill(CGRect(x: xOff, y: cgY, width: barW, height: 8))
+        y += 26
+        idx += 1
+    }
+    let master = try #require(ctx.makeImage())
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(
+        scale: 2.0,
+        spillThresholdPixels: 2048,
+        minCommitStridePixels: 48
+    ))
+
+    var off = 0
+    while off + viewportH <= totalH {
+        _ = try stitcher.append(image: try cropTopDown(master, y: off, height: viewportH))
+        off += 280
+    }
+    _ = try stitcher.append(image: try cropTopDown(master, y: totalH - viewportH, height: viewportH))
+
+    let thumb = try #require(stitcher.previewThumbnail())
+    #expect(thumb.height <= 600 && thumb.height >= 400)
+    let thumbAspect = Double(thumb.width) / Double(thumb.height)
+    let expectedAspect = Double(width) / Double(totalH)
+    #expect(abs(thumbAspect - expectedAspect) <= 0.025)
+
+    // Render thumb into known RGBA buffer and verify top/middle/bottom bands appear at exact proportional Y
+    var rgba = [UInt8](repeating: 0, count: thumb.width * thumb.height * 4)
+    let normCtx = try #require(CGContext(
+        data: &rgba, width: thumb.width, height: thumb.height, bitsPerComponent: 8, bytesPerRow: thumb.width * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    normCtx.draw(thumb, in: CGRect(x: 0, y: 0, width: thumb.width, height: thumb.height))
+
+    func avgRGB(fractionY: Double) -> (r: Double, g: Double, b: Double) {
+        let row = min(thumb.height - 1, max(0, Int(Double(thumb.height) * fractionY)))
+        var rSum = 0.0, gSum = 0.0, bSum = 0.0
+        for x in 0..<thumb.width {
+            let idx = (row * thumb.width + x) * 4
+            rSum += Double(rgba[idx])
+            gSum += Double(rgba[idx + 1])
+            bSum += Double(rgba[idx + 2])
+        }
+        let n = Double(thumb.width)
+        return (rSum / n, gSum / n, bSum / n)
+    }
+
+    let topRGB = avgRGB(fractionY: 0.16)
+    let midRGB = avgRGB(fractionY: 0.50)
+    let botRGB = avgRGB(fractionY: 0.84)
+    #expect(topRGB.r > topRGB.g + 40 && topRGB.r > topRGB.b + 40)
+    #expect(midRGB.g > midRGB.r + 40 && midRGB.g > midRGB.b + 40)
+    #expect(botRGB.b > botRGB.r + 40 && botRGB.b > botRGB.g + 40)
+
+    stitcher.cancel()
+}

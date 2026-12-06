@@ -44,6 +44,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         let pixels: Data
         let width: Int
         let height: Int
+        let sourceHeight: Int
     }
 
     private struct ProvisionalStrip {
@@ -68,6 +69,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         var provisionalQueue: [ProvisionalStrip] = []
         var totalHeight: Int = 0
         var hasCreatedStagingDir = false
+        var thumbScale: Double
+        var thumbWidth: Int
     }
 
     public let width: Int
@@ -78,7 +81,9 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     public let stagingDirectoryURL: URL
 
     private let bytesPerRow: Int
-    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let initialThumbScale: Double
+    private let initialThumbWidth: Int
+    private let lock: OSAllocatedUnfairLock<State>
 
     public init(
         width: Int,
@@ -87,12 +92,20 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         maxThumbnailHeight: Int = 600,
         maxThumbnailWidth: Int = 220
     ) {
-        self.width = max(1, width)
-        self.bytesPerRow = self.width * 4
+        let clampedW = max(1, width)
+        let clampedThumbW = max(32, maxThumbnailWidth)
+        let initScale = min(1.0, Double(clampedThumbW) / Double(clampedW))
+        let initThumbW = max(16, Int((Double(clampedW) * initScale).rounded()))
+
+        self.width = clampedW
+        self.bytesPerRow = clampedW * 4
         self.spillThresholdPixels = max(512, spillThresholdPixels)
         self.maxInMemoryReferenceStrips = max(1, maxInMemoryReferenceStrips)
         self.maxThumbnailHeight = max(64, maxThumbnailHeight)
-        self.maxThumbnailWidth = max(32, maxThumbnailWidth)
+        self.maxThumbnailWidth = clampedThumbW
+        self.initialThumbScale = initScale
+        self.initialThumbWidth = initThumbW
+        self.lock = OSAllocatedUnfairLock(initialState: State(thumbScale: initScale, thumbWidth: initThumbW))
         self.stagingDirectoryURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("aircap-scroll-\(UUID().uuidString)", isDirectory: true)
     }
@@ -126,10 +139,14 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     private func insertStrip(rgbaPixels: Data, height: Int, isHead: Bool) throws -> StagedStripMetadata {
         guard height > 0, rgbaPixels.count == height * bytesPerRow else { throw StripStagingError.invalidDimensions }
-        let thumbSlice = makeThumbnailSlice(from: rgbaPixels, sourceHeight: height)
+        let (initialScale, initialW) = lock.withLock { ($0.thumbScale, $0.thumbWidth) }
+        let prebuiltSlice = makeThumbnailSlice(from: rgbaPixels, sourceHeight: height, scale: initialScale, thumbWidth: initialW)
         let id = UUID()
         return try lock.withLock { state in
             let entry = StripEntry(id: id, height: height, payload: .memory(rgbaPixels))
+            let thumbSlice = (state.thumbScale == initialScale && state.thumbWidth == initialW)
+                ? prebuiltSlice
+                : makeThumbnailSlice(from: rgbaPixels, sourceHeight: height, scale: state.thumbScale, thumbWidth: state.thumbWidth)
             if isHead {
                 state.headStrips.append(entry)
                 if let thumbSlice { state.headThumbnailSlices.append(thumbSlice) }
@@ -138,8 +155,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 if let thumbSlice { state.tailThumbnailSlices.append(thumbSlice) }
             }
             state.totalHeight += height
-            compactThumbnailSlicesIfNeeded(&state.tailThumbnailSlices, keepTrailing: max(2, maxInMemoryReferenceStrips))
-            compactThumbnailSlicesIfNeeded(&state.headThumbnailSlices, keepTrailing: max(1, maxInMemoryReferenceStrips))
+            compactAndNormalizeThumbnailsIfNeeded(&state)
             try spillOldestIfNeeded(&state)
             let lastEntry = isHead ? state.headStrips.last : state.tailStrips.last
             let isSpilled: Bool = if let lastEntry, case .disk = lastEntry.payload { true } else { false }
@@ -201,13 +217,19 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             let updated = StripEntry(id: entry.id, height: newHeight, payload: .memory(remaining))
             if useHead {
                 state.headStrips[idx] = updated
-                if !state.headThumbnailSlices.isEmpty, let rebuilt = makeThumbnailSlice(from: remaining, sourceHeight: newHeight) {
-                    state.headThumbnailSlices[state.headThumbnailSlices.count - 1] = rebuilt
+                if !state.headThumbnailSlices.isEmpty,
+                   (fromTop || state.headThumbnailSlices.count == state.headStrips.count),
+                   let rebuilt = makeThumbnailSlice(from: remaining, sourceHeight: newHeight, scale: state.thumbScale, thumbWidth: state.thumbWidth) {
+                    let tIdx = fromTop ? (state.headThumbnailSlices.count - 1) : 0
+                    state.headThumbnailSlices[tIdx] = rebuilt
                 }
             } else {
                 state.tailStrips[idx] = updated
-                if !state.tailThumbnailSlices.isEmpty, let rebuilt = makeThumbnailSlice(from: remaining, sourceHeight: newHeight) {
-                    state.tailThumbnailSlices[state.tailThumbnailSlices.count - 1] = rebuilt
+                if !state.tailThumbnailSlices.isEmpty,
+                   (!fromTop || state.tailThumbnailSlices.count == state.tailStrips.count),
+                   let rebuilt = makeThumbnailSlice(from: remaining, sourceHeight: newHeight, scale: state.thumbScale, thumbWidth: state.thumbWidth) {
+                    let tIdx = fromTop ? 0 : (state.tailThumbnailSlices.count - 1)
+                    state.tailThumbnailSlices[tIdx] = rebuilt
                 }
             }
             state.totalHeight -= count
@@ -226,7 +248,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             state.tailStrips.append(StripEntry(id: last.id, height: newHeight, payload: .memory(merged)))
             state.totalHeight += rowCount
             if !state.tailThumbnailSlices.isEmpty { state.tailThumbnailSlices.removeLast() }
-            if let rebuilt = makeThumbnailSlice(from: merged, sourceHeight: newHeight) { state.tailThumbnailSlices.append(rebuilt) }
+            if let rebuilt = makeThumbnailSlice(from: merged, sourceHeight: newHeight, scale: state.thumbScale, thumbWidth: state.thumbWidth) { state.tailThumbnailSlices.append(rebuilt) }
         }
     }
 
@@ -306,10 +328,28 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         }
     }
 
-    public func makeThumbnailImage() -> CGImage? {
-        let snapshot: [ThumbnailSlice] = lock.withLock { Array($0.headThumbnailSlices.reversed()) + $0.tailThumbnailSlices }
-        guard let first = snapshot.first else { return nil }
-        let thumbW = first.width, rawTotalH = snapshot.reduce(0) { $0 + $1.height }
+    public func makeThumbnailImage(
+        prependingHeader headerRGBA: Data? = nil,
+        headerHeight: Int = 0,
+        appendingFooter footerRGBA: Data? = nil,
+        footerHeight: Int = 0
+    ) -> CGImage? {
+        let (baseSlices, scale, thumbW): ([ThumbnailSlice], Double, Int) = lock.withLock {
+            (Array($0.headThumbnailSlices.reversed()) + $0.tailThumbnailSlices, $0.thumbScale, $0.thumbWidth)
+        }
+        var snapshot: [ThumbnailSlice] = []
+        snapshot.reserveCapacity(baseSlices.count + 2)
+        if let headerRGBA, headerHeight > 0, headerRGBA.count == headerHeight * bytesPerRow,
+           let hSlice = makeThumbnailSlice(from: headerRGBA, sourceHeight: headerHeight, scale: scale, thumbWidth: thumbW) {
+            snapshot.append(hSlice)
+        }
+        snapshot.append(contentsOf: baseSlices)
+        if let footerRGBA, footerHeight > 0, footerRGBA.count == footerHeight * bytesPerRow,
+           let fSlice = makeThumbnailSlice(from: footerRGBA, sourceHeight: footerHeight, scale: scale, thumbWidth: thumbW) {
+            snapshot.append(fSlice)
+        }
+
+        let rawTotalH = snapshot.reduce(0) { $0 + $1.height }
         guard thumbW > 0, rawTotalH > 0 else { return nil }
 
         var rawBuffer = Data(count: thumbW * rawTotalH * 4)
@@ -330,7 +370,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         guard let ctx = CGContext(data: nil, width: targetW, height: targetH, bitsPerComponent: 8, bytesPerRow: targetW * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
             return fullThumb
         }
-        ctx.interpolationQuality = .medium
+        ctx.interpolationQuality = .high
         ctx.draw(fullThumb, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
         return ctx.makeImage()
     }
@@ -398,6 +438,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             state.headStrips.removeAll(); state.tailStrips.removeAll()
             state.headThumbnailSlices.removeAll(); state.tailThumbnailSlices.removeAll()
             state.provisionalQueue.removeAll(); state.totalHeight = 0
+            state.thumbScale = initialThumbScale; state.thumbWidth = initialThumbWidth
             let hadDir = state.hasCreatedStagingDir; state.hasCreatedStagingDir = false
             return hadDir ? stagingDirectoryURL : nil
         }
@@ -409,37 +450,54 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             + state.tailStrips.reduce(into: 0) { if case .memory = $1.payload { $0 += $1.height } }
     }
 
-    private func compactThumbnailSlicesIfNeeded(_ slices: inout [ThumbnailSlice], keepTrailing: Int) {
+    private func mergePrefixIfNeeded(_ slices: inout [ThumbnailSlice], keepTrailing: Int) {
         let prefixCount = slices.count - keepTrailing
         guard prefixCount > 12 else { return }
         let prefix = slices[0..<prefixCount]
         guard let thumbW = prefix.first?.width, thumbW > 0 else { return }
         let rawH = prefix.reduce(0) { $0 + $1.height }
+        let totalSourceH = prefix.reduce(0) { $0 + $1.sourceHeight }
         guard rawH > 0 else { return }
 
         var mergedData = Data(capacity: thumbW * rawH * 4)
         for s in prefix {
             mergedData.append(s.pixels)
         }
-        let compacted: ThumbnailSlice
-        if rawH > maxThumbnailHeight * 2 {
-            let targetH = max(1, rawH / 2)
-            var scaled = Data(count: thumbW * targetH * 4)
-            let err: vImage_Error = mergedData.withUnsafeBytes { srcRaw in
-                scaled.withUnsafeMutableBytes { dstRaw in
-                    guard let srcBase = srcRaw.baseAddress, let dstBase = dstRaw.baseAddress else { return kvImageMemoryAllocationError }
-                    var srcBuf = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: srcBase), height: vImagePixelCount(rawH), width: vImagePixelCount(thumbW), rowBytes: thumbW * 4)
-                    var dstBuf = vImage_Buffer(data: dstBase, height: vImagePixelCount(targetH), width: vImagePixelCount(thumbW), rowBytes: thumbW * 4)
-                    return vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
-                }
+        slices.replaceSubrange(0..<prefixCount, with: [ThumbnailSlice(pixels: mergedData, width: thumbW, height: rawH, sourceHeight: totalSourceH)])
+    }
+
+    private func rescaleThumbnailSlice(_ slice: ThumbnailSlice, toWidth newThumbW: Int, scale: Double) -> ThumbnailSlice {
+        let newH = max(1, Int((Double(slice.sourceHeight) * scale).rounded()))
+        var out = Data(count: newThumbW * newH * 4)
+        let err: vImage_Error = slice.pixels.withUnsafeBytes { srcRaw in
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let srcBase = srcRaw.baseAddress, let dstBase = dstRaw.baseAddress else { return kvImageMemoryAllocationError }
+                var srcBuf = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: srcBase), height: vImagePixelCount(slice.height), width: vImagePixelCount(slice.width), rowBytes: slice.width * 4)
+                var dstBuf = vImage_Buffer(data: dstBase, height: vImagePixelCount(newH), width: vImagePixelCount(newThumbW), rowBytes: newThumbW * 4)
+                return vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
             }
-            compacted = err == kvImageNoError
-                ? ThumbnailSlice(pixels: scaled, width: thumbW, height: targetH)
-                : ThumbnailSlice(pixels: mergedData, width: thumbW, height: rawH)
-        } else {
-            compacted = ThumbnailSlice(pixels: mergedData, width: thumbW, height: rawH)
         }
-        slices.replaceSubrange(0..<prefixCount, with: [compacted])
+        return err == kvImageNoError ? ThumbnailSlice(pixels: out, width: newThumbW, height: newH, sourceHeight: slice.sourceHeight) : slice
+    }
+
+    private func compactAndNormalizeThumbnailsIfNeeded(_ state: inout State) {
+        mergePrefixIfNeeded(&state.tailThumbnailSlices, keepTrailing: max(2, maxInMemoryReferenceStrips))
+        mergePrefixIfNeeded(&state.headThumbnailSlices, keepTrailing: max(1, maxInMemoryReferenceStrips))
+
+        var totalThumbH = state.headThumbnailSlices.reduce(0) { $0 + $1.height }
+            + state.tailThumbnailSlices.reduce(0) { $0 + $1.height }
+        while totalThumbH > maxThumbnailHeight * 2 && state.thumbWidth > 24 {
+            let nextScale = state.thumbScale * 0.5
+            let nextW = max(24, Int((Double(width) * nextScale).rounded()))
+            state.thumbScale = nextScale
+            state.thumbWidth = nextW
+            state.headThumbnailSlices = state.headThumbnailSlices.map { rescaleThumbnailSlice($0, toWidth: nextW, scale: nextScale) }
+            state.tailThumbnailSlices = state.tailThumbnailSlices.map { rescaleThumbnailSlice($0, toWidth: nextW, scale: nextScale) }
+            let newTotalH = state.headThumbnailSlices.reduce(0) { $0 + $1.height }
+                + state.tailThumbnailSlices.reduce(0) { $0 + $1.height }
+            if newTotalH >= totalThumbH { break }
+            totalThumbH = newTotalH
+        }
     }
 
     private func spillOldestIfNeeded(_ state: inout State) throws {
@@ -572,19 +630,18 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         }
     }
 
-    private func makeThumbnailSlice(from rgbaPixels: Data, sourceHeight: Int) -> ThumbnailSlice? {
-        let thumbW = min(maxThumbnailWidth, width)
-        let thumbH = max(1, Int((Double(sourceHeight) * Double(thumbW) / Double(width)).rounded()))
-        var out = Data(count: thumbW * thumbH * 4)
+    private func makeThumbnailSlice(from rgbaPixels: Data, sourceHeight: Int, scale: Double, thumbWidth: Int) -> ThumbnailSlice? {
+        let thumbH = max(1, Int((Double(sourceHeight) * scale).rounded()))
+        var out = Data(count: thumbWidth * thumbH * 4)
         let err: vImage_Error = rgbaPixels.withUnsafeBytes { srcRaw in
             out.withUnsafeMutableBytes { dstRaw in
                 guard let srcBase = srcRaw.baseAddress, let dstBase = dstRaw.baseAddress else { return kvImageMemoryAllocationError }
                 var srcBuf = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: srcBase), height: vImagePixelCount(sourceHeight), width: vImagePixelCount(width), rowBytes: bytesPerRow)
-                var dstBuf = vImage_Buffer(data: dstBase, height: vImagePixelCount(thumbH), width: vImagePixelCount(thumbW), rowBytes: thumbW * 4)
+                var dstBuf = vImage_Buffer(data: dstBase, height: vImagePixelCount(thumbH), width: vImagePixelCount(thumbWidth), rowBytes: thumbWidth * 4)
                 return vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
             }
         }
-        return err == kvImageNoError ? ThumbnailSlice(pixels: out, width: thumbW, height: thumbH) : nil
+        return err == kvImageNoError ? ThumbnailSlice(pixels: out, width: thumbWidth, height: thumbH, sourceHeight: sourceHeight) : nil
     }
 
     private func makeSRGBImage(from data: Data, width: Int, height: Int) throws -> CGImage {

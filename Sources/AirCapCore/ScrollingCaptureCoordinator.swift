@@ -253,16 +253,23 @@ private struct ScrollingCaptureHUDView: View {
 
                 Group {
                     if let thumbnail = model.thumbnail {
-                        Image(nsImage: thumbnail)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(maxWidth: 168, maxHeight: 340)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
-                            )
-                            .frame(maxWidth: .infinity, alignment: .center)
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.primary.opacity(0.04))
+                            Image(nsImage: thumbnail)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(maxWidth: 164, maxHeight: 356)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .frame(width: 168)
+                        .frame(maxHeight: 360)
+                        .fixedSize(horizontal: true, vertical: true)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                        )
+                        .frame(maxWidth: .infinity, alignment: .center)
                     } else {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(Color.primary.opacity(0.05))
@@ -468,6 +475,7 @@ public final class ScrollingCaptureCoordinator {
                 }
 
                 var lastThumbTime = ContinuousClock.now - .seconds(1)
+                var thumbDirty = false
                 var lastDispatchedHeight = -1
                 var lastDispatchedPaused = false
                 var lastDispatchedTag = ""
@@ -519,13 +527,20 @@ public final class ScrollingCaptureCoordinator {
                     let shouldRefreshThumb: Bool
                     switch progress.status {
                     case .initialized:
+                        thumbDirty = true
                         shouldRefreshThumb = true
                     case .appended, .prepended:
-                        shouldRefreshThumb = lastThumbTime.duration(to: now) >= .milliseconds(180)
+                        thumbDirty = true
+                        shouldRefreshThumb = lastThumbTime.duration(to: now) >= .milliseconds(160)
+                    case .stationary, .inCapturedRange, .heightLimitReached:
+                        shouldRefreshThumb = thumbDirty && lastThumbTime.duration(to: now) >= .milliseconds(120)
                     default:
                         shouldRefreshThumb = false
                     }
-                    if shouldRefreshThumb { lastThumbTime = now }
+                    if shouldRefreshThumb {
+                        lastThumbTime = now
+                        thumbDirty = false
+                    }
                     let thumb = shouldRefreshThumb ? stitch.previewThumbnail() : nil
                     let shouldDispatchUI = thumb != nil
                         || progress.totalHeight != lastDispatchedHeight

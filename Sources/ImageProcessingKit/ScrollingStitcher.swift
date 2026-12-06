@@ -278,7 +278,12 @@ public final class ScrollingStitcher: @unchecked Sendable {
         }
     }
 
-    public nonisolated func previewThumbnail() -> CGImage? { stateLock.withLock { $0.staging }?.makeThumbnailImage() }
+    public nonisolated func previewThumbnail() -> CGImage? {
+        let (staging, hData, hH, fData, fH) = stateLock.withLock {
+            ($0.staging, $0.pendingHeaderRGBA, $0.pendingHeaderHeight, $0.pendingFooterRGBA, $0.pendingFooterHeight)
+        }
+        return staging?.makeThumbnailImage(prependingHeader: hData, headerHeight: hH, appendingFooter: fData, footerHeight: fH)
+    }
 
     public nonisolated func finalize() throws -> CGImage {
         let (staging, hData, hH, fData, fH) = stateLock.withLock { ($0.staging, $0.pendingHeaderRGBA, $0.pendingHeaderHeight, $0.pendingFooterRGBA, $0.pendingFooterHeight) }
