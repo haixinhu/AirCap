@@ -2,6 +2,7 @@ import AppKit
 import AnnotationEditorKit
 import CaptureKitEngine
 import Carbon.HIToolbox
+import CoreFoundationKit
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -9,6 +10,8 @@ import ImageProcessingKit
 import os
 import OutputAndCloudKit
 import Testing
+@testable import TranslationKit
+@testable import VisionIntelKit
 @testable import AirCapCore
 
 @Suite(.serialized)
@@ -1154,6 +1157,65 @@ struct UIInvariantTests {
         #expect(!CaptureStore.shared.canCopyOrSave)
         #expect(CaptureStore.shared.hasCompletedCurrentSession)
         #expect(NSPasteboard.general.data(forType: .png)?.isEmpty == false)
+    }
+
+    @Test
+    func endingEditorSessionPurgesAllGlobalCachesWithoutBreakingActivePinnedPanel() async throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        defer {
+            CaptureStore.shared.pinnedManager.closeAll()
+            CaptureStore.shared.resetOutputHandlersToDefault()
+            CaptureStore.shared.handleEditorSessionEnded()
+        }
+
+        let img = try makeTestImage(width: 240, height: 160)
+        let panel = CaptureStore.shared.pinnedManager.present(image: img, scale: 2, mode: .standard)
+        let pinnedBlock = TranslatedTextBlock(
+            sourceText: "Pinned",
+            translatedText: "置顶保留",
+            normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.2),
+            lineCount: 1,
+            backgroundRed: 1,
+            backgroundGreen: 1,
+            backgroundBlue: 1,
+            isDarkBackground: false
+        )
+        panel.intelligenceStore.blocks = [pinnedBlock]
+        #expect(CaptureStore.shared.pinnedCount == 1)
+
+        // Populate global caches using task-local overrides
+        _ = try await OCRService.$accurateRecognizeOverride.withValue({ _ in
+            [OCRTextObservation(text: "SensitiveOCR", normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.5, height: 0.1))]
+        }) {
+            try await OCRService.recognize(image: img)
+        }
+        _ = try await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
+            texts.map { "译:\($0)" }
+        }) {
+            try await TranslationService.translateBlocks(["SensitiveSource"], direction: .englishToChinese)
+        }
+        _ = PixelColorSampler.sample(from: img, pixelX: 10, pixelY: 10)
+        _ = TranslationOverlayRenderer.layoutBlocks([pinnedBlock], in: NSRect(x: 0, y: 0, width: 240, height: 160))
+
+        #expect(OCRService.cacheEntryCount > 0)
+        #expect(TranslationService.cacheEntryCount > 0)
+        #expect(PixelColorSampler.cacheEntryCount > 0)
+        #expect(TranslationOverlayRenderer.layoutCacheEntryCount > 0)
+
+        // End editor session while pinned panel remains active
+        CaptureStore.shared.editor = EditorStore(document: AnnotationDocument(image: img, scale: 2))
+        CaptureStore.shared.handleEditorSessionEnded()
+
+        #expect(OCRService.cacheEntryCount == 0)
+        #expect(TranslationService.cacheEntryCount == 0)
+        #expect(LiveTextService.cacheEntryCount == 0)
+        #expect(PixelColorSampler.cacheEntryCount == 0)
+        #expect(TranslationOverlayRenderer.layoutCacheEntryCount == 0)
+
+        // Active pinned panel still exists with its own instance state intact
+        #expect(CaptureStore.shared.pinnedCount == 1)
+        #expect(panel.isVisible)
+        #expect(panel.intelligenceStore.blocks == [pinnedBlock])
     }
 
     @Test

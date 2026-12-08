@@ -393,11 +393,7 @@ public final class CaptureStore: ObservableObject {
         captured = nil
         detectedBarcodes = []
         canCopyOrSave = false
-        if pinnedCount == 0 {
-            purgeAllSensitiveCaches()
-        } else {
-            purgeRenderAndSamplingCaches()
-        }
+        purgeAllSensitiveCaches()
     }
 
     private func handleAllPinnedClosed() {
@@ -419,6 +415,7 @@ public final class CaptureStore: ObservableObject {
         OCRService.clearCache()
         TranslationService.clearCache()
         LiveTextService.clearCache()
+        TranslationOverlayRenderer.clearLayoutCache()
     }
 
     private func outputImage() async throws -> (image: CGImage, scale: Double)? {

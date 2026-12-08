@@ -1,4 +1,5 @@
 import AppKit
+import CoreFoundationKit
 import CoreGraphics
 import SwiftUI
 import TranslationKit
@@ -226,21 +227,30 @@ public struct ImageIntelligenceActionBar: View {
 @MainActor
 public final class LiveTextOverlayController {
     private var overlayView: ImageAnalysisOverlayView?
-    private var analyzedImageID: ObjectIdentifier?
+    private var analyzedImageFingerprint: CGImageContentFingerprint?
     private var analyzeTask: Task<Void, Never>?
     public init() {}
 
     public func sync(in hostView: NSView, below anchorView: NSView? = nil, frame: NSRect? = nil, active: Bool, image: CGImage, delegate: ImageAnalysisOverlayViewDelegate, onAnalyzingChange: ((Bool) -> Void)? = nil) {
         guard active, LiveTextService.isSupported else {
-            analyzeTask?.cancel(); analyzeTask = nil; overlayView?.resetSelection(); overlayView?.isHidden = true; onAnalyzingChange?(false); return
+            analyzeTask?.cancel()
+            analyzeTask = nil
+            overlayView?.resetSelection()
+            overlayView?.isHidden = true
+            onAnalyzingChange?(false)
+            return
         }
         let overlay: ImageAnalysisOverlayView
-        if let existing = overlayView { overlay = existing }
-        else {
+        if let existing = overlayView {
+            overlay = existing
+        } else {
             let created = ImageAnalysisOverlayView(frame: frame ?? hostView.bounds)
-            created.delegate = delegate; created.preferredInteractionTypes = [.textSelection]
-            if let anchorView { hostView.addSubview(created, positioned: .below, relativeTo: anchorView) } else { hostView.addSubview(created) }
-            overlayView = created; overlay = created
+            created.delegate = delegate
+            created.preferredInteractionTypes = [.textSelection]
+            if let anchorView { hostView.addSubview(created, positioned: .below, relativeTo: anchorView) }
+            else { hostView.addSubview(created) }
+            overlayView = created
+            overlay = created
         }
         if let frame {
             overlay.autoresizingMask = []
@@ -250,15 +260,25 @@ public final class LiveTextOverlayController {
             overlay.frame = hostView.bounds
         }
         overlay.isHidden = false
-        let imageID = ObjectIdentifier(image)
-        guard analyzedImageID != imageID else { return }
-        analyzedImageID = imageID; analyzeTask?.cancel(); onAnalyzingChange?(true)
+        let imageFingerprint = CGImageContentFingerprint.of(image)
+        guard analyzedImageFingerprint != imageFingerprint else { return }
+        analyzedImageFingerprint = imageFingerprint
+        analyzeTask?.cancel()
+        onAnalyzingChange?(true)
         analyzeTask = Task { @MainActor [weak self, weak overlay] in
             defer { onAnalyzingChange?(false) }
-            guard let analysis = try? await LiveTextService.analyze(image: image), !Task.isCancelled, self?.analyzedImageID == imageID else { return }
+            guard let analysis = try? await LiveTextService.analyze(image: image),
+                  !Task.isCancelled,
+                  self?.analyzedImageFingerprint == imageFingerprint else { return }
             overlay?.analysis = analysis
         }
     }
 
-    public func tearDown() { analyzeTask?.cancel(); analyzeTask = nil; overlayView?.removeFromSuperview(); overlayView = nil }
+    public func tearDown() {
+        analyzeTask?.cancel()
+        analyzeTask = nil
+        analyzedImageFingerprint = nil
+        overlayView?.removeFromSuperview()
+        overlayView = nil
+    }
 }

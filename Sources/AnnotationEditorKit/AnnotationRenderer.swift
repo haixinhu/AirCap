@@ -7,12 +7,12 @@ import Metal
 
 internal enum SharedRenderResources {
     private struct BlurCacheKey: Hashable {
-        let imageID: ObjectIdentifier
+        let imageFingerprint: CGImageContentFingerprint
         let x, y, width, height, quantizedScale, quantizedIntensity: Int
     }
 
     private struct TileCacheKey: Hashable {
-        let imageID: ObjectIdentifier
+        let imageFingerprint: CGImageContentFingerprint
         let startY: Int
         let tileHeight: Int
     }
@@ -24,16 +24,33 @@ internal enum SharedRenderResources {
     private static let blurCache = LRUCache<BlurCacheKey, CGImage>(capacity: 32)
     private static let tileCache = LRUCache<TileCacheKey, CGImage>(capacity: 16)
 
-    static func cachedVerticalTile(for image: CGImage, startY: Int, height: Int) -> CGImage? {
-        let key = TileCacheKey(imageID: ObjectIdentifier(image), startY: startY, tileHeight: height)
+    static var blurEntryCount: Int { blurCache.count }
+    static var tileEntryCount: Int { tileCache.count }
+
+    static func cachedVerticalTile(
+        for image: CGImage,
+        fingerprint: CGImageContentFingerprint? = nil,
+        startY: Int,
+        height: Int
+    ) -> CGImage? {
+        let fp = fingerprint ?? CGImageContentFingerprint.of(image)
+        let key = TileCacheKey(imageFingerprint: fp, startY: startY, tileHeight: height)
         return tileCache.getOrInsert(key) {
             image.cropping(to: CGRect(x: 0, y: startY, width: image.width, height: height))
         }
     }
 
-    static func cachedBlurImage(for image: CGImage, pixelRect: CGRect, scale: Double, intensity: Double, produce: () -> CGImage?) -> CGImage? {
+    static func cachedBlurImage(
+        for image: CGImage,
+        fingerprint: CGImageContentFingerprint? = nil,
+        pixelRect: CGRect,
+        scale: Double,
+        intensity: Double,
+        produce: () -> CGImage?
+    ) -> CGImage? {
+        let fp = fingerprint ?? CGImageContentFingerprint.of(image)
         let key = BlurCacheKey(
-            imageID: ObjectIdentifier(image),
+            imageFingerprint: fp,
             x: Int(pixelRect.minX.rounded()), y: Int(pixelRect.minY.rounded()),
             width: Int(pixelRect.width.rounded()), height: Int(pixelRect.height.rounded()),
             quantizedScale: Int((max(1.0, scale) * 10).rounded()),
@@ -122,6 +139,9 @@ public enum AnnotationRenderer {
         )
     }
 
+    public static var blurCacheEntryCount: Int { SharedRenderResources.blurEntryCount }
+    public static var tileCacheEntryCount: Int { SharedRenderResources.tileEntryCount }
+
     public static func clearRenderCaches() {
         SharedRenderResources.clear()
         BackdropRenderer.clearCache()
@@ -208,9 +228,12 @@ public enum AnnotationRenderer {
 
         NSGraphicsContext.saveGraphicsState()
         clipPath.addClip()
+        let needsImageFingerprint = !plan.activeBlurs.isEmpty
+        let imageFingerprint = needsImageFingerprint ? CGImageContentFingerprint.of(document.image) : nil
+
         // Z = 0: Pixel redactions (.blur)
         for blurAnnotation in plan.visibleBlurs {
-            drawBlur(blurAnnotation, document: document, canvasRect: rect, zoom: zoom)
+            drawBlur(blurAnnotation, document: document, imageFingerprint: imageFingerprint, canvasRect: rect, zoom: zoom)
         }
 
         // Z = 1: Merged union spotlight dimming veil (cutout union across all spotlights)
@@ -220,17 +243,17 @@ public enum AnnotationRenderer {
 
         // Z = 2: Base highlights & shapes (rectangle, ellipse, magnifier, smooth freehand)
         for annotation in plan.baseAnnotations {
-            draw(annotation, document: document, activeBlurs: plan.activeBlurs, canvasRect: rect, zoom: zoom)
+            draw(annotation, document: document, activeBlurs: plan.activeBlurs, imageFingerprint: imageFingerprint, canvasRect: rect, zoom: zoom)
         }
 
         // Z = 3: Action & callouts (arrow, crisp recognized lines/checkmarks/crosses)
         for annotation in plan.callouts {
-            draw(annotation, document: document, activeBlurs: plan.activeBlurs, canvasRect: rect, zoom: zoom)
+            draw(annotation, document: document, activeBlurs: plan.activeBlurs, imageFingerprint: imageFingerprint, canvasRect: rect, zoom: zoom)
         }
 
         // Z = 4: Privileged information core (text, counter) — always on absolute top
         for annotation in plan.privileged {
-            draw(annotation, document: document, activeBlurs: plan.activeBlurs, canvasRect: rect, zoom: zoom)
+            draw(annotation, document: document, activeBlurs: plan.activeBlurs, imageFingerprint: imageFingerprint, canvasRect: rect, zoom: zoom)
         }
         NSGraphicsContext.restoreGraphicsState()
 
@@ -289,7 +312,7 @@ public enum AnnotationRenderer {
         cg.restoreGState()
     }
 
-    private static func draw(_ annotation: Annotation, document: AnnotationDocument, activeBlurs: [Annotation], canvasRect: NSRect, zoom: Double) {
+    private static func draw(_ annotation: Annotation, document: AnnotationDocument, activeBlurs: [Annotation], imageFingerprint: CGImageContentFingerprint?, canvasRect: NSRect, zoom: Double) {
         let color = nsColor(from: annotation.color)
         switch annotation.kind {
         case .arrow:
@@ -369,7 +392,7 @@ public enum AnnotationRenderer {
         case .counter:
             drawCounter(annotation, canvasRect: canvasRect, zoom: zoom)
         case .blur:
-            drawBlur(annotation, document: document, canvasRect: canvasRect, zoom: zoom)
+            drawBlur(annotation, document: document, imageFingerprint: imageFingerprint, canvasRect: canvasRect, zoom: zoom)
         case .freehand:
             let allStrokes = ([annotation.points] + annotation.extraStrokes).filter { !$0.isEmpty }
             guard !allStrokes.isEmpty else { return }
@@ -443,7 +466,7 @@ public enum AnnotationRenderer {
                 drawStrokedWithContrastHalo(path, lineWidth: annotation.lineWidth * zoom, color: annotation.color, zoom: zoom, lineCap: .round, lineJoin: .round)
             }
         case .magnifier:
-            drawMagnifier(annotation, document: document, activeBlurs: activeBlurs, canvasRect: canvasRect, zoom: zoom)
+            drawMagnifier(annotation, document: document, activeBlurs: activeBlurs, imageFingerprint: imageFingerprint, canvasRect: canvasRect, zoom: zoom)
         case .spotlight:
             break
         }
@@ -516,19 +539,31 @@ public enum AnnotationRenderer {
         label.draw(in: NSRect(x: circleRect.minX, y: circleRect.midY - textSize.height / 2, width: circleRect.width, height: textSize.height), withAttributes: attrs)
     }
 
-    private static func blurPixelRectAndImage(for annotation: Annotation, document: AnnotationDocument) -> (CGRect, CGImage)? {
+    private static func blurPixelRectAndImage(
+        for annotation: Annotation,
+        document: AnnotationDocument,
+        imageFingerprint: CGImageContentFingerprint? = nil
+    ) -> (CGRect, CGImage)? {
         let padding = document.backdrop?.padding ?? 0
         let baseBounds = annotation.bounds.offsetBy(dx: -padding, dy: -padding)
         let scale = document.scale
-        let minX = max(0, floor(baseBounds.minX * scale)), minY = max(0, floor(baseBounds.minY * scale))
+        let minX = max(0, floor(baseBounds.minX * scale))
+        let minY = max(0, floor(baseBounds.minY * scale))
         let maxX = min(Double(document.image.width), ceil(baseBounds.maxX * scale))
         let maxY = min(Double(document.image.height), ceil(baseBounds.maxY * scale))
         let pixelRect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
         guard pixelRect.width > 0, pixelRect.height > 0 else { return nil }
         let clampedIntensity = min(2.5, max(0.25, annotation.blurIntensity))
-        guard let outputImage = SharedRenderResources.cachedBlurImage(for: document.image, pixelRect: pixelRect, scale: scale, intensity: clampedIntensity, produce: {
-            makeIrreversibleBlurImage(for: document.image, pixelRect: pixelRect, scale: scale, intensity: clampedIntensity)
-        }) else { return nil }
+        guard let outputImage = SharedRenderResources.cachedBlurImage(
+            for: document.image,
+            fingerprint: imageFingerprint,
+            pixelRect: pixelRect,
+            scale: scale,
+            intensity: clampedIntensity,
+            produce: {
+                makeIrreversibleBlurImage(for: document.image, pixelRect: pixelRect, scale: scale, intensity: clampedIntensity)
+            }
+        ) else { return nil }
         return (pixelRect, outputImage)
     }
 
@@ -591,10 +626,16 @@ public enum AnnotationRenderer {
         return SharedRenderResources.ciContext.createCGImage(blurred, from: targetExtent)
     }
 
-    private static func drawBlur(_ annotation: Annotation, document: AnnotationDocument, canvasRect: NSRect, zoom: Double) {
+    private static func drawBlur(
+        _ annotation: Annotation,
+        document: AnnotationDocument,
+        imageFingerprint: CGImageContentFingerprint? = nil,
+        canvasRect: NSRect,
+        zoom: Double
+    ) {
         let padding = document.backdrop?.padding ?? 0
         let scale = document.scale
-        guard let (pixelRect, outputImage) = blurPixelRectAndImage(for: annotation, document: document) else { return }
+        guard let (pixelRect, outputImage) = blurPixelRectAndImage(for: annotation, document: document, imageFingerprint: imageFingerprint) else { return }
         let drawRect = CGRect(x: pixelRect.minX / scale + padding, y: pixelRect.minY / scale + padding, width: pixelRect.width / scale, height: pixelRect.height / scale)
         drawCGImage(outputImage, in: appRect(drawRect, canvasRect: canvasRect, zoom: zoom), fallbackSize: drawRect.size)
     }
@@ -638,7 +679,14 @@ public enum AnnotationRenderer {
         )
     }
 
-    private static func drawMagnifier(_ annotation: Annotation, document: AnnotationDocument, activeBlurs: [Annotation], canvasRect: NSRect, zoom: Double) {
+    private static func drawMagnifier(
+        _ annotation: Annotation,
+        document: AnnotationDocument,
+        activeBlurs: [Annotation],
+        imageFingerprint: CGImageContentFingerprint?,
+        canvasRect: NSRect,
+        zoom: Double
+    ) {
         let rect = appRect(annotation.bounds, canvasRect: canvasRect, zoom: zoom)
         guard rect.width >= 8, rect.height >= 8 else { return }
         let padding = document.backdrop?.padding ?? 0
@@ -685,7 +733,7 @@ public enum AnnotationRenderer {
             // Composite only intersecting blur stickers into this small local patch (O(lensArea), zero full-image allocation)
             var patchImage: CGImage = localCrop
             let intersectingBlurs = activeBlurs.compactMap { blur -> (CGRect, CGImage)? in
-                guard let result = blurPixelRectAndImage(for: blur, document: document),
+                guard let result = blurPixelRectAndImage(for: blur, document: document, imageFingerprint: imageFingerprint),
                       result.0.intersects(cropPixelRect) else { return nil }
                 return result
             }
@@ -822,6 +870,7 @@ public enum AnnotationRenderer {
     private static func drawCGImage(_ image: CGImage, in rect: NSRect, fallbackSize: CGSize, visibleRect: NSRect? = nil) {
         if (image.height > metalTextureSafeLimit || (visibleRect != nil && image.height > verticalTileHeight)), let cg = NSGraphicsContext.current?.cgContext {
             let totalH = Double(image.height)
+            let imageFingerprint = CGImageContentFingerprint.of(image)
             cg.saveGState()
             cg.interpolationQuality = .high
             for range in verticalTileRanges(forHeight: image.height) {
@@ -838,7 +887,7 @@ public enum AnnotationRenderer {
                 if let visibleRect, !tileRect.intersects(visibleRect) {
                     continue
                 }
-                if let tile = SharedRenderResources.cachedVerticalTile(for: image, startY: range.lowerBound, height: tileH) {
+                if let tile = SharedRenderResources.cachedVerticalTile(for: image, fingerprint: imageFingerprint, startY: range.lowerBound, height: tileH) {
                     cg.draw(tile, in: tileRect)
                 }
             }

@@ -164,12 +164,17 @@ public enum BackdropPalette {
     }
     private static func mix(_ a: Double, _ b: Double, _ t: Double) -> Double { a * (1 - t) + b * t }
 
-    private struct PaletteResult: Sendable { let primary, secondary: BackdropColor; let luminance: Double }
-    private static let paletteCache = LRUCache<ObjectIdentifier, PaletteResult>(capacity: 16)
+    private struct PaletteResult: Sendable {
+        let primary: BackdropColor
+        let secondary: BackdropColor
+        let luminance: Double
+    }
+    private static let paletteCache = LRUCache<CGImageContentFingerprint, PaletteResult>(capacity: 16)
     public static func clearCache() { paletteCache.removeAll() }
 
     private static func samplePalette(from image: CGImage) -> (BackdropColor, BackdropColor, Double) {
-        let res = paletteCache.getOrInsert(ObjectIdentifier(image)) {
+        let fingerprint = CGImageContentFingerprint.of(image)
+        let res = paletteCache.getOrInsert(fingerprint) {
             let side = 16
             var pixels = [UInt8](repeating: 0, count: side * side * 4)
             guard let ctx = CGContext(data: &pixels, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
@@ -196,9 +201,10 @@ public enum BackdropPalette {
 
 public enum BackdropRenderer {
     private struct RenderCacheKey: Hashable {
-        let imageID: ObjectIdentifier
+        let imageFingerprint: CGImageContentFingerprint
         let config: BackdropConfig
-        let pixelWidth, pixelHeight: Int
+        let pixelWidth: Int
+        let pixelHeight: Int
     }
 
     private static let renderCache = LRUCache<RenderCacheKey, CGImage>(capacity: 8)
@@ -210,12 +216,24 @@ public enum BackdropRenderer {
     public static func draw(image: CGImage, logicalSize: CGSize, config: BackdropConfig, in rect: NSRect, zoom: Double) {
         if let cg = NSGraphicsContext.current?.cgContext {
             let dev = cg.convertToDeviceSpace(rect.size)
-            let pw = max(1, Int(abs(dev.width).rounded())), ph = max(1, Int(abs(dev.height).rounded()))
+            let pw = max(1, Int(abs(dev.width).rounded()))
+            let ph = max(1, Int(abs(dev.height).rounded()))
             if pw <= 4096 && ph <= 4096,
-               let cached = renderCache.getOrInsert(RenderCacheKey(imageID: ObjectIdentifier(image), config: config, pixelWidth: pw, pixelHeight: ph), produce: {
-                   renderCompositeOffscreen(image: image, logicalSize: logicalSize, config: config, pixelW: pw, pixelH: ph, targetSize: rect.size, zoom: zoom)
-               }) {
-                cg.saveGState(); cg.interpolationQuality = .high; cg.draw(cached, in: rect); cg.restoreGState()
+               let cached = renderCache.getOrInsert(
+                   RenderCacheKey(
+                       imageFingerprint: CGImageContentFingerprint.of(image),
+                       config: config,
+                       pixelWidth: pw,
+                       pixelHeight: ph
+                   ),
+                   produce: {
+                       renderCompositeOffscreen(image: image, logicalSize: logicalSize, config: config, pixelW: pw, pixelH: ph, targetSize: rect.size, zoom: zoom)
+                   }
+               ) {
+                cg.saveGState()
+                cg.interpolationQuality = .high
+                cg.draw(cached, in: rect)
+                cg.restoreGState()
                 return
             }
         }

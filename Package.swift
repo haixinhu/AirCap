@@ -91,7 +91,9 @@ let package = Package(
                 "AnnotationEditorKit",
                 "CoreFoundationKit",
                 "OutputAndCloudKit",
-                "ImageProcessingKit"
+                "ImageProcessingKit",
+                "VisionIntelKit",
+                "TranslationKit"
             ],
             swiftSettings: [.defaultIsolation(MainActor.self)]
         )

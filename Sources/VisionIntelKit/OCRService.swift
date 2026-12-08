@@ -77,15 +77,21 @@ public struct OCRPOCResult: Sendable {
 private enum OCRPOCError: Error { case timedOut }
 
 public enum OCRService {
-    private struct CacheKey: Hashable { let imageID: ObjectIdentifier; let providerID: ObjectIdentifier?; let width, height: Int }
-    private static let resultCache = LRUCache<CacheKey, OCRPOCResult>(capacity: 12)
+    private static let resultCache = LRUCache<CGImageContentFingerprint, OCRPOCResult>(capacity: 12)
     @MainActor private static var prewarmTask: Task<Void, Never>?
+    @TaskLocal internal static var accurateRecognizeOverride: (@Sendable (CGImage) async throws -> [OCRTextObservation])? = nil
+
+    public static var cacheEntryCount: Int { resultCache.count }
+    public static var cacheGeneration: UInt64 { resultCache.generation }
 
     public static func clearCache() { resultCache.removeAll() }
 
     @MainActor
     public static func prewarm() async {
-        if let existing = prewarmTask { await existing.value; return }
+        if let existing = prewarmTask {
+            await existing.value
+            return
+        }
         let task = Task { @MainActor in
             let start = ContinuousClock.now
             if let warmImage = makeWarmupImage() { _ = try? await performAccurate(image: warmImage) }
@@ -98,7 +104,8 @@ public enum OCRService {
     @MainActor
     public static func recognize(image: CGImage, timeoutSeconds: Double = 25) async throws -> OCRPOCResult {
         let start = ContinuousClock.now
-        let key = CacheKey(imageID: ObjectIdentifier(image), providerID: image.dataProvider.map(ObjectIdentifier.init), width: image.width, height: image.height)
+        let startGen = resultCache.generation
+        let key = CGImageContentFingerprint.of(image)
         if let cached = resultCache.value(forKey: key) {
             let result = OCRPOCResult(lines: cached.lines, observations: cached.observations, blocks: cached.blocks, elapsed: start.duration(to: .now), usedFallback: cached.usedFallback, accurateTimedOut: cached.accurateTimedOut)
             PerfMetrics.record("ocr.recognize", elapsed: result.elapsed)
@@ -110,14 +117,17 @@ public enum OCRService {
         do {
             let obs = try await withThrowingTaskGroup(of: [OCRTextObservation].self) { group in
                 group.addTask { try await performAccurate(image: image) }
-                group.addTask { try await Task.sleep(for: .seconds(timeoutSeconds)); throw OCRPOCError.timedOut }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(timeoutSeconds))
+                    throw OCRPOCError.timedOut
+                }
                 let first = try await group.next() ?? []
                 group.cancelAll()
                 return first
             }
             if !obs.isEmpty {
                 let res = OCRPOCResult(lines: obs.map(\.text), observations: obs, blocks: clusterParagraphBlocks(from: obs), elapsed: start.duration(to: .now), usedFallback: false, accurateTimedOut: false)
-                resultCache.insert(res, forKey: key)
+                _ = resultCache.insert(res, forKey: key, ifGeneration: startGen)
                 return res
             }
         } catch OCRPOCError.timedOut { timedOut = true }
@@ -131,7 +141,7 @@ public enum OCRService {
         request.recognitionLanguages = langs
         let mapped = mapObservations(try await request.perform(on: image))
         let res = OCRPOCResult(lines: mapped.map(\.text), observations: mapped, blocks: clusterParagraphBlocks(from: mapped), elapsed: start.duration(to: .now), usedFallback: true, accurateTimedOut: timedOut)
-        resultCache.insert(res, forKey: key)
+        _ = resultCache.insert(res, forKey: key, ifGeneration: startGen)
         return res
     }
 
@@ -198,10 +208,16 @@ public enum OCRService {
 
     @MainActor
     private static func performAccurate(image: CGImage) async throws -> [OCRTextObservation] {
+        if let override = accurateRecognizeOverride {
+            return try await override(image)
+        }
         var req = RecognizeTextRequest()
         req.recognitionLevel = .accurate
         req.recognitionLanguages = [Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "en-US")]
-        if let gpu = req.supportedComputeStageDevices[.main]?.first(where: { if case .gpu = $0 { return true }; return false }) {
+        if let gpu = req.supportedComputeStageDevices[.main]?.first(where: {
+            if case .gpu = $0 { return true }
+            return false
+        }) {
             req.setComputeDevice(gpu, for: .main)
         }
         let obs = try await req.perform(on: image)

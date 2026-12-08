@@ -324,3 +324,87 @@ func translationInspectorPlacesOutsideSmallPinnedWindowWithoutClipping() {
     #expect(topAnchor.minY - (belowOrigin.y + cardSize.height) <= 8)
     #expect(belowOrigin.y >= visible.minY)
 }
+
+@Test @MainActor
+func pinnedPanelCopyFailureReportsVisibleErrorAndPreservesRetry() async throws {
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: 160,
+        height: 100,
+        bitsPerComponent: 8,
+        bytesPerRow: 160 * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    let image = try #require(ctx.makeImage())
+    let panel = PinnedImagePanel(image: image, scale: 1)
+    defer { panel.close() }
+
+    panel.intelligenceStore.blocks = [
+        TranslatedTextBlock(
+            sourceText: "Hello",
+            translatedText: "你好",
+            normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.5, height: 0.2),
+            lineCount: 1,
+            backgroundRed: 1,
+            backgroundGreen: 1,
+            backgroundBlue: 1,
+            isDarkBackground: false
+        )
+    ]
+    panel.toggleTranslation()
+
+    panel.copyHandler = { _, _ in
+        throw ImageOutputError.pasteboardWriteFailed
+    }
+    let failed = await panel.copyImageAsync()
+    #expect(!failed)
+    #expect(panel.lastCopyErrorMessage?.contains("复制失败") == true)
+    #expect(panel.intelligenceStore.errorMessage?.contains("复制失败") == true)
+    #expect(panel.intelligenceStore.lastCopiedKind == nil)
+
+    var copiedPixels: (Int, Int)?
+    panel.copyHandler = { img, _ in
+        copiedPixels = (img.width, img.height)
+    }
+    let succeeded = await panel.copyImageAsync()
+    #expect(succeeded)
+    #expect(panel.lastCopyErrorMessage == nil)
+    #expect(panel.intelligenceStore.lastCopiedKind == .translatedImage)
+    #expect(copiedPixels?.0 == 160 && copiedPixels?.1 == 100)
+}
+
+@concurrent
+private func renderTranslationOffMainActor(base: CGImage, blocks: [TranslatedTextBlock]) async throws -> CGImage {
+    try TranslationOverlayRenderer.renderCompositeImage(base: base, blocks: blocks, imageInset: 0, scale: 1)
+}
+
+@Test
+func translationCompositeRendersSafelyFromConcurrentBackgroundActor() async throws {
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: 240,
+        height: 160,
+        bitsPerComponent: 8,
+        bytesPerRow: 240 * 4,
+        space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 0.95, green: 0.95, blue: 0.97, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 240, height: 160))
+    let base = try #require(ctx.makeImage())
+    let block = TranslatedTextBlock(
+        sourceText: "Background Render",
+        translatedText: "后台合成无动态色依赖",
+        normalizedRect: CGRect(x: 0.1, y: 0.2, width: 0.6, height: 0.2),
+        lineCount: 1,
+        backgroundRed: 0.95,
+        backgroundGreen: 0.95,
+        backgroundBlue: 0.97,
+        isDarkBackground: false,
+        isComplexBackground: true
+    )
+
+    let composited = try await renderTranslationOffMainActor(base: base, blocks: [block])
+    #expect(composited.width == 240 && composited.height == 160)
+}

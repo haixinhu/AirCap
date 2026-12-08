@@ -1,5 +1,6 @@
 import CoreFoundationKit
 import Foundation
+import os
 import Translation
 
 public enum TranslationDirection: Sendable, Hashable {
@@ -55,10 +56,18 @@ public struct TranslationTextSegment: Sendable, Equatable {
 }
 
 public enum TranslationService {
-    private struct CacheKey: Hashable { let sourceID, targetID, text: String }
+    private struct CacheKey: Hashable {
+        let sourceID: String
+        let targetID: String
+        let text: String
+    }
     private static let enUS = Locale.Language(identifier: "en-US")
     private static let zhHans = Locale.Language(identifier: "zh-Hans")
     private static let translationCache = LRUCache<CacheKey, String>(capacity: 256)
+    @TaskLocal internal static var testTranslatorOverride: (@Sendable ([String], Locale.Language, Locale.Language) async throws -> [String])? = nil
+
+    public static var cacheEntryCount: Int { translationCache.count }
+    public static var cacheGeneration: UInt64 { translationCache.generation }
 
     public static func clearCache() { translationCache.removeAll() }
 
@@ -82,9 +91,57 @@ public enum TranslationService {
         guard !combined.isEmpty else { throw TranslationServiceError.emptyText }
 
         let start = ContinuousClock.now
+        let startGen = translationCache.generation
         var (src, dst) = direction.languages(for: combined)
-        if dst == enUS && !PixelColorSampler.containsHan(combined) { src = enUS; dst = zhHans }
-        else if dst == zhHans && !PixelColorSampler.containsLatin(combined) && PixelColorSampler.containsHan(combined) { src = zhHans; dst = enUS }
+        if dst == enUS && !PixelColorSampler.containsHan(combined) {
+            src = enUS
+            dst = zhHans
+        } else if dst == zhHans && !PixelColorSampler.containsLatin(combined) && PixelColorSampler.containsHan(combined) {
+            src = zhHans
+            dst = enUS
+        }
+
+        let dstIsEn = dst == enUS
+        var outputs = Array(repeating: "", count: texts.count)
+        var reqs: [TranslationSession.Request] = []
+        var meta: [(index: Int, key: CacheKey)] = []
+        var mixedIndices: [Int] = []
+
+        for (i, item) in items.enumerated() where !item.isEmpty {
+            let hasHan = PixelColorSampler.containsHan(item)
+            let hasLatin = PixelColorSampler.containsLatin(item)
+            if hasHan && hasLatin {
+                mixedIndices.append(i)
+                continue
+            }
+            if (!hasHan && !hasLatin) || (dstIsEn && !hasHan) || (!dstIsEn && !hasLatin) {
+                outputs[i] = item
+                continue
+            }
+            let key = CacheKey(sourceID: (hasHan ? zhHans : enUS).minimalIdentifier, targetID: (hasHan ? enUS : zhHans).minimalIdentifier, text: item)
+            if let hit = translationCache.value(forKey: key) {
+                outputs[i] = hit
+                continue
+            }
+            reqs.append(TranslationSession.Request(sourceText: item, clientIdentifier: String(reqs.count)))
+            meta.append((i, key))
+            outputs[i] = item
+        }
+
+        if let override = testTranslatorOverride {
+            if !reqs.isEmpty {
+                let translated = try await override(reqs.map(\.sourceText), src, dst)
+                for (offset, entry) in meta.enumerated() {
+                    let value = translated.indices.contains(offset) ? translated[offset] : entry.key.text
+                    outputs[entry.index] = value
+                    _ = translationCache.insert(value, forKey: entry.key, ifGeneration: startGen)
+                }
+            }
+            for i in mixedIndices {
+                outputs[i] = try await translateMixedText(items[i], target: dst, session: nil, override: override, startGen: startGen)
+            }
+            return TranslationBatchResult(translatedTexts: outputs, status: "已完成原图分段离线翻译", elapsed: start.duration(to: .now))
+        }
 
         let selection = await resolvedStrategyAndStatus(source: src, target: dst)
         switch selection.status {
@@ -99,22 +156,6 @@ public enum TranslationService {
 
         let session = selection.strategy.map { TranslationSession(installedSource: src, target: dst, preferredStrategy: $0) }
             ?? TranslationSession(installedSource: src, target: dst)
-        let dstIsEn = dst == enUS
-        var outputs = Array(repeating: "", count: texts.count)
-        var reqs: [TranslationSession.Request] = []
-        var meta: [(index: Int, key: CacheKey)] = []
-        var mixedIndices: [Int] = []
-
-        for (i, item) in items.enumerated() where !item.isEmpty {
-            let hasHan = PixelColorSampler.containsHan(item), hasLatin = PixelColorSampler.containsLatin(item)
-            if hasHan && hasLatin { mixedIndices.append(i); continue }
-            if (!hasHan && !hasLatin) || (dstIsEn && !hasHan) || (!dstIsEn && !hasLatin) { outputs[i] = item; continue }
-            let key = CacheKey(sourceID: (hasHan ? zhHans : enUS).minimalIdentifier, targetID: (hasHan ? enUS : zhHans).minimalIdentifier, text: item)
-            if let hit = translationCache.value(forKey: key) { outputs[i] = hit; continue }
-            reqs.append(TranslationSession.Request(sourceText: item, clientIdentifier: String(reqs.count)))
-            meta.append((i, key))
-            outputs[i] = item
-        }
 
         if !reqs.isEmpty {
             let responses = try await session.translations(from: reqs)
@@ -122,11 +163,11 @@ public enum TranslationService {
             for (offset, entry) in meta.enumerated() {
                 let translated = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].targetText : entry.key.text)
                 outputs[entry.index] = translated
-                translationCache.insert(translated, forKey: entry.key)
+                _ = translationCache.insert(translated, forKey: entry.key, ifGeneration: startGen)
             }
         }
         for i in mixedIndices {
-            outputs[i] = try await translateMixedText(items[i], target: dst, session: session)
+            outputs[i] = try await translateMixedText(items[i], target: dst, session: session, override: nil, startGen: startGen)
         }
         return TranslationBatchResult(translatedTexts: outputs, status: "已完成原图分段离线翻译", elapsed: start.duration(to: .now))
     }
@@ -160,22 +201,48 @@ public enum TranslationService {
         return result
     }
 
-    private static func translateMixedText(_ text: String, target: Locale.Language, session: TranslationSession) async throws -> String {
-        let segs = mixedSegments(in: text), dstIsEn = target == enUS, srcID = (dstIsEn ? zhHans : enUS).minimalIdentifier, dstID = target.minimalIdentifier
-        var outs = segs.map(\.text), reqs: [TranslationSession.Request] = [], reqIndices: [Int] = []
+    private static func translateMixedText(
+        _ text: String,
+        target: Locale.Language,
+        session: TranslationSession?,
+        override: (@Sendable ([String], Locale.Language, Locale.Language) async throws -> [String])?,
+        startGen: UInt64
+    ) async throws -> String {
+        let segs = mixedSegments(in: text)
+        let dstIsEn = target == enUS
+        let srcLang = dstIsEn ? zhHans : enUS
+        let srcID = srcLang.minimalIdentifier
+        let dstID = target.minimalIdentifier
+        var outs = segs.map(\.text)
+        var reqs: [TranslationSession.Request] = []
+        var reqIndices: [Int] = []
         for (i, seg) in segs.enumerated() where !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && ((dstIsEn && seg.containsHan) || (!dstIsEn && seg.containsLatin)) {
             let key = CacheKey(sourceID: srcID, targetID: dstID, text: seg.text)
-            if let hit = translationCache.value(forKey: key) { outs[i] = hit }
-            else { reqs.append(TranslationSession.Request(sourceText: seg.text, clientIdentifier: String(reqs.count))); reqIndices.append(i) }
+            if let hit = translationCache.value(forKey: key) {
+                outs[i] = hit
+            } else {
+                reqs.append(TranslationSession.Request(sourceText: seg.text, clientIdentifier: String(reqs.count)))
+                reqIndices.append(i)
+            }
         }
         if !reqs.isEmpty {
-            let responses = try await session.translations(from: reqs)
-            let byID = Dictionary(responses.compactMap { r in r.clientIdentifier.map { ($0, r.targetText) } }, uniquingKeysWith: { $1 })
-            for (offset, segIdx) in reqIndices.enumerated() {
-                let original = segs[segIdx].text
-                let translated = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].targetText : original)
-                outs[segIdx] = translated
-                translationCache.insert(translated, forKey: CacheKey(sourceID: srcID, targetID: dstID, text: original))
+            if let override {
+                let translated = try await override(reqs.map(\.sourceText), srcLang, target)
+                for (offset, segIdx) in reqIndices.enumerated() {
+                    let original = segs[segIdx].text
+                    let value = translated.indices.contains(offset) ? translated[offset] : original
+                    outs[segIdx] = value
+                    _ = translationCache.insert(value, forKey: CacheKey(sourceID: srcID, targetID: dstID, text: original), ifGeneration: startGen)
+                }
+            } else if let session {
+                let responses = try await session.translations(from: reqs)
+                let byID = Dictionary(responses.compactMap { r in r.clientIdentifier.map { ($0, r.targetText) } }, uniquingKeysWith: { $1 })
+                for (offset, segIdx) in reqIndices.enumerated() {
+                    let original = segs[segIdx].text
+                    let translated = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].targetText : original)
+                    outs[segIdx] = translated
+                    _ = translationCache.insert(translated, forKey: CacheKey(sourceID: srcID, targetID: dstID, text: original), ifGeneration: startGen)
+                }
             }
         }
         return outs.joined()

@@ -5,6 +5,7 @@ public final class LRUCache<Key: Hashable & Sendable, Value: Sendable>: Sendable
     private struct State {
         var entries: [Key: Value] = [:]
         var order: [Key] = []
+        var generation: UInt64 = 0
     }
 
     private let capacity: Int
@@ -12,6 +13,14 @@ public final class LRUCache<Key: Hashable & Sendable, Value: Sendable>: Sendable
 
     public init(capacity: Int) {
         self.capacity = max(1, capacity)
+    }
+
+    public var generation: UInt64 {
+        lock.withLock { $0.generation }
+    }
+
+    public var count: Int {
+        lock.withLock { $0.entries.count }
     }
 
     public func value(forKey key: Key) -> Value? {
@@ -25,8 +34,12 @@ public final class LRUCache<Key: Hashable & Sendable, Value: Sendable>: Sendable
         }
     }
 
-    public func insert(_ value: Value, forKey key: Key) {
+    @discardableResult
+    public func insert(_ value: Value, forKey key: Key, ifGeneration expectedGeneration: UInt64? = nil) -> Bool {
         lock.withLock { state in
+            if let expectedGeneration, state.generation != expectedGeneration {
+                return false
+            }
             if let idx = state.order.firstIndex(of: key) {
                 state.order.remove(at: idx)
             }
@@ -36,20 +49,32 @@ public final class LRUCache<Key: Hashable & Sendable, Value: Sendable>: Sendable
                 let oldest = state.order.removeFirst()
                 state.entries.removeValue(forKey: oldest)
             }
+            return true
         }
     }
 
     public func getOrInsert(_ key: Key, produce: () -> Value?) -> Value? {
-        if let hit = value(forKey: key) {
+        let (hit, startGeneration): (Value?, UInt64) = lock.withLock { state in
+            if let val = state.entries[key] {
+                if let idx = state.order.firstIndex(of: key) {
+                    state.order.remove(at: idx)
+                    state.order.append(key)
+                }
+                return (val, state.generation)
+            }
+            return (nil, state.generation)
+        }
+        if let hit {
             return hit
         }
         guard let created = produce() else { return nil }
-        insert(created, forKey: key)
+        _ = insert(created, forKey: key, ifGeneration: startGeneration)
         return created
     }
 
     public func removeAll() {
         lock.withLock { state in
+            state.generation &+= 1
             state.entries.removeAll(keepingCapacity: false)
             state.order.removeAll(keepingCapacity: false)
         }

@@ -54,6 +54,8 @@ public enum TranslationOverlayRenderer {
         return p
     }
 
+    public static var layoutCacheEntryCount: Int { layoutCache.count }
+
     public static func clearLayoutCache() { layoutCache.removeAll() }
 
     public static func sampleBlockBackground(image: CGImage, normalizedRect: CGRect) -> (r: Double, g: Double, b: Double, isDark: Bool) {
@@ -125,6 +127,7 @@ public enum TranslationOverlayRenderer {
             for v in [b.normalizedRect.minX, b.normalizedRect.minY, b.normalizedRect.width, b.normalizedRect.height] { h.combine(Int((v * 10_000).rounded())) }
             for v in [b.backgroundRed, b.backgroundGreen, b.backgroundBlue, b.gradientEndRed] { h.combine(Int((v * 255).rounded())) }
         }
+        let startGen = layoutCache.generation
         let key = LayoutCacheKey(rx: Int((imageRect.minX * 2).rounded()), ry: Int((imageRect.minY * 2).rounded()), rw: Int((imageRect.width * 2).rounded()), rh: Int((imageRect.height * 2).rounded()), blocksHash: h.finalize(), count: blocks.count)
         if let hit = layoutCache.value(forKey: key) { return hit }
 
@@ -169,7 +172,7 @@ public enum TranslationOverlayRenderer {
             }
         }
 
-        layoutCache.insert(computed, forKey: key)
+        _ = layoutCache.insert(computed, forKey: key, ifGeneration: startGen)
         return computed
     }
 
@@ -335,7 +338,7 @@ public enum TranslationOverlayRenderer {
         if item.isExpanded || item.isFrosted || hovered {
             NSGraphicsContext.saveGraphicsState()
             let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(item.block.isDarkBackground ? 0.34 : 0.14)
+            shadow.shadowColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: item.block.isDarkBackground ? 0.34 : 0.14)
             shadow.shadowBlurRadius = hovered ? 8 : (item.isFrosted ? 5 : 3)
             shadow.shadowOffset = NSSize(width: 0, height: -1.5)
             shadow.set()
@@ -350,13 +353,18 @@ public enum TranslationOverlayRenderer {
             path.fill()
         }
         if item.isFrosted {
-            let rim = (item.block.isDarkBackground ? NSColor.white.withAlphaComponent(0.18) : NSColor.black.withAlphaComponent(0.08))
+            let rim = item.block.isDarkBackground
+                ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.18)
+                : NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.08)
             rim.setStroke()
             path.lineWidth = 0.6
             path.stroke()
         }
         if hovered {
-            NSColor.controlAccentColor.withAlphaComponent(0.85).setStroke()
+            let accent = Thread.isMainThread
+                ? NSColor.controlAccentColor.withAlphaComponent(0.85)
+                : NSColor(srgbRed: 0.0, green: 0.478, blue: 1.0, alpha: 0.85)
+            accent.setStroke()
             path.lineWidth = 1.4
             path.stroke()
         }
@@ -380,11 +388,13 @@ public enum TranslationOverlayRenderer {
     public static func renderCompositeImage(base: CGImage, blocks: [TranslatedTextBlock], imageInset: CGFloat = 0, scale: Double = 1.0) throws -> CGImage {
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: base.width, pixelsHigh: base.height, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
               let ctx = NSGraphicsContext(bitmapImageRep: rep) else { throw ImageOutputError.encodingFailed }
-        NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = ctx
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
         let full = NSRect(x: 0, y: 0, width: base.width, height: base.height)
         ctx.cgContext.draw(base, in: full)
         let target = full.insetBy(dx: imageInset * scale, dy: imageInset * scale)
         if target.width > 4, target.height > 4 { draw(blocks: blocks, in: target) }
+        ctx.flushGraphics()
         NSGraphicsContext.restoreGraphicsState()
         guard let output = rep.cgImage else { throw ImageOutputError.encodingFailed }
         return output
@@ -423,19 +433,31 @@ public final class ImageIntelligenceStore: ObservableObject {
     @Published public var downloadTarget: Locale.Language?
     @Published public var lastCopiedKind: CopiedKind?
 
-    private var lastTranslatedImageID: ObjectIdentifier?
+    private var lastTranslatedImageFingerprint: CGImageContentFingerprint?
     private var lastTranslatedDirection: TranslationDirection?
-    private var toastTask, activeTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
+    private var activeTask: Task<Void, Never>?
     private var runGeneration: UInt64 = 0
 
     public init() {}
 
     public func reset() {
-        runGeneration &+= 1; activeTask?.cancel(); activeTask = nil; toastTask?.cancel()
-        blocks = []; recognizedText = ""; translatedText = ""; showingOriginal = false
-        isRunning = false; status = ""; errorMessage = nil
-        downloadSource = nil; downloadTarget = nil; lastCopiedKind = nil
-        lastTranslatedImageID = nil; lastTranslatedDirection = nil
+        runGeneration &+= 1
+        activeTask?.cancel()
+        activeTask = nil
+        toastTask?.cancel()
+        blocks = []
+        recognizedText = ""
+        translatedText = ""
+        showingOriginal = false
+        isRunning = false
+        status = ""
+        errorMessage = nil
+        downloadSource = nil
+        downloadTarget = nil
+        lastCopiedKind = nil
+        lastTranslatedImageFingerprint = nil
+        lastTranslatedDirection = nil
     }
 
     @discardableResult
@@ -446,14 +468,18 @@ public final class ImageIntelligenceStore: ObservableObject {
     }
 
     public func translateImage(_ image: CGImage, force: Bool = false) async {
-        let imageID = ObjectIdentifier(image)
-        if !force, !blocks.isEmpty, lastTranslatedImageID == imageID, lastTranslatedDirection == direction { showingOriginal = false; return }
-        if !force, isRunning, lastTranslatedImageID == imageID, lastTranslatedDirection == direction { return }
+        let imageFingerprint = CGImageContentFingerprint.of(image)
+        if !force, !blocks.isEmpty, lastTranslatedImageFingerprint == imageFingerprint, lastTranslatedDirection == direction {
+            showingOriginal = false
+            return
+        }
+        if !force, isRunning, lastTranslatedImageFingerprint == imageFingerprint, lastTranslatedDirection == direction { return }
 
         activeTask?.cancel()
         runGeneration &+= 1
         let gen = runGeneration
-        lastTranslatedImageID = imageID; lastTranslatedDirection = direction
+        lastTranslatedImageFingerprint = imageFingerprint
+        lastTranslatedDirection = direction
         isRunning = true; errorMessage = nil; downloadSource = nil; downloadTarget = nil; showingOriginal = false
         status = "正在识别并翻译图中文字…"
 

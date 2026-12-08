@@ -22,8 +22,14 @@ public struct PinnedImageState: Sendable, Equatable {
 
 @MainActor
 private final class PinnedHUDModel: ObservableObject {
+    enum CopyFeedbackState: Equatable {
+        case idle
+        case copied
+        case failed(String)
+    }
+
     @Published var isIntelligenceActive = false
-    @Published var justCopied = false
+    @Published var copyFeedback: CopyFeedbackState = .idle
 }
 
 private struct PinnedOverlayHUDView: View {
@@ -31,6 +37,30 @@ private struct PinnedOverlayHUDView: View {
     let onClose: () -> Void
     let onToggleIntelligence: () -> Void
     let onCopy: () -> Void
+
+    private var copySymbol: String {
+        switch model.copyFeedback {
+        case .idle: "doc.on.doc"
+        case .copied: "checkmark"
+        case .failed: "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var copyHelp: String {
+        switch model.copyFeedback {
+        case .idle: "复制图片 (⌘C)"
+        case .copied: "已复制"
+        case .failed(let message): message
+        }
+    }
+
+    private var copyTint: Color? {
+        switch model.copyFeedback {
+        case .idle: nil
+        case .copied: .green
+        case .failed: .red
+        }
+    }
 
     var body: some View {
         HStack(spacing: 2) {
@@ -56,14 +86,20 @@ private struct PinnedOverlayHUDView: View {
                 action: onToggleIntelligence
             )
             GlassIconButton(
-                symbol: model.justCopied ? "checkmark" : "doc.on.doc",
-                help: model.justCopied ? "已复制" : "复制图片 (⌘C)",
-                tint: model.justCopied ? .green : nil,
+                symbol: copySymbol,
+                help: copyHelp,
+                tint: copyTint,
                 size: 24,
                 height: 24,
                 iconSize: 11.5,
                 action: onCopy
             )
+            if case .failed = model.copyFeedback {
+                Text("复制失败")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, 5)
+            }
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 3)
@@ -92,7 +128,9 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     private var hoveredResizeEdge: ResizeEdge?, activeResizeEdge: ResizeEdge?
     private var resizeStartMouse: NSPoint = .zero, resizeStartFrame: NSRect = .zero
     private var isPointerInside = false
-    private(set) var isLiveTextActive = false, isTranslationActive = false
+    private var copyFeedbackTask: Task<Void, Never>?
+    private(set) var isLiveTextActive = false
+    private(set) var isTranslationActive = false
 
     init(image: NSImage, cgImage: CGImage, intelligenceStore: ImageIntelligenceStore, hasOpenEditor: @escaping () -> Bool, onAction: @escaping (Action) -> Void) {
         self.image = image; self.cgImage = cgImage; self.intelligenceStore = intelligenceStore; self.hasOpenEditor = hasOpenEditor; self.onAction = onAction
@@ -324,9 +362,37 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
 
     @objc private func copyTapped() {
         onAction(.copy)
-        hudModel.justCopied = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.hudModel.justCopied = false
+    }
+
+    func showCopySucceeded() {
+        scheduleCopyFeedback(.copied, duration: .seconds(1.1))
+    }
+
+    func showCopyFailed(_ message: String) {
+        NSAnimationContext.runAnimationGroup {
+            $0.duration = 0.12
+            overlayHUDHost.animator().alphaValue = 1
+        }
+        scheduleCopyFeedback(.failed(message), duration: .seconds(2.2))
+    }
+
+    private func scheduleCopyFeedback(_ state: PinnedHUDModel.CopyFeedbackState, duration: Duration) {
+        copyFeedbackTask?.cancel()
+        hudModel.copyFeedback = state
+        copyFeedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled, let self else { return }
+            self.hudModel.copyFeedback = .idle
+            if !self.isPointerInside && !self.isLiveTextActive && !self.isTranslationActive {
+                self.fadeOutOverlayHUD()
+            }
+        }
+    }
+
+    private func fadeOutOverlayHUD() {
+        NSAnimationContext.runAnimationGroup {
+            $0.duration = 0.16
+            overlayHUDHost.animator().alphaValue = 0
         }
     }
     @objc private func toggleIntelligenceTapped() { onAction(.toggleIntelligence) }
@@ -350,6 +416,10 @@ public final class PinnedImagePanel: NSPanel {
     private let initialMode: PinnedInitialMode
     private var childBarPanel: NSPanel?
     private var cancellables: Set<AnyCancellable> = []
+    public private(set) var lastCopyErrorMessage: String?
+    var copyHandler: @MainActor (CGImage, Double) async throws -> Void = { image, scale in
+        try await ImageOutputService.copyToPasteboard(image: image, scale: scale)
+    }
     public var onCloseAll: (() -> Void)?
     public var onOpenEditor: ((CGImage, Double) -> Void)?
 
@@ -412,8 +482,8 @@ public final class PinnedImagePanel: NSPanel {
     public func toggleTranslation() { setMode(liveText: false, translation: !isTranslationActive) }
     private func handoffToEditor() {
         guard let handler = onOpenEditor else { return }
-        let img = exportableImage(), scale = imageScale
-        handler(img, scale)
+        let img = (try? exportableImage()) ?? sourceImage
+        handler(img, imageScale)
         close()
     }
 
@@ -505,21 +575,55 @@ public final class PinnedImagePanel: NSPanel {
     public func resetOpacity() { state.resetOpacity(); alphaValue = state.opacity; hasShadow = state.shouldShowShadow }
     public func applyOpacityKey(_ key: Int) { state.applyOpacityKey(key); alphaValue = state.opacity; hasShadow = state.shouldShowShadow }
 
-    private func exportableImage() -> CGImage {
-        (isTranslationActive && !intelligenceStore.showingOriginal && !intelligenceStore.blocks.isEmpty)
-            ? ((try? TranslationOverlayRenderer.renderCompositeImage(base: sourceImage, blocks: intelligenceStore.blocks)) ?? sourceImage)
-            : sourceImage
+    private func exportableImage() throws -> CGImage {
+        if isTranslationActive && !intelligenceStore.showingOriginal && !intelligenceStore.blocks.isEmpty {
+            return try TranslationOverlayRenderer.renderCompositeImage(base: sourceImage, blocks: intelligenceStore.blocks)
+        }
+        return sourceImage
+    }
+
+    @discardableResult
+    public func copyImageAsync() async -> Bool {
+        let shouldMarkTranslation = isTranslationActive && !intelligenceStore.showingOriginal && !intelligenceStore.blocks.isEmpty
+        do {
+            let image = try exportableImage()
+            try await copyHandler(image, imageScale)
+            lastCopyErrorMessage = nil
+            (contentView as? PinnedImageContentView)?.showCopySucceeded()
+            if shouldMarkTranslation {
+                intelligenceStore.markTranslatedImageCopied()
+            }
+            return true
+        } catch {
+            let message = "复制失败：\(error.localizedDescription)"
+            lastCopyErrorMessage = message
+            intelligenceStore.errorMessage = message
+            (contentView as? PinnedImageContentView)?.showCopyFailed(message)
+            NSSound.beep()
+            return false
+        }
     }
 
     public func copyImage() {
-        let image = exportableImage(), scale = imageScale
-        if isTranslationActive && !intelligenceStore.showingOriginal && !intelligenceStore.blocks.isEmpty { intelligenceStore.markTranslatedImageCopied() }
-        Task { @MainActor in try? await ImageOutputService.copyToPasteboard(image: image, scale: scale) }
+        Task { @MainActor [weak self] in
+            _ = await self?.copyImageAsync()
+        }
     }
 
     public func saveImage() {
-        let image = exportableImage(), scale = imageScale
-        Task { @MainActor in _ = try? await ImageOutputService.saveWithPanel(image: image, scale: scale) }
+        let scale = imageScale
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let image = try self.exportableImage()
+                _ = try await ImageOutputService.saveWithPanel(image: image, scale: scale)
+            } catch ImageOutputError.saveCancelled {
+                return
+            } catch {
+                self.intelligenceStore.errorMessage = "保存失败：\(error.localizedDescription)"
+                NSSound.beep()
+            }
+        }
     }
 
     public override func keyDown(with event: NSEvent) {

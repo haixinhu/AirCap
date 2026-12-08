@@ -46,13 +46,6 @@ public struct SampledPixelColor: Sendable, Equatable {
 public enum PixelColorSampler {
     private static let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
-    private struct BufferKey: Hashable {
-        let imageID: ObjectIdentifier
-        let width: Int
-        let height: Int
-        let bytesPerRow: Int
-    }
-
     private final class SRGBPixelBuffer: @unchecked Sendable {
         let width: Int
         let height: Int
@@ -64,8 +57,10 @@ public enum PixelColorSampler {
         }
     }
 
-    private static let bufferCache = LRUCache<BufferKey, SRGBPixelBuffer>(capacity: 8)
+    private static let bufferCache = LRUCache<CGImageContentFingerprint, SRGBPixelBuffer>(capacity: 8)
     private static let lastLock = OSAllocatedUnfairLock<(image: CGImage, buffer: SRGBPixelBuffer)?>(initialState: nil)
+
+    public static var cacheEntryCount: Int { bufferCache.count }
 
     public static func clearCache() {
         lastLock.withLock { $0 = nil }
@@ -74,18 +69,20 @@ public enum PixelColorSampler {
 
     public static func sample(from image: CGImage, pixelX: Int, pixelY: Int) -> SampledPixelColor? {
         if let hit = lastLock.withLock({ $0 }), hit.image === image {
-            let bw = hit.buffer.width, bh = hit.buffer.height
+            let bw = hit.buffer.width
+            let bh = hit.buffer.height
             let cx = pixelX < 0 ? 0 : (pixelX >= bw ? bw - 1 : pixelX)
             let cy = pixelY < 0 ? 0 : (pixelY >= bh ? bh - 1 : pixelY)
             let idx = (cy &* bw &+ cx) &* 4
             let px = hit.buffer.pixels
             return SampledPixelColor(red: px[idx], green: px[idx + 1], blue: px[idx + 2])
         }
-        let w = image.width, h = image.height
+        let w = image.width
+        let h = image.height
         guard w > 0, h > 0 else { return nil }
         let clampedX = pixelX < 0 ? 0 : (pixelX >= w ? w - 1 : pixelX)
         let clampedY = pixelY < 0 ? 0 : (pixelY >= h ? h - 1 : pixelY)
-        let key = BufferKey(imageID: ObjectIdentifier(image), width: w, height: h, bytesPerRow: image.bytesPerRow)
+        let key = CGImageContentFingerprint.of(image)
 
         if let buffer = bufferCache.getOrInsert(key, produce: { decodeBuffer(for: image) }) {
             lastLock.withLock { $0 = (image, buffer) }
