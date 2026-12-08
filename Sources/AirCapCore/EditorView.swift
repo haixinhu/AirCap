@@ -3,7 +3,6 @@ import ImageProcessingKit
 import OutputAndCloudKit
 import SwiftUI
 import TranslationKit
-import VisionIntelKit
 
 struct EditorView: View {
     @ObservedObject var store: EditorStore
@@ -145,14 +144,6 @@ struct EditorView: View {
                             Button("恢复原图") { store.resetCrop() }.buttonStyle(.glass).controlSize(.small)
                         }
                     }
-                }
-                if let qr = captureStore.detectedBarcodes.first {
-                    BarcodeBannerPill(
-                        result: qr,
-                        onCopy: { captureStore.copyBarcode(qr) },
-                        onOpen: BarcodeLinkPolicy.validatedWebURL(from: qr.payload) != nil ? { captureStore.openBarcodeLink(qr) } : nil,
-                        onClose: { captureStore.detectedBarcodes = [] }
-                    ).transition(.scale(scale: 0.94).combined(with: .opacity))
                 }
             }
         }

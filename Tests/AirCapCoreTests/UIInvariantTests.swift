@@ -180,7 +180,6 @@ struct UIInvariantTests {
         let editor = EditorStore(document: AnnotationDocument(image: try makeTestImage(), scale: 1))
         CaptureStore.shared.editor = editor
         CaptureStore.shared.canCopyOrSave = true
-        CaptureStore.shared.detectedBarcodes = []
         CaptureStore.shared.showMainWindow()
 
         let win = try #require(NSApp.windows.first(where: { !($0 is NSPanel) }))
@@ -189,7 +188,6 @@ struct UIInvariantTests {
 
         #expect(CaptureStore.shared.editor == nil)
         #expect(!CaptureStore.shared.canCopyOrSave)
-        #expect(CaptureStore.shared.detectedBarcodes.isEmpty)
     }
 
     @Test

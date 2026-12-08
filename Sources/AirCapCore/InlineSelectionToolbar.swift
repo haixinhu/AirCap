@@ -1,11 +1,9 @@
 import AnnotationEditorKit
 import OutputAndCloudKit
 import SwiftUI
-import VisionIntelKit
 
 @MainActor
 final class InlineSelectionToolbarModel: ObservableObject {
-    @Published var qrResults: [BarcodeResult] = []
     @Published var isAnalyzingLiveText = false
 }
 
@@ -15,7 +13,6 @@ struct InlineSelectionToolbar: View {
 
     var onPin, onSave, onOpenDeepEditor, onCopyAndClose, onCancel: () -> Void
     var onStartScrolling: (() -> Void)? = nil
-    var onCopyQR, onOpenQR: (BarcodeResult) -> Void
 
     @Namespace private var inlineNamespace
     private static let inlineTools: [EditorTool] = [.select, .rectangle, .ellipse, .arrow, .counter, .text, .freehand, .blur]
@@ -23,8 +20,6 @@ struct InlineSelectionToolbar: View {
     var body: some View {
         GlassEffectContainer(spacing: 10) {
             VStack(alignment: .leading, spacing: 10) {
-                if let firstQR = model.qrResults.first { qrCapsule(for: firstQR) }
-
                 HStack(spacing: 8) {
                     HStack(spacing: 4) {
                         ForEach(Self.inlineTools) { tool in
@@ -82,14 +77,5 @@ struct InlineSelectionToolbar: View {
             }
         }
         .padding(10)
-    }
-
-    @ViewBuilder
-    private func qrCapsule(for result: BarcodeResult) -> some View {
-        BarcodeBannerPill(
-            result: result,
-            onCopy: { onCopyQR(result) },
-            onOpen: BarcodeLinkPolicy.validatedWebURL(from: result.payload) != nil ? { onOpenQR(result) } : nil
-        )
     }
 }

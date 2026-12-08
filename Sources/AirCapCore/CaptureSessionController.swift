@@ -12,7 +12,7 @@ import VisionKit
 
 enum InteractiveCaptureOutcome {
     case copy(CapturedImage, EditorStore), save(CapturedImage, EditorStore), pin(CapturedImage, EditorStore, NSRect)
-    case deepEdit(CapturedImage, EditorStore, [BarcodeResult]), startScrolling(ScrollingCaptureTarget), copiedColor(String), cancelled
+    case deepEdit(CapturedImage, EditorStore), startScrolling(ScrollingCaptureTarget), copiedColor(String), cancelled
 }
 
 struct QuickRegionResult { let captured: CapturedImage; let screenRect: NSRect }
@@ -272,7 +272,8 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     private var selection: NSRect?
     private var isAnnotating = false
     private var capturedResult: CapturedImage?, editor: EditorStore?, toolbarModel = InlineSelectionToolbarModel()
-    private var toolbarHost: NSHostingView<InlineSelectionToolbar>?, qrTask: Task<Void, Never>?, cancellables: Set<AnyCancellable> = []
+    private var toolbarHost: NSHostingView<InlineSelectionToolbar>?
+    private var cancellables: Set<AnyCancellable> = []
     private let loupeModel = LoupeCardModel()
     private var loupeHost: PassthroughLoupeHost?
     private let sizeBadgeModel = SizeBadgeModel()
@@ -563,16 +564,14 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
                     return .pin(img, ed, screenRect)
                 }
             }, onSave: { [weak self] in self?.finishInline { .save($0, $1) } },
-            onOpenDeepEditor: { [weak self] in guard let self else { return }; self.finishInline { .deepEdit($0, $1, self.toolbarModel.qrResults) } },
+            onOpenDeepEditor: { [weak self] in guard let self else { return }; self.finishInline { .deepEdit($0, $1) } },
             onCopyAndClose: { [weak self] in self?.finishInline { .copy($0, $1) } }, onCancel: { [weak self] in self?.textSession.cancel(); self?.onCancel?() },
             onStartScrolling: { [weak self] in
                 guard let self, let rect = self.selection, let scr = self.window?.screen ?? NSScreen.main else { return }
                 let local = ScreenRect(x: rect.origin.x, y: self.snapshot.cgFrame.height - rect.origin.y - rect.height, width: rect.width, height: rect.height)
                 let global = NSRect(x: scr.frame.origin.x + rect.origin.x, y: scr.frame.origin.y + rect.origin.y, width: rect.width, height: rect.height)
                 self.onCompleteOutcome?(.startScrolling(ScrollingCaptureTarget(displayID: self.snapshot.displayID, localCGRect: local, screenRect: global, scale: self.snapshot.scale)))
-            },
-            onCopyQR: { NSPasteboard.general.clearContents(); NSPasteboard.general.setString($0.payload, forType: .string) },
-            onOpenQR: { [weak self] r in guard let url = BarcodeLinkPolicy.validatedWebURL(from: r.payload) else { return }; NSWorkspace.shared.open(url); self?.onCancel?() }
+            }
         )
         let host = NSHostingView(rootView: toolbar); host.wantsLayer = true; host.layer?.backgroundColor = NSColor.clear.cgColor
         addSubview(host); toolbarHost = host; layoutToolbar(for: rect, recomputeSize: true); window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay()
@@ -588,7 +587,6 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
                 self.textSession.syncLifecycle(); self.syncLiveTextOverlay(); self.window?.invalidateCursorRects(for: self); self.invalidateAnnotationOverlay()
                 if let sel = self.selection { DispatchQueue.main.async { [weak self] in self?.layoutToolbar(for: sel, recomputeSize: true) } }
             }.store(in: &cancellables)
-        scheduleQRScan(for: captured.image)
     }
 
     func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect { CGRect(x: 0, y: 0, width: 1, height: 1) }
@@ -606,21 +604,15 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         }
     }
 
-    private func scheduleQRScan(for image: CGImage) {
-        qrTask?.cancel()
-        qrTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(120)); guard !Task.isCancelled else { return }
-            let results = (try? await BarcodeService.detect(image: image)) ?? []
-            guard !Task.isCancelled, let self else { return }
-            self.toolbarModel.qrResults = results; if let cur = self.selection { self.layoutToolbar(for: cur, recomputeSize: true) }
-        }
-    }
-
     private func finishInline(_ make: (CapturedImage, EditorStore) -> InteractiveCaptureOutcome) {
         guard let captured = capturedResult, let editor else { return }; textSession.commit(); onCompleteOutcome?(make(captured, editor))
     }
     func teardownInlineAnnotation() {
-        cancellables.removeAll(); qrTask?.cancel(); qrTask = nil; liveTextController.tearDown(); translationInspector.close(); textSession.close(); interactionEngine.reset(clearFreehandMemory: true)
+        cancellables.removeAll()
+        liveTextController.tearDown()
+        translationInspector.close()
+        textSession.close()
+        interactionEngine.reset(clearFreehandMemory: true)
         editor?.onCommitInlineText = nil; editor?.onCancelInlineText = nil; toolbarHost?.removeFromSuperview(); toolbarHost = nil
         sizeBadgeHost?.removeFromSuperview(); sizeBadgeHost = nil
     }
@@ -737,7 +729,8 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         guard let editor else { return }
         let localCG = ScreenRect(x: rect.origin.x, y: snapshot.cgFrame.height - rect.origin.y - rect.height, width: rect.width, height: rect.height)
         guard let recropped = try? CaptureService.crop(snapshot: snapshot, localRect: localCG) else { return }
-        capturedResult = recropped; editor.replaceBaseImage(recropped.image, scale: recropped.scale); scheduleQRScan(for: recropped.image)
+        capturedResult = recropped
+        editor.replaceBaseImage(recropped.image, scale: recropped.scale)
     }
 
     private func selectionHandlePoints(for r: NSRect) -> [(SelectionEdgeHandle, NSPoint)] {

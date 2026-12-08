@@ -18,7 +18,6 @@ public final class CaptureStore: ObservableObject {
     @Published public var isCapturing = false
     @Published public var canCopyOrSave = false
     @Published public var delaySeconds = 3
-    @Published public var detectedBarcodes: [BarcodeResult] = []
 
     typealias DocumentRenderHandler = @Sendable (AnnotationDocument) async throws -> CGImage
     typealias TranslationCompositeHandler = @Sendable (CGImage, [TranslatedTextBlock], Double, Double) async throws -> CGImage
@@ -31,7 +30,6 @@ public final class CaptureStore: ObservableObject {
     public let pinnedManager = PinnedWindowManager()
     private let editorWindow = EditorWindowController()
     private let hotKeys = HotKeyManager()
-    private var barcodeScanTask: Task<Void, Never>?
     private(set) var hasCompletedCurrentSession = false
 
     var documentRenderHandler: DocumentRenderHandler = { doc in
@@ -202,13 +200,13 @@ public final class CaptureStore: ObservableObject {
     func handleScrollingOutcome(_ outcome: ScrollingCaptureOutcome) async {
         switch outcome {
         case .copy(let result):
-            present(result, scanBarcodes: false)
+            present(result)
             let copied = await copyImage()
             if !copied {
                 showMainWindow()
             }
         case .save(let result):
-            present(result, scanBarcodes: false)
+            present(result)
             await saveImage()
             if !isEditorWindowVisible && !hasCompletedCurrentSession {
                 handleEditorSessionEnded()
@@ -228,19 +226,19 @@ public final class CaptureStore: ObservableObject {
             status = "已复制色值 \(text) 到剪贴板"
             if !isEditorWindowVisible && pinnedCount == 0 { PixelColorSampler.clearCache() }
         case .copy(let img, let ed):
-            present(img, existingEditor: ed, scanBarcodes: false)
+            present(img, existingEditor: ed)
             let copied = await copyImage()
             if !copied {
                 showMainWindow()
             }
         case .save(let img, let ed):
-            present(img, existingEditor: ed, scanBarcodes: false)
+            present(img, existingEditor: ed)
             await saveImage()
         case .pin(let img, let ed, let screenRect):
-            present(img, existingEditor: ed, scanBarcodes: false)
+            present(img, existingEditor: ed)
             await pinCurrentImage(anchorRect: screenRect.isEmpty ? nil : screenRect)
-        case .deepEdit(let img, let ed, let qr):
-            present(img, existingEditor: ed, barcodes: qr)
+        case .deepEdit(let img, let ed):
+            present(img, existingEditor: ed)
             showMainWindow()
         case .startScrolling(let target):
             do {
@@ -327,29 +325,13 @@ public final class CaptureStore: ObservableObject {
         pinnedManager.closeAll()
         status = "已关闭全部置顶贴图"
     }
-    public func copyBarcode(_ result: BarcodeResult) {
-        NSPasteboard.general.clearContents()
-        if NSPasteboard.general.setString(result.payload, forType: .string) {
-            status = "已复制二维码内容"
-        }
-    }
-    func openBarcodeLink(_ result: BarcodeResult) {
-        guard let url = BarcodeLinkPolicy.validatedWebURL(from: result.payload) else {
-            status = "该内容不是有效的 HTTP/HTTPS 链接"
-            return
-        }
-        NSWorkspace.shared.open(url)
-        status = "已交给系统浏览器打开链接"
-    }
     func openScreenRecordingSettings() { if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") { NSWorkspace.shared.open(url) } }
     public func showMainWindow() {
         hasCompletedCurrentSession = false
         editorWindow.show(store: self)
     }
 
-    private func present(_ result: CapturedImage, existingEditor: EditorStore? = nil, barcodes: [BarcodeResult]? = nil, scanBarcodes: Bool = true) {
-        barcodeScanTask?.cancel()
-        barcodeScanTask = nil
+    private func present(_ result: CapturedImage, existingEditor: EditorStore? = nil) {
         hasCompletedCurrentSession = false
         captured = result
         if let existingEditor {
@@ -360,18 +342,6 @@ public final class CaptureStore: ObservableObject {
         }
         canCopyOrSave = true
         status = "\(result.sourceName)：\(result.image.width)×\(result.image.height) px"
-        if let barcodes {
-            detectedBarcodes = barcodes
-            return
-        }
-        detectedBarcodes = []
-        guard scanBarcodes else { return }
-        let img = result.image
-        barcodeScanTask = Task { @MainActor [weak self] in
-            let found = (try? await BarcodeService.detect(image: img)) ?? []
-            guard !Task.isCancelled else { return }
-            if self?.captured?.image === img { self?.detectedBarcodes = found }
-        }
     }
 
     private func ensurePermission() throws {
@@ -387,11 +357,8 @@ public final class CaptureStore: ObservableObject {
     }
 
     func handleEditorSessionEnded() {
-        barcodeScanTask?.cancel()
-        barcodeScanTask = nil
         editor = nil
         captured = nil
-        detectedBarcodes = []
         canCopyOrSave = false
         purgeAllSensitiveCaches()
     }
@@ -400,7 +367,6 @@ public final class CaptureStore: ObservableObject {
         guard !isEditorWindowVisible else { return }
         editor = nil
         captured = nil
-        detectedBarcodes = []
         canCopyOrSave = false
         purgeAllSensitiveCaches()
     }

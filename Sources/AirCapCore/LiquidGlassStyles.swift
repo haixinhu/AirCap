@@ -1,6 +1,5 @@
 import OutputAndCloudKit
 import SwiftUI
-import VisionIntelKit
 
 typealias LiquidGlassIconButton = GlassIconButton
 
@@ -124,29 +123,6 @@ struct LiquidGlassCounterStepper: View {
             Button("重置为 1") { onChange(range.lowerBound) }
         }
         .help("编号数值（右键可重置为 1）")
-    }
-}
-
-struct BarcodeBannerPill: View {
-    let result: BarcodeResult
-    let onCopy: () -> Void
-    var onOpen: (() -> Void)?
-    var onClose: (() -> Void)?
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "qrcode.viewfinder").font(.system(size: 13.5, weight: .medium)).foregroundStyle(Color.accentColor)
-            Text(BarcodeLinkPolicy.displaySummary(for: result.payload)).font(.callout).lineLimit(1)
-            Button("复制", action: onCopy).buttonStyle(.glass).controlSize(.small)
-            if let onOpen {
-                Button("打开", action: onOpen).buttonStyle(.glassProminent).controlSize(.small)
-            }
-            if let onClose {
-                GlassIconButton(symbol: "xmark", help: "关闭", size: 22, height: 22, iconSize: 10, action: onClose)
-            }
-        }
-        .padding(.horizontal, 12).padding(.vertical, 6)
-        .glassEffect(.regular, in: .capsule)
     }
 }
 

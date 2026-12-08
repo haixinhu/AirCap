@@ -69,13 +69,7 @@ extension CaptureStore {
                 url: VerificationPaths.outputURL(filename: "prismshot-phaseb-handoff.png")
             )
 
-            // 3. Silent QR detection: empty on plain image, detected on QR image
-            let plainBarcodes = try await BarcodeService.detect(image: base)
-            guard plainBarcodes.isEmpty else {
-                throw PhaseBError.unexpectedQR
-            }
-
-            // 4. OCRTextFormatter newline merge
+            // 3. OCRTextFormatter newline merge
             let merged = OCRTextFormatter.mergeNewlines("第一行中文\n第二行中文\n\nHello\nworld")
             guard merged == "第一行中文第二行中文\n\nHello world" else {
                 throw PhaseBError.mergeNewlinesFailed
@@ -130,7 +124,7 @@ extension CaptureStore {
                 throw PhaseBError.modeInvariantFailed
             }
 
-            try "阶段 B 自动化验收通过：像素取色、选区标注无损移交深度编辑器、静默二维码检测与识字合并换行均通过\n".write(
+            try "阶段 B 自动化验收通过：像素取色、选区标注无损移交深度编辑器与识字合并换行均通过\n".write(
                 to: VerificationPaths.outputURL(filename: "prismshot-phaseb-verification.log"),
                 atomically: true,
                 encoding: .utf8
@@ -184,7 +178,6 @@ private enum PhaseBError: LocalizedError {
     case clipboardFailed
     case inlineAnnotationFailed
     case handoffFailed
-    case unexpectedQR
     case mergeNewlinesFailed
     case modeInvariantFailed
 
@@ -195,7 +188,6 @@ private enum PhaseBError: LocalizedError {
         case .clipboardFailed: "色值写入剪贴板失败"
         case .inlineAnnotationFailed: "选区就地标注数量不正确"
         case .handoffFailed: "无损移交深度编辑器失败"
-        case .unexpectedQR: "纯色测试图误检出二维码"
         case .mergeNewlinesFailed: "识字合并换行结果不符合预期"
         case .modeInvariantFailed: "编辑器模式互斥或状态清理不变量失败"
         }
