@@ -76,10 +76,18 @@ public enum AnnotationResizeGeometry {
         let movesNorth = [.northWest, .north, .northEast].contains(handle)
         let movesSouth = [.southEast, .south, .southWest].contains(handle)
 
-        if movesWest { rect.origin.x = point.x; rect.size.width = orig.maxX - point.x }
-        else if movesEast { rect.size.width = point.x - orig.minX }
-        if movesNorth { rect.origin.y = point.y; rect.size.height = orig.maxY - point.y }
-        else if movesSouth { rect.size.height = point.y - orig.minY }
+        if movesWest {
+            rect.origin.x = point.x
+            rect.size.width = orig.maxX - point.x
+        } else if movesEast {
+            rect.size.width = point.x - orig.minX
+        }
+        if movesNorth {
+            rect.origin.y = point.y
+            rect.size.height = orig.maxY - point.y
+        } else if movesSouth {
+            rect.size.height = point.y - orig.minY
+        }
 
         if annotation.kind == .counter {
             let side = max(24.0, max(rect.width, rect.height))
@@ -96,7 +104,29 @@ public enum AnnotationResizeGeometry {
                 if movesNorth { rect.origin.y = orig.maxY - minSide }
                 rect.size.height = minSide
             }
-        } else if annotation.kind != .arrow {
+        } else if annotation.kind == .arrow {
+            if annotation.controlPoint != nil {
+                let minW = (movesWest || movesEast) ? 4.0 : min(4.0, orig.width)
+                let minH = (movesNorth || movesSouth) ? 4.0 : min(4.0, orig.height)
+                if rect.size.width < minW {
+                    if movesWest { rect.origin.x = orig.maxX - minW }
+                    rect.size.width = minW
+                }
+                if rect.size.height < minH {
+                    if movesNorth { rect.origin.y = orig.maxY - minH }
+                    rect.size.height = minH
+                }
+            } else {
+                if rect.size.width < 0 {
+                    if movesWest { rect.origin.x = orig.maxX }
+                    rect.size.width = 0
+                }
+                if rect.size.height < 0 {
+                    if movesNorth { rect.origin.y = orig.maxY }
+                    rect.size.height = 0
+                }
+            }
+        } else {
             if rect.size.width < 4 {
                 if movesWest { rect.origin.x = orig.maxX - 4 }
                 rect.size.width = 4
@@ -109,9 +139,13 @@ public enum AnnotationResizeGeometry {
 
         if annotation.kind == .arrow {
             if let cp = annotation.controlPoint {
-                let xs = rect.width / max(orig.width, 1), ys = rect.height / max(orig.height, 1)
+                let xs = orig.width > 1e-6 ? rect.size.width / orig.width : 1.0
+                let ys = orig.height > 1e-6 ? rect.size.height / orig.height : 1.0
                 let map: (CGPoint) -> CGPoint = { pt in
-                    CGPoint(x: rect.minX + (pt.x - orig.minX) * xs, y: rect.minY + (pt.y - orig.minY) * ys)
+                    CGPoint(
+                        x: rect.origin.x + (pt.x - orig.minX) * xs,
+                        y: rect.origin.y + (pt.y - orig.minY) * ys
+                    )
                 }
                 updated.start = map(annotation.start)
                 updated.end = map(annotation.end)

@@ -217,3 +217,53 @@ func cropWithBackdropAlignsAnnotationsAndClipsRenderedPadding() async throws {
     #expect(bytes[marginOffset] < 40)
     #expect(bytes[marginOffset + 2] > 200)
 }
+
+@Test
+func rotateClockwiseRollsBackAtomicallyWhenUncroppedSourceRotationFails() throws {
+    let context = CGContext(
+        data: nil,
+        width: 240,
+        height: 160,
+        bitsPerComponent: 8,
+        bytesPerRow: 240 * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )
+    let sourceImage = try #require(context?.makeImage())
+    var doc = AnnotationDocument(image: sourceImage, scale: 1)
+    try doc.crop(to: CGRect(x: 40, y: 20, width: 120, height: 80))
+    doc.annotations.append(
+        Annotation(kind: .rectangle, start: CGPoint(x: 10, y: 15), end: CGPoint(x: 60, y: 45))
+    )
+
+    let beforeImage = doc.image
+    let beforeSourceImage = try #require(doc.uncroppedSource?.image)
+    let beforeOrigin = try #require(doc.uncroppedSource?.cropOriginInSource)
+    let beforeAnnotations = doc.annotations
+
+    // 1. Failure on primary image rotation leaves document untouched
+    #expect(throws: AnnotationDocumentError.renderingFailed) {
+        try doc.rotateClockwise { _ in nil }
+    }
+    #expect(doc.image === beforeImage)
+    #expect(doc.uncroppedSource?.image === beforeSourceImage)
+    #expect(doc.uncroppedSource?.cropOriginInSource == beforeOrigin)
+    #expect(doc.annotations == beforeAnnotations)
+
+    // 2. Primary image succeeds (call #1) but uncroppedSource fails (call #2) -> full atomic rollback
+    var callCount = 0
+    #expect(throws: AnnotationDocumentError.renderingFailed) {
+        try doc.rotateClockwise { img in
+            callCount += 1
+            if callCount == 1 {
+                return img
+            }
+            return nil
+        }
+    }
+    #expect(callCount == 2)
+    #expect(doc.image === beforeImage)
+    #expect(doc.uncroppedSource?.image === beforeSourceImage)
+    #expect(doc.uncroppedSource?.cropOriginInSource == beforeOrigin)
+    #expect(doc.annotations == beforeAnnotations)
+}

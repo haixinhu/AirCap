@@ -142,3 +142,61 @@ func textPillResizeFromVisualHandleHasZeroPaddingJump() {
     let restored = AnnotationResizeGeometry.resizeFromVisualPoint(pill, handle: .southEast, to: visualSE)
     #expect(abs(restored.textSize - pill.textSize) < 0.001)
 }
+
+@Test
+func curvedArrowResizeHandlesNegativeWidthAndHeightWhilePreservingAnchor() throws {
+    let curved = Annotation(
+        kind: .arrow,
+        start: CGPoint(x: 40, y: 140),
+        end: CGPoint(x: 240, y: 140),
+        controlPoint: CGPoint(x: 140, y: 40)
+    )
+    let orig = curved.bounds
+
+    // 0px drag on corners preserves exact geometry
+    let zeroNW = AnnotationResizeGeometry.resize(curved, handle: .northWest, to: CGPoint(x: orig.minX, y: orig.minY))
+    #expect(abs(zeroNW.start.x - curved.start.x) < 1e-6)
+    #expect(abs(zeroNW.start.y - curved.start.y) < 1e-6)
+    #expect(abs(zeroNW.end.x - curved.end.x) < 1e-6)
+    #expect(abs(zeroNW.end.y - curved.end.y) < 1e-6)
+    #expect(abs((zeroNW.controlPoint?.x ?? 0) - 140) < 1e-6)
+    #expect(abs((zeroNW.controlPoint?.y ?? 0) - 40) < 1e-6)
+
+    let zeroSE = AnnotationResizeGeometry.resize(curved, handle: .southEast, to: CGPoint(x: orig.maxX, y: orig.maxY))
+    #expect(abs(zeroSE.bounds.width - orig.width) < 1e-6)
+    #expect(abs(zeroSE.bounds.height - orig.height) < 1e-6)
+
+    // Dragging .east past orig.minX clamps width >= 4, anchors minX, and preserves valid outline
+    let eastOvershot = AnnotationResizeGeometry.resize(curved, handle: .east, to: CGPoint(x: orig.minX - 50, y: orig.midY))
+    #expect(abs(eastOvershot.bounds.minX - orig.minX) < 1e-6)
+    #expect(eastOvershot.bounds.width >= 4.0)
+    #expect(eastOvershot.controlPoint != nil)
+    #expect(ArrowGeometry.taperedOutline(start: eastOvershot.start, controlPoint: eastOvershot.controlPoint, end: eastOvershot.end, lineWidth: 4) != nil)
+
+    // Dragging .west past orig.maxX clamps width >= 4 and anchors maxX
+    let westOvershot = AnnotationResizeGeometry.resize(curved, handle: .west, to: CGPoint(x: orig.maxX + 50, y: orig.midY))
+    #expect(abs(westOvershot.bounds.maxX - orig.maxX) < 1e-6)
+    #expect(westOvershot.bounds.width >= 4.0)
+
+    // Dragging .south past orig.minY clamps height >= 4 and anchors minY
+    let southOvershot = AnnotationResizeGeometry.resize(curved, handle: .south, to: CGPoint(x: orig.midX, y: orig.minY - 50))
+    #expect(abs(southOvershot.bounds.minY - orig.minY) < 1e-6)
+    #expect(southOvershot.bounds.height >= 4.0)
+
+    // Dragging .north past orig.maxY clamps height >= 4 and anchors maxY
+    let northOvershot = AnnotationResizeGeometry.resize(curved, handle: .north, to: CGPoint(x: orig.midX, y: orig.maxY + 50))
+    #expect(abs(northOvershot.bounds.maxY - orig.maxY) < 1e-6)
+    #expect(northOvershot.bounds.height >= 4.0)
+
+    // Dragging .northWest past (orig.maxX, orig.maxY) preserves both maxX and maxY
+    let nwOvershot = AnnotationResizeGeometry.resize(curved, handle: .northWest, to: CGPoint(x: orig.maxX + 30, y: orig.maxY + 30))
+    #expect(abs(nwOvershot.bounds.maxX - orig.maxX) < 1e-6)
+    #expect(abs(nwOvershot.bounds.maxY - orig.maxY) < 1e-6)
+    #expect(nwOvershot.bounds.width >= 4.0)
+    #expect(nwOvershot.bounds.height >= 4.0)
+
+    // Straight arrow overshot on .west preserves maxX without jumping
+    let straight = Annotation(kind: .arrow, start: CGPoint(x: 40, y: 100), end: CGPoint(x: 200, y: 140))
+    let straightWestOvershot = AnnotationResizeGeometry.resize(straight, handle: .west, to: CGPoint(x: 250, y: 120))
+    #expect(abs(straightWestOvershot.bounds.maxX - 200) < 1e-6)
+}

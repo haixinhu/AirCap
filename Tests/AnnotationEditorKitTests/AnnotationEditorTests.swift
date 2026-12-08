@@ -159,3 +159,60 @@ func horizontalZeroHeightFreehandLineRendersVisiblePixels() throws {
     #expect(bytes[offset] > 180)
     #expect(bytes[offset + 1] < 40)
 }
+
+@Test
+func annotationHistoryAccountsForRedoStackAndUncroppedSourceAcrossPushUndoRedo() throws {
+    // 100x100 RGBA image = 40,000 bytes
+    let imgBytes = 100 * 4 * 100
+    let maxBytes = imgBytes * 3
+
+    var history = AnnotationHistory(maxCount: 10, maxUniqueImageBytes: maxBytes, minRetainedCount: 2)
+
+    // 1. uncroppedSource.image is accounted for (and deduplicated when shared)
+    let srcA = try testImage(width: 100, height: 100)
+    var croppedDocA = AnnotationDocument(image: srcA, scale: 1)
+    try croppedDocA.crop(to: CGRect(x: 0, y: 0, width: 50, height: 50)) // cropped: 50x4*50 = 10,000 + srcA: 40,000 = 50,000
+
+    let srcB = try testImage(width: 100, height: 100)
+    var croppedDocB = AnnotationDocument(image: srcB, scale: 1)
+    try croppedDocB.crop(to: CGRect(x: 0, y: 0, width: 50, height: 50)) // +50,000 = 100,000
+
+    let srcC = try testImage(width: 100, height: 100)
+    var croppedDocC = AnnotationDocument(image: srcC, scale: 1)
+    try croppedDocC.crop(to: CGRect(x: 0, y: 0, width: 50, height: 50)) // +50,000 = 150,000 > 120,000
+
+    history.push(croppedDocA)
+    history.push(croppedDocB)
+    #expect(history.undoCount == 2)
+    #expect(history.estimatedUniqueImageBytes <= maxBytes)
+
+    // Pushing a third cropped doc (total > 2 = minRetainedCount and > maxBytes) evicts oldest
+    history.push(croppedDocC)
+    #expect(history.undoCount == 2)
+    #expect(history.estimatedUniqueImageBytes <= maxBytes)
+
+    // 2. Undo trims across both undo and redo stacks while keeping immediate redo intact
+    history.clear()
+    let d1 = AnnotationDocument(image: try testImage(width: 100, height: 100), scale: 1)
+    let d2 = AnnotationDocument(image: try testImage(width: 100, height: 100), scale: 1)
+    let d3 = AnnotationDocument(image: try testImage(width: 100, height: 100), scale: 1)
+    let currentDoc = AnnotationDocument(image: try testImage(width: 100, height: 100), scale: 1)
+
+    history.push(d1)
+    history.push(d2)
+    history.push(d3) // 3 images = maxBytes
+
+    let undoneOpt = history.undo(current: currentDoc)
+    let undone = try #require(undoneOpt)
+    #expect(undone.image === d3.image)
+    #expect(history.canRedo)
+    #expect(history.estimatedUniqueImageBytes <= maxBytes)
+    #expect(history.undoCount + history.redoCount == 3)
+
+    // Immediate redo still returns currentDoc
+    let redoneOpt = history.redo(current: undone)
+    let redone = try #require(redoneOpt)
+    #expect(redone.image === currentDoc.image)
+    #expect(history.canUndo)
+    #expect(history.estimatedUniqueImageBytes <= maxBytes)
+}

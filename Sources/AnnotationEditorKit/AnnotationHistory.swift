@@ -9,6 +9,12 @@ public struct AnnotationHistory: Sendable {
     private var undoStack: [AnnotationDocument] = []
     private var redoStack: [AnnotationDocument] = []
 
+    private enum TrimContext {
+        case push
+        case undo
+        case redo
+    }
+
     public init(
         maxCount: Int = 30,
         maxUniqueImageBytes: Int = 256 * 1024 * 1024,
@@ -25,25 +31,26 @@ public struct AnnotationHistory: Sendable {
     public var redoCount: Int { redoStack.count }
 
     public var estimatedUniqueImageBytes: Int {
-        Self.uniqueImageBytes(in: undoStack)
+        Self.uniqueImageBytes(in: undoStack, and: redoStack)
     }
 
     public mutating func push(_ snapshot: AnnotationDocument) {
         undoStack.append(snapshot)
         redoStack.removeAll(keepingCapacity: false)
-        trimIfNeeded()
+        trimIfNeeded(context: .push)
     }
 
     public mutating func undo(current: AnnotationDocument) -> AnnotationDocument? {
         guard let previous = undoStack.popLast() else { return nil }
         redoStack.append(current)
+        trimIfNeeded(context: .undo)
         return previous
     }
 
     public mutating func redo(current: AnnotationDocument) -> AnnotationDocument? {
         guard let next = redoStack.popLast() else { return nil }
         undoStack.append(current)
-        trimIfNeeded()
+        trimIfNeeded(context: .redo)
         return next
     }
 
@@ -52,22 +59,68 @@ public struct AnnotationHistory: Sendable {
         redoStack.removeAll(keepingCapacity: false)
     }
 
-    private mutating func trimIfNeeded() {
+    private mutating func trimIfNeeded(context: TrimContext) {
         while undoStack.count > maxCount {
             undoStack.removeFirst()
         }
-        while undoStack.count > minRetainedCount && Self.uniqueImageBytes(in: undoStack) > maxUniqueImageBytes {
-            undoStack.removeFirst()
+        while redoStack.count > maxCount {
+            redoStack.removeFirst()
+        }
+
+        while (undoStack.count + redoStack.count) > minRetainedCount && estimatedUniqueImageBytes > maxUniqueImageBytes {
+            switch context {
+            case .push:
+                guard undoStack.count > minRetainedCount else { return }
+                undoStack.removeFirst()
+            case .undo:
+                // Always preserve redoStack.last so immediate redo remains intact.
+                if undoStack.count > minRetainedCount {
+                    undoStack.removeFirst()
+                } else if redoStack.count > 1 {
+                    redoStack.removeFirst()
+                } else if !undoStack.isEmpty {
+                    undoStack.removeFirst()
+                } else {
+                    return
+                }
+            case .redo:
+                // Always preserve undoStack.last so immediate undo remains intact.
+                if undoStack.count > minRetainedCount {
+                    undoStack.removeFirst()
+                } else if redoStack.count > 1 {
+                    redoStack.removeFirst()
+                } else if undoStack.count > 1 {
+                    undoStack.removeFirst()
+                } else if !redoStack.isEmpty {
+                    redoStack.removeFirst()
+                } else {
+                    return
+                }
+            }
         }
     }
 
-    private static func uniqueImageBytes(in stack: [AnnotationDocument]) -> Int {
+    private static func uniqueImageBytes(in undoStack: [AnnotationDocument], and redoStack: [AnnotationDocument]) -> Int {
         var seen: Set<ObjectIdentifier> = []
         var total = 0
-        for doc in stack {
-            let id = ObjectIdentifier(doc.image)
+
+        func account(_ image: CGImage) {
+            let id = ObjectIdentifier(image)
             if seen.insert(id).inserted {
-                total += doc.image.bytesPerRow * doc.image.height
+                total += image.bytesPerRow * image.height
+            }
+        }
+
+        for doc in undoStack {
+            account(doc.image)
+            if let source = doc.uncroppedSource {
+                account(source.image)
+            }
+        }
+        for doc in redoStack {
+            account(doc.image)
+            if let source = doc.uncroppedSource {
+                account(source.image)
             }
         }
         return total

@@ -686,3 +686,69 @@ func hitTestOrderMatchesSemanticDrawOrderAcrossAllLayers() throws {
     }
     #expect(actualHitIDs == expectedReverseIDs)
 }
+
+@Test
+func fiveLayerSemanticZOrderBoundariesAndForegroundHitTestIsolation() throws {
+    // 1. Exhaustive layer mapping across all AnnotationKind + FreehandStrokeStyle cases
+    let expectedLayerForKind: [AnnotationKind: AnnotationRenderLayer] = [
+        .blur: .blur,
+        .spotlight: .spotlightVeil,
+        .rectangle: .baseAnnotations,
+        .ellipse: .baseAnnotations,
+        .magnifier: .baseAnnotations,
+        .freehand: .baseAnnotations,
+        .arrow: .callouts,
+        .text: .privileged,
+        .counter: .privileged
+    ]
+    for kind in AnnotationKind.allCases {
+        let ann = Annotation(kind: kind, start: .zero, end: CGPoint(x: 40, y: 40), freehandStyle: .smooth)
+        let expected = try #require(expectedLayerForKind[kind])
+        #expect(ann.renderLayer == expected)
+        #expect(ann.semanticZIndex == expected.rawValue)
+    }
+
+    let smoothFreehand = Annotation(kind: .freehand, start: .zero, end: CGPoint(x: 40, y: 40), freehandStyle: .smooth)
+    let crispFreehand = Annotation(kind: .freehand, start: .zero, end: CGPoint(x: 40, y: 40), freehandStyle: .crispPolyline)
+    let crossFreehand = Annotation(kind: .freehand, start: .zero, end: CGPoint(x: 40, y: 40), freehandStyle: .sculptedCross)
+    #expect(smoothFreehand.renderLayer == .baseAnnotations && smoothFreehand.semanticZIndex == 2)
+    #expect(crispFreehand.renderLayer == .callouts && crispFreehand.semanticZIndex == 3)
+    #expect(crossFreehand.renderLayer == .callouts && crossFreehand.semanticZIndex == 3)
+
+    // 2. Unfilled rectangle & ellipse borders inside spotlight cutout are hit before spotlight
+    let base = try solidImage(width: 240, height: 240, color: .white)
+    let spotlight = Annotation(kind: .spotlight, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 220, y: 220))
+    let rectBorder = Annotation(kind: .rectangle, start: CGPoint(x: 60, y: 60), end: CGPoint(x: 160, y: 160), lineWidth: 4, isFilled: false)
+    let ellipseBorder = Annotation(kind: .ellipse, start: CGPoint(x: 70, y: 70), end: CGPoint(x: 170, y: 170), lineWidth: 4, isFilled: false)
+    let docWithSpotlight = AnnotationDocument(image: base, scale: 1, annotations: [rectBorder, ellipseBorder, spotlight])
+
+    #expect(docWithSpotlight.hitTestAnnotation(at: CGPoint(x: 110, y: 60))?.id == rectBorder.id)
+    #expect(docWithSpotlight.hitTestAnnotation(at: CGPoint(x: 120, y: 70))?.id == ellipseBorder.id)
+
+    // 3. hitTestForegroundAnnotation(at:) hits layers 2..4 and returns nil on background effects only
+    #expect(docWithSpotlight.hitTestForegroundAnnotation(at: CGPoint(x: 110, y: 60))?.id == rectBorder.id)
+    #expect(docWithSpotlight.hitTestForegroundAnnotation(at: CGPoint(x: 110, y: 110)) == nil)
+
+    let blur = Annotation(kind: .blur, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 220, y: 220))
+    let bgOnlyDoc = AnnotationDocument(image: base, scale: 1, annotations: [blur, spotlight])
+    #expect(bgOnlyDoc.hitTestForegroundAnnotation(at: CGPoint(x: 120, y: 120)) == nil)
+    #expect(bgOnlyDoc.hitTestAnnotation(at: CGPoint(x: 120, y: 120))?.id == spotlight.id)
+
+    // 4. With backdrop != nil, points outside contentBounds return nil for both hit-test methods
+    let paddedDoc = AnnotationDocument(
+        image: base,
+        scale: 1,
+        annotations: [
+            Annotation(kind: .rectangle, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 200, y: 200), isFilled: true)
+        ],
+        backdrop: BackdropConfig(
+            padding: 40,
+            topColor: BackdropColor(red: 0.2, green: 0.3, blue: 0.4),
+            bottomColor: BackdropColor(red: 0.2, green: 0.3, blue: 0.4)
+        )
+    )
+    let outsidePoint = CGPoint(x: 15, y: 15)
+    #expect(!paddedDoc.contentBounds.contains(outsidePoint))
+    #expect(paddedDoc.hitTestAnnotation(at: outsidePoint) == nil)
+    #expect(paddedDoc.hitTestForegroundAnnotation(at: outsidePoint) == nil)
+}

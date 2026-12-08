@@ -226,7 +226,8 @@ func property3_boundedHistoryAlgebraicInvariants() throws {
             history.push(previous)
             #expect(!history.canRedo)
             #expect(history.undoCount <= maxCount)
-            if history.undoCount > minRetained {
+            #expect(history.redoCount <= maxCount)
+            if history.undoCount + history.redoCount > minRetained {
                 #expect(history.estimatedUniqueImageBytes <= maxBytes)
             }
         } else if op <= 7 {
@@ -234,14 +235,29 @@ func property3_boundedHistoryAlgebraicInvariants() throws {
             if let prev = history.undo(current: current) {
                 current = prev
                 #expect(history.canRedo)
+                #expect(history.undoCount <= maxCount)
+                #expect(history.redoCount <= maxCount)
+                if history.undoCount + history.redoCount > minRetained {
+                    #expect(history.estimatedUniqueImageBytes <= maxBytes)
+                }
                 if let redone = history.redo(current: current), rng.nextBool() {
                     #expect(redone.annotations == expectedTop.annotations)
                     current = redone
+                    #expect(history.undoCount <= maxCount)
+                    #expect(history.redoCount <= maxCount)
+                    if history.undoCount + history.redoCount > minRetained {
+                        #expect(history.estimatedUniqueImageBytes <= maxBytes)
+                    }
                 }
             }
         } else if op == 8 {
             if let next = history.redo(current: current) {
                 current = next
+                #expect(history.undoCount <= maxCount)
+                #expect(history.redoCount <= maxCount)
+                if history.undoCount + history.redoCount > minRetained {
+                    #expect(history.estimatedUniqueImageBytes <= maxBytes)
+                }
             }
         } else {
             history.clear()

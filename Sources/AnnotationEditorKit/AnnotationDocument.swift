@@ -96,26 +96,36 @@ public struct AnnotationDocument: Sendable {
     }
 
     public mutating func rotateClockwise() throws {
+        try rotateClockwise(using: Self.defaultRotateCGImage)
+    }
+
+    internal mutating func rotateClockwise(using rotateImage: (CGImage) -> CGImage?) throws {
         let oldSize = canvasSize
         let oldCroppedH = Double(image.height) / scale
-        let oriented = CIImage(cgImage: image).oriented(forExifOrientation: 6)
-        let normalized = oriented.transformed(by: CGAffineTransform(translationX: -oriented.extent.origin.x, y: -oriented.extent.origin.y))
-        guard let rotated = SharedRenderResources.ciContext.createCGImage(normalized, from: normalized.extent) else {
+        guard let rotated = rotateImage(image) else {
             throw AnnotationDocumentError.renderingFailed
         }
+
+        let rotatedUncroppedSource: UncroppedSourceState?
         if let src = uncroppedSource {
-            let orientedSrc = CIImage(cgImage: src.image).oriented(forExifOrientation: 6)
-            let normalizedSrc = orientedSrc.transformed(by: CGAffineTransform(translationX: -orientedSrc.extent.origin.x, y: -orientedSrc.extent.origin.y))
-            if let rotatedSrc = SharedRenderResources.ciContext.createCGImage(normalizedSrc, from: normalizedSrc.extent) {
-                let oldUncroppedH = Double(src.image.height) / src.scale
-                let rotatedOrigin = CGPoint(
-                    x: max(0, oldUncroppedH - (src.cropOriginInSource.y + oldCroppedH)),
-                    y: max(0, src.cropOriginInSource.x)
-                )
-                uncroppedSource = UncroppedSourceState(image: rotatedSrc, scale: src.scale, cropOriginInSource: rotatedOrigin)
+            guard let rotatedSrc = rotateImage(src.image) else {
+                throw AnnotationDocumentError.renderingFailed
             }
+            let oldUncroppedH = Double(src.image.height) / src.scale
+            let rotatedOrigin = CGPoint(
+                x: max(0, oldUncroppedH - (src.cropOriginInSource.y + oldCroppedH)),
+                y: max(0, src.cropOriginInSource.x)
+            )
+            rotatedUncroppedSource = UncroppedSourceState(
+                image: rotatedSrc,
+                scale: src.scale,
+                cropOriginInSource: rotatedOrigin
+            )
+        } else {
+            rotatedUncroppedSource = nil
         }
-        annotations = annotations.map { ann in
+
+        let rotatedAnnotations = annotations.map { ann in
             var copy = ann
             if ann.kind == .text {
                 let b = ann.bounds, nc = CGPoint(x: oldSize.height - b.midY, y: b.midX)
@@ -130,7 +140,16 @@ public struct AnnotationDocument: Sendable {
             copy.extraStrokes = ann.extraStrokes.map { $0.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) } }
             return copy
         }
-        image = rotated
+
+        self.image = rotated
+        self.uncroppedSource = rotatedUncroppedSource
+        self.annotations = rotatedAnnotations
+    }
+
+    private static func defaultRotateCGImage(_ source: CGImage) -> CGImage? {
+        let oriented = CIImage(cgImage: source).oriented(forExifOrientation: 6)
+        let normalized = oriented.transformed(by: CGAffineTransform(translationX: -oriented.extent.origin.x, y: -oriented.extent.origin.y))
+        return SharedRenderResources.ciContext.createCGImage(normalized, from: normalized.extent)
     }
 
     public mutating func crop(to rect: CGRect) throws {
