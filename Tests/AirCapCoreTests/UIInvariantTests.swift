@@ -636,6 +636,11 @@ struct UIInvariantTests {
         #expect(abs(prefs.exportQuality - 0.75) < 1e-6)
         #expect(prefs.exportQualityPreset == .webOptimizedJPEG)
 
+        prefs.exportQualityPreset = .webOptimizedWebP
+        #expect(prefs.exportFormat == .webp)
+        #expect(abs(prefs.exportQuality - 0.80) < 1e-6)
+        #expect(prefs.exportQualityPreset == .webOptimizedWebP)
+
         prefs.exportQualityPreset = .highQualityHEIC
         #expect(prefs.exportFormat == .heic)
         #expect(prefs.exportQualityPreset == .highQualityHEIC)
@@ -1050,7 +1055,7 @@ struct UIInvariantTests {
         editor.errorMessage = nil
         CaptureStore.shared.resetOutputHandlersToDefault()
         CaptureStore.shared.pasteboardCopyHandler = { _, _ in
-            throw ImageOutputError.encodingFailed
+            throw ImageOutputError.encodingFailed(format: "PNG")
         }
         let encodeOK = await CaptureStore.shared.copyImage()
         #expect(!encodeOK)

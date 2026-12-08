@@ -19,8 +19,8 @@ public enum LiveTextService {
 
     public static func analyze(image: CGImage) async throws -> ImageAnalysis {
         let startGen = cacheGenerationValue
-        let key = CGImageContentFingerprint.of(image)
-        if let cached = cache[key] {
+        let key = CGImageContentFingerprint.strong(image)
+        if let key, let cached = cache[key] {
             return cached
         }
         let start = ContinuousClock.now
@@ -33,9 +33,11 @@ public enum LiveTextService {
         guard cacheGenerationValue == startGen else {
             return analysis
         }
-        cache[key] = analysis
-        cacheOrder.removeAll { $0 == key }
-        cacheOrder.append(key)
+        if let key {
+            cache[key] = analysis
+            cacheOrder.removeAll { $0 == key }
+            cacheOrder.append(key)
+        }
         if cacheOrder.count > maxCacheEntries, let evicted = cacheOrder.first {
             cacheOrder.removeFirst()
             cache.removeValue(forKey: evicted)

@@ -387,7 +387,7 @@ public enum TranslationOverlayRenderer {
 
     public static func renderCompositeImage(base: CGImage, blocks: [TranslatedTextBlock], imageInset: CGFloat = 0, scale: Double = 1.0) throws -> CGImage {
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: base.width, pixelsHigh: base.height, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-              let ctx = NSGraphicsContext(bitmapImageRep: rep) else { throw ImageOutputError.encodingFailed }
+              let ctx = NSGraphicsContext(bitmapImageRep: rep) else { throw ImageOutputError.encodingFailed(format: "PNG") }
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = ctx
         let full = NSRect(x: 0, y: 0, width: base.width, height: base.height)
@@ -396,7 +396,7 @@ public enum TranslationOverlayRenderer {
         if target.width > 4, target.height > 4 { draw(blocks: blocks, in: target) }
         ctx.flushGraphics()
         NSGraphicsContext.restoreGraphicsState()
-        guard let output = rep.cgImage else { throw ImageOutputError.encodingFailed }
+        guard let output = rep.cgImage else { throw ImageOutputError.encodingFailed(format: "PNG") }
         return output
     }
 
@@ -468,7 +468,7 @@ public final class ImageIntelligenceStore: ObservableObject {
     }
 
     public func translateImage(_ image: CGImage, force: Bool = false) async {
-        let imageFingerprint = CGImageContentFingerprint.of(image)
+        let imageFingerprint = CGImageContentFingerprint.forSession(image)
         if !force, !blocks.isEmpty, lastTranslatedImageFingerprint == imageFingerprint, lastTranslatedDirection == direction {
             showingOriginal = false
             return

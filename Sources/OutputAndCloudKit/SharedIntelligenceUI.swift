@@ -260,7 +260,7 @@ public final class LiveTextOverlayController {
             overlay.frame = hostView.bounds
         }
         overlay.isHidden = false
-        let imageFingerprint = CGImageContentFingerprint.of(image)
+        let imageFingerprint = CGImageContentFingerprint.forSession(image)
         guard analyzedImageFingerprint != imageFingerprint else { return }
         analyzedImageFingerprint = imageFingerprint
         analyzeTask?.cancel()

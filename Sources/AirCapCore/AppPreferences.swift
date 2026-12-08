@@ -9,6 +9,7 @@ public enum ExportQualityPreset: String, CaseIterable, Identifiable, Sendable {
     case highQualityHEIC
     case highQualityJPEG
     case webOptimizedJPEG
+    case webOptimizedWebP
 
     public var id: String { rawValue }
 
@@ -18,6 +19,7 @@ public enum ExportQualityPreset: String, CaseIterable, Identifiable, Sendable {
         case .highQualityHEIC: "高质量（小体积 · HEIC）"
         case .highQualityJPEG: "高质量（通用兼容 · JPEG）"
         case .webOptimizedJPEG: "优化（网络分享 · JPEG）"
+        case .webOptimizedWebP: "优化（网络分享 · WebP）"
         }
     }
 
@@ -26,6 +28,7 @@ public enum ExportQualityPreset: String, CaseIterable, Identifiable, Sendable {
         case .losslessPNG: .png
         case .highQualityHEIC: .heic
         case .highQualityJPEG, .webOptimizedJPEG: .jpeg
+        case .webOptimizedWebP: .webp
         }
     }
 
@@ -35,6 +38,7 @@ public enum ExportQualityPreset: String, CaseIterable, Identifiable, Sendable {
         case .highQualityHEIC: 0.90
         case .highQualityJPEG: 0.92
         case .webOptimizedJPEG: 0.75
+        case .webOptimizedWebP: 0.80
         }
     }
 }
@@ -303,8 +307,10 @@ public final class AppPreferences: ObservableObject {
     public var exportQualityPreset: ExportQualityPreset {
         get {
             switch exportFormat {
-            case .png, .webp:
+            case .png:
                 return .losslessPNG
+            case .webp:
+                return .webOptimizedWebP
             case .heic:
                 return .highQualityHEIC
             case .jpeg:

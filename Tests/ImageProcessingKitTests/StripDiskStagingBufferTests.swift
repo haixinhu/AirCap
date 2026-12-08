@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 @testable import ImageProcessingKit
 import os
@@ -367,4 +368,74 @@ func concurrentPurgeDuringActiveReaderLeaseDefersFDCloseAndEnforcesTerminalState
         #expect(stressBuf.activeReaderCount == 0)
         #expect(!stressBuf.hasOpenBackingFD)
     }
+}
+
+
+@Test
+func legacyStagingCleanupRemovesOnlyExpiredPrefixedDirectories() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("aircap-legacy-cleanup-test-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let expired = root.appendingPathComponent("aircap-scroll-expired", isDirectory: true)
+    let fresh = root.appendingPathComponent("aircap-scroll-fresh", isDirectory: true)
+    let unrelated = root.appendingPathComponent("unrelated", isDirectory: true)
+    for directory in [expired, fresh, unrelated] {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+    let oldDate = Date(timeIntervalSince1970: 1_000)
+    try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: expired.path)
+
+    StripDiskStagingBuffer.cleanupLegacyStagingDirectories(
+        rootDirectory: root,
+        referenceDate: Date(),
+        maximumAge: 60
+    )
+
+    #expect(!FileManager.default.fileExists(atPath: expired.path))
+    #expect(FileManager.default.fileExists(atPath: fresh.path))
+    #expect(FileManager.default.fileExists(atPath: unrelated.path))
+}
+
+@Test
+func sigkillAfterSpillLeavesNoNamedStripOrStagingResidue() throws {
+    let helperURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent(".build/debug/AirCapVerify", isDirectory: false)
+    #expect(FileManager.default.fileExists(atPath: helperURL.path))
+
+    let verifyDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("aircap-sigkill-test-\(UUID().uuidString)", isDirectory: true)
+    let process = Process()
+    defer {
+        if process.isRunning {
+            process.terminate()
+        }
+        try? FileManager.default.removeItem(at: verifyDir)
+    }
+
+    process.executableURL = helperURL
+    process.arguments = ["--strip-sigkill-helper", "--verify-dir", verifyDir.path]
+    try process.run()
+
+    let deadline = Date().addingTimeInterval(15)
+    while process.isRunning && Date() < deadline {
+        usleep(20_000)
+    }
+    if process.isRunning {
+        process.terminate()
+    }
+    process.waitUntilExit()
+
+    #expect(!process.isRunning)
+    #expect(process.terminationReason == .uncaughtSignal)
+    #expect(process.terminationStatus == SIGKILL)
+
+    let reportURL = verifyDir.appendingPathComponent("strip-sigkill-report.txt")
+    let report = try String(contentsOf: reportURL, encoding: .utf8)
+    #expect(report.contains("spilled=1"))
+
+    let stagingLine = try #require(report.split(separator: "\n").first { $0.hasPrefix("staging=") })
+    let stagingPath = String(stagingLine.dropFirst("staging=".count))
+    #expect(!stagingPath.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: stagingPath))
 }

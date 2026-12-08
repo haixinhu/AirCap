@@ -60,6 +60,7 @@ public enum ImageFilenameFormatter {
             .replacingOccurrences(of: "{width}", with: "\(width)")
             .replacingOccurrences(of: "{height}", with: "\(height)")
 
+        stem = stem.components(separatedBy: .controlCharacters).joined(separator: "-")
         for ch in ["/", ":", "\\", "\n", "\r"] {
             stem = stem.replacingOccurrences(of: ch, with: "-")
         }
@@ -99,6 +100,14 @@ public enum ImageExportRoutingPolicy {
         scale: Double,
         requestedFormat: ImageExportFormat = .png
     ) -> ImageExportRoute {
+        guard pixelWidth > 0, pixelHeight > 0 else {
+            return ImageExportRoute(
+                effectiveFormat: requestedFormat,
+                shouldDownscaleTo1x: false,
+                includeTIFFInPasteboard: false,
+                warningMessage: "图像尺寸无效"
+            )
+        }
         let maxSide = max(pixelWidth, pixelHeight)
         var effectiveFormat = requestedFormat
         var warning: String?
@@ -116,8 +125,7 @@ public enum ImageExportRoutingPolicy {
             warning = "超长截图已自动按 1× 分辨率导出以提升兼容性"
         }
 
-        let totalPixels = pixelWidth * pixelHeight
-        let includeTIFF = totalPixels <= pasteboardTIFFMaxPixels && maxSide <= 8192
+        let includeTIFF = pixelWidth <= pasteboardTIFFMaxPixels / pixelHeight && maxSide <= 8192
 
         return ImageExportRoute(
             effectiveFormat: effectiveFormat,
@@ -129,10 +137,10 @@ public enum ImageExportRoutingPolicy {
 }
 
 public enum ImageOutputError: LocalizedError {
-    case encodingFailed, saveCancelled, pasteboardWriteFailed
+    case encodingFailed(format: String), saveCancelled, pasteboardWriteFailed
     public var errorDescription: String? {
         switch self {
-        case .encodingFailed: "无法编码 PNG 图像"
+        case .encodingFailed(let format): "无法编码 \(format) 图像"
         case .saveCancelled: "已取消保存"
         case .pasteboardWriteFailed: "系统剪贴板拒绝写入"
         }
@@ -157,7 +165,7 @@ public enum ImageOutputService {
     public static func tiffData(image: CGImage, scale: Double) throws -> Data {
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, UTType.tiff.identifier as CFString, 1, nil) else {
-            throw ImageOutputError.encodingFailed
+            throw ImageOutputError.encodingFailed(format: "TIFF")
         }
         let dpi = 72.0 * max(scale, 1)
         let props: [CFString: Any] = [
@@ -166,7 +174,7 @@ public enum ImageOutputService {
         ]
         CGImageDestinationAddImage(dest, image, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else {
-            throw ImageOutputError.encodingFailed
+            throw ImageOutputError.encodingFailed(format: "TIFF")
         }
         return data as Data
     }
@@ -201,7 +209,7 @@ public enum ImageOutputService {
             : (image: image, scale: scale)
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, route.effectiveFormat.utType.identifier as CFString, 1, nil) else {
-            throw ImageOutputError.encodingFailed
+            throw ImageOutputError.encodingFailed(format: route.effectiveFormat.rawValue.uppercased())
         }
         let dpi = 72.0 * max(prepared.scale, 1)
         var props: [CFString: Any] = [
@@ -212,7 +220,7 @@ public enum ImageOutputService {
             props[kCGImageDestinationLossyCompressionQuality] = min(1.0, max(0.1, quality))
         }
         CGImageDestinationAddImage(dest, prepared.image, props as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else { throw ImageOutputError.encodingFailed }
+        guard CGImageDestinationFinalize(dest) else { throw ImageOutputError.encodingFailed(format: route.effectiveFormat.rawValue.uppercased()) }
         return (data as Data, route.effectiveFormat)
     }
 

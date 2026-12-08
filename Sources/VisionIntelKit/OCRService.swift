@@ -105,8 +105,8 @@ public enum OCRService {
     public static func recognize(image: CGImage, timeoutSeconds: Double = 25) async throws -> OCRPOCResult {
         let start = ContinuousClock.now
         let startGen = resultCache.generation
-        let key = CGImageContentFingerprint.of(image)
-        if let cached = resultCache.value(forKey: key) {
+        let key = CGImageContentFingerprint.strong(image)
+        if let key, let cached = resultCache.value(forKey: key) {
             let result = OCRPOCResult(lines: cached.lines, observations: cached.observations, blocks: cached.blocks, elapsed: start.duration(to: .now), usedFallback: cached.usedFallback, accurateTimedOut: cached.accurateTimedOut)
             PerfMetrics.record("ocr.recognize", elapsed: result.elapsed)
             return result
@@ -127,7 +127,9 @@ public enum OCRService {
             }
             if !obs.isEmpty {
                 let res = OCRPOCResult(lines: obs.map(\.text), observations: obs, blocks: clusterParagraphBlocks(from: obs), elapsed: start.duration(to: .now), usedFallback: false, accurateTimedOut: false)
-                _ = resultCache.insert(res, forKey: key, ifGeneration: startGen)
+                if let key {
+                    _ = resultCache.insert(res, forKey: key, ifGeneration: startGen)
+                }
                 return res
             }
         } catch OCRPOCError.timedOut { timedOut = true }
@@ -141,7 +143,9 @@ public enum OCRService {
         request.recognitionLanguages = langs
         let mapped = mapObservations(try await request.perform(on: image))
         let res = OCRPOCResult(lines: mapped.map(\.text), observations: mapped, blocks: clusterParagraphBlocks(from: mapped), elapsed: start.duration(to: .now), usedFallback: true, accurateTimedOut: timedOut)
-        _ = resultCache.insert(res, forKey: key, ifGeneration: startGen)
+        if let key {
+            _ = resultCache.insert(res, forKey: key, ifGeneration: startGen)
+        }
         return res
     }
 

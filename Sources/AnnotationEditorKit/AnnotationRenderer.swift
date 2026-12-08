@@ -33,7 +33,7 @@ internal enum SharedRenderResources {
         startY: Int,
         height: Int
     ) -> CGImage? {
-        let fp = fingerprint ?? CGImageContentFingerprint.of(image)
+        let fp = fingerprint ?? CGImageContentFingerprint.forSession(image)
         let key = TileCacheKey(imageFingerprint: fp, startY: startY, tileHeight: height)
         return tileCache.getOrInsert(key) {
             image.cropping(to: CGRect(x: 0, y: startY, width: image.width, height: height))
@@ -48,7 +48,7 @@ internal enum SharedRenderResources {
         intensity: Double,
         produce: () -> CGImage?
     ) -> CGImage? {
-        let fp = fingerprint ?? CGImageContentFingerprint.of(image)
+        let fp = fingerprint ?? CGImageContentFingerprint.forSession(image)
         let key = BlurCacheKey(
             imageFingerprint: fp,
             x: Int(pixelRect.minX.rounded()), y: Int(pixelRect.minY.rounded()),
@@ -229,7 +229,7 @@ public enum AnnotationRenderer {
         NSGraphicsContext.saveGraphicsState()
         clipPath.addClip()
         let needsImageFingerprint = !plan.activeBlurs.isEmpty
-        let imageFingerprint = needsImageFingerprint ? CGImageContentFingerprint.of(document.image) : nil
+        let imageFingerprint = needsImageFingerprint ? CGImageContentFingerprint.forSession(document.image) : nil
 
         // Z = 0: Pixel redactions (.blur)
         for blurAnnotation in plan.visibleBlurs {
@@ -870,7 +870,7 @@ public enum AnnotationRenderer {
     private static func drawCGImage(_ image: CGImage, in rect: NSRect, fallbackSize: CGSize, visibleRect: NSRect? = nil) {
         if (image.height > metalTextureSafeLimit || (visibleRect != nil && image.height > verticalTileHeight)), let cg = NSGraphicsContext.current?.cgContext {
             let totalH = Double(image.height)
-            let imageFingerprint = CGImageContentFingerprint.of(image)
+            let imageFingerprint = CGImageContentFingerprint.forSession(image)
             cg.saveGState()
             cg.interpolationQuality = .high
             for range in verticalTileRanges(forHeight: image.height) {

@@ -160,3 +160,51 @@ func autoDownscalesTall2xImagesTo1xDuringEncodeAndDirectSave() async throws {
     let savedImg = try #require(CGImageSourceCreateImageAtIndex(savedSrc, 0, nil))
     #expect(savedImg.width == 2 && savedImg.height == 12_300)
 }
+
+
+@Test
+func exportRoutingRejectsNonPositiveDimensionsAndAvoidsPixelOverflow() {
+    let invalidSizes = [
+        (width: 0, height: 100),
+        (width: 100, height: 0),
+        (width: -1, height: 100),
+        (width: 100, height: -1)
+    ]
+    for size in invalidSizes {
+        let route = ImageExportRoutingPolicy.resolve(
+            pixelWidth: size.width,
+            pixelHeight: size.height,
+            scale: 2.0,
+            requestedFormat: .png
+        )
+        #expect(!route.includeTIFFInPasteboard)
+        #expect(!route.shouldDownscaleTo1x)
+        #expect(route.warningMessage == "图像尺寸无效")
+    }
+
+    let extreme = ImageExportRoutingPolicy.resolve(
+        pixelWidth: Int.max,
+        pixelHeight: Int.max,
+        scale: 2.0,
+        requestedFormat: .png
+    )
+    #expect(!extreme.includeTIFFInPasteboard)
+}
+
+@Test
+func filenameFormatterFiltersAllControlCharacters() {
+    let formatted = ImageFilenameFormatter.format(
+        template: "A\u{0000}B\u{0007}C\u{001B}D",
+        width: 10,
+        height: 20,
+        format: .png
+    )
+    #expect(!formatted.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) })
+    #expect(formatted == "A-B-C-D.png")
+}
+
+@Test
+func encodingFailureUsesActualFormatName() {
+    #expect(ImageOutputError.encodingFailed(format: "WEBP").localizedDescription == "无法编码 WEBP 图像")
+    #expect(ImageOutputError.encodingFailed(format: "TIFF").localizedDescription == "无法编码 TIFF 图像")
+}

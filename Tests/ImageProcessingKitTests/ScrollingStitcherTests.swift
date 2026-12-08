@@ -345,20 +345,28 @@ func manualScrollPerFrameLatencyMeetsRealtimeBudget() async throws {
     let width = 800
     let viewport = 600
     let master = try makeRichPageMaster(width: width, height: 3000)
-    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
-
     let offsets = stride(from: 0, through: 2200, by: 160).map { $0 }
     let frames = try offsets.map { try cropTopDown(master, y: $0, height: viewport) }
 
-    let start = ContinuousClock.now
-    for frame in frames {
-        _ = try stitcher.append(image: frame)
+    func measure() throws -> Double {
+        let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 2.0))
+        defer { stitcher.cancel() }
+        let start = ContinuousClock.now
+        for frame in frames {
+            _ = try stitcher.append(image: frame)
+        }
+        let elapsed = start.duration(to: .now)
+        return (Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15) / Double(frames.count)
     }
-    let elapsed = start.duration(to: .now)
-    let perFrameMs = (Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15) / Double(frames.count)
-    print("[benchmark] scrolling.stitch perFrame=\(String(format: "%.2f", perFrameMs))ms frames=\(frames.count)")
-    #expect(perFrameMs < 33.0)
-    stitcher.cancel()
+
+    var samples: [Double] = []
+    for _ in 0..<7 {
+        samples.append(try measure())
+    }
+    let median = samples.sorted()[samples.count / 2]
+    let sampleText = samples.map { String(format: "%.2f", $0) }.joined(separator: ", ")
+    print("[benchmark] scrolling.stitch median=\(String(format: "%.2f", median))ms samples=[\(sampleText)]")
+    #expect(median < 33.0)
 }
 
 private func overlayAnimatedPatch(on frame: CGImage, rect: CGRect, phase: Int) throws -> CGImage {

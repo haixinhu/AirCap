@@ -21,21 +21,79 @@ struct ImageContentFingerprintTests {
         return try #require(ctx.makeImage())
     }
 
+    private func makeImageWithPixel(
+        width: Int,
+        height: Int,
+        baseRed: CGFloat,
+        pixelRed: CGFloat,
+        pixelGreen: CGFloat,
+        pixelBlue: CGFloat
+    ) throws -> CGImage {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(srgbRed: baseRed, green: 0.2, blue: 0.9, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.setFillColor(CGColor(srgbRed: pixelRed, green: pixelGreen, blue: pixelBlue, alpha: 1.0))
+        ctx.fill(CGRect(x: 1, y: height - 2, width: 1, height: 1))
+        return try #require(ctx.makeImage())
+    }
+
     @Test
-    func fingerprintDistinguishesSameSizeDifferentPixelsForSmallAndLargeImages() throws {
-        // Small (<= 512x512)
+    func strongFingerprintDistinguishesSameSizeDifferentPixelsForSmallAndLargeImages() throws {
         let smallA1 = try makeSolidImage(width: 128, height: 128, red: 0.9, green: 0.1, blue: 0.1)
         let smallA2 = try makeSolidImage(width: 128, height: 128, red: 0.9, green: 0.1, blue: 0.1)
         let smallB = try makeSolidImage(width: 128, height: 128, red: 0.1, green: 0.8, blue: 0.2)
-        #expect(CGImageContentFingerprint.of(smallA1) == CGImageContentFingerprint.of(smallA2))
-        #expect(CGImageContentFingerprint.of(smallA1) != CGImageContentFingerprint.of(smallB))
+        let smallA1FP = try #require(CGImageContentFingerprint.strong(smallA1))
+        let smallA2FP = try #require(CGImageContentFingerprint.strong(smallA2))
+        let smallBFP = try #require(CGImageContentFingerprint.strong(smallB))
+        #expect(smallA1FP == smallA2FP)
+        #expect(smallA1FP != smallBFP)
 
-        // Large (> 512x512, uses 9x9 sparse grid)
         let largeA1 = try makeSolidImage(width: 600, height: 600, red: 0.1, green: 0.2, blue: 0.9)
         let largeA2 = try makeSolidImage(width: 600, height: 600, red: 0.1, green: 0.2, blue: 0.9)
         let largeB = try makeSolidImage(width: 600, height: 600, red: 0.9, green: 0.8, blue: 0.1)
-        #expect(CGImageContentFingerprint.of(largeA1) == CGImageContentFingerprint.of(largeA2))
-        #expect(CGImageContentFingerprint.of(largeA1) != CGImageContentFingerprint.of(largeB))
+        let largeA1FP = try #require(CGImageContentFingerprint.strong(largeA1))
+        let largeA2FP = try #require(CGImageContentFingerprint.strong(largeA2))
+        let largeBFP = try #require(CGImageContentFingerprint.strong(largeB))
+        #expect(largeA1FP == largeA2FP)
+        #expect(largeA1FP != largeBFP)
+    }
+
+    @Test
+    func sessionTokensAreStablePerImageAndMonotonicAcrossImages() throws {
+        let imageA = try makeSolidImage(width: 64, height: 64, red: 0.2, green: 0.3, blue: 0.4)
+        let imageB = try makeSolidImage(width: 64, height: 64, red: 0.2, green: 0.3, blue: 0.4)
+
+        let a1 = CGImageContentFingerprint.forSession(imageA)
+        let a2 = CGImageContentFingerprint.forSession(imageA)
+        let b = CGImageContentFingerprint.forSession(imageB)
+        #expect(a1 == a2)
+        #expect(a1 != b)
+
+        guard case .session(let tokenA) = a1.identity,
+              case .session(let tokenB) = b.identity else {
+            Issue.record("Expected session identities")
+            return
+        }
+        #expect(tokenB > tokenA)
+    }
+
+    @Test
+    func strongFingerprintDetectsChangeOnlyAtNonGridPixel() throws {
+        let imageA = try makeImageWithPixel(width: 600, height: 600, baseRed: 0.1, pixelRed: 0.1, pixelGreen: 0.2, pixelBlue: 0.9)
+        let imageB = try makeImageWithPixel(width: 600, height: 600, baseRed: 0.1, pixelRed: 0.95, pixelGreen: 0.1, pixelBlue: 0.1)
+
+        let fingerprintA = try #require(CGImageContentFingerprint.strong(imageA))
+        let fingerprintB = try #require(CGImageContentFingerprint.strong(imageB))
+        #expect(fingerprintA != fingerprintB)
     }
 
     @Test
@@ -49,7 +107,6 @@ struct ImageContentFingerprintTests {
         #expect(cache.generation != gen0)
         #expect(cache.count == 0)
 
-        // Stale write with old generation must be rejected
         #expect(!cache.insert(99, forKey: "k", ifGeneration: gen0))
         #expect(cache.value(forKey: "k") == nil)
         #expect(cache.count == 0)
@@ -65,5 +122,19 @@ struct ImageContentFingerprintTests {
 
         let sampledB = try #require(PixelColorSampler.sample(from: imgB, pixelX: 32, pixelY: 32))
         #expect(sampledB.blue > 200 && sampledB.red < 60)
+    }
+
+    @Test
+    func pixelColorSamplerReadsChangedNonGridPixelInsteadOfStaleBuffer() throws {
+        PixelColorSampler.clearCache()
+        defer { PixelColorSampler.clearCache() }
+
+        let imageA = try makeImageWithPixel(width: 600, height: 600, baseRed: 0.1, pixelRed: 0.1, pixelGreen: 0.2, pixelBlue: 0.9)
+        let imageB = try makeImageWithPixel(width: 600, height: 600, baseRed: 0.1, pixelRed: 0.95, pixelGreen: 0.1, pixelBlue: 0.1)
+        _ = try #require(PixelColorSampler.sample(from: imageA, pixelX: 1, pixelY: 1))
+
+        let changed = try #require(PixelColorSampler.sample(from: imageB, pixelX: 1, pixelY: 1))
+        #expect(changed.red > 200)
+        #expect(changed.blue < 60)
     }
 }

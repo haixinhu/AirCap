@@ -1,5 +1,6 @@
 import AppKit
 import CaptureKitEngine
+import ImageProcessingKit
 import VisionIntelKit
 
 @MainActor
@@ -13,6 +14,7 @@ open class AirCapAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     public override init() { super.init() }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        StripDiskStagingBuffer.cleanupLegacyStagingDirectories()
         let prefs = AppPreferences.shared
         NSApp.setActivationPolicy(prefs.hideDockIcon ? .accessory : .regular)
         prefs.onDockVisibilityChanged = { hide in

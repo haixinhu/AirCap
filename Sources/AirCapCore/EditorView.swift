@@ -62,8 +62,8 @@ struct EditorView: View {
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button { Task { await captureStore.pinCurrentImage() } } label: { Label("置顶贴图", systemImage: "pin") }.disabled(!captureStore.canCopyOrSave).help("置顶贴图")
-                Button { Task { await captureStore.saveImage() } } label: { Label("保存 PNG", systemImage: "square.and.arrow.down") }
-                    .disabled(!captureStore.canCopyOrSave).help("保存 PNG… (⌘S)")
+                Button { Task { await captureStore.saveImage() } } label: { Label("保存 \(AppPreferences.shared.exportFormat.rawValue.uppercased())", systemImage: "square.and.arrow.down") }
+                    .disabled(!captureStore.canCopyOrSave).help("保存 \(AppPreferences.shared.exportFormat.rawValue.uppercased())… (⌘S)")
                     .modifier(ConditionalShortcut(active: !store.isEditingTextInput, key: "s", modifiers: .command))
             }
             ToolbarItem(placement: .confirmationAction) {

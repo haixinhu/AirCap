@@ -173,7 +173,7 @@ public enum BackdropPalette {
     public static func clearCache() { paletteCache.removeAll() }
 
     private static func samplePalette(from image: CGImage) -> (BackdropColor, BackdropColor, Double) {
-        let fingerprint = CGImageContentFingerprint.of(image)
+        let fingerprint = CGImageContentFingerprint.forSession(image)
         let res = paletteCache.getOrInsert(fingerprint) {
             let side = 16
             var pixels = [UInt8](repeating: 0, count: side * side * 4)
@@ -221,7 +221,7 @@ public enum BackdropRenderer {
             if pw <= 4096 && ph <= 4096,
                let cached = renderCache.getOrInsert(
                    RenderCacheKey(
-                       imageFingerprint: CGImageContentFingerprint.of(image),
+                       imageFingerprint: CGImageContentFingerprint.forSession(image),
                        config: config,
                        pixelWidth: pw,
                        pixelHeight: ph

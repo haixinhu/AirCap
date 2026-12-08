@@ -175,6 +175,29 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         purge()
     }
 
+    public static func cleanupLegacyStagingDirectories(
+        rootDirectory: URL = FileManager.default.temporaryDirectory,
+        referenceDate: Date = Date(),
+        maximumAge: TimeInterval = 3600
+    ) {
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: rootDirectory,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let cutoff = referenceDate.addingTimeInterval(-maximumAge)
+        for entry in entries where entry.lastPathComponent.hasPrefix("aircap-scroll-") {
+            guard let values = try? entry.resourceValues(forKeys: Set(keys)),
+                  values.isDirectory == true,
+                  values.isSymbolicLink != true else { continue }
+            let modified = values.contentModificationDate ?? .distantPast
+            if modified <= cutoff {
+                try? FileManager.default.removeItem(at: entry)
+            }
+        }
+    }
+
     public var isPurged: Bool { lock.withLock { $0.isPurged } }
     public var totalHeight: Int { lock.withLock { $0.totalHeight + $0.provisionalQueue.reduce(0) { $0 + $1.height } } }
     public var committedHeight: Int { lock.withLock { $0.totalHeight } }

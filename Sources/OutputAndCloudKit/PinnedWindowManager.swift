@@ -347,7 +347,7 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
         ]
         if hasOpenEditor() { items.append(("在编辑器中标注", "slider.horizontal.3", #selector(openEditorTapped))) }
         items += [
-            (nil, nil, nil), ("复制图片", "doc.on.doc", #selector(copyTapped)), ("保存 PNG…", "square.and.arrow.down", #selector(saveTapped)),
+            (nil, nil, nil), ("复制图片", "doc.on.doc", #selector(copyTapped)), ("保存图片…", "square.and.arrow.down", #selector(saveTapped)),
             (nil, nil, nil), ("重置尺寸 (100%)", "arrow.up.left.and.arrow.down.right", #selector(resetZoomTapped)), ("恢复不透明 (100%)", "circle.lefthalf.filled", #selector(resetOpacityTapped)),
             (nil, nil, nil), ("取消置顶 (Esc)", "xmark.circle", #selector(closeTapped)), ("关闭全部置顶", "pin.slash", #selector(closeAllTapped))
         ]

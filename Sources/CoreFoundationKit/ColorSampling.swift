@@ -82,7 +82,7 @@ public enum PixelColorSampler {
         guard w > 0, h > 0 else { return nil }
         let clampedX = pixelX < 0 ? 0 : (pixelX >= w ? w - 1 : pixelX)
         let clampedY = pixelY < 0 ? 0 : (pixelY >= h ? h - 1 : pixelY)
-        let key = CGImageContentFingerprint.of(image)
+        let key = CGImageContentFingerprint.forSession(image)
 
         if let buffer = bufferCache.getOrInsert(key, produce: { decodeBuffer(for: image) }) {
             lastLock.withLock { $0 = (image, buffer) }
