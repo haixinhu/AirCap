@@ -1,0 +1,370 @@
+import CoreGraphics
+import Foundation
+@testable import ImageProcessingKit
+import os
+import Testing
+
+private func makePatternStrip(width: Int, height: Int, seed: UInt8) -> Data {
+    var data = Data(count: width * height * 4)
+    data.withUnsafeMutableBytes { raw in
+        guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+        for y in 0..<height {
+            for x in 0..<width {
+                let offset = (y * width + x) * 4
+                base[offset] = UInt8((Int(seed) + y * 7 + x) & 0xFF)
+                base[offset + 1] = UInt8((Int(seed) &* 3 + y * 5 + x * 2) & 0xFF)
+                base[offset + 2] = UInt8((Int(seed) &* 5 + y * 3 + x * 3) & 0xFF)
+                base[offset + 3] = 255
+            }
+        }
+    }
+    return data
+}
+
+private func extractImageRGBA(_ image: CGImage) throws -> Data {
+    let w = image.width
+    let h = image.height
+    var out = Data(count: w * h * 4)
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    try out.withUnsafeMutableBytes { raw in
+        let ctx = try #require(CGContext(
+            data: raw.baseAddress,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    }
+    return out
+}
+
+@Test
+func singleUnlinkedBackingFDHasZeroLinkCountAndZeroFilesystemResidue() throws {
+    let buf = StripDiskStagingBuffer(
+        width: 32,
+        spillThresholdPixels: 512,
+        maxInMemoryReferenceStrips: 2,
+        chunkPlaintextSize: 1024
+    )
+    defer { buf.purge() }
+
+    for i in 0..<8 {
+        _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 150, seed: UInt8(i * 19)), height: 150)
+    }
+
+    #expect(buf.hasSpilledToDisk)
+    #expect(buf.hasOpenBackingFD)
+    #expect(!FileManager.default.fileExists(atPath: buf.stagingDirectoryURL.path))
+
+    let st = try #require(buf.debugBackingFileStat())
+    #expect(st.linkCount == 0)
+    #expect((st.mode & 0o777) == 0o600)
+    #expect(st.size == Int64(buf.backingFileOffset))
+    #expect(buf.lastAssignedSpillSeq >= 1)
+
+    let firstOffset = buf.backingFileOffset
+    let firstSeq = buf.lastAssignedSpillSeq
+
+    // Additional spill appends to the SAME backing FD with strictly advancing baseOffset & spillSeq
+    for i in 8..<12 {
+        _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 150, seed: UInt8(i * 19)), height: 150)
+    }
+    #expect(buf.backingFileOffset > firstOffset)
+    #expect(buf.lastAssignedSpillSeq > firstSeq)
+    let st2 = try #require(buf.debugBackingFileStat())
+    #expect(st2.linkCount == 0)
+    #expect(st2.size == Int64(buf.backingFileOffset))
+}
+
+@Test
+func chunkedAESGCMEncryptsAtRestAndDetectsBitFlipTampering() throws {
+    let width = 64
+    let stripH = 120
+    let buf = StripDiskStagingBuffer(
+        width: width,
+        spillThresholdPixels: 512,
+        maxInMemoryReferenceStrips: 1,
+        chunkPlaintextSize: 1024
+    )
+    defer { buf.purge() }
+
+    // Distinctive repeated plaintext marker unlikely to appear in ciphertext
+    var markerStrip = Data(count: width * stripH * 4)
+    markerStrip.withUnsafeMutableBytes { raw in
+        guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt32.self) else { return }
+        for i in 0..<(width * stripH) {
+            base[i] = 0xDEADBEEF
+        }
+    }
+
+    _ = try buf.appendStrip(rgbaPixels: markerStrip, height: stripH)
+    for _ in 0..<6 {
+        _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: width, height: stripH, seed: 7), height: stripH)
+    }
+
+    #expect(buf.hasSpilledToDisk)
+    let rawSize = Int(buf.backingFileOffset)
+    let rawBytes = try #require(buf.debugReadRawBackingBytes(at: 0, count: min(rawSize, 32 * 1024)))
+    let markerPattern = Data([0xEF, 0xBE, 0xAD, 0xDE, 0xEF, 0xBE, 0xAD, 0xDE, 0xEF, 0xBE, 0xAD, 0xDE])
+    #expect(rawBytes.range(of: markerPattern) == nil)
+
+    // Flip 1 bit in the first encrypted record (ciphertext/tag) -> GCM authentication must fail
+    #expect(buf.debugFlipBackingByte(at: 10))
+    #expect(throws: StripStagingError.diskMapFailed) {
+        _ = try buf.assembleImage()
+    }
+}
+
+@Test
+func chunkBoundaryRandomAccessReadsMatchInMemoryPixelsExactly() throws {
+    // 16px wide * 4 = 64 bytes/row; chunkPlaintextSize = 1024 (16 rows/chunk)
+    let width = 16
+    let rowBytes = width * 4
+    let heights = [15, 16, 17, 31, 32, 33, 47, 48, 49]
+
+    let diskBuf = StripDiskStagingBuffer(
+        width: width,
+        spillThresholdPixels: 512,
+        maxInMemoryReferenceStrips: 1,
+        chunkPlaintextSize: 1024
+    )
+    let memBuf = StripDiskStagingBuffer(
+        width: width,
+        spillThresholdPixels: 100_000,
+        maxInMemoryReferenceStrips: 100,
+        chunkPlaintextSize: 1024
+    )
+    defer {
+        diskBuf.purge()
+        memBuf.purge()
+    }
+
+    // Exercise head + tail strips crossing chunkSize - rowBytes, chunkSize, and chunkSize + rowBytes
+    for (idx, h) in heights.enumerated() {
+        let pixels = makePatternStrip(width: width, height: h, seed: UInt8((idx * 29) & 0xFF))
+        if idx % 3 == 0 {
+            _ = try diskBuf.prependStrip(rgbaPixels: pixels, height: h)
+            _ = try memBuf.prependStrip(rgbaPixels: pixels, height: h)
+        } else {
+            _ = try diskBuf.appendStrip(rgbaPixels: pixels, height: h)
+            _ = try memBuf.appendStrip(rgbaPixels: pixels, height: h)
+        }
+    }
+    // Force additional coalesced spill
+    for idx in 0..<8 {
+        let pixels = makePatternStrip(width: width, height: 110, seed: UInt8(200 + idx))
+        _ = try diskBuf.appendStrip(rgbaPixels: pixels, height: 110)
+        _ = try memBuf.appendStrip(rgbaPixels: pixels, height: 110)
+    }
+
+    #expect(diskBuf.hasSpilledToDisk)
+
+    // Mutate spilled head/tail strips (trim, blend, append, restore) and re-verify parity
+    let trimTopDisk = try diskBuf.trimTopRows(3)
+    let trimTopMem = try memBuf.trimTopRows(3)
+    #expect(trimTopDisk == trimTopMem)
+
+    let trimBotDisk = try diskBuf.trimBottomRows(4)
+    let trimBotMem = try memBuf.trimBottomRows(4)
+    #expect(trimBotDisk == trimBotMem)
+
+    let overlap = makePatternStrip(width: width, height: 5, seed: 99)
+    let origHeadDisk = try diskBuf.blendHeadRows(with: overlap, rowCount: 5)
+    let origHeadMem = try memBuf.blendHeadRows(with: overlap, rowCount: 5)
+    #expect(origHeadDisk == origHeadMem)
+
+    let origTailDisk = try diskBuf.blendTailRows(with: overlap, rowCount: 5)
+    let origTailMem = try memBuf.blendTailRows(with: overlap, rowCount: 5)
+    #expect(origTailDisk == origTailMem)
+    if let origTailDisk, let origTailMem {
+        try diskBuf.restoreTailRows(origTailDisk, rowCount: 5)
+        try memBuf.restoreTailRows(origTailMem, rowCount: 5)
+    }
+
+    let extraRows = makePatternStrip(width: width, height: 6, seed: 42)
+    try diskBuf.appendTailRows(extraRows, rowCount: 6)
+    try memBuf.appendTailRows(extraRows, rowCount: 6)
+
+    // Re-spill mutated tail strip cleanly
+    for idx in 0..<4 {
+        let pixels = makePatternStrip(width: width, height: 200, seed: UInt8(10 + idx))
+        _ = try diskBuf.appendStrip(rgbaPixels: pixels, height: 200)
+        _ = try memBuf.appendStrip(rgbaPixels: pixels, height: 200)
+    }
+
+    // 1. Full assembleImage parity
+    let diskImage = try diskBuf.assembleImage()
+    let memImage = try memBuf.assembleImage()
+    #expect(diskImage.width == memImage.width && diskImage.height == memImage.height)
+    #expect(try extractImageRGBA(diskImage) == extractImageRGBA(memImage))
+
+    // 2. Tiled assembly parity across chunk boundaries
+    let diskTiles = try diskBuf.assembleTiles(tileHeight: 277)
+    let memTiles = try memBuf.assembleTiles(tileHeight: 277)
+    #expect(diskTiles.count == memTiles.count)
+    for (dt, mt) in zip(diskTiles, memTiles) {
+        #expect(try extractImageRGBA(dt) == extractImageRGBA(mt))
+    }
+
+    // 3. Tail preview parity (.top and .bottom)
+    let diskPreviewBot = try #require(diskBuf.makeTailPreviewImage(maxWidth: width, maxHeight: 150, focusEdge: .bottom))
+    let memPreviewBot = try #require(memBuf.makeTailPreviewImage(maxWidth: width, maxHeight: 150, focusEdge: .bottom))
+    #expect(try extractImageRGBA(diskPreviewBot.image) == extractImageRGBA(memPreviewBot.image))
+
+    let diskPreviewTop = try #require(diskBuf.makeTailPreviewImage(maxWidth: width, maxHeight: 150, focusEdge: .top))
+    let memPreviewTop = try #require(memBuf.makeTailPreviewImage(maxWidth: width, maxHeight: 150, focusEdge: .top))
+    #expect(try extractImageRGBA(diskPreviewTop.image) == extractImageRGBA(memPreviewTop.image))
+    _ = rowBytes
+}
+
+@Test
+func unlinkFailureFailsClosedWithZeroResidue() throws {
+    let buf = StripDiskStagingBuffer(
+        width: 32,
+        spillThresholdPixels: 512,
+        maxInMemoryReferenceStrips: 1,
+        chunkPlaintextSize: 1024,
+        unlinkHandler: { _ in false }
+    )
+    defer { buf.purge() }
+
+    _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 300, seed: 1), height: 300)
+    _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 300, seed: 2), height: 300)
+    #expect(throws: StripStagingError.diskWriteFailed) {
+        _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 300, seed: 3), height: 300)
+    }
+    #expect(!buf.hasOpenBackingFD)
+    #expect(!FileManager.default.fileExists(atPath: buf.stagingDirectoryURL.path))
+}
+
+@Test
+func concurrentPurgeDuringActiveReaderLeaseDefersFDCloseAndEnforcesTerminalState() async throws {
+    let buf = StripDiskStagingBuffer(
+        width: 32,
+        spillThresholdPixels: 512,
+        maxInMemoryReferenceStrips: 1,
+        chunkPlaintextSize: 1024
+    )
+
+    for i in 0..<6 {
+        _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 150, seed: UInt8(i * 11)), height: 150)
+    }
+    #expect(buf.hasSpilledToDisk)
+    #expect(buf.hasOpenBackingFD)
+
+    // 1. Deterministic pause inside ReaderLease before pread while purge() runs concurrently
+    let enteredFlag = OSAllocatedUnfairLock(initialState: false)
+    let enteredCont = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(initialState: nil)
+    let allowPread = DispatchSemaphore(value: 0)
+    let didPause = OSAllocatedUnfairLock(initialState: false)
+    buf.onBeforeReaderPread = {
+        let shouldWait = didPause.withLock { flag -> Bool in
+            guard !flag else { return false }
+            flag = true
+            return true
+        }
+        if shouldWait {
+            let contToResume = enteredCont.withLock { c -> CheckedContinuation<Void, Never>? in
+                enteredFlag.withLock { $0 = true }
+                let current = c
+                c = nil
+                return current
+            }
+            contToResume?.resume()
+            allowPread.wait()
+        }
+    }
+
+    let readerTask = Task.detached {
+        try buf.assembleImage()
+    }
+    await withCheckedContinuation { continuation in
+        let alreadyEntered = enteredCont.withLock { c -> Bool in
+            if enteredFlag.withLock({ $0 }) {
+                return true
+            }
+            c = continuation
+            return false
+        }
+        if alreadyEntered {
+            continuation.resume()
+        }
+    }
+    #expect(buf.activeReaderCount == 1)
+
+    // Trigger purge() while reader holds active lease
+    buf.purge()
+    #expect(buf.isPurged)
+    // Backing FD stays open until active reader completes and releases lease
+    #expect(buf.hasOpenBackingFD)
+    #expect(buf.activeReaderCount == 1)
+
+    allowPread.signal()
+    let assembled = try await readerTask.value
+    #expect(assembled.height == 900)
+    #expect(buf.activeReaderCount == 0)
+    #expect(!buf.hasOpenBackingFD)
+
+    // 2. Terminal post-purge invariants
+    #expect(throws: StripStagingError.sessionPurged) {
+        _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 10, seed: 1), height: 10)
+    }
+    #expect(throws: StripStagingError.sessionPurged) {
+        _ = try buf.prependStrip(rgbaPixels: makePatternStrip(width: 32, height: 10, seed: 1), height: 10)
+    }
+    #expect(throws: StripStagingError.sessionPurged) {
+        try buf.stageProvisionalStrip(isHead: false, rgbaPixels: makePatternStrip(width: 32, height: 10, seed: 1), height: 10)
+    }
+    #expect(throws: StripStagingError.sessionPurged) {
+        try buf.commitProvisionalQueue()
+    }
+    #expect(throws: StripStagingError.sessionPurged) {
+        _ = try buf.trimTopRows(1)
+    }
+    #expect(throws: StripStagingError.sessionPurged) {
+        _ = try buf.assembleImage()
+    }
+    #expect(throws: StripStagingError.sessionPurged) {
+        _ = try buf.assembleTiles()
+    }
+    #expect(buf.makeThumbnailImage() == nil)
+    #expect(buf.makeTailPreviewImage() == nil)
+    #expect(!buf.undoLastStrip())
+    buf.purge()
+    #expect(!buf.hasOpenBackingFD)
+
+    // 3. Multi-task concurrent read + purge stress
+    for _ in 0..<12 {
+        let stressBuf = StripDiskStagingBuffer(
+            width: 32,
+            spillThresholdPixels: 512,
+            maxInMemoryReferenceStrips: 1,
+            chunkPlaintextSize: 1024
+        )
+        for i in 0..<6 {
+            _ = try stressBuf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 150, seed: UInt8(i * 13)), height: 150)
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    do {
+                        let img = try stressBuf.assembleImage()
+                        #expect(img.height == 900)
+                    } catch StripStagingError.sessionPurged {
+                    } catch {
+                        Issue.record("Unexpected error during concurrent assembleImage: \(error)")
+                    }
+                }
+            }
+            group.addTask {
+                stressBuf.purge()
+            }
+        }
+        #expect(stressBuf.isPurged)
+        #expect(stressBuf.activeReaderCount == 0)
+        #expect(!stressBuf.hasOpenBackingFD)
+    }
+}
