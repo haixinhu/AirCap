@@ -20,6 +20,10 @@ public final class CaptureStore: ObservableObject {
     @Published public var delaySeconds = 3
     @Published public var detectedBarcodes: [BarcodeResult] = []
 
+    typealias DocumentRenderHandler = @Sendable (AnnotationDocument) async throws -> CGImage
+    typealias TranslationCompositeHandler = @Sendable (CGImage, [TranslatedTextBlock], Double, Double) async throws -> CGImage
+    typealias PasteboardCopyHandler = @MainActor (CGImage, Double) async throws -> Void
+
     private var captured: CapturedImage?
     private let session = CaptureSessionController()
     public let delayedCapture = DelayedCaptureCoordinator()
@@ -29,6 +33,42 @@ public final class CaptureStore: ObservableObject {
     private let hotKeys = HotKeyManager()
     private var barcodeScanTask: Task<Void, Never>?
     private(set) var hasCompletedCurrentSession = false
+
+    var documentRenderHandler: DocumentRenderHandler = { doc in
+        try await AnnotationRenderer.renderOffscreen(document: doc)
+    }
+    var translationCompositeHandler: TranslationCompositeHandler = { base, blocks, inset, scale in
+        try await CaptureStore.compositeTranslationOffscreen(base: base, blocks: blocks, inset: inset, scale: scale)
+    }
+    var pasteboardCopyHandler: PasteboardCopyHandler = { image, scale in
+        try await ImageOutputService.copyToPasteboard(image: image, scale: scale)
+    }
+
+    @concurrent
+    private static func compositeTranslationOffscreen(
+        base: CGImage,
+        blocks: [TranslatedTextBlock],
+        inset: Double,
+        scale: Double
+    ) async throws -> CGImage {
+        try TranslationOverlayRenderer.renderCompositeImage(base: base, blocks: blocks, imageInset: inset, scale: scale)
+    }
+
+    func resetOutputHandlersToDefault() {
+        documentRenderHandler = { doc in
+            try await AnnotationRenderer.renderOffscreen(document: doc)
+        }
+        translationCompositeHandler = { base, blocks, inset, scale in
+            try await CaptureStore.compositeTranslationOffscreen(base: base, blocks: blocks, inset: inset, scale: scale)
+        }
+        pasteboardCopyHandler = { image, scale in
+            try await ImageOutputService.copyToPasteboard(image: image, scale: scale)
+        }
+    }
+
+    func resetSessionFlagForTesting() {
+        hasCompletedCurrentSession = false
+    }
 
     private init() {
         pinnedManager.onOpenInEditor = { [weak self] image, scale in
@@ -89,13 +129,15 @@ public final class CaptureStore: ObservableObject {
 
     func captureFullScreen() async {
         guard let scr = activeCursorScreen(), let id = (scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else {
-            status = "无法确定光标所在显示器"; return
+            status = "无法确定光标所在显示器"
+            return
         }
         await performCapture { try await CaptureService.captureDisplay(id: id) }
     }
 
     func captureDelayed(seconds: Int? = nil) async {
-        let targetSec = seconds ?? delaySeconds; delaySeconds = targetSec
+        let targetSec = seconds ?? delaySeconds
+        delaySeconds = targetSec
         await runCaptureSession(prepareStatus: "请框选延时截图区域（按空格全屏）…", cancelStatus: "已取消延时截图", showMainWindowAfter: false) {
             let target = try await session.captureDelayedTarget(seconds: targetSec)
             let scr = NSScreen.screens.first(where: {
@@ -135,9 +177,16 @@ public final class CaptureStore: ObservableObject {
 
     private func runCaptureSession(prepareStatus: String, cancelStatus: String, showMainWindowAfter: Bool, _ body: () async throws -> Void) async {
         guard !isCapturing else { return }
-        isCapturing = true; status = prepareStatus
+        isCapturing = true
+        status = prepareStatus
         var succeeded = false
-        do { try ensurePermission(); hideMainWindow(); try await Task.sleep(for: .milliseconds(35)); try await body(); succeeded = true }
+        do {
+            try ensurePermission()
+            hideMainWindow()
+            try await Task.sleep(for: .milliseconds(35))
+            try await body()
+            succeeded = true
+        }
         catch CaptureError.cancelled { status = cancelStatus }
         catch { status = error.localizedDescription }
         isCapturing = false
@@ -178,10 +227,18 @@ public final class CaptureStore: ObservableObject {
         case .copiedColor(let text):
             status = "已复制色值 \(text) 到剪贴板"
             if !isEditorWindowVisible && pinnedCount == 0 { PixelColorSampler.clearCache() }
-        case .copy(let img, let ed): present(img, existingEditor: ed, scanBarcodes: false); await copyImage()
-        case .save(let img, let ed): present(img, existingEditor: ed, scanBarcodes: false); await saveImage()
-        case .pin(let img, let ed, let screenRect): present(img, existingEditor: ed, scanBarcodes: false); await pinCurrentImage(anchorRect: screenRect.isEmpty ? nil : screenRect)
-        case .deepEdit(let img, let ed, let qr): present(img, existingEditor: ed, barcodes: qr); showMainWindow()
+        case .copy(let img, let ed):
+            present(img, existingEditor: ed, scanBarcodes: false)
+            await copyImage()
+        case .save(let img, let ed):
+            present(img, existingEditor: ed, scanBarcodes: false)
+            await saveImage()
+        case .pin(let img, let ed, let screenRect):
+            present(img, existingEditor: ed, scanBarcodes: false)
+            await pinCurrentImage(anchorRect: screenRect.isEmpty ? nil : screenRect)
+        case .deepEdit(let img, let ed, let qr):
+            present(img, existingEditor: ed, barcodes: qr)
+            showMainWindow()
         case .startScrolling(let target):
             do {
                 let outcome = try await scrollingCoordinator.capture(target: target, hotKeyManager: hotKeys)
@@ -194,56 +251,28 @@ public final class CaptureStore: ObservableObject {
         }
     }
 
-    func copyImage() async {
+    @discardableResult
+    func copyImage() async -> Bool {
+        status = "正在后台合成并复制图片"
         do {
-            if let editor {
-                editor.commitPendingInlineTextIfNeeded()
-                let doc = editor.document
-                let translationSnapshot: (blocks: [TranslatedTextBlock], inset: Double, scale: Double)?
-                if editor.isTranslationActive, !editor.translationStore.showingOriginal, !editor.translationStore.blocks.isEmpty {
-                    translationSnapshot = (editor.translationStore.blocks, doc.backdrop?.padding ?? 0, doc.scale)
-                } else {
-                    translationSnapshot = nil
-                }
-                let pixelW = max(1, Int((doc.canvasSize.width * doc.scale).rounded()))
-                let pixelH = max(1, Int((doc.canvasSize.height * doc.scale).rounded()))
-                try ImageOutputService.copyLazilyToPasteboard(
-                    pixelWidth: pixelW,
-                    pixelHeight: pixelH,
-                    scale: doc.scale,
-                    onEvicted: { AnnotationRenderer.clearRenderCaches() },
-                    produceImage: {
-                        defer { AnnotationRenderer.clearRenderCaches() }
-                        guard var rendered = AnnotationRenderer.render(document: doc) else { return nil }
-                        if let tr = translationSnapshot,
-                           let composited = try? TranslationOverlayRenderer.renderCompositeImage(base: rendered, blocks: tr.blocks, imageInset: tr.inset, scale: tr.scale) {
-                            rendered = composited
-                        }
-                        return (rendered, doc.scale)
-                    }
-                )
-            } else if let captured {
-                let img = captured.image, scale = captured.scale
-                try ImageOutputService.copyLazilyToPasteboard(
-                    pixelWidth: img.width,
-                    pixelHeight: img.height,
-                    scale: scale,
-                    produceImage: { (img, scale) }
-                )
-            } else {
-                return
-            }
+            guard let out = try await outputImage() else { return false }
+            try await pasteboardCopyHandler(out.image, out.scale)
             hasCompletedCurrentSession = true
             hideMainWindow()
             handleEditorSessionEnded()
-            status = "已复制到剪贴板（按需渲染）"
+            status = "已复制到剪贴板"
+            return true
         } catch {
-            status = "复制失败：\(error.localizedDescription)"
+            let message = "复制失败：\(error.localizedDescription)"
+            status = message
+            editor?.errorMessage = message
+            return false
         }
     }
     func saveImage() async {
         do {
-            status = "正在准备保存图片"; guard let out = try await outputImage() else { return }
+            status = "正在准备保存图片"
+            guard let out = try await outputImage() else { return }
             let prefs = AppPreferences.shared
             let url: URL
             if prefs.autoSaveEnabled, let dir = prefs.autoSaveDirectoryURL {
@@ -265,13 +294,17 @@ public final class CaptureStore: ObservableObject {
                     initialDirectory: prefs.autoSaveDirectoryURL
                 )
             }
-            hasCompletedCurrentSession = true; hideMainWindow(); handleEditorSessionEnded(); status = "已保存：\(url.lastPathComponent)"
+            hasCompletedCurrentSession = true
+            hideMainWindow()
+            handleEditorSessionEnded()
+            status = "已保存：\(url.lastPathComponent)"
         } catch ImageOutputError.saveCancelled { status = "已取消保存" }
         catch { status = "保存失败：\(error.localizedDescription)" }
     }
     func pinCurrentImage(anchorRect: NSRect? = nil) async {
         await performOutput(prepareStatus: "正在后台合成并置顶图片", errorPrefix: "置顶失败") { img, scale in
-            pinnedManager.present(image: img, scale: scale, anchorRect: anchorRect, mode: .standard); return "已置顶编辑后的图片；双击或点左上角 × 关闭，右键更多操作"
+            pinnedManager.present(image: img, scale: scale, anchorRect: anchorRect, mode: .standard)
+            return "已置顶编辑后的图片；双击或点左上角 × 关闭，右键更多操作"
         }
     }
 
@@ -279,26 +312,55 @@ public final class CaptureStore: ObservableObject {
         status = prepareStatus
         do {
             guard let out = try await outputImage() else { return }
-            let done = try await deliver(out.image, out.scale); hasCompletedCurrentSession = true; hideMainWindow(); handleEditorSessionEnded(); status = done
+            let done = try await deliver(out.image, out.scale)
+            hasCompletedCurrentSession = true
+            hideMainWindow()
+            handleEditorSessionEnded()
+            status = done
         } catch { status = "\(errorPrefix)：\(error.localizedDescription)" }
     }
 
-    func closeAllPinned() { pinnedManager.closeAll(); status = "已关闭全部置顶贴图" }
-    public func copyBarcode(_ result: BarcodeResult) { NSPasteboard.general.clearContents(); if NSPasteboard.general.setString(result.payload, forType: .string) { status = "已复制二维码内容" } }
+    func closeAllPinned() {
+        pinnedManager.closeAll()
+        status = "已关闭全部置顶贴图"
+    }
+    public func copyBarcode(_ result: BarcodeResult) {
+        NSPasteboard.general.clearContents()
+        if NSPasteboard.general.setString(result.payload, forType: .string) {
+            status = "已复制二维码内容"
+        }
+    }
     func openBarcodeLink(_ result: BarcodeResult) {
-        guard let url = BarcodeLinkPolicy.validatedWebURL(from: result.payload) else { status = "该内容不是有效的 HTTP/HTTPS 链接"; return }
-        NSWorkspace.shared.open(url); status = "已交给系统浏览器打开链接"
+        guard let url = BarcodeLinkPolicy.validatedWebURL(from: result.payload) else {
+            status = "该内容不是有效的 HTTP/HTTPS 链接"
+            return
+        }
+        NSWorkspace.shared.open(url)
+        status = "已交给系统浏览器打开链接"
     }
     func openScreenRecordingSettings() { if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") { NSWorkspace.shared.open(url) } }
-    public func showMainWindow() { hasCompletedCurrentSession = false; editorWindow.show(store: self) }
+    public func showMainWindow() {
+        hasCompletedCurrentSession = false
+        editorWindow.show(store: self)
+    }
 
     private func present(_ result: CapturedImage, existingEditor: EditorStore? = nil, barcodes: [BarcodeResult]? = nil, scanBarcodes: Bool = true) {
         barcodeScanTask?.cancel()
         barcodeScanTask = nil
-        hasCompletedCurrentSession = false; captured = result
-        if let existingEditor { existingEditor.resetZoomToFit(); editor = existingEditor } else { editor = EditorStore(document: AnnotationDocument(image: result.image, scale: result.scale)) }
-        canCopyOrSave = true; status = "\(result.sourceName)：\(result.image.width)×\(result.image.height) px"
-        if let barcodes { detectedBarcodes = barcodes; return }
+        hasCompletedCurrentSession = false
+        captured = result
+        if let existingEditor {
+            existingEditor.resetZoomToFit()
+            editor = existingEditor
+        } else {
+            editor = EditorStore(document: AnnotationDocument(image: result.image, scale: result.scale))
+        }
+        canCopyOrSave = true
+        status = "\(result.sourceName)：\(result.image.width)×\(result.image.height) px"
+        if let barcodes {
+            detectedBarcodes = barcodes
+            return
+        }
         detectedBarcodes = []
         guard scanBarcodes else { return }
         let img = result.image
@@ -316,7 +378,10 @@ public final class CaptureStore: ObservableObject {
             throw CaptureError.screenRecordingPermissionMissing
         }
     }
-    private func hideMainWindow() { editorWindow.hide(); NSApp.windows.filter { !($0 is NSPanel) }.forEach { $0.orderOut(nil) } }
+    private func hideMainWindow() {
+        editorWindow.hide()
+        NSApp?.windows.filter { !($0 is NSPanel) }.forEach { $0.orderOut(nil) }
+    }
 
     func handleEditorSessionEnded() {
         barcodeScanTask?.cancel()
@@ -355,12 +420,18 @@ public final class CaptureStore: ObservableObject {
 
     private func outputImage() async throws -> (image: CGImage, scale: Double)? {
         if let editor {
-            editor.commitPendingInlineTextIfNeeded(); let doc = editor.document
-            var rendered = try await AnnotationRenderer.renderOffscreen(document: doc)
-            if editor.isTranslationActive, !editor.translationStore.showingOriginal, !editor.translationStore.blocks.isEmpty {
-                rendered = try TranslationOverlayRenderer.renderCompositeImage(base: rendered, blocks: editor.translationStore.blocks, imageInset: doc.backdrop?.padding ?? 0, scale: doc.scale)
+            editor.commitPendingInlineTextIfNeeded()
+            let doc = editor.document
+            let scale = doc.scale
+            let translationInset = doc.backdrop?.padding ?? 0
+            let translationBlocks: [TranslatedTextBlock] = (editor.isTranslationActive && !editor.translationStore.showingOriginal)
+                ? editor.translationStore.blocks
+                : []
+            var rendered = try await documentRenderHandler(doc)
+            if !translationBlocks.isEmpty {
+                rendered = try await translationCompositeHandler(rendered, translationBlocks, translationInset, scale)
             }
-            return (rendered, doc.scale)
+            return (rendered, scale)
         }
         return captured.map { ($0.image, $0.scale) }
     }

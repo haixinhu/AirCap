@@ -68,7 +68,13 @@ struct EditorView: View {
                     .modifier(ConditionalShortcut(active: !store.isEditingTextInput, key: "s", modifiers: .command))
             }
             ToolbarItem(placement: .confirmationAction) {
-                Button { Task { await captureStore.copyImage(); triggerCopyFeedback() } } label: {
+                Button {
+                    Task {
+                        if await captureStore.copyImage() {
+                            triggerCopyFeedback()
+                        }
+                    }
+                } label: {
                     Label("复制", systemImage: copyFeedback ? "checkmark.circle.fill" : "checkmark")
                 }
                 .buttonStyle(.glassProminent).tint(copyFeedback ? .green : .accentColor)
@@ -92,8 +98,14 @@ struct EditorView: View {
     }
 
     private func triggerCopyFeedback() {
-        feedbackTask?.cancel(); withAnimation(.spring(duration: 0.2)) { copyFeedback = true }
-        feedbackTask = Task { @MainActor in try? await Task.sleep(for: .seconds(1.3)); if !Task.isCancelled { withAnimation(.easeOut(duration: 0.25)) { copyFeedback = false } } }
+        feedbackTask?.cancel()
+        withAnimation(.spring(duration: 0.2)) { copyFeedback = true }
+        feedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.3))
+            if !Task.isCancelled {
+                withAnimation(.easeOut(duration: 0.25)) { copyFeedback = false }
+            }
+        }
     }
 
     @ViewBuilder
@@ -105,11 +117,19 @@ struct EditorView: View {
     private var secondaryTopPills: some View {
         GlassEffectContainer(spacing: 8) {
             VStack(spacing: 6) {
-                if copyFeedback { glassPill { HStack(spacing: 6) { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green); Text("已复制到剪贴板").font(.caption.weight(.medium)) } } }
+                if copyFeedback {
+                    glassPill {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                            Text("已复制到剪贴板").font(.caption.weight(.medium))
+                        }
+                    }
+                }
                 if store.pendingCrop != nil {
                     glassPill {
                         HStack(spacing: 10) {
-                            Image(systemName: "crop").foregroundStyle(Color.accentColor); Text("已框选裁剪区域").font(.caption.weight(.medium))
+                            Image(systemName: "crop").foregroundStyle(Color.accentColor)
+                            Text("已框选裁剪区域").font(.caption.weight(.medium))
                             Button("取消") { store.pendingCrop = nil }.buttonStyle(.glass).controlSize(.small)
                             Button("应用裁剪") { store.applyCrop() }.buttonStyle(.glassProminent).controlSize(.small)
                             if store.canResetCrop {
@@ -120,7 +140,8 @@ struct EditorView: View {
                 } else if store.tool == .crop && store.canResetCrop {
                     glassPill {
                         HStack(spacing: 10) {
-                            Image(systemName: "crop").foregroundStyle(Color.accentColor); Text("已裁剪图像").font(.caption.weight(.medium))
+                            Image(systemName: "crop").foregroundStyle(Color.accentColor)
+                            Text("已裁剪图像").font(.caption.weight(.medium))
                             Button("恢复原图") { store.resetCrop() }.buttonStyle(.glass).controlSize(.small)
                         }
                     }
@@ -210,6 +231,8 @@ struct EditorView: View {
 }
 
 private struct ConditionalShortcut: ViewModifier {
-    let active: Bool; let key: KeyEquivalent; let modifiers: EventModifiers
+    let active: Bool
+    let key: KeyEquivalent
+    let modifiers: EventModifiers
     func body(content: Content) -> some View { if active { content.keyboardShortcut(key, modifiers: modifiers) } else { content } }
 }

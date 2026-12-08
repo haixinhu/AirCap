@@ -4,7 +4,10 @@ import Foundation
 public struct RGBAColor: Sendable, Equatable {
     public var red, green, blue, alpha: Double
     public init(red: Double, green: Double, blue: Double, alpha: Double = 1) {
-        self.red = red; self.green = green; self.blue = blue; self.alpha = alpha
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.alpha = alpha
     }
     public static let red = RGBAColor(red: 0.95, green: 0.2, blue: 0.2)
 }
@@ -26,6 +29,106 @@ public enum FreehandStrokeStyle: String, Sendable, Equatable {
     case sculptedCross
 }
 
+public enum AnnotationRenderLayer: Int, Sendable, Equatable, Comparable, CaseIterable {
+    case blur = 0
+    case spotlightVeil = 1
+    case baseAnnotations = 2
+    case callouts = 3
+    case privileged = 4
+
+    public static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+public struct AnnotationRenderPlan: Sendable {
+    public let activeBlurs: [Annotation]
+    public let visibleBlurs: [Annotation]
+    public let spotlights: [Annotation]
+    public let baseAnnotations: [Annotation]
+    public let callouts: [Annotation]
+    public let privileged: [Annotation]
+    public let selectedOutlineAnnotation: Annotation?
+
+    public init(
+        annotations: [Annotation],
+        selectedID: UUID? = nil,
+        hiddenID: UUID? = nil,
+        isVisible: ((Annotation) -> Bool)? = nil,
+        isSelectionVisible: ((Annotation) -> Bool)? = nil
+    ) {
+        var activeBlurs: [Annotation] = []
+        var visibleBlurs: [Annotation] = []
+        var spotlights: [Annotation] = []
+        var baseAnnotations: [Annotation] = []
+        var callouts: [Annotation] = []
+        var privileged: [Annotation] = []
+        var selectedOutline: Annotation?
+
+        for annotation in annotations where annotation.id != hiddenID {
+            if annotation.id == selectedID, annotation.kind != .arrow {
+                if isSelectionVisible?(annotation) ?? true {
+                    selectedOutline = annotation
+                }
+            }
+            switch annotation.renderLayer {
+            case .blur:
+                activeBlurs.append(annotation)
+                if isVisible?(annotation) ?? true {
+                    visibleBlurs.append(annotation)
+                }
+            case .spotlightVeil:
+                spotlights.append(annotation)
+            case .baseAnnotations:
+                if isVisible?(annotation) ?? true {
+                    baseAnnotations.append(annotation)
+                }
+            case .callouts:
+                if isVisible?(annotation) ?? true {
+                    callouts.append(annotation)
+                }
+            case .privileged:
+                if isVisible?(annotation) ?? true {
+                    privileged.append(annotation)
+                }
+            }
+        }
+
+        self.activeBlurs = activeBlurs
+        self.visibleBlurs = visibleBlurs
+        self.spotlights = spotlights
+        self.baseAnnotations = baseAnnotations
+        self.callouts = callouts
+        self.privileged = privileged
+        self.selectedOutlineAnnotation = selectedOutline
+    }
+
+    public var drawOrder: [Annotation] {
+        visibleBlurs + spotlights + baseAnnotations + callouts + privileged
+    }
+
+    public func hitTest(
+        at point: CGPoint,
+        matching kind: AnnotationKind? = nil,
+        excludeBackgroundEffects: Bool = false
+    ) -> Annotation? {
+        let layers: [[Annotation]] = excludeBackgroundEffects
+            ? [privileged, callouts, baseAnnotations]
+            : [privileged, callouts, baseAnnotations, spotlights, visibleBlurs]
+        for layer in layers {
+            for annotation in layer.reversed() {
+                if let kind, annotation.kind != kind {
+                    continue
+                }
+                if annotation.hitTest(point) {
+                    return annotation
+                }
+            }
+        }
+        return nil
+    }
+}
+
 public struct Annotation: Identifiable, Sendable, Equatable {
     public let id: UUID
     public var kind: AnnotationKind
@@ -42,19 +145,25 @@ public struct Annotation: Identifiable, Sendable, Equatable {
     public var extraStrokes: [[CGPoint]]
     public var freehandStyle: FreehandStrokeStyle
 
-    /// Semantic Z-ordering tier:
-    /// - 0: Pixel redaction (`.blur`)
-    /// - 1: Base highlights & shapes (`.rectangle`, `.ellipse`, `.magnifier`, `.freehand(.smooth)`)
-    /// - 2: Action & callouts (`.spotlight`, `.arrow`, `.freehand(.crispPolyline/.sculptedCross)`)
-    /// - 3: Privileged information core (`.text`, `.counter`) — always on top
-    public var semanticZIndex: Int {
+    /// Semantic Z-ordering layer (single source of truth for rendering & hit-testing):
+    /// - 0 (`.blur`): Pixel redaction
+    /// - 1 (`.spotlightVeil`): Merged `.evenOdd` spotlight dimming veil
+    /// - 2 (`.baseAnnotations`): Base highlights & shapes (`.rectangle`, `.ellipse`, `.magnifier`, `.freehand(.smooth)`)
+    /// - 3 (`.callouts`): Action & callouts (`.arrow`, `.freehand(.crispPolyline/.sculptedCross)`)
+    /// - 4 (`.privileged`): Privileged information core (`.text`, `.counter`) — always on top
+    public var renderLayer: AnnotationRenderLayer {
         switch kind {
-        case .blur: 0
-        case .rectangle, .ellipse, .magnifier: 1
-        case .freehand: freehandStyle == .smooth ? 1 : 2
-        case .spotlight, .arrow: 2
-        case .text, .counter: 3
+        case .blur: .blur
+        case .spotlight: .spotlightVeil
+        case .rectangle, .ellipse, .magnifier: .baseAnnotations
+        case .freehand: freehandStyle == .smooth ? .baseAnnotations : .callouts
+        case .arrow: .callouts
+        case .text, .counter: .privileged
         }
+    }
+
+    public var semanticZIndex: Int {
+        renderLayer.rawValue
     }
 
     public init(
@@ -66,9 +175,18 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         controlPoint: CGPoint? = nil, extraStrokes: [[CGPoint]] = [],
         freehandStyle: FreehandStrokeStyle = .smooth
     ) {
-        self.id = id; self.kind = kind; self.start = start; self.end = end; self.color = color
-        self.lineWidth = lineWidth; self.text = text; self.textSize = textSize; self.points = points
-        self.dimOpacity = dimOpacity; self.counterNumber = counterNumber; self.blurIntensity = blurIntensity
+        self.id = id
+        self.kind = kind
+        self.start = start
+        self.end = end
+        self.color = color
+        self.lineWidth = lineWidth
+        self.text = text
+        self.textSize = textSize
+        self.points = points
+        self.dimOpacity = dimOpacity
+        self.counterNumber = counterNumber
+        self.blurIntensity = blurIntensity
         self.magnification = magnification
         self.effectShape = effectShape ?? (kind == .magnifier ? .oval : .roundedRect)
         self.isFilled = isFilled
@@ -82,16 +200,23 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         if kind == .arrow, controlPoint != nil {
             return ArrowGeometry.bezierBounds(start: start, controlPoint: controlPoint, end: end)
         }
-        var minX = min(start.x, end.x), minY = min(start.y, end.y), maxX = max(start.x, end.x), maxY = max(start.y, end.y)
+        var minX = min(start.x, end.x)
+        var minY = min(start.y, end.y)
+        var maxX = max(start.x, end.x)
+        var maxY = max(start.y, end.y)
         if kind == .freehand {
             for pt in points {
-                minX = min(minX, pt.x); minY = min(minY, pt.y)
-                maxX = max(maxX, pt.x); maxY = max(maxY, pt.y)
+                minX = min(minX, pt.x)
+                minY = min(minY, pt.y)
+                maxX = max(maxX, pt.x)
+                maxY = max(maxY, pt.y)
             }
             for stroke in extraStrokes {
                 for pt in stroke {
-                    minX = min(minX, pt.x); minY = min(minY, pt.y)
-                    maxX = max(maxX, pt.x); maxY = max(maxY, pt.y)
+                    minX = min(minX, pt.x)
+                    minY = min(minY, pt.y)
+                    maxX = max(maxX, pt.x)
+                    maxY = max(maxY, pt.y)
                 }
             }
         }

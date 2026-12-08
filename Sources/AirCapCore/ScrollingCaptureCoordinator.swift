@@ -416,7 +416,8 @@ private final class ScrollingFloatingHUDPanel: NSPanel {
 
 @MainActor
 public final class ScrollingCaptureCoordinator {
-    private let streamEngine = ScrollingFrameStreamEngine()
+    private let streamEngine: any ScrollingFrameStreamControlling
+    private let showsOverlayUI: Bool
     private var stitcher: ScrollingStitcher?
     private var consumerTask: Task<Void, Never>?
     private var continuation: CheckedContinuation<ScrollingCaptureOutcome, Error>?
@@ -427,7 +428,15 @@ public final class ScrollingCaptureCoordinator {
     private var activeHotKeyManager: HotKeyManager?
     private var startClock: ContinuousClock.Instant?
 
-    public init() {}
+    public init() {
+        self.streamEngine = ScrollingFrameStreamEngine()
+        self.showsOverlayUI = true
+    }
+
+    internal init(streamEngine: any ScrollingFrameStreamControlling, showsOverlayUI: Bool = true) {
+        self.streamEngine = streamEngine
+        self.showsOverlayUI = showsOverlayUI
+    }
 
     static func hudFrame(forSelection selection: NSRect, hudSize: NSSize, inVisibleFrame visibleFrame: NSRect) -> NSRect {
         let gap: CGFloat = 14
@@ -455,27 +464,29 @@ public final class ScrollingCaptureCoordinator {
         model.statusHint = "正在准备捕捉…"
         hudModel = model
 
-        let border = ScrollingBorderOverlayPanel(selectionScreenRect: target.screenRect)
-        borderPanel = border
-        border.orderFrontRegardless()
+        if showsOverlayUI {
+            let border = ScrollingBorderOverlayPanel(selectionScreenRect: target.screenRect)
+            borderPanel = border
+            border.orderFrontRegardless()
 
-        let hudView = ScrollingCaptureHUDView(
-            model: model,
-            onCancel: { [weak self] in self?.cancel() },
-            onEdit: { [weak self] in self?.edit() },
-            onSave: { [weak self] in self?.save() },
-            onFinish: { [weak self] in self?.finish() }
-        )
-        let screenVisible = (NSScreen.screens.first(where: { $0.frame.intersects(target.screenRect) }) ?? NSScreen.main)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let initialSize = NSSize(width: 230, height: 480)
-        let initialFrame = Self.hudFrame(forSelection: target.screenRect, hudSize: initialSize, inVisibleFrame: screenVisible)
-        let panel = ScrollingFloatingHUDPanel(contentRect: initialFrame, rootView: hudView)
-        hudPanel = panel
-        panel.orderFrontRegardless()
+            let hudView = ScrollingCaptureHUDView(
+                model: model,
+                onCancel: { [weak self] in self?.cancel() },
+                onEdit: { [weak self] in self?.edit() },
+                onSave: { [weak self] in self?.save() },
+                onFinish: { [weak self] in self?.finish() }
+            )
+            let screenVisible = (NSScreen.screens.first(where: { $0.frame.intersects(target.screenRect) }) ?? NSScreen.main)?.visibleFrame
+                ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+            let initialSize = NSSize(width: 230, height: 480)
+            let initialFrame = Self.hudFrame(forSelection: target.screenRect, hudSize: initialSize, inVisibleFrame: screenVisible)
+            let panel = ScrollingFloatingHUDPanel(contentRect: initialFrame, rootView: hudView)
+            hudPanel = panel
+            panel.orderFrontRegardless()
 
-        _ = hotKeyManager.register(action: .cancelScrolling, keyCode: UInt32(kVK_Escape), modifiers: 0) { [weak self] in
-            self?.cancel()
+            _ = hotKeyManager.register(action: .cancelScrolling, keyCode: UInt32(kVK_Escape), modifiers: 0) { [weak self] in
+                self?.cancel()
+            }
         }
 
         return try await withCheckedThrowingContinuation { cont in
@@ -677,7 +688,7 @@ public final class ScrollingCaptureCoordinator {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.streamEngine.stop()
+            await self.streamEngine.stop(discardBuffered: false)
             await consumer?.value
             do {
                 let finalImage = try await Task.detached(priority: .userInitiated) {
@@ -714,7 +725,7 @@ public final class ScrollingCaptureCoordinator {
         consumerTask = nil
         consumer?.cancel()
         Task { @MainActor [weak self] in
-            await self?.streamEngine.stop()
+            await self?.streamEngine.stop(discardBuffered: true)
         }
         failAndCleanup(error: CaptureError.cancelled)
     }

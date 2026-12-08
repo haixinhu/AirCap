@@ -481,3 +481,178 @@ func trueRetinaLoupeSamplingMetricsAndLanczosRendering() async throws {
     let centerOff = 120 * rendered.bytesPerRow + 120 * 4
     #expect(bytes[centerOff + 2] > 150)
 }
+
+@Test
+func magnifierOverSpotlightDimmedRegionIsNeverDimmed() async throws {
+    let w = 200
+    let h = 200
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bytesPerRow: w * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(.white)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    // Blue patch centered at (140, 90) in CGImage top-down coords -> CGContext Y-up is y = 200 - 90 = 110
+    ctx.setFillColor(CGColor(srgbRed: 0.1, green: 0.25, blue: 0.92, alpha: 1))
+    ctx.fill(CGRect(x: 130, y: 100, width: 20, height: 20))
+    // Blue patch centered at (75, 70) -> CGContext y = 130
+    ctx.fill(CGRect(x: 68, y: 123, width: 14, height: 14))
+    let base = try #require(ctx.makeImage())
+
+    let spotlight = Annotation(kind: .spotlight, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), dimOpacity: 0.75)
+    let dimmedMag = Annotation(kind: .magnifier, start: CGPoint(x: 110, y: 60), end: CGPoint(x: 170, y: 120), magnification: 2.0)
+    let overlapMag = Annotation(kind: .magnifier, start: CGPoint(x: 45, y: 40), end: CGPoint(x: 105, y: 100), magnification: 2.0)
+
+    let refDoc = AnnotationDocument(image: base, scale: 1, annotations: [dimmedMag, overlapMag])
+    let spotDoc = AnnotationDocument(image: base, scale: 1, annotations: [spotlight, dimmedMag, overlapMag])
+
+    let refImg = try await AnnotationRenderer.renderOffscreen(document: refDoc)
+    let spotImg = try await AnnotationRenderer.renderOffscreen(document: spotDoc)
+    let refBytes = try #require(CFDataGetBytePtr(try #require(refImg.dataProvider?.data)))
+    let spotBytes = try #require(CFDataGetBytePtr(try #require(spotImg.dataProvider?.data)))
+    let bpr = spotImg.bytesPerRow
+
+    // Background outside spotlight & magnifier at (185, 185) must be heavily dimmed
+    let bgOff = 185 * bpr + 185 * 4
+    #expect(spotBytes[bgOff] < 90)
+
+    // Inside magnifier in the dimmed region (140, 90) -> blue channel remains vivid and undimmed vs reference
+    let dimmedMagCenter = 90 * bpr + 140 * 4
+    #expect(spotBytes[dimmedMagCenter + 2] > 180)
+    #expect(abs(Int(spotBytes[dimmedMagCenter + 2]) - Int(refBytes[dimmedMagCenter + 2])) <= 6)
+
+    // White ring inside magnifier at (115, 90) (25px from center, outside 20px magnified blue square) stays bright white
+    let dimmedMagWhite = 90 * bpr + 115 * 4
+    #expect(spotBytes[dimmedMagWhite] > 215)
+    #expect(abs(Int(spotBytes[dimmedMagWhite]) - Int(refBytes[dimmedMagWhite])) <= 8)
+
+    // Overlapping magnifier at (95, 70) (outside spotlight hole, inside dimmed region) stays bright white
+    let overlapMagOutsideSpot = 70 * bpr + 95 * 4
+    #expect(spotBytes[overlapMagOutsideSpot] > 215)
+    #expect(abs(Int(spotBytes[overlapMagOutsideSpot]) - Int(refBytes[overlapMagOutsideSpot])) <= 8)
+}
+
+@Test
+func smoothFreehandCrossingSpotlightBoundaryIsNotDimmed() async throws {
+    let base = try solidImage(width: 200, height: 120, color: .white)
+    let spotlight = Annotation(kind: .spotlight, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 90, y: 110), dimOpacity: 0.75)
+    let stroke = Annotation(
+        kind: .freehand,
+        start: CGPoint(x: 20, y: 60),
+        end: CGPoint(x: 180, y: 60),
+        color: .red,
+        lineWidth: 6,
+        points: [CGPoint(x: 20, y: 60), CGPoint(x: 100, y: 60), CGPoint(x: 180, y: 60)],
+        freehandStyle: .smooth
+    )
+    let doc = AnnotationDocument(image: base, scale: 1, annotations: [spotlight, stroke])
+    let rendered = try await AnnotationRenderer.renderOffscreen(document: doc)
+    let bytes = try #require(CFDataGetBytePtr(try #require(rendered.dataProvider?.data)))
+    let bpr = rendered.bytesPerRow
+
+    // Background outside spotlight at (140, 20) is heavily dimmed
+    let bgOff = 20 * bpr + 140 * 4
+    #expect(bytes[bgOff] < 90)
+
+    // Stroke inside spotlight (50, 60) vs outside spotlight in dimmed zone (140, 60) must both be bright red & identical
+    let inSpotOff = 60 * bpr + 50 * 4
+    let outSpotOff = 60 * bpr + 140 * 4
+    #expect(bytes[inSpotOff] > 200)
+    #expect(bytes[outSpotOff] > 200)
+    #expect(bytes[outSpotOff + 1] < 90)
+    #expect(abs(Int(bytes[inSpotOff]) - Int(bytes[outSpotOff])) <= 12)
+}
+
+@Test
+func overlappingSpotlightsPreserveEvenOddParityDimming() async throws {
+    let base = try solidImage(width: 200, height: 120, color: .white)
+    let s1 = Annotation(kind: .spotlight, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 120, y: 100), dimOpacity: 0.7)
+    let s2 = Annotation(kind: .spotlight, start: CGPoint(x: 80, y: 20), end: CGPoint(x: 180, y: 100), dimOpacity: 0.7)
+    let doc = AnnotationDocument(image: base, scale: 1, annotations: [s1, s2])
+
+    let rendered = try await AnnotationRenderer.renderOffscreen(document: doc)
+    let bytes = try #require(CFDataGetBytePtr(try #require(rendered.dataProvider?.data)))
+    let bpr = rendered.bytesPerRow
+
+    // Outside both spotlights (5, 5): dimmed
+    #expect(bytes[5 * bpr + 5 * 4] < 110)
+    // Exclusive S1 (40, 60): clear white
+    #expect(bytes[60 * bpr + 40 * 4] > 240)
+    // Exclusive S2 (160, 60): clear white
+    #expect(bytes[60 * bpr + 160 * 4] > 240)
+    // Overlapping S1 ∩ S2 (100, 60): dimmed per .evenOdd parity rule
+    #expect(bytes[60 * bpr + 100 * 4] < 110)
+}
+
+@Test
+func hitTestOrderMatchesSemanticDrawOrderAcrossAllLayers() throws {
+    let base = try solidImage(width: 240, height: 240, color: .white)
+    let center = CGPoint(x: 120, y: 120)
+
+    let counterTop = Annotation(kind: .counter, start: CGPoint(x: 100, y: 100), end: CGPoint(x: 140, y: 140), counterNumber: 1)
+    let textOlder = Annotation(kind: .text, start: CGPoint(x: 90, y: 104), end: CGPoint(x: 150, y: 136), text: "HI", textSize: 24)
+    let textNewer = Annotation(kind: .text, start: CGPoint(x: 90, y: 104), end: CGPoint(x: 150, y: 136), text: "TOP", textSize: 24)
+    let arrowCallout = Annotation(kind: .arrow, start: CGPoint(x: 80, y: 120), end: CGPoint(x: 160, y: 120), lineWidth: 6)
+    let crispFreehand = Annotation(
+        kind: .freehand,
+        start: CGPoint(x: 80, y: 120),
+        end: CGPoint(x: 160, y: 120),
+        lineWidth: 6,
+        points: [CGPoint(x: 80, y: 120), CGPoint(x: 160, y: 120)],
+        freehandStyle: .crispPolyline
+    )
+    let smoothFreehand = Annotation(
+        kind: .freehand,
+        start: CGPoint(x: 80, y: 120),
+        end: CGPoint(x: 160, y: 120),
+        lineWidth: 6,
+        points: [CGPoint(x: 80, y: 120), CGPoint(x: 160, y: 120)],
+        freehandStyle: .smooth
+    )
+    let magnifierBase = Annotation(kind: .magnifier, start: CGPoint(x: 80, y: 80), end: CGPoint(x: 160, y: 160), magnification: 2.0)
+    let rectBase = Annotation(kind: .rectangle, start: CGPoint(x: 70, y: 70), end: CGPoint(x: 170, y: 170), isFilled: true)
+    let spotlightVeil = Annotation(kind: .spotlight, start: CGPoint(x: 60, y: 60), end: CGPoint(x: 180, y: 180))
+    let blurBottom = Annotation(kind: .blur, start: CGPoint(x: 50, y: 50), end: CGPoint(x: 190, y: 190))
+
+    // Intentionally scrambled insertion order
+    var doc = AnnotationDocument(
+        image: base,
+        scale: 1,
+        annotations: [
+            counterTop,
+            textOlder,
+            arrowCallout,
+            smoothFreehand,
+            spotlightVeil,
+            crispFreehand,
+            magnifierBase,
+            blurBottom,
+            textNewer,
+            rectBase
+        ]
+    )
+
+    let plan = doc.renderPlan(selectedID: rectBase.id, hiddenID: nil)
+    #expect(doc.annotationsInSemanticDrawOrder == plan.drawOrder)
+    #expect(plan.selectedOutlineAnnotation?.id == rectBase.id)
+
+    // Hidden annotation is excluded from both draw layers and activeBlurs / selection
+    let hiddenBlurPlan = doc.renderPlan(selectedID: blurBottom.id, hiddenID: blurBottom.id)
+    #expect(hiddenBlurPlan.activeBlurs.isEmpty)
+    #expect(hiddenBlurPlan.visibleBlurs.isEmpty)
+    #expect(hiddenBlurPlan.selectedOutlineAnnotation == nil)
+
+    // Progressive hit-test must match exact reverse drawOrder
+    let expectedReverseIDs = plan.drawOrder.reversed().map(\.id)
+    var actualHitIDs: [UUID] = []
+    while let hit = doc.hitTestAnnotation(at: center) {
+        actualHitIDs.append(hit.id)
+        doc.annotations.removeAll { $0.id == hit.id }
+    }
+    #expect(actualHitIDs == expectedReverseIDs)
+}

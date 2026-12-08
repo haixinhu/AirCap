@@ -4,7 +4,9 @@ import CaptureKitEngine
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
+import ImageIO
 import ImageProcessingKit
+import os
 import OutputAndCloudKit
 import Testing
 @testable import AirCapCore
@@ -866,38 +868,206 @@ struct UIInvariantTests {
         #expect(color.blueComponent > 0.35)
     }
 
+    private final class ReleaseTracker: @unchecked Sendable {
+        private let flag = OSAllocatedUnfairLock(initialState: false)
+        var isReleased: Bool { flag.withLock { $0 } }
+        func markReleased() { flag.withLock { $0 = true } }
+    }
+
+    private func makeTrackedImage(width: Int, height: Int, tracker: ReleaseTracker) throws -> CGImage {
+        let bytesPerRow = width * 4
+        let byteCount = bytesPerRow * height
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+        buffer.initializeMemory(as: UInt8.self, repeating: 0xCC, count: byteCount)
+
+        final class ProviderContext {
+            let tracker: ReleaseTracker
+            let buffer: UnsafeMutableRawPointer
+            init(tracker: ReleaseTracker, buffer: UnsafeMutableRawPointer) {
+                self.tracker = tracker
+                self.buffer = buffer
+            }
+        }
+
+        let contextBox = Unmanaged.passRetained(ProviderContext(tracker: tracker, buffer: buffer))
+        guard let provider = CGDataProvider(
+            dataInfo: contextBox.toOpaque(),
+            data: buffer,
+            size: byteCount,
+            releaseData: { info, _, _ in
+                guard let info else { return }
+                let box = Unmanaged<ProviderContext>.fromOpaque(info).takeRetainedValue()
+                box.buffer.deallocate()
+                box.tracker.markReleased()
+            }
+        ) else {
+            contextBox.release()
+            buffer.deallocate()
+            Issue.record("Failed to allocate tracked CGDataProvider")
+            throw AnnotationRenderError.renderingFailed
+        }
+
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        return try #require(CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: cs,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+    }
+
     @Test
-    func ghostFootprintReleasesEditorCachesAndSessionStateImmediatelyAfterLazyCopy() async throws {
-        let img = try makeTestImage(width: 1200, height: 800)
+    func eagerCopyReleasesDocumentAndUncroppedSourceImagesWhileKeepingPasteboardData() async throws {
+        defer {
+            CaptureStore.shared.resetOutputHandlersToDefault()
+            CaptureStore.shared.handleEditorSessionEnded()
+            AnnotationRenderer.clearRenderCaches()
+            NSPasteboard.general.clearContents()
+        }
+
+        let tracker = ReleaseTracker()
+        weak var weakEditor: EditorStore?
+
+        let copied: Bool = try await {
+            var doc = AnnotationDocument(image: try makeTrackedImage(width: 240, height: 180, tracker: tracker), scale: 2)
+            // Cropping populates doc.uncroppedSource so both cropped & uncropped CGImages are held
+            try doc.crop(to: CGRect(x: 10, y: 10, width: 80, height: 60))
+            doc.annotations.append(Annotation(kind: .rectangle, start: CGPoint(x: 12, y: 12), end: CGPoint(x: 40, y: 36)))
+
+            let editor = EditorStore(document: doc)
+            weakEditor = editor
+            CaptureStore.shared.editor = editor
+            CaptureStore.shared.canCopyOrSave = true
+            return await CaptureStore.shared.copyImage()
+        }()
+
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(copied)
+        #expect(CaptureStore.shared.editor == nil)
+        #expect(!CaptureStore.shared.canCopyOrSave)
+        #expect(weakEditor == nil)
+        #expect(tracker.isReleased)
+
+        let png = try #require(NSPasteboard.general.data(forType: .png))
+        let src = try #require(CGImageSourceCreateWithData(png as CFData, nil))
+        let props = try #require(CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any])
+        #expect(props[kCGImagePropertyPixelWidth as String] as? Int == 160)
+        #expect(props[kCGImagePropertyPixelHeight as String] as? Int == 120)
+        let dpi = try #require(props[kCGImagePropertyDPIWidth as String] as? NSNumber)
+        #expect(abs(dpi.doubleValue - 144) < 0.01)
+        #expect(NSPasteboard.general.data(forType: .tiff)?.isEmpty == false)
+    }
+
+    @Test
+    func eagerCopyRendersDocumentOnceAcrossPNGAndTIFFReads() async throws {
+        defer {
+            CaptureStore.shared.resetOutputHandlersToDefault()
+            CaptureStore.shared.handleEditorSessionEnded()
+            AnnotationRenderer.clearRenderCaches()
+            NSPasteboard.general.clearContents()
+        }
+
+        let renderCount = OSAllocatedUnfairLock(initialState: 0)
+        CaptureStore.shared.documentRenderHandler = { doc in
+            renderCount.withLock { $0 += 1 }
+            return try await AnnotationRenderer.renderOffscreen(document: doc)
+        }
+
+        let img = try makeTestImage(width: 240, height: 160)
         let editor = EditorStore(document: AnnotationDocument(
             image: img,
-            scale: 1,
-            annotations: [
-                Annotation(kind: .blur, start: CGPoint(x: 40, y: 40), end: CGPoint(x: 200, y: 140)),
-                Annotation(kind: .arrow, start: CGPoint(x: 300, y: 200), end: CGPoint(x: 500, y: 200))
-            ]
+            scale: 2,
+            annotations: [Annotation(kind: .arrow, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 80, y: 60))]
         ))
         CaptureStore.shared.editor = editor
         CaptureStore.shared.canCopyOrSave = true
 
-        await CaptureStore.shared.copyImage()
+        let copied = await CaptureStore.shared.copyImage()
+        #expect(copied)
 
-        // Editor & session state immediately released; lazy promise is registered without upfront render
+        let png1 = try #require(NSPasteboard.general.data(forType: .png))
+        let png2 = try #require(NSPasteboard.general.data(forType: .png))
+        let tiff1 = try #require(NSPasteboard.general.data(forType: .tiff))
+        let tiff2 = try #require(NSPasteboard.general.data(forType: .tiff))
+        #expect(png1 == png2)
+        #expect(tiff1 == tiff2)
+        #expect(renderCount.withLock { $0 } == 1)
+
+        let pngSource = try #require(CGImageSourceCreateWithData(png1 as CFData, nil))
+        let pngProps = try #require(CGImageSourceCopyPropertiesAtIndex(pngSource, 0, nil) as? [String: Any])
+        #expect(pngProps[kCGImagePropertyPixelWidth as String] as? Int == 240)
+        #expect(pngProps[kCGImagePropertyPixelHeight as String] as? Int == 160)
+        let dpi = try #require(pngProps[kCGImagePropertyDPIWidth as String] as? NSNumber)
+        #expect(abs(dpi.doubleValue - 144) < 0.01)
+
+        let tiffImage = try #require(NSImage(data: tiff1))
+        #expect(abs(tiffImage.size.width - 120) < 0.01)
+        #expect(abs(tiffImage.size.height - 80) < 0.01)
+    }
+
+    @Test
+    func eagerCopyFailurePreservesEditorStateAndDoesNotReportSuccess() async throws {
+        defer {
+            CaptureStore.shared.resetOutputHandlersToDefault()
+            CaptureStore.shared.handleEditorSessionEnded()
+            AnnotationRenderer.clearRenderCaches()
+            NSPasteboard.general.clearContents()
+        }
+
+        let img = try makeTestImage(width: 200, height: 120)
+        let editor = EditorStore(document: AnnotationDocument(image: img, scale: 1))
+        CaptureStore.shared.resetSessionFlagForTesting()
+        CaptureStore.shared.editor = editor
+        CaptureStore.shared.canCopyOrSave = true
+
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("sentinel", forType: .string)
+
+        // 1. Render failure preserves editor session, sets error, does not overwrite pasteboard
+        CaptureStore.shared.documentRenderHandler = { _ in
+            throw AnnotationRenderError.renderingFailed
+        }
+        let renderOK = await CaptureStore.shared.copyImage()
+        #expect(!renderOK)
+        #expect(CaptureStore.shared.editor === editor)
+        #expect(CaptureStore.shared.canCopyOrSave)
+        #expect(!CaptureStore.shared.hasCompletedCurrentSession)
+        #expect(CaptureStore.shared.status.contains("复制失败"))
+        #expect(editor.errorMessage?.contains("复制失败") == true)
+        #expect(NSPasteboard.general.string(forType: .string) == "sentinel")
+
+        // 2. Encoding/pasteboard failure preserves editor session and allows retry
+        editor.errorMessage = nil
+        CaptureStore.shared.resetOutputHandlersToDefault()
+        CaptureStore.shared.pasteboardCopyHandler = { _, _ in
+            throw ImageOutputError.encodingFailed
+        }
+        let encodeOK = await CaptureStore.shared.copyImage()
+        #expect(!encodeOK)
+        #expect(CaptureStore.shared.editor === editor)
+        #expect(CaptureStore.shared.canCopyOrSave)
+        #expect(!CaptureStore.shared.hasCompletedCurrentSession)
+        #expect(CaptureStore.shared.status.contains("复制失败"))
+        #expect(editor.errorMessage?.contains("复制失败") == true)
+        #expect(NSPasteboard.general.string(forType: .string) == "sentinel")
+
+        // 3. Retry succeeds cleanly once handlers are restored
+        editor.errorMessage = nil
+        CaptureStore.shared.resetOutputHandlersToDefault()
+        let retryOK = await CaptureStore.shared.copyImage()
+        #expect(retryOK)
         #expect(CaptureStore.shared.editor == nil)
         #expect(!CaptureStore.shared.canCopyOrSave)
-        #expect(ImageOutputService.hasActiveLazyPasteboardPromise)
-        #expect(ImageOutputService.lastLazyProvideCallCount == 0)
-
-        // Pasting PNG renders & encodes on demand
-        let png = try #require(NSPasteboard.general.data(forType: .png))
-        #expect(!png.isEmpty)
-        #expect(ImageOutputService.lastLazyProvideCallCount == 1)
-
-        // Overwriting pasteboard clears the active promise
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString("done", forType: .string)
-        try await Task.sleep(for: .milliseconds(50))
-        #expect(!ImageOutputService.hasActiveLazyPasteboardPromise)
+        #expect(CaptureStore.shared.hasCompletedCurrentSession)
+        #expect(NSPasteboard.general.data(forType: .png)?.isEmpty == false)
     }
 
     @Test

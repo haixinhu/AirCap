@@ -1,9 +1,10 @@
-import CaptureKitEngine
+@testable import CaptureKitEngine
 import CoreFoundationKit
 import CoreGraphics
 import CoreVideo
 import Foundation
 import ImageProcessingKit
+import os
 import ScreenCaptureKit
 import Testing
 
@@ -269,7 +270,10 @@ func bufferPoolReusesSlotsHandlesExhaustionAndMatchesZeroCopyPixelBuffer() throw
     let pixelBuffer = try #require(pb)
     CVPixelBufferLockBaseAddress(pixelBuffer, [])
     let base = try #require(CVPixelBufferGetBaseAddress(pixelBuffer)).assumingMemoryBound(to: UInt8.self)
-    base[0] = 0x42; base[1] = 0x84; base[2] = 0xC6; base[3] = 0xFF
+    base[0] = 0x42
+    base[1] = 0x84
+    base[2] = 0xC6
+    base[3] = 0xFF
     CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
 
     let zcFrame = ScrollingCapturedFrame(
@@ -322,6 +326,174 @@ func clearAndFinishDropsBufferedFramesAndWakesWaiters() async {
 
     ring.clearAndFinish()
     #expect(ring.stats.bufferedCount == 0)
+    #expect(ring.stats.droppedCount == 1)
+    #expect(ring.stats.pushedCount == ring.stats.poppedCount + ring.stats.droppedCount + UInt64(ring.stats.bufferedCount))
     let next = await ring.nextFrame()
     #expect(next == nil)
+}
+
+private func assertRingStatsConservation(_ stats: ScrollingFrameRingStats) {
+    #expect(stats.pushedCount == stats.poppedCount + stats.droppedCount + UInt64(stats.bufferedCount))
+}
+
+private func makeDummyScrollingFrame(sequence: UInt64) -> ScrollingCapturedFrame {
+    ScrollingCapturedFrame(
+        sequence: sequence,
+        timestampSeconds: Double(sequence) * 0.016,
+        width: 16,
+        height: 16,
+        bytesPerRow: 64,
+        scale: 2.0,
+        bgraPixels: Data(count: 16 * 64)
+    )
+}
+
+@Test
+func finishDrainsBufferedFramesInFIFOOrderThenReturnsNil() async {
+    let ring = ScrollingCaptureFrameRing(capacity: 4)
+    ring.push(makeDummyScrollingFrame(sequence: 1))
+    ring.push(makeDummyScrollingFrame(sequence: 2))
+    ring.push(makeDummyScrollingFrame(sequence: 3))
+
+    ring.finish()
+
+    let f1 = await ring.nextFrame()
+    let f2 = await ring.nextFrame()
+    let f3 = await ring.nextFrame()
+    let f4 = await ring.nextFrame()
+    #expect(f1?.sequence == 1)
+    #expect(f2?.sequence == 2)
+    #expect(f3?.sequence == 3)
+    #expect(f4 == nil)
+
+    let stats = ring.stats
+    #expect(stats.pushedCount == 3)
+    #expect(stats.poppedCount == 3)
+    #expect(stats.droppedCount == 0)
+    #expect(stats.bufferedCount == 0)
+    assertRingStatsConservation(stats)
+}
+
+@Test
+func clearAndClearAndFinishMaintainStatsConservation() async {
+    // 1. Overflow drop + partial pop + clear()
+    let ringA = ScrollingCaptureFrameRing(capacity: 3)
+    for seq in UInt64(1)...5 {
+        ringA.push(makeDummyScrollingFrame(sequence: seq))
+    }
+    #expect(ringA.popNext()?.sequence == 3)
+    assertRingStatsConservation(ringA.stats)
+    ringA.clear()
+    let statsA = ringA.stats
+    #expect(statsA.pushedCount == 5)
+    #expect(statsA.poppedCount == 1)
+    #expect(statsA.droppedCount == 4)
+    #expect(statsA.bufferedCount == 0)
+    assertRingStatsConservation(statsA)
+
+    // 2. Overflow drop + partial pop + clearAndFinish()
+    let ringB = ScrollingCaptureFrameRing(capacity: 3)
+    for seq in UInt64(1)...5 {
+        ringB.push(makeDummyScrollingFrame(sequence: seq))
+    }
+    #expect(ringB.popNext()?.sequence == 3)
+    ringB.clearAndFinish()
+    let statsB = ringB.stats
+    #expect(statsB.pushedCount == 5)
+    #expect(statsB.poppedCount == 1)
+    #expect(statsB.droppedCount == 4)
+    #expect(statsB.bufferedCount == 0)
+    assertRingStatsConservation(statsB)
+    #expect(await ringB.nextFrame() == nil)
+
+    // 3. Full clear without prior pop
+    let ringC = ScrollingCaptureFrameRing(capacity: 4)
+    ringC.push(makeDummyScrollingFrame(sequence: 10))
+    ringC.push(makeDummyScrollingFrame(sequence: 11))
+    ringC.clearAndFinish()
+    let statsC = ringC.stats
+    #expect(statsC.pushedCount == 2)
+    #expect(statsC.poppedCount == 0)
+    #expect(statsC.droppedCount == 2)
+    #expect(statsC.bufferedCount == 0)
+    assertRingStatsConservation(statsC)
+}
+
+@Test
+func streamEngineStopRespectsDiscardBufferedFlagAndErrorPathDiscards() async {
+    // 1. stop(discardBuffered: false) preserves buffered frames for FIFO drain
+    let drainEngine = ScrollingFrameStreamEngine()
+    let drainRing = ScrollingCaptureFrameRing(capacity: 4)
+    drainRing.push(makeDummyScrollingFrame(sequence: 1))
+    drainRing.push(makeDummyScrollingFrame(sequence: 2))
+    drainRing.push(makeDummyScrollingFrame(sequence: 3))
+    drainEngine.attachActiveRingForTesting(drainRing)
+
+    await drainEngine.stop(discardBuffered: false)
+    #expect(await drainRing.nextFrame()?.sequence == 1)
+    #expect(await drainRing.nextFrame()?.sequence == 2)
+    #expect(await drainRing.nextFrame()?.sequence == 3)
+    #expect(await drainRing.nextFrame() == nil)
+    assertRingStatsConservation(drainRing.stats)
+
+    // 2. stop(discardBuffered: true) drops buffered frames
+    let discardEngine = ScrollingFrameStreamEngine()
+    let discardRing = ScrollingCaptureFrameRing(capacity: 4)
+    discardRing.push(makeDummyScrollingFrame(sequence: 1))
+    discardRing.push(makeDummyScrollingFrame(sequence: 2))
+    discardEngine.attachActiveRingForTesting(discardRing)
+
+    await discardEngine.stop(discardBuffered: true)
+    #expect(discardRing.stats.bufferedCount == 0)
+    #expect(discardRing.stats.droppedCount == 2)
+    assertRingStatsConservation(discardRing.stats)
+    #expect(await discardRing.nextFrame() == nil)
+
+    // 3. didStopWithError path cancels seed task, drops buffered frames, and invokes callback
+    let errorEngine = ScrollingFrameStreamEngine()
+    let errorRing = ScrollingCaptureFrameRing(capacity: 4)
+    errorRing.push(makeDummyScrollingFrame(sequence: 7))
+    errorRing.push(makeDummyScrollingFrame(sequence: 8))
+    errorEngine.attachActiveRingForTesting(errorRing)
+    let activeSeed = Task<Void, Never> {
+        try? await Task.sleep(for: .seconds(5))
+    }
+    #expect(errorEngine.installFallbackSeedTask(activeSeed))
+    let receivedError = OSAllocatedUnfairLock(initialState: false)
+    errorEngine.onStreamStopped = { err in
+        if err != nil {
+            receivedError.withLock { $0 = true }
+        }
+    }
+
+    errorEngine.handleStreamStopError(CaptureError.cancelled)
+    #expect(activeSeed.isCancelled)
+    #expect(errorRing.stats.bufferedCount == 0)
+    #expect(errorRing.stats.droppedCount == 2)
+    assertRingStatsConservation(errorRing.stats)
+    #expect(receivedError.withLock { $0 })
+    #expect(await errorRing.nextFrame() == nil)
+}
+
+@Test
+func fallbackSeedTaskInstalledAfterStopIsImmediatelyCancelled() async {
+    let engine = ScrollingFrameStreamEngine()
+    let ring = ScrollingCaptureFrameRing(capacity: 2)
+    engine.attachActiveRingForTesting(ring)
+
+    let activeTask = Task<Void, Never> {
+        try? await Task.sleep(for: .seconds(5))
+    }
+    #expect(engine.installFallbackSeedTask(activeTask))
+    #expect(!activeTask.isCancelled)
+
+    await engine.stop(discardBuffered: true)
+    #expect(activeTask.isCancelled)
+
+    let staleSeedTask = Task<Void, Never> {
+        try? await Task.sleep(for: .seconds(5))
+    }
+    let installedAfterStop = engine.installFallbackSeedTask(staleSeedTask)
+    #expect(!installedAfterStop)
+    #expect(staleSeedTask.isCancelled)
 }

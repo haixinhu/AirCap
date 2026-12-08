@@ -187,66 +187,55 @@ public enum AnnotationRenderer {
         }
 
         let cullRect = visibleRect?.insetBy(dx: -64, dy: -64)
+        let plan = document.renderPlan(
+            selectedID: selectedID,
+            hiddenID: hiddenID,
+            isVisible: { annotation in
+                guard let cullRect else { return true }
+                let r = appRect(annotation.visualBounds, canvasRect: rect, zoom: zoom)
+                if annotation.kind == .blur {
+                    return r.intersects(cullRect)
+                }
+                let pad = max(16.0, annotation.lineWidth * 4.5 * zoom)
+                let padded = NSRect(x: r.minX - pad, y: r.minY - pad, width: r.width + pad * 2, height: r.height + pad * 2)
+                return padded.intersects(cullRect)
+            },
+            isSelectionVisible: { annotation in
+                guard let cullRect else { return true }
+                return appRect(annotation.visualBounds, canvasRect: rect, zoom: zoom).intersects(cullRect)
+            }
+        )
 
         NSGraphicsContext.saveGraphicsState()
         clipPath.addClip()
         // Z = 0: Pixel redactions (.blur)
-        let activeBlurs = document.annotations.filter { $0.kind == .blur && $0.id != hiddenID }
-        for blurAnnotation in activeBlurs {
-            if let cullRect, !appRect(blurAnnotation.visualBounds, canvasRect: rect, zoom: zoom).intersects(cullRect) {
-                continue
-            }
+        for blurAnnotation in plan.visibleBlurs {
             drawBlur(blurAnnotation, document: document, canvasRect: rect, zoom: zoom)
         }
 
-        let isVisibleInCull: (Annotation) -> Bool = { annotation in
-            guard let cullRect else { return true }
-            let r = appRect(annotation.visualBounds, canvasRect: rect, zoom: zoom)
-            let pad = max(16.0, annotation.lineWidth * 4.5 * zoom)
-            let padded = NSRect(x: r.minX - pad, y: r.minY - pad, width: r.width + pad * 2, height: r.height + pad * 2)
-            return padded.intersects(cullRect)
+        // Z = 1: Merged .evenOdd spotlight dimming veil (single fill across all spotlights)
+        if !plan.spotlights.isEmpty {
+            drawSpotlightVeil(plan.spotlights, canvasRect: rect, visibleRect: visibleRect, zoom: zoom)
         }
 
-        // Z = 1: Base highlights & shapes (rectangle, ellipse, magnifier, smooth freehand)
-        for annotation in document.annotations where annotation.semanticZIndex == 1 && annotation.id != hiddenID {
-            guard isVisibleInCull(annotation) else { continue }
-            draw(annotation, document: document, activeBlurs: activeBlurs, canvasRect: rect, zoom: zoom)
+        // Z = 2: Base highlights & shapes (rectangle, ellipse, magnifier, smooth freehand)
+        for annotation in plan.baseAnnotations {
+            draw(annotation, document: document, activeBlurs: plan.activeBlurs, canvasRect: rect, zoom: zoom)
         }
 
-        // Z = 2 (veil): Spotlight dimming sits above Z=1 base shapes, below Z=2 callouts & Z=3 text/counters
-        let spotlights = document.annotations.filter { $0.kind == .spotlight && $0.id != hiddenID }
-        if !spotlights.isEmpty {
-            let path = NSBezierPath(rect: visibleRect ?? rect)
-            for spot in spotlights {
-                let sr = appRect(spot.bounds, canvasRect: rect, zoom: zoom)
-                if spot.effectShape == .oval {
-                    path.append(NSBezierPath(ovalIn: sr))
-                } else {
-                    let cr = min(12.0 * zoom, min(sr.width, sr.height) * 0.25)
-                    path.append(NSBezierPath(roundedRect: sr, xRadius: cr, yRadius: cr))
-                }
-            }
-            path.windingRule = .evenOdd
-            NSColor.black.withAlphaComponent(spotlights.map(\.dimOpacity).max() ?? 0.55).setFill()
-            path.fill()
+        // Z = 3: Action & callouts (arrow, crisp recognized lines/checkmarks/crosses)
+        for annotation in plan.callouts {
+            draw(annotation, document: document, activeBlurs: plan.activeBlurs, canvasRect: rect, zoom: zoom)
         }
 
-        // Z = 2 (foreground): Action & callouts (arrow, crisp recognized lines/checkmarks/crosses)
-        for annotation in document.annotations where annotation.semanticZIndex == 2 && annotation.kind != .spotlight && annotation.id != hiddenID {
-            guard isVisibleInCull(annotation) else { continue }
-            draw(annotation, document: document, activeBlurs: activeBlurs, canvasRect: rect, zoom: zoom)
-        }
-
-        // Z = 3: Privileged information core (text, counter) — always on absolute top
-        for annotation in document.annotations where annotation.semanticZIndex == 3 && annotation.id != hiddenID {
-            guard isVisibleInCull(annotation) else { continue }
-            draw(annotation, document: document, activeBlurs: activeBlurs, canvasRect: rect, zoom: zoom)
+        // Z = 4: Privileged information core (text, counter) — always on absolute top
+        for annotation in plan.privileged {
+            draw(annotation, document: document, activeBlurs: plan.activeBlurs, canvasRect: rect, zoom: zoom)
         }
         NSGraphicsContext.restoreGraphicsState()
 
-        for annotation in document.annotations where annotation.id == selectedID && annotation.id != hiddenID && annotation.kind != .arrow {
-            let selRect = appRect(annotation.visualBounds, canvasRect: rect, zoom: zoom)
-            if let cullRect, !selRect.intersects(cullRect) { continue }
+        if let selected = plan.selectedOutlineAnnotation {
+            let selRect = appRect(selected.visualBounds, canvasRect: rect, zoom: zoom)
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(rect: visibleRect ?? rect).addClip()
             NSColor.controlAccentColor.setStroke()
@@ -256,6 +245,27 @@ public enum AnnotationRenderer {
             path.stroke()
             NSGraphicsContext.restoreGraphicsState()
         }
+    }
+
+    private static func drawSpotlightVeil(
+        _ spotlights: [Annotation],
+        canvasRect: NSRect,
+        visibleRect: NSRect?,
+        zoom: Double
+    ) {
+        let path = NSBezierPath(rect: visibleRect ?? canvasRect)
+        for spot in spotlights {
+            let sr = appRect(spot.bounds, canvasRect: canvasRect, zoom: zoom)
+            if spot.effectShape == .oval {
+                path.append(NSBezierPath(ovalIn: sr))
+            } else {
+                let cr = min(12.0 * zoom, min(sr.width, sr.height) * 0.25)
+                path.append(NSBezierPath(roundedRect: sr, xRadius: cr, yRadius: cr))
+            }
+        }
+        path.windingRule = .evenOdd
+        NSColor.black.withAlphaComponent(spotlights.map(\.dimOpacity).max() ?? 0.55).setFill()
+        path.fill()
     }
 
     public static func drawVerticalTileSlice(image: CGImage, startY: Int, height: Int, in tileRect: NSRect) {

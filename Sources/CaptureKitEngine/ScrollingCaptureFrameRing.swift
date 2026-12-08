@@ -403,6 +403,7 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
 
     public func clear() {
         lock.withLock { state in
+            state.droppedCount += UInt64(state.buffer.count)
             state.buffer.removeAll(keepingCapacity: true)
         }
     }
@@ -421,6 +422,7 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
 
     public func clearAndFinish() {
         let pendingWaiters: [Waiter] = lock.withLock { state in
+            state.droppedCount += UInt64(state.buffer.count)
             state.buffer.removeAll(keepingCapacity: false)
             state.isFinished = true
             let w = state.waiters

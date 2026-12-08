@@ -25,7 +25,10 @@ public struct AnnotationDocument: Sendable {
     public var canResetCrop: Bool { uncroppedSource != nil }
 
     public init(image: CGImage, scale: Double, annotations: [Annotation] = [], backdrop: BackdropConfig? = nil) {
-        self.image = image; self.scale = scale; self.annotations = annotations; self.backdrop = backdrop
+        self.image = image
+        self.scale = scale
+        self.annotations = annotations
+        self.backdrop = backdrop
     }
 
     public var baseCanvasSize: CGSize { CGSize(width: Double(image.width) / scale, height: Double(image.height) / scale) }
@@ -38,29 +41,33 @@ public struct AnnotationDocument: Sendable {
         return CGRect(origin: CGPoint(x: inset, y: inset), size: baseCanvasSize)
     }
 
+    public func renderPlan(
+        selectedID: UUID? = nil,
+        hiddenID: UUID? = nil,
+        isVisible: ((Annotation) -> Bool)? = nil,
+        isSelectionVisible: ((Annotation) -> Bool)? = nil
+    ) -> AnnotationRenderPlan {
+        AnnotationRenderPlan(
+            annotations: annotations,
+            selectedID: selectedID,
+            hiddenID: hiddenID,
+            isVisible: isVisible,
+            isSelectionVisible: isSelectionVisible
+        )
+    }
+
     public var annotationsInSemanticDrawOrder: [Annotation] {
-        annotations.enumerated().sorted { lhs, rhs in
-            let lz = lhs.element.semanticZIndex
-            let rz = rhs.element.semanticZIndex
-            if lz != rz { return lz < rz }
-            let lSpot = lhs.element.kind == .spotlight ? 0 : 1
-            let rSpot = rhs.element.kind == .spotlight ? 0 : 1
-            if lSpot != rSpot { return lSpot < rSpot }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
+        renderPlan().drawOrder
     }
 
     public func hitTestAnnotation(at point: CGPoint, matching kind: AnnotationKind? = nil) -> Annotation? {
         if backdrop != nil, !contentBounds.contains(point) { return nil }
-        let ordered = annotationsInSemanticDrawOrder.reversed()
-        if let kind { return ordered.first { $0.kind == kind && $0.hitTest(point) } }
-        return ordered.first { $0.kind != .spotlight && $0.hitTest(point) }
-            ?? ordered.first { $0.kind == .spotlight && $0.hitTest(point) }
+        return renderPlan().hitTest(at: point, matching: kind, excludeBackgroundEffects: false)
     }
 
     public func hitTestForegroundAnnotation(at point: CGPoint) -> Annotation? {
         if backdrop != nil, !contentBounds.contains(point) { return nil }
-        return annotationsInSemanticDrawOrder.reversed().first { !$0.kind.isBackgroundEffect && $0.hitTest(point) }
+        return renderPlan().hitTest(at: point, matching: nil, excludeBackgroundEffects: true)
     }
 
     public func nextCounterNumber() -> Int {
@@ -146,7 +153,9 @@ public struct AnnotationDocument: Sendable {
                     guard !ann.points.isEmpty else { return [] }
                     if ann.points.count == 1 {
                         guard rect.contains(ann.points[0]) else { return [] }
-                        var c = ann; c.translate(by: delta); return [c]
+                        var c = ann
+                        c.translate(by: delta)
+                        return [c]
                     }
                     let segments = Self.clipPolyline(ann.points, to: rect, delta: delta)
                     return segments.enumerated().map { idx, t in
@@ -216,10 +225,14 @@ public struct AnnotationDocument: Sendable {
                 let b = ann.bounds, r = min(b.width, b.height) / 2
                 let cx = max(rect.minX, min(b.midX, rect.maxX)), cy = max(rect.minY, min(b.midY, rect.maxY))
                 guard ((b.midX - cx) * (b.midX - cx) + (b.midY - cy) * (b.midY - cy)) <= r * r else { return [] }
-                var c = ann; c.translate(by: delta); return [c]
+                var c = ann
+                c.translate(by: delta)
+                return [c]
             case .rectangle, .ellipse, .text:
                 guard ann.bounds.intersects(rect) else { return [] }
-                var c = ann; c.translate(by: delta); return [c]
+                var c = ann
+                c.translate(by: delta)
+                return [c]
             }
         }
         let stepOrigin = CGPoint(x: Double(crop.x) / scale, y: Double(crop.y) / scale)
@@ -235,7 +248,8 @@ public struct AnnotationDocument: Sendable {
         } else {
             uncroppedSource = UncroppedSourceState(image: image, scale: scale, cropOriginInSource: stepOrigin)
         }
-        image = cropped; backdrop = adaptedBackdrop
+        image = cropped
+        backdrop = adaptedBackdrop
     }
 
     public mutating func resetCrop() {
@@ -287,8 +301,13 @@ public struct AnnotationDocument: Sendable {
             if abs(p) < 1e-12 { if q < 0 { return nil } }
             else {
                 let r = q / p
-                if p < 0 { if r > t1 { return nil }; if r > t0 { t0 = r } }
-                else { if r < t0 { return nil }; if r < t1 { t1 = r } }
+                if p < 0 {
+                    if r > t1 { return nil }
+                    if r > t0 { t0 = r }
+                } else {
+                    if r < t0 { return nil }
+                    if r < t1 { t1 = r }
+                }
             }
         }
         return (CGPoint(x: p0.x + t0 * dx, y: p0.y + t0 * dy), CGPoint(x: p0.x + t1 * dx, y: p0.y + t1 * dy))

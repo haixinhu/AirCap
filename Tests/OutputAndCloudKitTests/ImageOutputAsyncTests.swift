@@ -10,84 +10,79 @@ struct ImageOutputAsyncTests {
     @MainActor
     @Test
     func clipboardContainsReadablePNGAndTIFF() async throws {
-        let image = try makeImage()
-        try await ImageOutputService.copyToPasteboard(image: image, scale: 2)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.clearContents() }
 
-        let png = try #require(NSPasteboard.general.data(forType: .png))
-        try requirePNGDimensionsAndDPI(png)
-        #expect(NSPasteboard.general.data(forType: .tiff)?.isEmpty == false)
+        let image = try makeImage(width: 8, height: 6)
+        try await ImageOutputService.copyToPasteboard(image: image, scale: 2, pasteboard: pasteboard)
+
+        let png = try #require(pasteboard.data(forType: .png))
+        try requirePNGDimensionsAndDPI(png, expectedWidth: 8, expectedHeight: 6, expectedDPI: 144)
+
+        let tiff = try #require(pasteboard.data(forType: .tiff))
+        #expect(!tiff.isEmpty)
+        let nsImg = try #require(NSImage(data: tiff))
+        #expect(abs(nsImg.size.width - 4) < 0.01)
+        #expect(abs(nsImg.size.height - 3) < 0.01)
     }
 
     @MainActor
     @Test
-    func lazyPasteboardDefersEncodingUntilPasteAndReleasesOnOverwrite() throws {
-        let image = try makeImage()
-        var renderCalls = 0
-        var evicted = false
+    func tallImagePasteboardOmitsTIFFWhilePreservingReadablePNG() async throws {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.clearContents() }
 
-        try ImageOutputService.copyLazilyToPasteboard(
-            pixelWidth: image.width,
-            pixelHeight: image.height,
-            scale: 2,
-            onEvicted: { evicted = true },
-            produceImage: {
-                renderCalls += 1
-                return (image, 2)
-            }
-        )
+        let tallImage = try makeImage(width: 32, height: 8200)
+        try await ImageOutputService.copyToPasteboard(image: tallImage, scale: 2, pasteboard: pasteboard)
 
-        // Immediately after copy, zero rendering/encoding has occurred
-        #expect(renderCalls == 0)
-        #expect(ImageOutputService.hasActiveLazyPasteboardPromise)
-
-        // Reading PNG simulates ⌘V in a receiving app -> triggers on-demand render & encode
-        let png = try #require(NSPasteboard.general.data(forType: .png))
-        #expect(renderCalls == 1)
-        try requirePNGDimensionsAndDPI(png)
-
-        // Overwriting pasteboard evicts and releases the promise
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString("overwrite", forType: .string)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-        #expect(evicted)
-        #expect(!ImageOutputService.hasActiveLazyPasteboardPromise)
+        let png = try #require(pasteboard.data(forType: .png))
+        try requirePNGDimensionsAndDPI(png, expectedWidth: 32, expectedHeight: 8200, expectedDPI: 144)
+        let declaredTypes = pasteboard.pasteboardItems?.first?.types ?? []
+        #expect(declaredTypes.contains(.png))
+        #expect(!declaredTypes.contains(.tiff))
     }
 
     @Test
     func asynchronousSaveWritesReadablePNG() async throws {
         let url = URL(fileURLWithPath: "/tmp/prismshot-automated-output-test.png")
+        defer { try? FileManager.default.removeItem(at: url) }
         try await ImageOutputService.saveForVerification(
-            image: try makeImage(),
+            image: try makeImage(width: 8, height: 6),
             scale: 2,
             url: url
         )
         let data = try Data(contentsOf: url)
-        try requirePNGDimensionsAndDPI(data)
+        try requirePNGDimensionsAndDPI(data, expectedWidth: 8, expectedHeight: 6, expectedDPI: 144)
     }
 
-    private func makeImage() throws -> CGImage {
+    private func makeImage(width: Int, height: Int) throws -> CGImage {
         let context = CGContext(
             data: nil,
-            width: 8,
-            height: 6,
+            width: width,
+            height: height,
             bitsPerComponent: 8,
-            bytesPerRow: 32,
+            bytesPerRow: width * 4,
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         )
         context?.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1))
-        context?.fill(CGRect(x: 0, y: 0, width: 8, height: 6))
+        context?.fill(CGRect(x: 0, y: 0, width: width, height: height))
         return try #require(context?.makeImage())
     }
 
-    private func requirePNGDimensionsAndDPI(_ data: Data) throws {
+    private func requirePNGDimensionsAndDPI(
+        _ data: Data,
+        expectedWidth: Int,
+        expectedHeight: Int,
+        expectedDPI: Double
+    ) throws {
         let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
         let properties = try #require(
             CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]
         )
-        #expect(properties[kCGImagePropertyPixelWidth as String] as? Int == 8)
-        #expect(properties[kCGImagePropertyPixelHeight as String] as? Int == 6)
+        #expect(properties[kCGImagePropertyPixelWidth as String] as? Int == expectedWidth)
+        #expect(properties[kCGImagePropertyPixelHeight as String] as? Int == expectedHeight)
         let dpi = try #require(properties[kCGImagePropertyDPIWidth as String] as? NSNumber)
-        #expect(abs(dpi.doubleValue - 144) < 0.01)
+        #expect(abs(dpi.doubleValue - expectedDPI) < 0.01)
     }
 }
