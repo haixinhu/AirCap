@@ -1250,4 +1250,20 @@ struct UIInvariantTests {
         store.undo()
         #expect(store.document.annotations[0].controlPoint != nil)
     }
+
+    @Test @MainActor
+    func hotKeyManagerIsolatedDeinitUnregistersCleanly() {
+        weak var weakManager: HotKeyManager?
+        do {
+            let manager = HotKeyManager()
+            weakManager = manager
+            _ = manager.register(action: .captureArea, keyCode: 0x12, modifiers: 0x100800) {}
+            manager.unregister(action: .captureArea)
+        }
+        #expect(weakManager == nil)
+
+        let fresh = HotKeyManager()
+        _ = fresh.register(action: .captureArea, keyCode: 0x12, modifiers: 0x100800) {}
+        fresh.unregisterAll()
+    }
 }

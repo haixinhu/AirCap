@@ -112,3 +112,51 @@ func encodedDataSupportsPNGJPEGHEICAndFilenameTemplatesAndDirectSave() async thr
     #expect(FileManager.default.fileExists(atPath: firstURL.path))
     #expect(FileManager.default.fileExists(atPath: secondURL.path))
 }
+
+@Test
+@MainActor
+func autoDownscalesTall2xImagesTo1xDuringEncodeAndDirectSave() async throws {
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let width = 4
+    let height = 24_600
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 0.2, green: 0.5, blue: 0.9, alpha: 1.0))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let img = try #require(ctx.makeImage())
+
+    let encoded = try ImageOutputService.encodedData(image: img, scale: 2.0, format: .png, quality: 1.0)
+    #expect(encoded.effectiveFormat == .png)
+    let src = try #require(CGImageSourceCreateWithData(encoded.data as CFData, nil))
+    let decoded = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
+    #expect(decoded.width == 2 && decoded.height == 12_300)
+    let props = try #require(CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any])
+    let dpiX = try #require(props[kCGImagePropertyDPIWidth as String] as? NSNumber)
+    let dpiY = try #require(props[kCGImagePropertyDPIHeight as String] as? NSNumber)
+    #expect(abs(dpiX.doubleValue - 72.0) < 0.01)
+    #expect(abs(dpiY.doubleValue - 72.0) < 0.01)
+
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("aircap-downscale-test-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let savedURL = try await ImageOutputService.saveDirectly(
+        image: img,
+        scale: 2.0,
+        format: .webp,
+        quality: 0.9,
+        filenameTemplate: "Tall_{width}x{height}",
+        directory: tempDir
+    )
+    #expect(savedURL.lastPathComponent == "Tall_2x12300.png")
+    let savedData = try Data(contentsOf: savedURL)
+    let savedSrc = try #require(CGImageSourceCreateWithData(savedData as CFData, nil))
+    let savedImg = try #require(CGImageSourceCreateImageAtIndex(savedSrc, 0, nil))
+    #expect(savedImg.width == 2 && savedImg.height == 12_300)
+}

@@ -71,13 +71,13 @@ extension CaptureStore {
             }
 
             try "置顶创建与可见性通过；跨桌面属性通过；缩放上下限通过；透明度与关闭通过\n".write(
-                to: URL(fileURLWithPath: "/tmp/prismshot-pin-verification.log"),
+                to: VerificationPaths.outputURL(filename: "prismshot-pin-verification.log"),
                 atomically: true,
                 encoding: .utf8
             )
         } catch {
             try? "置顶自动验证失败：\(error.localizedDescription)\n".write(
-                to: URL(fileURLWithPath: "/tmp/prismshot-pin-verification.log"),
+                to: VerificationPaths.outputURL(filename: "prismshot-pin-verification.log"),
                 atomically: true,
                 encoding: .utf8
             )

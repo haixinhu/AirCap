@@ -5,6 +5,8 @@ import os
 public struct ScrollingBufferPoolStats: Sendable, Equatable {
     public let capacity: Int
     public let availableCount: Int
+    public let borrowedCount: Int
+    public let epoch: UInt64
     public let allocations: UInt64
     public let reuses: UInt64
     public let exhaustions: UInt64
@@ -13,13 +15,15 @@ public struct ScrollingBufferPoolStats: Sendable, Equatable {
 public final class PooledBGRABuffer: @unchecked Sendable {
     public let byteCount: Int
     public let pointer: UnsafeMutableRawPointer
+    private let epoch: UInt64
     private weak var pool: ScrollingFrameBufferPool?
     private let released = OSAllocatedUnfairLock(initialState: false)
 
-    init(byteCount: Int, pointer: UnsafeMutableRawPointer, pool: ScrollingFrameBufferPool?) {
+    init(byteCount: Int, pointer: UnsafeMutableRawPointer, pool: ScrollingFrameBufferPool?, epoch: UInt64 = 0) {
         self.byteCount = byteCount
         self.pointer = pointer
         self.pool = pool
+        self.epoch = epoch
     }
 
     deinit {
@@ -34,7 +38,7 @@ public final class PooledBGRABuffer: @unchecked Sendable {
         }
         guard shouldReturn else { return }
         if let pool {
-            pool.recycle(pointer: pointer, byteCount: byteCount)
+            pool.recycle(pointer: pointer, byteCount: byteCount, epoch: epoch)
         } else {
             free(pointer)
         }
@@ -49,6 +53,8 @@ public final class ScrollingFrameBufferPool: @unchecked Sendable {
     private struct State: @unchecked Sendable {
         var freeSlots: [UnsafeMutableRawPointer] = []
         var slotByteCount: Int = 0
+        var epoch: UInt64 = 0
+        var borrowedCount: Int = 0
         var allocations: UInt64 = 0
         var reuses: UInt64 = 0
         var exhaustions: UInt64 = 0
@@ -75,6 +81,8 @@ public final class ScrollingFrameBufferPool: @unchecked Sendable {
             ScrollingBufferPoolStats(
                 capacity: capacity,
                 availableCount: state.freeSlots.count,
+                borrowedCount: state.borrowedCount,
+                epoch: state.epoch,
                 allocations: state.allocations,
                 reuses: state.reuses,
                 exhaustions: state.exhaustions
@@ -85,8 +93,8 @@ public final class ScrollingFrameBufferPool: @unchecked Sendable {
     public func acquire(byteCount: Int) -> PooledBGRABuffer? {
         guard byteCount > 0 else { return nil }
         enum Action: @unchecked Sendable {
-            case reuse(UnsafeMutableRawPointer)
-            case allocate(exhausted: Bool)
+            case reuse(UnsafeMutableRawPointer, epoch: UInt64)
+            case allocate(exhausted: Bool, epoch: UInt64)
         }
 
         let action: Action = lock.withLock { state in
@@ -96,34 +104,53 @@ public final class ScrollingFrameBufferPool: @unchecked Sendable {
                 }
                 state.freeSlots.removeAll(keepingCapacity: true)
                 state.slotByteCount = byteCount
+                state.epoch &+= 1
+                state.borrowedCount = 0
             }
             if let ptr = state.freeSlots.popLast() {
                 state.reuses += 1
-                return .reuse(ptr)
+                state.borrowedCount += 1
+                return .reuse(ptr, epoch: state.epoch)
             }
-            let exhausted = state.allocations >= UInt64(capacity)
+            let exhausted = state.borrowedCount >= capacity
             if exhausted {
                 state.exhaustions += 1
             } else {
                 state.allocations += 1
+                state.borrowedCount += 1
             }
-            return .allocate(exhausted: exhausted)
+            return .allocate(exhausted: exhausted, epoch: state.epoch)
         }
 
         switch action {
-        case .reuse(let ptr):
-            return PooledBGRABuffer(byteCount: byteCount, pointer: ptr, pool: self)
-        case .allocate(let exhausted):
-            guard let ptr = malloc(byteCount) else { return nil }
+        case .reuse(let ptr, let epoch):
+            return PooledBGRABuffer(byteCount: byteCount, pointer: ptr, pool: self, epoch: epoch)
+        case .allocate(let exhausted, let epoch):
+            guard let ptr = malloc(byteCount) else {
+                if !exhausted {
+                    lock.withLock { state in
+                        if state.epoch == epoch, state.borrowedCount > 0 {
+                            state.borrowedCount -= 1
+                        }
+                    }
+                }
+                return nil
+            }
             // Exhaustion fallback allocations are freed on release instead of overfilling pool
-            return PooledBGRABuffer(byteCount: byteCount, pointer: ptr, pool: exhausted ? nil : self)
+            return PooledBGRABuffer(byteCount: byteCount, pointer: ptr, pool: exhausted ? nil : self, epoch: epoch)
         }
     }
 
-    fileprivate func recycle(pointer: UnsafeMutableRawPointer, byteCount: Int) {
+    fileprivate func recycle(pointer: UnsafeMutableRawPointer, byteCount: Int, epoch: UInt64) {
         let ptrBox = UncheckedMutPtr(ptr: pointer)
         let shouldFree: Bool = lock.withLock { state in
-            guard state.slotByteCount == byteCount, state.freeSlots.count < capacity else {
+            guard state.epoch == epoch, state.slotByteCount == byteCount else {
+                return true
+            }
+            if state.borrowedCount > 0 {
+                state.borrowedCount -= 1
+            }
+            guard state.freeSlots.count < capacity else {
                 return true
             }
             state.freeSlots.append(ptrBox.ptr)

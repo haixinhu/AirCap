@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import TranslationKit
 
@@ -32,8 +33,11 @@ private struct TransSplitMix64 {
     private var state: UInt64
     init(seed: UInt64) { state = seed }
     mutating func nextUInt64() -> UInt64 {
-        state &+= 0x9E3779B97F4A7C15; var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9; z = (z ^ (z >> 27)) &* 0x94D049BB133111EB; return z ^ (z >> 31)
+        state &+= 0x9E3779B97F4A7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        return z ^ (z >> 31)
     }
     mutating func nextInt(in range: ClosedRange<Int>) -> Int {
         range.lowerBound + Int(nextUInt64() % UInt64(range.upperBound - range.lowerBound + 1))
@@ -73,4 +77,58 @@ func property16_mixedSegmentationInvariantsAndSpeedup() {
     let scalarMs = max(0.0001, Double(scalarDur.components.seconds) * 1000 + Double(scalarDur.components.attoseconds) / 1e15)
     print(String(format: "[benchmark] mixedSegments regex=%.3fms vs scalar=%.3fms (%.1fx faster)", regexMs, scalarMs, regexMs / scalarMs))
     #expect(regexMs / scalarMs > 5.0)
+}
+
+@Test
+func explicitDirectionIsHonoredWithoutFlipping() async throws {
+    TranslationService.clearCache()
+    defer {
+        TranslationService.clearCache()
+    }
+
+    let calls = OSAllocatedUnfairLock<[(src: String, dst: String, texts: [String])]>(initialState: [])
+    try await TranslationService.$testTranslatorOverride.withValue({ texts, src, dst in
+        calls.withLock {
+            $0.append((src: src.minimalIdentifier, dst: dst.minimalIdentifier, texts: texts))
+        }
+        return texts.map { "[\(src.minimalIdentifier)->\(dst.minimalIdentifier)] \($0)" }
+    }) {
+        // Explicit Zh->En on English-only text must not silently flip to En->Zh
+        let enWithZhToEn = try await TranslationService.translate("Hello world", direction: .chineseToEnglish)
+        #expect(enWithZhToEn.translatedText == "Hello world")
+        #expect(calls.withLock { $0.isEmpty })
+
+        // Explicit En->Zh on Chinese-only text must not silently flip to Zh->En
+        let zhWithEnToZh = try await TranslationService.translate("你好世界", direction: .englishToChinese)
+        #expect(zhWithEnToZh.translatedText == "你好世界")
+        #expect(calls.withLock { $0.isEmpty })
+
+        // Explicit matching directions invoke translator with exact requested pair
+        let enToZh = try await TranslationService.translate("Hello world", direction: .englishToChinese)
+        #expect(enToZh.translatedText == "[en->zh] Hello world")
+
+        let zhToEn = try await TranslationService.translate("你好世界", direction: .chineseToEnglish)
+        #expect(zhToEn.translatedText == "[zh->en] 你好世界")
+
+        let recorded = calls.withLock { $0 }
+        #expect(recorded.count == 2)
+        #expect(recorded[0].src == "en" && recorded[0].dst == "zh")
+        #expect(recorded[1].src == "zh" && recorded[1].dst == "en")
+    }
+}
+
+@Test
+func mixedSegmentsKeepChinesePunctuationAttachedToHanClauses() {
+    let commaSplit = TranslationService.mixedSegments(in: "你好，世界！Hello")
+    #expect(commaSplit.map(\.text) == ["你好，世界！", "Hello"])
+    #expect(commaSplit.map(\.containsHan) == [true, false])
+
+    let guillemet = TranslationService.mixedSegments(in: "Swift 《轻截，测试》!")
+    #expect(guillemet.map(\.text) == ["Swift ", "《轻截，测试》", "!"])
+    #expect(guillemet.map(\.containsHan) == [false, true, false])
+
+    let latinQuoted = TranslationService.mixedSegments(in: "《Hello》")
+    #expect(latinQuoted.map(\.text) == ["《Hello》"])
+    #expect(latinQuoted.map(\.containsHan) == [false])
+    #expect(latinQuoted.map(\.containsLatin) == [true])
 }

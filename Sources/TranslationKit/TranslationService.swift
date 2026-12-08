@@ -25,8 +25,12 @@ public struct TranslationPOCResult: Sendable {
     public let requiresDownload: Bool
     public let sourceLanguage, targetLanguage: Locale.Language?
     public init(status: String, translatedText: String?, elapsed: Duration?, requiresDownload: Bool = false, sourceLanguage: Locale.Language? = nil, targetLanguage: Locale.Language? = nil) {
-        self.status = status; self.translatedText = translatedText; self.elapsed = elapsed
-        self.requiresDownload = requiresDownload; self.sourceLanguage = sourceLanguage; self.targetLanguage = targetLanguage
+        self.status = status
+        self.translatedText = translatedText
+        self.elapsed = elapsed
+        self.requiresDownload = requiresDownload
+        self.sourceLanguage = sourceLanguage
+        self.targetLanguage = targetLanguage
     }
 }
 
@@ -34,7 +38,12 @@ public enum TranslationServiceError: LocalizedError {
     case emptyText
     case unavailable(String, source: Locale.Language? = nil, target: Locale.Language? = nil)
     public var errorDescription: String? {
-        switch self { case .emptyText: "没有可翻译的文字"; case .unavailable(let r, _, _): r }
+        switch self {
+        case .emptyText:
+            return "没有可翻译的文字"
+        case .unavailable(let r, _, _):
+            return r
+        }
     }
 }
 
@@ -45,8 +54,12 @@ public struct TranslationBatchResult: Sendable {
     public let requiresDownload: Bool
     public let sourceLanguage, targetLanguage: Locale.Language?
     public init(translatedTexts: [String], status: String, elapsed: Duration?, requiresDownload: Bool = false, sourceLanguage: Locale.Language? = nil, targetLanguage: Locale.Language? = nil) {
-        self.translatedTexts = translatedTexts; self.status = status; self.elapsed = elapsed
-        self.requiresDownload = requiresDownload; self.sourceLanguage = sourceLanguage; self.targetLanguage = targetLanguage
+        self.translatedTexts = translatedTexts
+        self.status = status
+        self.elapsed = elapsed
+        self.requiresDownload = requiresDownload
+        self.sourceLanguage = sourceLanguage
+        self.targetLanguage = targetLanguage
     }
 }
 
@@ -93,12 +106,14 @@ public enum TranslationService {
         let start = ContinuousClock.now
         let startGen = translationCache.generation
         var (src, dst) = direction.languages(for: combined)
-        if dst == enUS && !PixelColorSampler.containsHan(combined) {
-            src = enUS
-            dst = zhHans
-        } else if dst == zhHans && !PixelColorSampler.containsLatin(combined) && PixelColorSampler.containsHan(combined) {
-            src = zhHans
-            dst = enUS
+        if direction == .automatic {
+            if dst == enUS && !PixelColorSampler.containsHan(combined) {
+                src = enUS
+                dst = zhHans
+            } else if dst == zhHans && !PixelColorSampler.containsLatin(combined) && PixelColorSampler.containsHan(combined) {
+                src = zhHans
+                dst = enUS
+            }
         }
 
         let dstIsEn = dst == enUS
@@ -118,7 +133,7 @@ public enum TranslationService {
                 outputs[i] = item
                 continue
             }
-            let key = CacheKey(sourceID: (hasHan ? zhHans : enUS).minimalIdentifier, targetID: (hasHan ? enUS : zhHans).minimalIdentifier, text: item)
+            let key = CacheKey(sourceID: src.minimalIdentifier, targetID: dst.minimalIdentifier, text: item)
             if let hit = translationCache.value(forKey: key) {
                 outputs[i] = hit
                 continue
@@ -126,6 +141,14 @@ public enum TranslationService {
             reqs.append(TranslationSession.Request(sourceText: item, clientIdentifier: String(reqs.count)))
             meta.append((i, key))
             outputs[i] = item
+        }
+
+        if reqs.isEmpty && mixedIndices.isEmpty {
+            return TranslationBatchResult(
+                translatedTexts: outputs,
+                status: "已完成原图分段离线翻译",
+                elapsed: start.duration(to: .now)
+            )
         }
 
         if let override = testTranslatorOverride {
@@ -172,6 +195,27 @@ public enum TranslationService {
         return TranslationBatchResult(translatedTexts: outputs, status: "已完成原图分段离线翻译", elapsed: start.duration(to: .now))
     }
 
+    @inline(__always)
+    private static func isCJKPunctuationScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x3000...0x303F, 0xFF01...0xFF0F, 0xFF1A...0xFF20, 0xFF3B...0xFF40, 0xFF5B...0xFF65,
+             0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026, 0x00B7:
+            return true
+        default:
+            return false
+        }
+    }
+
+    @inline(__always)
+    private static func isOpeningCJKPunctuationScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x300A, 0x300C, 0x300E, 0x3010, 0x3014, 0xFF08, 0x201C, 0x2018:
+            return true
+        default:
+            return false
+        }
+    }
+
     public static func mixedSegments(in text: String) -> [TranslationTextSegment] {
         let scalars = text.unicodeScalars
         guard !scalars.isEmpty else { return [] }
@@ -183,17 +227,24 @@ public enum TranslationService {
         var idx = scalars.startIndex
         while idx < scalars.endIndex {
             let s = scalars[idx]
-            let isHan = PixelColorSampler.isHanScalar(s)
-            if let cur = currentHan, cur != isHan, !s.properties.isGraphemeExtend {
-                result.append(TranslationTextSegment(text: String(scalars[segStart..<idx]), containsHan: cur, containsLatin: currentLatin))
-                segStart = idx
-                currentLatin = false
-                currentHan = isHan
-            } else if currentHan == nil {
+            let nextIdx = scalars.index(after: idx)
+            let isOpeningBeforeHan = isOpeningCJKPunctuationScalar(s)
+                && nextIdx < scalars.endIndex
+                && PixelColorSampler.isHanScalar(scalars[nextIdx])
+            let isHan = PixelColorSampler.isHanScalar(s) || isOpeningBeforeHan
+            if let cur = currentHan {
+                let keepCJKPunctuation = cur && isCJKPunctuationScalar(s)
+                if cur != isHan && !s.properties.isGraphemeExtend && !keepCJKPunctuation {
+                    result.append(TranslationTextSegment(text: String(scalars[segStart..<idx]), containsHan: cur, containsLatin: currentLatin))
+                    segStart = idx
+                    currentLatin = false
+                    currentHan = isHan
+                }
+            } else {
                 currentHan = isHan
             }
             if PixelColorSampler.isLatinScalar(s) { currentLatin = true }
-            idx = scalars.index(after: idx)
+            idx = nextIdx
         }
         if let currentHan, segStart < scalars.endIndex {
             result.append(TranslationTextSegment(text: String(scalars[segStart..<scalars.endIndex]), containsHan: currentHan, containsLatin: currentLatin))

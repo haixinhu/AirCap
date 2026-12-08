@@ -113,7 +113,7 @@ public enum ImageExportRoutingPolicy {
 
         let shouldDownscale = scale > 1.0 && pixelHeight > pngRecommendedDownscaleHeight
         if shouldDownscale && warning == nil {
-            warning = "超长截图建议按 1× 分辨率导出以提升兼容性"
+            warning = "超长截图已自动按 1× 分辨率导出以提升兼容性"
         }
 
         let totalPixels = pixelWidth * pixelHeight
@@ -196,11 +196,14 @@ public enum ImageOutputService {
             scale: scale,
             requestedFormat: format
         )
+        let prepared = route.shouldDownscaleTo1x
+            ? downscaleTo1xIfNeeded(image: image, scale: scale)
+            : (image: image, scale: scale)
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, route.effectiveFormat.utType.identifier as CFString, 1, nil) else {
             throw ImageOutputError.encodingFailed
         }
-        let dpi = 72.0 * max(scale, 1)
+        let dpi = 72.0 * max(prepared.scale, 1)
         var props: [CFString: Any] = [
             kCGImagePropertyDPIWidth: dpi,
             kCGImagePropertyDPIHeight: dpi
@@ -208,7 +211,7 @@ public enum ImageOutputService {
         if route.effectiveFormat != .png {
             props[kCGImageDestinationLossyCompressionQuality] = min(1.0, max(0.1, quality))
         }
-        CGImageDestinationAddImage(dest, image, props as CFDictionary)
+        CGImageDestinationAddImage(dest, prepared.image, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { throw ImageOutputError.encodingFailed }
         return (data as Data, route.effectiveFormat)
     }
@@ -226,24 +229,31 @@ public enum ImageOutputService {
         try encodedData(image: image, scale: scale, format: format, quality: quality)
     }
 
+    public static func downscaledDimensions(width: Int, height: Int, scale: Double) -> (width: Int, height: Int) {
+        guard scale > 1.0 else { return (width, height) }
+        return (
+            width: max(1, Int((Double(width) / scale).rounded())),
+            height: max(1, Int((Double(height) / scale).rounded()))
+        )
+    }
+
     public static func downscaleTo1xIfNeeded(image: CGImage, scale: Double) -> (image: CGImage, scale: Double) {
         guard scale > 1.0 else { return (image, scale) }
-        let targetW = max(1, Int((Double(image.width) / scale).rounded()))
-        let targetH = max(1, Int((Double(image.height) / scale).rounded()))
+        let target = downscaledDimensions(width: image.width, height: image.height, scale: scale)
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil,
-            width: targetW,
-            height: targetH,
+            width: target.width,
+            height: target.height,
             bitsPerComponent: 8,
-            bytesPerRow: targetW * 4,
+            bytesPerRow: target.width * 4,
             space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
             return (image, scale)
         }
         ctx.interpolationQuality = .high
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: target.width, height: target.height))
         guard let scaled = ctx.makeImage() else { return (image, scale) }
         return (scaled, 1.0)
     }
@@ -286,14 +296,17 @@ public enum ImageOutputService {
             scale: scale,
             requestedFormat: format
         )
+        let outputDims = route.shouldDownscaleTo1x
+            ? downscaledDimensions(width: image.width, height: image.height, scale: scale)
+            : (width: image.width, height: image.height)
         let panel = NSSavePanel()
         panel.allowedContentTypes = [route.effectiveFormat.utType]
         panel.canCreateDirectories = true
         if let initialDirectory { panel.directoryURL = initialDirectory }
         panel.nameFieldStringValue = ImageFilenameFormatter.format(
             template: filenameTemplate,
-            width: image.width,
-            height: image.height,
+            width: outputDims.width,
+            height: outputDims.height,
             format: route.effectiveFormat
         )
         guard panel.runModal() == .OK, let url = panel.url else { throw ImageOutputError.saveCancelled }
@@ -318,10 +331,13 @@ public enum ImageOutputService {
             scale: scale,
             requestedFormat: format
         )
+        let outputDims = route.shouldDownscaleTo1x
+            ? downscaledDimensions(width: image.width, height: image.height, scale: scale)
+            : (width: image.width, height: image.height)
         let filename = ImageFilenameFormatter.format(
             template: filenameTemplate,
-            width: image.width,
-            height: image.height,
+            width: outputDims.width,
+            height: outputDims.height,
             format: route.effectiveFormat
         )
         let targetURL = uniqueFileURL(in: directory, filename: filename)

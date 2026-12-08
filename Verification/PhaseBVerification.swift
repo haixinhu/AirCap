@@ -66,7 +66,7 @@ extension CaptureStore {
             try await ImageOutputService.saveForVerification(
                 image: rendered,
                 scale: activeEditor.document.scale,
-                url: URL(fileURLWithPath: "/tmp/prismshot-phaseb-handoff.png")
+                url: VerificationPaths.outputURL(filename: "prismshot-phaseb-handoff.png")
             )
 
             // 3. Silent QR detection: empty on plain image, detected on QR image
@@ -131,13 +131,13 @@ extension CaptureStore {
             }
 
             try "阶段 B 自动化验收通过：像素取色、选区标注无损移交深度编辑器、静默二维码检测与识字合并换行均通过\n".write(
-                to: URL(fileURLWithPath: "/tmp/prismshot-phaseb-verification.log"),
+                to: VerificationPaths.outputURL(filename: "prismshot-phaseb-verification.log"),
                 atomically: true,
                 encoding: .utf8
             )
         } catch {
             try? "阶段 B 自动化验收失败：\(error.localizedDescription)\n".write(
-                to: URL(fileURLWithPath: "/tmp/prismshot-phaseb-verification.log"),
+                to: VerificationPaths.outputURL(filename: "prismshot-phaseb-verification.log"),
                 atomically: true,
                 encoding: .utf8
             )

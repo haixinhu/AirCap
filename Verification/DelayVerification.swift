@@ -20,7 +20,7 @@ extension CaptureStore {
             try await ImageOutputService.saveForVerification(
                 image: captured.image,
                 scale: captured.scale,
-                url: URL(fileURLWithPath: "/tmp/prismshot-delay.png")
+                url: VerificationPaths.outputURL(filename: "prismshot-delay.png")
             )
 
             do {
@@ -41,13 +41,13 @@ extension CaptureStore {
             }
 
             try "到时截图通过；取消截图通过；非法延时拒绝通过\n".write(
-                to: URL(fileURLWithPath: "/tmp/prismshot-delay-verification.log"),
+                to: VerificationPaths.outputURL(filename: "prismshot-delay-verification.log"),
                 atomically: true,
                 encoding: .utf8
             )
         } catch {
             try? "延时截图自动验证失败：\(error.localizedDescription)\n".write(
-                to: URL(fileURLWithPath: "/tmp/prismshot-delay-verification.log"),
+                to: VerificationPaths.outputURL(filename: "prismshot-delay-verification.log"),
                 atomically: true,
                 encoding: .utf8
             )

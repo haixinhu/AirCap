@@ -310,16 +310,16 @@ extension CaptureStore {
             try await ImageOutputService.saveForVerification(
                 image: rendered,
                 scale: editor.document.scale,
-                url: URL(fileURLWithPath: "/tmp/prismshot-advanced-editor.png")
+                url: VerificationPaths.outputURL(filename: "prismshot-advanced-editor.png")
             )
             try "文本原位编辑通过；8 向缩放通过；自由画笔通过；步骤编号通过；模糊打码通过；放大镜通过；聚光灯暗度通过；Backdrop 开关与导出通过\n".write(
-                to: URL(fileURLWithPath: "/tmp/prismshot-advanced-editor-verification.log"),
+                to: VerificationPaths.outputURL(filename: "prismshot-advanced-editor-verification.log"),
                 atomically: true,
                 encoding: .utf8
             )
         } catch {
             try? "高级编辑器自动验证失败：\(error.localizedDescription)\n".write(
-                to: URL(fileURLWithPath: "/tmp/prismshot-advanced-editor-verification.log"),
+                to: VerificationPaths.outputURL(filename: "prismshot-advanced-editor-verification.log"),
                 atomically: true,
                 encoding: .utf8
             )

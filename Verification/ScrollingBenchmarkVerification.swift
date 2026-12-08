@@ -207,10 +207,10 @@ extension CaptureStore {
                 format: "滚动长截图离线压测通过：1600×1400 2× P50 %.2f ms / P95 %.2f ms；静止 P95 %.2f ms；快滚 P95 %.2f ms；BufferPool %.2f ms vs ZeroCopy %.2f ms；Shadow命中率 %.0f%%；12 项全场景与 18000 px 磁盘分片清理通过\n",
                 normalRes.p50Ms, normalRes.p95Ms, statRes.steadyP95Ms, fastRes.p95Ms, abResult.poolP50Ms, abResult.zeroCopyP50Ms, biTel.hitRate * 100.0
             )
-            try msg.write(to: URL(fileURLWithPath: "/tmp/prismshot-scrolling-benchmark.log"), atomically: true, encoding: .utf8)
+            try msg.write(to: VerificationPaths.outputURL(filename: "prismshot-scrolling-benchmark.log"), atomically: true, encoding: .utf8)
         } catch {
             try? "滚动长截图离线压测失败：\(error.localizedDescription)\n".write(
-                to: URL(fileURLWithPath: "/tmp/prismshot-scrolling-benchmark.log"),
+                to: VerificationPaths.outputURL(filename: "prismshot-scrolling-benchmark.log"),
                 atomically: true,
                 encoding: .utf8
             )

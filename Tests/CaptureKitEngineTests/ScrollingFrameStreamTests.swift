@@ -497,3 +497,47 @@ func fallbackSeedTaskInstalledAfterStopIsImmediatelyCancelled() async {
     #expect(!installedAfterStop)
     #expect(staleSeedTask.isCancelled)
 }
+
+@Test
+func bufferPoolResetsBorrowCountAcrossResizesAndRejectsStaleEpochRecycles() throws {
+    let pool = ScrollingFrameBufferPool(capacity: 2)
+
+    // 1. Acquire up to capacity in epoch 1 (256B), verify 3rd hits exhaustion
+    let b1 = try #require(pool.acquire(byteCount: 256))
+    let b2 = try #require(pool.acquire(byteCount: 256))
+    #expect(pool.stats.epoch == 1 && pool.stats.borrowedCount == 2)
+    let b3 = try #require(pool.acquire(byteCount: 256))
+    #expect(pool.stats.exhaustions == 1)
+    b1.release()
+    b2.release()
+    b3.release()
+    #expect(pool.stats.availableCount == 2 && pool.stats.borrowedCount == 0)
+
+    // 2. Resize to 512B (epoch 2): pool is NOT permanently exhausted and reuses normally
+    let c1 = try #require(pool.acquire(byteCount: 512))
+    let c2 = try #require(pool.acquire(byteCount: 512))
+    #expect(pool.stats.epoch == 2 && pool.stats.borrowedCount == 2)
+    #expect(pool.stats.exhaustions == 1)
+    c1.release()
+    #expect(pool.stats.availableCount == 1 && pool.stats.borrowedCount == 1)
+    let c3 = try #require(pool.acquire(byteCount: 512))
+    #expect(pool.stats.reuses == 1)
+    c2.release()
+    c3.release()
+    #expect(pool.stats.availableCount == 2 && pool.stats.borrowedCount == 0)
+
+    // 3. Stale epoch ABA (256 -> 512 -> 256): old 256B buffer must not decrement new epoch's borrowedCount
+    let oldA = try #require(pool.acquire(byteCount: 256))
+    #expect(pool.stats.epoch == 3 && pool.stats.borrowedCount == 1)
+    let midB = try #require(pool.acquire(byteCount: 512))
+    #expect(pool.stats.epoch == 4 && pool.stats.borrowedCount == 1)
+    let newA = try #require(pool.acquire(byteCount: 256))
+    #expect(pool.stats.epoch == 5 && pool.stats.borrowedCount == 1 && pool.stats.availableCount == 0)
+
+    oldA.release()
+    midB.release()
+    #expect(pool.stats.borrowedCount == 1 && pool.stats.availableCount == 0)
+
+    newA.release()
+    #expect(pool.stats.borrowedCount == 0 && pool.stats.availableCount == 1)
+}

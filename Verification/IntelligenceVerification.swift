@@ -77,13 +77,13 @@ extension CaptureStore {
 
             let message = "OCR 自动验证通过；Translation 双向翻译与复制通过；二维码识别与复制通过；OCR 耗时 \(ocrElapsed)\n"
             try message.write(
-                to: URL(fileURLWithPath: "/tmp/prismshot-intelligence-verification.log"),
+                to: VerificationPaths.outputURL(filename: "prismshot-intelligence-verification.log"),
                 atomically: true,
                 encoding: .utf8
             )
         } catch {
             try? "智能能力自动验证失败：\(error.localizedDescription)\n".write(
-                to: URL(fileURLWithPath: "/tmp/prismshot-intelligence-verification.log"),
+                to: VerificationPaths.outputURL(filename: "prismshot-intelligence-verification.log"),
                 atomically: true,
                 encoding: .utf8
             )

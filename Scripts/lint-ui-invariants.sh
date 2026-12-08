@@ -78,6 +78,13 @@ if [[ -n "$stray" ]]; then
     fail=1
 fi
 
+# 8. No shared /tmp/prismshot- paths in Sources, Verification, or Scripts (use 0700 isolated AIRCAP_VERIFY_DIR)
+tmp_matches=$(grep -rnE '/tmp/prismshot-' Sources Verification Scripts 2>/dev/null | grep -v '^Scripts/lint-ui-invariants\.sh:' || true)
+if [[ -n "$tmp_matches" ]]; then
+    printf '[LINT FAIL] Disallowed shared /tmp/prismshot- path (use 0700 AIRCAP_VERIFY_DIR):\n%s\n' "$tmp_matches" >&2
+    fail=1
+fi
+
 if [[ "$fail" -ne 0 ]]; then
     exit 1
 fi

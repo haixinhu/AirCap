@@ -59,7 +59,16 @@ final class HotKeyManager {
     }
 
     func unregisterAll() {
-        hotKeys.values.forEach { UnregisterEventHotKey($0) }; hotKeys.removeAll(); handlers.removeAll()
-        if let eventHandler { RemoveEventHandler(eventHandler); self.eventHandler = nil }
+        hotKeys.values.forEach { UnregisterEventHotKey($0) }
+        hotKeys.removeAll()
+        handlers.removeAll()
+        if let eventHandler {
+            RemoveEventHandler(eventHandler)
+            self.eventHandler = nil
+        }
+    }
+
+    isolated deinit {
+        unregisterAll()
     }
 }

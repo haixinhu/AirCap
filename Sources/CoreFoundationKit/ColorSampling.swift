@@ -145,8 +145,9 @@ public enum PixelColorSampler {
         return 0.2126 * linearize(red) + 0.7152 * linearize(green) + 0.0722 * linearize(blue)
     }
 
-    /// Exact WCAG AA optimal polarity switch threshold L* = sqrt(1.05 * 0.05) - 0.05 (~0.179129),
-    /// guaranteeing max(CR(bg, #050506), CR(bg, #FFFFFF)) >= 4.58:1 across full [0, 1]^3 sRGB.
+    /// Exact WCAG 2.1 optimal polarity switch threshold L* = sqrt((L_light + 0.05) * (L_dark + 0.05)) - 0.05
+    /// (~0.182712 for default darkInk #050506 vs #FFFFFF, guaranteeing max(CR) >= 4.51:1 > WCAG AA 4.5:1;
+    /// ~0.179129 and >= 4.58:1 for pure #000000 vs #FFFFFF).
     public static func prefersDarkForeground(
         red: Double,
         green: Double,
