@@ -147,7 +147,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
 
     /// Semantic Z-ordering layer (single source of truth for rendering & hit-testing):
     /// - 0 (`.blur`): Pixel redaction
-    /// - 1 (`.spotlightVeil`): Merged `.evenOdd` spotlight dimming veil
+    /// - 1 (`.spotlightVeil`): Merged union spotlight dimming veil
     /// - 2 (`.baseAnnotations`): Base highlights & shapes (`.rectangle`, `.ellipse`, `.magnifier`, `.freehand(.smooth)`)
     /// - 3 (`.callouts`): Action & callouts (`.arrow`, `.freehand(.crispPolyline/.sculptedCross)`)
     /// - 4 (`.privileged`): Privileged information core (`.text`, `.counter`) — always on top

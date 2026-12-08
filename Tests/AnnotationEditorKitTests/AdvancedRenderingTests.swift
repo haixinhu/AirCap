@@ -569,13 +569,13 @@ func smoothFreehandCrossingSpotlightBoundaryIsNotDimmed() async throws {
 }
 
 @Test
-func overlappingSpotlightsPreserveEvenOddParityDimming() async throws {
+func overlappingSpotlightsPreserveUnionDimmingWithoutDarkeningOverlap() async throws {
     let base = try solidImage(width: 200, height: 120, color: .white)
     let s1 = Annotation(kind: .spotlight, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 120, y: 100), dimOpacity: 0.7)
     let s2 = Annotation(kind: .spotlight, start: CGPoint(x: 80, y: 20), end: CGPoint(x: 180, y: 100), dimOpacity: 0.7)
-    let doc = AnnotationDocument(image: base, scale: 1, annotations: [s1, s2])
+    let rectDoc = AnnotationDocument(image: base, scale: 1, annotations: [s1, s2])
 
-    let rendered = try await AnnotationRenderer.renderOffscreen(document: doc)
+    let rendered = try await AnnotationRenderer.renderOffscreen(document: rectDoc)
     let bytes = try #require(CFDataGetBytePtr(try #require(rendered.dataProvider?.data)))
     let bpr = rendered.bytesPerRow
 
@@ -585,8 +585,38 @@ func overlappingSpotlightsPreserveEvenOddParityDimming() async throws {
     #expect(bytes[60 * bpr + 40 * 4] > 240)
     // Exclusive S2 (160, 60): clear white
     #expect(bytes[60 * bpr + 160 * 4] > 240)
-    // Overlapping S1 ∩ S2 (100, 60): dimmed per .evenOdd parity rule
-    #expect(bytes[60 * bpr + 100 * 4] < 110)
+    // Overlapping S1 ∩ S2 (100, 60): clear white (union cutout, never darkened)
+    #expect(bytes[60 * bpr + 100 * 4] > 240)
+
+    // Mixed shapes (.oval + .roundedRect) overlap also stays clear white
+    let ovalSpot = Annotation(kind: .spotlight, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 120, y: 100), dimOpacity: 0.7, effectShape: .oval)
+    let roundSpot = Annotation(kind: .spotlight, start: CGPoint(x: 70, y: 20), end: CGPoint(x: 170, y: 100), dimOpacity: 0.7, effectShape: .roundedRect)
+    let mixedDoc = AnnotationDocument(image: base, scale: 1, annotations: [ovalSpot, roundSpot])
+    let mixedImg = try await AnnotationRenderer.renderOffscreen(document: mixedDoc)
+    let mixedBytes = try #require(CFDataGetBytePtr(try #require(mixedImg.dataProvider?.data)))
+    #expect(mixedBytes[5 * mixedImg.bytesPerRow + 5 * 4] < 110)
+    #expect(mixedBytes[60 * mixedImg.bytesPerRow + 95 * 4] > 240)
+}
+
+@Test
+func rectangleAndEllipseOverSpotlightDimmedRegionAreNeverDimmed() async throws {
+    let base = try solidImage(width: 200, height: 200, color: .white)
+    let spotlight = Annotation(kind: .spotlight, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), dimOpacity: 0.75)
+    let rect = Annotation(kind: .rectangle, start: CGPoint(x: 100, y: 20), end: CGPoint(x: 140, y: 60), color: .red, isFilled: true)
+    let ellipse = Annotation(kind: .ellipse, start: CGPoint(x: 100, y: 80), end: CGPoint(x: 140, y: 120), color: .red, isFilled: true)
+
+    let doc = AnnotationDocument(image: base, scale: 1, annotations: [spotlight, rect, ellipse])
+    let rendered = try await AnnotationRenderer.renderOffscreen(document: doc)
+    let bytes = try #require(CFDataGetBytePtr(try #require(rendered.dataProvider?.data)))
+    let bpr = rendered.bytesPerRow
+
+    // Background outside spotlight at (175, 175) is heavily dimmed
+    #expect(bytes[175 * bpr + 175 * 4] < 90)
+    // Both rectangle center (120, 40) and ellipse center (120, 100) stay vivid red above the veil
+    let rectOff = 40 * bpr + 120 * 4
+    let ellipseOff = 100 * bpr + 120 * 4
+    #expect(bytes[rectOff] > 200 && bytes[rectOff + 1] < 90)
+    #expect(bytes[ellipseOff] > 200 && bytes[ellipseOff + 1] < 90)
 }
 
 @Test

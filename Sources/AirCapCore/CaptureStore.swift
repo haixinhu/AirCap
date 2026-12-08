@@ -199,13 +199,13 @@ public final class CaptureStore: ObservableObject {
         }
     }
 
-    private func handleScrollingOutcome(_ outcome: ScrollingCaptureOutcome) async {
+    func handleScrollingOutcome(_ outcome: ScrollingCaptureOutcome) async {
         switch outcome {
         case .copy(let result):
             present(result, scanBarcodes: false)
-            await copyImage()
-            if !isEditorWindowVisible && !hasCompletedCurrentSession {
-                handleEditorSessionEnded()
+            let copied = await copyImage()
+            if !copied {
+                showMainWindow()
             }
         case .save(let result):
             present(result, scanBarcodes: false)
@@ -219,7 +219,7 @@ public final class CaptureStore: ObservableObject {
         }
     }
 
-    private func handleInteractiveOutcome(_ outcome: InteractiveCaptureOutcome) async {
+    func handleInteractiveOutcome(_ outcome: InteractiveCaptureOutcome) async {
         switch outcome {
         case .cancelled:
             status = "已取消截图"
@@ -229,7 +229,10 @@ public final class CaptureStore: ObservableObject {
             if !isEditorWindowVisible && pinnedCount == 0 { PixelColorSampler.clearCache() }
         case .copy(let img, let ed):
             present(img, existingEditor: ed, scanBarcodes: false)
-            await copyImage()
+            let copied = await copyImage()
+            if !copied {
+                showMainWindow()
+            }
         case .save(let img, let ed):
             present(img, existingEditor: ed, scanBarcodes: false)
             await saveImage()

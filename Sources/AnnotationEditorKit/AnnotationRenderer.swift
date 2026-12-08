@@ -213,7 +213,7 @@ public enum AnnotationRenderer {
             drawBlur(blurAnnotation, document: document, canvasRect: rect, zoom: zoom)
         }
 
-        // Z = 1: Merged .evenOdd spotlight dimming veil (single fill across all spotlights)
+        // Z = 1: Merged union spotlight dimming veil (cutout union across all spotlights)
         if !plan.spotlights.isEmpty {
             drawSpotlightVeil(plan.spotlights, canvasRect: rect, visibleRect: visibleRect, zoom: zoom)
         }
@@ -253,19 +253,31 @@ public enum AnnotationRenderer {
         visibleRect: NSRect?,
         zoom: Double
     ) {
-        let path = NSBezierPath(rect: visibleRect ?? canvasRect)
+        guard let cg = NSGraphicsContext.current?.cgContext else { return }
+        let veilRect = visibleRect ?? canvasRect
+        guard veilRect.width > 0, veilRect.height > 0 else { return }
+        let maxOpacity = spotlights.map(\.dimOpacity).max() ?? 0.55
+
+        cg.saveGState()
+        cg.beginTransparencyLayer(in: veilRect, auxiliaryInfo: nil)
+        cg.setFillColor(NSColor.black.withAlphaComponent(maxOpacity).cgColor)
+        cg.fill(veilRect)
+        cg.setBlendMode(.clear)
         for spot in spotlights {
             let sr = appRect(spot.bounds, canvasRect: canvasRect, zoom: zoom)
+            guard sr.width > 0.5, sr.height > 0.5 else { continue }
+            let holePath: CGPath
             if spot.effectShape == .oval {
-                path.append(NSBezierPath(ovalIn: sr))
+                holePath = CGPath(ellipseIn: sr, transform: nil)
             } else {
-                let cr = min(12.0 * zoom, min(sr.width, sr.height) * 0.25)
-                path.append(NSBezierPath(roundedRect: sr, xRadius: cr, yRadius: cr))
+                let cr = max(0, min(12.0 * zoom, min(sr.width, sr.height) * 0.25))
+                holePath = CGPath(roundedRect: sr, cornerWidth: cr, cornerHeight: cr, transform: nil)
             }
+            cg.addPath(holePath)
+            cg.fillPath()
         }
-        path.windingRule = .evenOdd
-        NSColor.black.withAlphaComponent(spotlights.map(\.dimOpacity).max() ?? 0.55).setFill()
-        path.fill()
+        cg.endTransparencyLayer()
+        cg.restoreGState()
     }
 
     public static func drawVerticalTileSlice(image: CGImage, startY: Int, height: Int, in tileRect: NSRect) {

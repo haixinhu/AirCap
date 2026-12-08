@@ -839,8 +839,8 @@ struct UIInvariantTests {
             space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ))
-        // Distinctive deep teal image so any rendered pixel is unmistakably non-white
-        ctx.setFillColor(red: 0.08, green: 0.45, blue: 0.58, alpha: 1.0)
+        // Distinctive deep cobalt sRGB image so any rendered pixel stays unmistakably non-white across wide-gamut displays
+        ctx.setFillColor(CGColor(srgbRed: 0.04, green: 0.08, blue: 0.72, alpha: 1.0))
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
         let tallImg = try #require(ctx.makeImage())
 
@@ -866,6 +866,7 @@ struct UIInvariantTests {
         let color = try #require(rep.colorAt(x: sampleX, y: sampleY)?.usingColorSpace(.sRGB))
         #expect(color.redComponent < 0.35)
         #expect(color.blueComponent > 0.35)
+        #expect(color.blueComponent > color.redComponent + 0.20)
     }
 
     private final class ReleaseTracker: @unchecked Sendable {
@@ -1064,6 +1065,91 @@ struct UIInvariantTests {
         CaptureStore.shared.resetOutputHandlersToDefault()
         let retryOK = await CaptureStore.shared.copyImage()
         #expect(retryOK)
+        #expect(CaptureStore.shared.editor == nil)
+        #expect(!CaptureStore.shared.canCopyOrSave)
+        #expect(CaptureStore.shared.hasCompletedCurrentSession)
+        #expect(NSPasteboard.general.data(forType: .png)?.isEmpty == false)
+    }
+
+    @Test
+    func scrollingCopyOutcomeFailurePreservesEditorAndShowsMainWindowForRetry() async throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        defer {
+            NSApp?.windows.filter { !($0 is NSPanel) }.forEach { $0.close() }
+            CaptureStore.shared.resetOutputHandlersToDefault()
+            CaptureStore.shared.handleEditorSessionEnded()
+            AnnotationRenderer.clearRenderCaches()
+            NSPasteboard.general.clearContents()
+        }
+
+        CaptureStore.shared.resetSessionFlagForTesting()
+        CaptureStore.shared.pasteboardCopyHandler = { _, _ in
+            throw ImageOutputError.pasteboardWriteFailed
+        }
+
+        let result = CapturedImage(
+            image: try makeTestImage(width: 240, height: 180),
+            scale: 2,
+            displayID: nil,
+            sourceName: "滚动长截图",
+            elapsed: nil
+        )
+        await CaptureStore.shared.handleScrollingOutcome(.copy(result))
+
+        #expect(CaptureStore.shared.editor != nil)
+        #expect(CaptureStore.shared.canCopyOrSave)
+        #expect(!CaptureStore.shared.hasCompletedCurrentSession)
+        #expect(CaptureStore.shared.isEditorWindowVisible)
+        #expect(CaptureStore.shared.status.contains("复制失败"))
+        #expect(CaptureStore.shared.editor?.errorMessage?.contains("复制失败") == true)
+
+        CaptureStore.shared.editor?.errorMessage = nil
+        CaptureStore.shared.resetOutputHandlersToDefault()
+        let retried = await CaptureStore.shared.copyImage()
+        #expect(retried)
+        #expect(CaptureStore.shared.editor == nil)
+        #expect(!CaptureStore.shared.canCopyOrSave)
+        #expect(CaptureStore.shared.hasCompletedCurrentSession)
+        #expect(NSPasteboard.general.data(forType: .png)?.isEmpty == false)
+    }
+
+    @Test
+    func interactiveCopyOutcomeFailurePreservesAnnotationsAndShowsMainWindowForRetry() async throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        defer {
+            NSApp?.windows.filter { !($0 is NSPanel) }.forEach { $0.close() }
+            CaptureStore.shared.resetOutputHandlersToDefault()
+            CaptureStore.shared.handleEditorSessionEnded()
+            AnnotationRenderer.clearRenderCaches()
+            NSPasteboard.general.clearContents()
+        }
+
+        let img = try makeTestImage(width: 240, height: 180)
+        let captured = CapturedImage(image: img, scale: 2, displayID: nil, sourceName: "选区截图", elapsed: nil)
+        let inlineEditor = EditorStore(document: AnnotationDocument(
+            image: img,
+            scale: 2,
+            annotations: [Annotation(kind: .rectangle, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 60, y: 50))]
+        ))
+
+        CaptureStore.shared.resetSessionFlagForTesting()
+        CaptureStore.shared.documentRenderHandler = { _ in
+            throw AnnotationRenderError.renderingFailed
+        }
+        await CaptureStore.shared.handleInteractiveOutcome(.copy(captured, inlineEditor))
+
+        #expect(CaptureStore.shared.editor === inlineEditor)
+        #expect(inlineEditor.document.annotations.count == 1)
+        #expect(CaptureStore.shared.canCopyOrSave)
+        #expect(!CaptureStore.shared.hasCompletedCurrentSession)
+        #expect(CaptureStore.shared.isEditorWindowVisible)
+        #expect(CaptureStore.shared.status.contains("复制失败"))
+        #expect(inlineEditor.errorMessage?.contains("复制失败") == true)
+
+        inlineEditor.errorMessage = nil
+        CaptureStore.shared.resetOutputHandlersToDefault()
+        let retried = await CaptureStore.shared.copyImage()
+        #expect(retried)
         #expect(CaptureStore.shared.editor == nil)
         #expect(!CaptureStore.shared.canCopyOrSave)
         #expect(CaptureStore.shared.hasCompletedCurrentSession)
