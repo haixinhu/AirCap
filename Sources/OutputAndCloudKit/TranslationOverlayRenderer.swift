@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CoreFoundationKit
 import CoreGraphics
+import CoreText
 import Foundation
 import TranslationKit
 import VisionIntelKit
@@ -54,19 +55,79 @@ public enum TranslationOverlayRenderer {
     private static let layoutCache = LRUCache<LayoutCacheKey, [RenderedTranslationBlock]>(capacity: 16)
     private static let darkInk = NSColor(srgbRed: 0.02, green: 0.02, blue: 0.025, alpha: 1.0)
     private static let lightInk = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-    private static var wrapStyle: NSParagraphStyle {
-        let p = NSMutableParagraphStyle()
-        p.lineBreakMode = .byWordWrapping
-        p.lineSpacing = 1.5
-        return p
+    private static func makeParagraphStyle(fontSize: CGFloat, alignment: NSTextAlignment = .left) -> CTParagraphStyle {
+        var lineBreakMode = CTLineBreakMode.byWordWrapping
+        var lineSpacing = max(0.5, min(1.8, fontSize * 0.10))
+        var textAlignment: CTTextAlignment = switch alignment {
+        case .center: .center
+        case .right: .right
+        case .justified: .justified
+        case .natural: .natural
+        default: .left
+        }
+        return withUnsafePointer(to: &lineBreakMode) { lineBreakPointer in
+            withUnsafePointer(to: &lineSpacing) { lineSpacingPointer in
+                withUnsafePointer(to: &textAlignment) { alignmentPointer in
+                    let settings = [
+                        CTParagraphStyleSetting(
+                            spec: .lineBreakMode,
+                            valueSize: MemoryLayout<CTLineBreakMode>.size,
+                            value: lineBreakPointer
+                        ),
+                        CTParagraphStyleSetting(
+                            spec: .minimumLineSpacing,
+                            valueSize: MemoryLayout<CGFloat>.size,
+                            value: lineSpacingPointer
+                        ),
+                        CTParagraphStyleSetting(
+                            spec: .maximumLineSpacing,
+                            valueSize: MemoryLayout<CGFloat>.size,
+                            value: lineSpacingPointer
+                        ),
+                        CTParagraphStyleSetting(
+                            spec: .alignment,
+                            valueSize: MemoryLayout<CTTextAlignment>.size,
+                            value: alignmentPointer
+                        )
+                    ]
+                    return CTParagraphStyleCreate(settings, settings.count)
+                }
+            }
+        }
     }
 
-    private static func makeParagraphStyle(fontSize: CGFloat, alignment: NSTextAlignment = .left) -> NSParagraphStyle {
-        let p = NSMutableParagraphStyle()
-        p.lineBreakMode = .byWordWrapping
-        p.lineSpacing = max(0.5, min(1.8, fontSize * 0.10))
-        p.alignment = alignment
-        return p
+    private static func attributedText(
+        _ text: String,
+        font: NSFont,
+        color: NSColor,
+        kern: CGFloat,
+        alignment: NSTextAlignment
+    ) -> NSAttributedString {
+        var attributes: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font as CTFont,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.cgColor,
+            NSAttributedString.Key(kCTParagraphStyleAttributeName as String): makeParagraphStyle(fontSize: font.pointSize, alignment: alignment)
+        ]
+        if kern != 0 {
+            attributes[NSAttributedString.Key(kCTKernAttributeName as String)] = kern
+        }
+        return NSAttributedString(string: text, attributes: attributes)
+    }
+
+    private static func framesetter(
+        text: String,
+        font: NSFont,
+        color: NSColor = .black,
+        kern: CGFloat = 0,
+        alignment: NSTextAlignment = .left
+    ) -> CTFramesetter {
+        CTFramesetterCreateWithAttributedString(attributedText(
+            text,
+            font: font,
+            color: color,
+            kern: kern,
+            alignment: alignment
+        ))
     }
 
     public static var layoutCacheEntryCount: Int { layoutCache.count }
@@ -346,61 +407,100 @@ public enum TranslationOverlayRenderer {
     }
 
     public static func draw(blocks: [TranslatedTextBlock], in imageRect: NSRect, hoveredID: UUID? = nil) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        draw(blocks: blocks, in: imageRect, context: context, hoveredID: hoveredID)
+    }
+
+    private static func draw(
+        blocks: [TranslatedTextBlock],
+        in imageRect: NSRect,
+        context: CGContext,
+        hoveredID: UUID?
+    ) {
         let laidOut = layoutBlocks(blocks, in: imageRect)
         let nonHovered = laidOut.filter { $0.block.id != hoveredID }
         let hoveredItem = laidOut.first { $0.block.id == hoveredID }
 
         for item in nonHovered {
-            drawSingleBlock(item, hovered: false)
+            drawSingleBlock(item, hovered: false, context: context)
         }
         if let hoveredItem {
-            drawSingleBlock(hoveredItem, hovered: true)
+            drawSingleBlock(hoveredItem, hovered: true, context: context)
         }
     }
 
-    private static func drawSingleBlock(_ item: RenderedTranslationBlock, hovered: Bool) {
+    private static func drawSingleBlock(_ item: RenderedTranslationBlock, hovered: Bool, context: CGContext) {
         let radius = min(item.isExpanded || item.isFrosted ? 7.0 : 5.0, min(item.cardRect.width, item.cardRect.height) * 0.4)
-        let path = NSBezierPath(roundedRect: item.cardRect, xRadius: radius, yRadius: radius)
+        let path = CGPath(roundedRect: item.cardRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
         if item.isExpanded || item.isFrosted || hovered {
-            NSGraphicsContext.saveGraphicsState()
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: item.block.isDarkBackground ? 0.34 : 0.14)
-            shadow.shadowBlurRadius = hovered ? 8 : (item.isFrosted ? 5 : 3)
-            shadow.shadowOffset = NSSize(width: 0, height: -1.5)
-            shadow.set()
-            item.startColor.withAlphaComponent(item.isFrosted ? 0.90 : 1.0).setFill()
-            NSBezierPath(roundedRect: item.cardRect.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius).fill()
-            NSGraphicsContext.restoreGraphicsState()
+            context.saveGState()
+            context.setShadow(
+                offset: CGSize(width: 0, height: -1.5),
+                blur: hovered ? 8 : (item.isFrosted ? 5 : 3),
+                color: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: item.block.isDarkBackground ? 0.34 : 0.14).cgColor
+            )
+            context.setFillColor(item.startColor.withAlphaComponent(item.isFrosted ? 0.90 : 1.0).cgColor)
+            context.addPath(CGPath(
+                roundedRect: item.cardRect.insetBy(dx: 0.5, dy: 0.5),
+                cornerWidth: radius,
+                cornerHeight: radius,
+                transform: nil
+            ))
+            context.fillPath()
+            context.restoreGState()
         }
-        if !item.isFrosted && item.startColor != item.endColor, let g = NSGradient(starting: item.startColor, ending: item.endColor) {
-            g.draw(in: path, angle: item.isHorizontalGradient ? 0 : -90)
+        if !item.isFrosted && item.startColor != item.endColor,
+           let gradient = CGGradient(
+            colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
+            colors: [item.startColor.cgColor, item.endColor.cgColor] as CFArray,
+            locations: nil
+           ) {
+            context.saveGState()
+            context.addPath(path)
+            context.clip()
+            let start = CGPoint(
+                x: item.isHorizontalGradient ? item.cardRect.minX : item.cardRect.midX,
+                y: item.isHorizontalGradient ? item.cardRect.midY : item.cardRect.maxY
+            )
+            let end = CGPoint(
+                x: item.isHorizontalGradient ? item.cardRect.maxX : item.cardRect.midX,
+                y: item.isHorizontalGradient ? item.cardRect.midY : item.cardRect.minY
+            )
+            context.drawLinearGradient(gradient, start: start, end: end, options: [])
+            context.restoreGState()
         } else {
-            item.startColor.withAlphaComponent(item.isFrosted ? 0.90 : 1.0).setFill()
-            path.fill()
+            context.setFillColor(item.startColor.withAlphaComponent(item.isFrosted ? 0.90 : 1.0).cgColor)
+            context.addPath(path)
+            context.fillPath()
         }
         if item.isFrosted {
             let rim = item.block.isDarkBackground
                 ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.18)
                 : NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.08)
-            rim.setStroke()
-            path.lineWidth = 0.6
-            path.stroke()
+            context.setStrokeColor(rim.cgColor)
+            context.setLineWidth(0.6)
+            context.addPath(path)
+            context.strokePath()
         }
         if hovered {
             let accent = Thread.isMainThread
                 ? NSColor.controlAccentColor.withAlphaComponent(0.85)
                 : NSColor(srgbRed: 0.0, green: 0.478, blue: 1.0, alpha: 0.85)
-            accent.setStroke()
-            path.lineWidth = 1.4
-            path.stroke()
+            context.setStrokeColor(accent.cgColor)
+            context.setLineWidth(1.4)
+            context.addPath(path)
+            context.strokePath()
         }
-        var attrs: [NSAttributedString.Key: Any] = [
-            .font: item.font,
-            .foregroundColor: item.textColor,
-            .paragraphStyle: makeParagraphStyle(fontSize: item.font.pointSize, alignment: item.alignment)
-        ]
-        if item.kern != 0 { attrs[.kern] = item.kern }
-        (item.block.translatedText as NSString).draw(with: item.textRect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs)
+        let setter = framesetter(
+            text: item.block.translatedText,
+            font: item.font,
+            color: item.textColor,
+            kern: item.kern,
+            alignment: item.alignment
+        )
+        let textPath = CGPath(rect: item.textRect, transform: nil)
+        let frame = CTFramesetterCreateFrame(setter, CFRange(location: 0, length: 0), textPath, nil)
+        CTFrameDraw(frame, context)
     }
 
     public static func hitTestRendered(at viewPoint: NSPoint, blocks: [TranslatedTextBlock], in imageRect: NSRect) -> RenderedTranslationBlock? {
@@ -412,24 +512,41 @@ public enum TranslationOverlayRenderer {
     }
 
     public static func renderCompositeImage(base: CGImage, blocks: [TranslatedTextBlock], imageInset: CGFloat = 0, scale: Double = 1.0) throws -> CGImage {
-        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: base.width, pixelsHigh: base.height, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-              let ctx = NSGraphicsContext(bitmapImageRep: rep) else { throw ImageOutputError.compositionFailed }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = ctx
-        let full = NSRect(x: 0, y: 0, width: base.width, height: base.height)
-        ctx.cgContext.draw(base, in: full)
+        guard base.width > 0, base.height > 0,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                data: nil,
+                width: base.width,
+                height: base.height,
+                bitsPerComponent: 8,
+                bytesPerRow: base.width * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            throw ImageOutputError.compositionFailed
+        }
+        let full = CGRect(x: 0, y: 0, width: base.width, height: base.height)
+        context.draw(base, in: full)
         let target = full.insetBy(dx: imageInset * scale, dy: imageInset * scale)
-        if target.width > 4, target.height > 4 { draw(blocks: blocks, in: target) }
-        ctx.flushGraphics()
-        NSGraphicsContext.restoreGraphicsState()
-        guard let output = rep.cgImage else { throw ImageOutputError.compositionFailed }
+        if target.width > 4, target.height > 4 {
+            draw(blocks: blocks, in: target, context: context, hoveredID: nil)
+        }
+        guard let output = context.makeImage() else {
+            throw ImageOutputError.compositionFailed
+        }
         return output
     }
 
     private static func measureText(_ text: String, font: NSFont, maxWidth: CGFloat, kern: CGFloat = 0, alignment: NSTextAlignment = .left) -> NSSize {
-        var attrs: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: makeParagraphStyle(fontSize: font.pointSize, alignment: alignment)]
-        if kern != 0 { attrs[.kern] = kern }
-        return (text as NSString).boundingRect(with: NSSize(width: maxWidth, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs).size
+        let setter = framesetter(text: text, font: font, kern: kern, alignment: alignment)
+        let size = CTFramesetterSuggestFrameSizeWithConstraints(
+            setter,
+            CFRange(location: 0, length: 0),
+            nil,
+            CGSize(width: maxWidth, height: .greatestFiniteMagnitude),
+            nil
+        )
+        return NSSize(width: ceil(size.width), height: ceil(size.height))
     }
 
     private static func clampRect(_ rect: NSRect, to bounds: NSRect) -> NSRect {

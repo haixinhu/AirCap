@@ -14,6 +14,7 @@ enum CaptureOutputResult {
     case pinned
     case cancelled
     case failed(String)
+    case skipped
 }
 
 @MainActor
@@ -24,7 +25,10 @@ public final class CaptureStore: ObservableObject {
     @Published public var status = "选择一种真实截图方式开始"
     @Published public var isCapturing = false
     @Published public var canCopyOrSave = false
+    @Published public private(set) var isExporting = false
     @Published public var delaySeconds = 3
+
+    var canPerformOutput: Bool { canCopyOrSave && !isExporting }
 
     typealias DocumentRenderHandler = @Sendable (AnnotationDocument) async throws -> CGImage
     typealias TranslationCompositeHandler = @Sendable (CGImage, [TranslatedTextBlock], Double, Double) async throws -> CGImage
@@ -33,6 +37,7 @@ public final class CaptureStore: ObservableObject {
     typealias PinImageHandler = @MainActor (CGImage, Double) async throws -> Void
 
     private var captured: CapturedImage?
+    private let preferences: AppPreferences
     private let session = CaptureSessionController()
     public let delayedCapture = DelayedCaptureCoordinator()
     public let scrollingCoordinator = ScrollingCaptureCoordinator()
@@ -81,7 +86,8 @@ public final class CaptureStore: ObservableObject {
         hasCompletedCurrentSession = false
     }
 
-    private init() {
+    init(preferences: AppPreferences = .shared) {
+        self.preferences = preferences
         pinnedManager.onOpenInEditor = { [weak self] image, scale in
             guard let self else { return }
             self.present(CapturedImage(image: image, scale: scale, displayID: nil, sourceName: "贴图编辑", elapsed: nil))
@@ -89,9 +95,8 @@ public final class CaptureStore: ObservableObject {
         }
         editorWindow.onWindowWillClose = { [weak self] in self?.handleEditorSessionEnded() }
         pinnedManager.onAllPanelsClosed = { [weak self] in self?.handleAllPinnedClosed() }
-        pinnedManager.exportPreferencesProvider = {
-            let preferences = AppPreferences.shared
-            return PinnedExportPreferences(
+        pinnedManager.exportPreferencesProvider = { [preferences] in
+            PinnedExportPreferences(
                 format: preferences.exportFormat,
                 quality: preferences.exportQuality,
                 filenameTemplate: preferences.filenameTemplate,
@@ -109,7 +114,7 @@ public final class CaptureStore: ObservableObject {
         }
         var statuses: [HotKeyAction: OSStatus] = [:]
         for action in HotKeyAction.configurableActions {
-            guard let binding = AppPreferences.shared.hotKeys[action] else { continue }
+            guard let binding = preferences.hotKeys[action] else { continue }
             let st = hotKeys.register(action: action, keyCode: binding.keyCode, modifiers: binding.carbonModifiers) { [weak self] in
                 Task { @MainActor [weak self] in
                     await self?.performHotKeyAction(action)
@@ -120,7 +125,7 @@ public final class CaptureStore: ObservableObject {
                 status = "\(action.displayTitle)热键注册失败，OSStatus \(st)"
             }
         }
-        AppPreferences.shared.hotKeyStatuses = statuses
+        preferences.hotKeyStatuses = statuses
     }
 
     private func performHotKeyAction(_ action: HotKeyAction) async {
@@ -179,7 +184,7 @@ public final class CaptureStore: ObservableObject {
     }
 
     func captureWindow() async {
-        let ignoreShadows = AppPreferences.shared.removeWindowShadow
+        let ignoreShadows = preferences.removeWindowShadow
         await performCapture { [session] in try await session.captureWindowSelection(ignoreShadows: ignoreShadows) }
     }
 
@@ -275,8 +280,16 @@ public final class CaptureStore: ObservableObject {
         }
     }
 
+    private func beginOutput() -> Bool {
+        guard !isExporting else { return false }
+        isExporting = true
+        return true
+    }
+
     @discardableResult
     func copyImage() async -> Bool {
+        guard beginOutput() else { return false }
+        defer { isExporting = false }
         status = "正在后台合成并复制图片"
         do {
             guard let out = try await outputImage() else { return false }
@@ -301,6 +314,8 @@ public final class CaptureStore: ObservableObject {
 
     @discardableResult
     func saveImage() async -> CaptureOutputResult {
+        guard beginOutput() else { return .skipped }
+        defer { isExporting = false }
         status = "正在准备保存图片"
         do {
             guard let out = try await outputImage() else {
@@ -315,7 +330,7 @@ public final class CaptureStore: ObservableObject {
                 return .saved
             }
 
-            let prefs = AppPreferences.shared
+            let prefs = preferences
             let url: URL
             if prefs.autoSaveEnabled, let dir = prefs.autoSaveDirectoryURL {
                 url = try await ImageOutputService.saveDirectly(
@@ -351,6 +366,8 @@ public final class CaptureStore: ObservableObject {
 
     @discardableResult
     func pinCurrentImage(anchorRect: NSRect? = nil) async -> CaptureOutputResult {
+        guard beginOutput() else { return .skipped }
+        defer { isExporting = false }
         status = "正在后台合成并置顶图片"
         do {
             guard let out = try await outputImage() else {
@@ -373,7 +390,7 @@ public final class CaptureStore: ObservableObject {
 
     private func handleOutputResult(_ result: CaptureOutputResult) {
         switch result {
-        case .saved, .pinned:
+        case .saved, .pinned, .skipped:
             break
         case .cancelled:
             status = "已取消保存"

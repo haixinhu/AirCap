@@ -88,6 +88,8 @@ public struct ContrastHaloStyle: Sendable, Equatable {
 }
 
 public enum AnnotationRenderer {
+    private static let appKitRenderLock = NSRecursiveLock()
+
     public static let metalTextureSafeLimit = 16_384
     public static let verticalTileHeight = 4_096
     public static let darkInkColor = RGBAColor(red: 0.02, green: 0.02, blue: 0.025)
@@ -143,6 +145,8 @@ public enum AnnotationRenderer {
     public static var tileCacheEntryCount: Int { SharedRenderResources.tileEntryCount }
 
     public static func clearRenderCaches() {
+        appKitRenderLock.lock()
+        defer { appKitRenderLock.unlock() }
         SharedRenderResources.clear()
         BackdropRenderer.clearCache()
     }
@@ -154,7 +158,9 @@ public enum AnnotationRenderer {
     }
 
     public static func render(document: AnnotationDocument) -> CGImage? {
-        PerfMetrics.measure("render.export") {
+        appKitRenderLock.lock()
+        defer { appKitRenderLock.unlock() }
+        return PerfMetrics.measure("render.export") {
             let pixelW = max(1, Int((document.canvasSize.width * document.scale).rounded()))
             let pixelH = max(1, Int((document.canvasSize.height * document.scale).rounded()))
             guard let rep = NSBitmapImageRep(
@@ -180,6 +186,8 @@ public enum AnnotationRenderer {
         hiddenID: UUID? = nil,
         visibleRect: NSRect? = nil
     ) {
+        appKitRenderLock.lock()
+        defer { appKitRenderLock.unlock() }
         if let backdrop = document.backdrop {
             BackdropRenderer.draw(image: document.image, logicalSize: document.baseCanvasSize, config: backdrop, in: rect, zoom: zoom)
         } else {

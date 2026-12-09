@@ -3,6 +3,7 @@ import AnnotationEditorKit
 import CaptureKitEngine
 import CoreGraphics
 import OutputAndCloudKit
+import os
 import Testing
 @testable import AirCapCore
 
@@ -150,6 +151,87 @@ extension UIInvariantTests {
         #expect(editor.errorMessage == message)
         #expect(message.contains("置顶失败"))
         #expect(CaptureStore.shared.editor === editor)
+    }
+
+    @Test
+    func outputOperationsRejectReentryWithoutClearingEditor() async throws {
+        let continuationBox = OSAllocatedUnfairLock<CheckedContinuation<Void, Error>?>(initialState: nil)
+        defer {
+            let pending = continuationBox.withLock { continuation -> CheckedContinuation<Void, Error>? in
+                let current = continuation
+                continuation = nil
+                return current
+            }
+            pending?.resume()
+            cleanUp()
+        }
+
+        let editor = EditorStore(document: AnnotationDocument(image: try makeOutputResultImage(), scale: 2))
+        CaptureStore.shared.editor = editor
+        CaptureStore.shared.canCopyOrSave = true
+        let started = OSAllocatedUnfairLock(initialState: false)
+        CaptureStore.shared.saveImageHandler = { _, _ in
+            try await withCheckedThrowingContinuation { continuation in
+                continuationBox.withLock { $0 = continuation }
+                started.withLock { $0 = true }
+            }
+        }
+
+        let firstSave = Task { @MainActor in
+            await CaptureStore.shared.saveImage()
+        }
+        for _ in 0..<100 where !started.withLock({ $0 }) {
+            await Task.yield()
+        }
+        #expect(started.withLock { $0 })
+        #expect(CaptureStore.shared.isExporting)
+        #expect(!CaptureStore.shared.canPerformOutput)
+
+        func isSkipped(_ result: CaptureOutputResult) -> Bool {
+            if case .skipped = result { return true }
+            return false
+        }
+        #expect(isSkipped(await CaptureStore.shared.saveImage()))
+        #expect(isSkipped(await CaptureStore.shared.pinCurrentImage()))
+        #expect(await CaptureStore.shared.copyImage() == false)
+        #expect(CaptureStore.shared.editor === editor)
+        #expect(CaptureStore.shared.canCopyOrSave)
+
+        let continuation = continuationBox.withLock { current -> CheckedContinuation<Void, Error>? in
+            let value = current
+            current = nil
+            return value
+        }
+        continuation?.resume()
+        let firstResult = await firstSave.value
+        #expect(isSkipped(firstResult) == false)
+        #expect(!CaptureStore.shared.isExporting)
+        #expect(CaptureStore.shared.editor == nil)
+    }
+
+    @Test
+    func captureStoresUseInjectedPreferenceInstances() throws {
+        let suiteA = "AirCapTests.Preferences.A.\(UUID().uuidString)"
+        let suiteB = "AirCapTests.Preferences.B.\(UUID().uuidString)"
+        let defaultsA = try #require(UserDefaults(suiteName: suiteA))
+        let defaultsB = try #require(UserDefaults(suiteName: suiteB))
+        defer {
+            defaultsA.removePersistentDomain(forName: suiteA)
+            defaultsB.removePersistentDomain(forName: suiteB)
+        }
+
+        let preferencesA = AppPreferences(defaults: defaultsA, manageSystemServices: false)
+        let preferencesB = AppPreferences(defaults: defaultsB, manageSystemServices: false)
+        preferencesA.exportFormat = .jpeg
+        preferencesB.exportFormat = .heic
+        let storeA = CaptureStore(preferences: preferencesA)
+        let storeB = CaptureStore(preferences: preferencesB)
+
+        #expect(storeA.pinnedManager.exportPreferencesProvider().format == .jpeg)
+        #expect(storeB.pinnedManager.exportPreferencesProvider().format == .heic)
+        preferencesA.exportFormat = .webp
+        #expect(storeA.pinnedManager.exportPreferencesProvider().format == .webp)
+        #expect(storeB.pinnedManager.exportPreferencesProvider().format == .heic)
     }
 
     @Test

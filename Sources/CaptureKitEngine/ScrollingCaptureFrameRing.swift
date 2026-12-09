@@ -215,6 +215,11 @@ public final class UncheckedPixelBufferBox: @unchecked Sendable {
     let lockBaseAddress: @Sendable (CVPixelBuffer, CVPixelBufferLockFlags) -> CVReturn
     let unlockBaseAddress: @Sendable (CVPixelBuffer, CVPixelBufferLockFlags) -> CVReturn
     let baseAddress: @Sendable (CVPixelBuffer) -> UnsafeMutableRawPointer?
+    var onDeinit: (@Sendable () -> Void)?
+
+    deinit {
+        onDeinit?()
+    }
 
     public init(_ pixelBuffer: CVPixelBuffer) {
         self.pixelBuffer = pixelBuffer
@@ -363,7 +368,7 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
         enum Action {
             case ignore
             case deliver(CheckedContinuation<ScrollingCapturedFrame?, Never>)
-            case buffered
+            case buffered(dropped: ScrollingCapturedFrame?)
         }
 
         let action: Action = lock.withLock { state in
@@ -374,17 +379,19 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
                 state.poppedCount += 1
                 return .deliver(waiter.continuation)
             }
+            var dropped: ScrollingCapturedFrame?
             if state.buffer.count >= capacity {
-                state.buffer.removeFirst()
+                dropped = state.buffer.removeFirst()
                 state.droppedCount += 1
             }
             state.buffer.append(frame)
-            return .buffered
+            return .buffered(dropped: dropped)
         }
 
         if case .deliver(let continuation) = action {
             continuation.resume(returning: frame)
         }
+        withExtendedLifetime(action) {}
     }
 
     @discardableResult
@@ -427,14 +434,16 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
     }
 
     public func popLatest() -> ScrollingCapturedFrame? {
-        lock.withLock { state in
-            guard let latest = state.buffer.last else { return nil }
-            let dropped = UInt64(max(0, state.buffer.count - 1))
-            state.droppedCount += dropped
+        let result: (frame: ScrollingCapturedFrame?, dropped: [ScrollingCapturedFrame]) = lock.withLock { state in
+            guard let latest = state.buffer.last else { return (nil, []) }
+            let dropped = Array(state.buffer.dropLast())
+            state.droppedCount += UInt64(dropped.count)
             state.buffer.removeAll(keepingCapacity: true)
             state.poppedCount += 1
-            return latest
+            return (latest, dropped)
         }
+        withExtendedLifetime(result.dropped) {}
+        return result.frame
     }
 
     public func nextFrame() async -> ScrollingCapturedFrame? {
@@ -493,9 +502,10 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
     }
 
     public func popAdaptiveCatchUp(maxSkip: Int = 1) -> ScrollingPoppedFrame? {
-        lock.withLock { state in
-            guard !state.buffer.isEmpty else { return nil }
+        let result: (popped: ScrollingPoppedFrame?, dropped: [ScrollingCapturedFrame]) = lock.withLock { state in
+            guard !state.buffer.isEmpty else { return (nil, []) }
             let clampedSkip = max(0, min(maxSkip, state.buffer.count - 1))
+            let dropped = Array(state.buffer.prefix(clampedSkip))
             if clampedSkip > 0 {
                 state.buffer.removeFirst(clampedSkip)
                 state.droppedCount += UInt64(clampedSkip)
@@ -504,19 +514,25 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
             state.poppedCount += 1
             let droppedDelta = state.droppedCount - state.lastReportedDroppedCount
             state.lastReportedDroppedCount = state.droppedCount
-            return ScrollingPoppedFrame(
+            let popped = ScrollingPoppedFrame(
                 frame: frame,
                 droppedBeforeFrame: droppedDelta,
                 remainingBuffered: state.buffer.count
             )
+            return (popped, dropped)
         }
+        withExtendedLifetime(result.dropped) {}
+        return result.popped
     }
 
     public func clear() {
-        lock.withLock { state in
+        let dropped: [ScrollingCapturedFrame] = lock.withLock { state in
+            let dropped = state.buffer
             state.droppedCount += UInt64(state.buffer.count)
             state.buffer.removeAll(keepingCapacity: true)
+            return dropped
         }
+        withExtendedLifetime(dropped) {}
     }
 
     public func finish() {
@@ -532,16 +548,18 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
     }
 
     public func clearAndFinish() {
-        let pendingWaiters: [Waiter] = lock.withLock { state in
+        let result: (waiters: [Waiter], dropped: [ScrollingCapturedFrame]) = lock.withLock { state in
+            let dropped = state.buffer
             state.droppedCount += UInt64(state.buffer.count)
             state.buffer.removeAll(keepingCapacity: false)
             state.isFinished = true
-            let w = state.waiters
+            let waiters = state.waiters
             state.waiters.removeAll()
-            return w
+            return (waiters, dropped)
         }
-        for waiter in pendingWaiters {
+        for waiter in result.waiters {
             waiter.continuation.resume(returning: nil)
         }
+        withExtendedLifetime(result.dropped) {}
     }
 }

@@ -61,7 +61,9 @@ public enum PixelColorSampler {
         var entries: [CGImageContentFingerprint: SRGBPixelBuffer] = [:]
         var order: [CGImageContentFingerprint] = []
         var generation: UInt64 = 0
-        var last: (image: CGImage, buffer: SRGBPixelBuffer)?
+        var last: (key: CGImageContentFingerprint, image: CGImage, buffer: SRGBPixelBuffer)?
+        var totalBytes = 0
+        var byteBudget = 128 * 1024 * 1024
     }
 
     private static let cacheLock = OSAllocatedUnfairLock(initialState: CacheState())
@@ -69,6 +71,7 @@ public enum PixelColorSampler {
     internal static let cacheCommitHookLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
 
     public static var cacheEntryCount: Int { cacheLock.withLock { $0.entries.count } }
+    internal static var cacheByteCount: Int { cacheLock.withLock { $0.totalBytes } }
     internal static var hasLastLock: Bool { cacheLock.withLock { $0.last != nil } }
 
     public static func clearCache() {
@@ -76,6 +79,7 @@ public enum PixelColorSampler {
             state.last = nil
             state.entries.removeAll(keepingCapacity: false)
             state.order.removeAll(keepingCapacity: false)
+            state.totalBytes = 0
             state.generation &+= 1
         }
     }
@@ -85,6 +89,18 @@ public enum PixelColorSampler {
             state.order.remove(at: index)
         }
         state.order.append(key)
+    }
+
+    private static func trimCache(_ state: inout CacheState) {
+        while state.order.count > 8 || state.totalBytes > state.byteBudget {
+            let oldest = state.order.removeFirst()
+            if let removed = state.entries.removeValue(forKey: oldest) {
+                state.totalBytes -= removed.pixels.count
+            }
+            if state.last?.key == oldest {
+                state.last = nil
+            }
+        }
     }
 
     @inline(__always)
@@ -116,7 +132,7 @@ public enum PixelColorSampler {
         let lookup: (buffer: SRGBPixelBuffer?, generation: UInt64) = cacheLock.withLock { state in
             if let buffer = state.entries[key] {
                 touch(key, in: &state)
-                state.last = (image, buffer)
+                state.last = (key, image, buffer)
                 return (buffer, state.generation)
             }
             return (nil, state.generation)
@@ -130,14 +146,14 @@ public enum PixelColorSampler {
         }
         cacheLock.withLock { state in
             cacheCommitHookLock.withLock { $0 }?()
-            guard state.generation == lookup.generation else { return }
-            state.entries[key] = buffer
-            touch(key, in: &state)
-            state.last = (image, buffer)
-            while state.order.count > 8 {
-                let oldest = state.order.removeFirst()
-                state.entries.removeValue(forKey: oldest)
+            guard state.generation == lookup.generation, buffer.pixels.count <= state.byteBudget else { return }
+            if let previous = state.entries.updateValue(buffer, forKey: key) {
+                state.totalBytes -= previous.pixels.count
             }
+            state.totalBytes += buffer.pixels.count
+            touch(key, in: &state)
+            state.last = (key, image, buffer)
+            trimCache(&state)
         }
         return color(in: buffer, pixelX: pixelX, pixelY: pixelY)
     }

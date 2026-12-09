@@ -667,3 +667,62 @@ func capturedFrameRejectsPixelBufferLockFailureAndNilBaseAddress() throws {
         nil
     }))
 }
+
+@Test
+func ringDropsAndClearsDestroyFramesOutsideTheirLock() throws {
+    func expectLockFreeDestruction(
+        includeLatest: Bool,
+        operation: (ScrollingCaptureFrameRing) -> Void
+    ) throws {
+        let ring = ScrollingCaptureFrameRing(capacity: includeLatest ? 2 : 1)
+        let destroyed = OSAllocatedUnfairLock(initialState: false)
+        do {
+            var pixelBuffer: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                16,
+                16,
+                kCVPixelFormatType_32BGRA,
+                nil,
+                &pixelBuffer
+            ) == kCVReturnSuccess)
+            let pb = try #require(pixelBuffer)
+            let box = UncheckedPixelBufferBox(pb)
+            box.onDeinit = { [weak ring] in
+                _ = ring?.stats
+                destroyed.withLock { $0 = true }
+            }
+            ring.push(ScrollingCapturedFrame(
+                sequence: 1,
+                timestampSeconds: 0,
+                width: 16,
+                height: 16,
+                bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+                scale: 1,
+                bgraPixels: Data(),
+                pixelBufferBox: box
+            ))
+        }
+        if includeLatest {
+            ring.push(makeDummyScrollingFrame(sequence: 2))
+        }
+        operation(ring)
+        #expect(destroyed.withLock { $0 })
+    }
+
+    try expectLockFreeDestruction(includeLatest: false) { ring in
+        ring.push(makeDummyScrollingFrame(sequence: 2))
+    }
+    try expectLockFreeDestruction(includeLatest: true) { ring in
+        _ = ring.popLatest()
+    }
+    try expectLockFreeDestruction(includeLatest: true) { ring in
+        _ = ring.popAdaptiveCatchUp(maxSkip: 1)
+    }
+    try expectLockFreeDestruction(includeLatest: true) { ring in
+        ring.clear()
+    }
+    try expectLockFreeDestruction(includeLatest: true) { ring in
+        ring.clearAndFinish()
+    }
+}

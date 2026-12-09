@@ -506,6 +506,9 @@ public final class PinnedImagePanel: NSPanel {
     var copyHandler: @MainActor (CGImage, Double) async throws -> Void = { image, scale in
         try await ImageOutputService.copyToPasteboard(image: image, scale: scale)
     }
+    var compositeHandler: @Sendable (CGImage, [TranslatedTextBlock]) async throws -> CGImage = { image, blocks in
+        try await PinnedImagePanel.compositeOffscreen(base: image, blocks: blocks)
+    }
     public var exportPreferencesProvider: (() -> PinnedExportPreferences)?
     public var saveHandler: ((CGImage, Double, PinnedExportPreferences) async throws -> Void)?
     public var onCloseAll: (() -> Void)?
@@ -582,9 +585,12 @@ public final class PinnedImagePanel: NSPanel {
     public func toggleTranslation() { setMode(liveText: false, translation: !isTranslationActive) }
     private func handoffToEditor() {
         guard let handler = onOpenEditor else { return }
-        let img = (try? exportableImage()) ?? sourceImage
-        handler(img, imageScale)
-        close()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let image = (try? await self.exportableImage()) ?? self.sourceImage
+            handler(image, self.imageScale)
+            self.close()
+        }
     }
 
     private func setMode(liveText: Bool, translation: Bool) {
@@ -699,9 +705,14 @@ public final class PinnedImagePanel: NSPanel {
         hasShadow = state.shouldShowShadow
     }
 
-    private func exportableImage() throws -> CGImage {
+    @concurrent
+    private static func compositeOffscreen(base: CGImage, blocks: [TranslatedTextBlock]) async throws -> CGImage {
+        try TranslationOverlayRenderer.renderCompositeImage(base: base, blocks: blocks)
+    }
+
+    private func exportableImage() async throws -> CGImage {
         if isTranslationActive && !intelligenceStore.showingOriginal && !intelligenceStore.blocks.isEmpty {
-            return try TranslationOverlayRenderer.renderCompositeImage(base: sourceImage, blocks: intelligenceStore.blocks)
+            return try await compositeHandler(sourceImage, intelligenceStore.blocks)
         }
         return sourceImage
     }
@@ -710,7 +721,7 @@ public final class PinnedImagePanel: NSPanel {
     public func copyImageAsync() async -> Bool {
         let shouldMarkTranslation = isTranslationActive && !intelligenceStore.showingOriginal && !intelligenceStore.blocks.isEmpty
         do {
-            let image = try exportableImage()
+            let image = try await exportableImage()
             try await copyHandler(image, imageScale)
             lastActionErrorMessage = nil
             (contentView as? PinnedImageContentView)?.showCopySucceeded()
@@ -740,7 +751,7 @@ public final class PinnedImagePanel: NSPanel {
             guard let self else { return }
             let preferences = self.exportPreferencesProvider?() ?? .fallback
             do {
-                let image = try self.exportableImage()
+                let image = try await self.exportableImage()
                 if let saveHandler = self.saveHandler {
                     try await saveHandler(image, scale, preferences)
                 } else if preferences.usesAutoSaveDirectory, let directory = preferences.directoryURL {

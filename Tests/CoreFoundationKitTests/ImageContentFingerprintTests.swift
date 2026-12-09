@@ -208,4 +208,28 @@ struct ImageContentFingerprintTests {
         #expect(!PixelColorSampler.hasLastLock)
         #expect(PixelColorSampler.cacheEntryCount == 0)
     }
+
+    @Test
+    func pixelCacheEnforcesByteBudgetIncludingLastImageAndOversizedBuffers() throws {
+        PixelColorSampler.clearCache()
+        defer { PixelColorSampler.clearCache() }
+
+        let bufferBytes = 4096 * 4096 * 4
+        let imageA = try makeSolidImage(width: 4096, height: 4096, red: 0.9, green: 0.1, blue: 0.1)
+        let imageB = try makeSolidImage(width: 4096, height: 4096, red: 0.1, green: 0.9, blue: 0.1)
+        let imageC = try makeSolidImage(width: 4096, height: 4096, red: 0.1, green: 0.1, blue: 0.9)
+        for image in [imageA, imageB, imageC] {
+            _ = PixelColorSampler.sample(from: image, pixelX: 1, pixelY: 1)
+        }
+        #expect(PixelColorSampler.cacheEntryCount == 2)
+        #expect(PixelColorSampler.cacheByteCount == 2 * bufferBytes)
+
+        PixelColorSampler.clearCache()
+        let oversizedImage = try makeSolidImage(width: 6000, height: 6000, red: 0.1, green: 0.1, blue: 0.9)
+        let oversized = try #require(PixelColorSampler.sample(from: oversizedImage, pixelX: 1, pixelY: 1))
+        #expect(oversized.blue > 200)
+        #expect(PixelColorSampler.cacheEntryCount == 0)
+        #expect(PixelColorSampler.cacheByteCount == 0)
+        #expect(!PixelColorSampler.hasLastLock)
+    }
 }

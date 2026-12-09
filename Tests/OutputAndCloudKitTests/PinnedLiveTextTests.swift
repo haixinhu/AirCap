@@ -1,6 +1,7 @@
 import AppKit
 import CoreFoundationKit
 import CoreGraphics
+import os
 import Testing
 import VisionIntelKit
 @testable import OutputAndCloudKit
@@ -33,7 +34,7 @@ func pinnedPanelTogglesLiveTextAndWindowDragState() throws {
 }
 
 @Test @MainActor
-func pinnedPanelClosesWhenHandingOffToEditor() throws {
+func pinnedPanelClosesWhenHandingOffToEditor() async throws {
     let ctx = try #require(CGContext(
         data: nil,
         width: 160,
@@ -57,6 +58,9 @@ func pinnedPanelClosesWhenHandingOffToEditor() throws {
     let editItem = try #require(menu.items.first(where: { $0.title == "在编辑器中标注" }))
     _ = editItem.target?.perform(editItem.action, with: editItem)
 
+    for _ in 0..<100 where !handedOff {
+        try await Task.sleep(for: .milliseconds(5))
+    }
     #expect(handedOff)
     #expect(!panel.isVisible)
 }
@@ -332,6 +336,44 @@ func translationInspectorPlacesOutsideSmallPinnedWindowWithoutClipping() {
 }
 
 @Test @MainActor
+func pinnedTranslationCopyCompositesOffMainActor() async throws {
+    let context = try #require(CGContext(
+        data: nil,
+        width: 160,
+        height: 100,
+        bitsPerComponent: 8,
+        bytesPerRow: 160 * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    let image = try #require(context.makeImage())
+    let panel = PinnedImagePanel(image: image, scale: 1)
+    defer { panel.close() }
+    panel.intelligenceStore.blocks = [
+        TranslatedTextBlock(
+            sourceText: "Hello",
+            translatedText: "你好",
+            normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.5, height: 0.2),
+            lineCount: 1,
+            backgroundRed: 1,
+            backgroundGreen: 1,
+            backgroundBlue: 1,
+            isDarkBackground: false
+        )
+    ]
+    panel.toggleTranslation()
+
+    let completedOffMain = OSAllocatedUnfairLock(initialState: false)
+    panel.compositeHandler = { image, _ in
+        completedOffMain.withLock { $0 = !Thread.isMainThread }
+        return image
+    }
+    panel.copyHandler = { _, _ in }
+    #expect(await panel.copyImageAsync())
+    #expect(completedOffMain.withLock { $0 })
+}
+
+@Test @MainActor
 func pinnedPanelCopyFailureReportsVisibleErrorAndPreservesRetry() async throws {
     let ctx = try #require(CGContext(
         data: nil,
@@ -388,6 +430,43 @@ private func renderTranslationOffMainActor(base: CGImage, blocks: [TranslatedTex
 }
 
 @Test
+func translationCompositeBenchmark() async throws {
+    let context = try #require(CGContext(
+        data: nil,
+        width: 800,
+        height: 600,
+        bitsPerComponent: 8,
+        bytesPerRow: 800 * 4,
+        space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    context.setFillColor(CGColor(srgbRed: 0.94, green: 0.95, blue: 0.97, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: 800, height: 600))
+    let base = try #require(context.makeImage())
+    let blocks = (0..<6).map { index in
+        TranslatedTextBlock(
+            sourceText: "Source \(index)",
+            translatedText: "第 \(index) 段 translated overlay text 用于测量后台合成",
+            normalizedRect: CGRect(x: 0.08, y: 0.06 + Double(index) * 0.14, width: 0.72, height: 0.09),
+            lineCount: 1,
+            backgroundRed: 0.94,
+            backgroundGreen: 0.95,
+            backgroundBlue: 0.97,
+            isDarkBackground: false,
+            isComplexBackground: index.isMultiple(of: 2)
+        )
+    }
+
+    let start = ContinuousClock.now
+    for _ in 0..<24 {
+        _ = try TranslationOverlayRenderer.renderCompositeImage(base: base, blocks: blocks)
+    }
+    let elapsed = start.duration(to: .now)
+    let milliseconds = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
+    print(String(format: "[benchmark] translation.composite 800x600x6 blocks=%.3fms/frame", milliseconds / 24))
+}
+
+@Test
 func translationCompositeRendersSafelyFromConcurrentBackgroundActor() async throws {
     let ctx = try #require(CGContext(
         data: nil,
@@ -415,4 +494,15 @@ func translationCompositeRendersSafelyFromConcurrentBackgroundActor() async thro
 
     let composited = try await renderTranslationOffMainActor(base: base, blocks: [block])
     #expect(composited.width == 240 && composited.height == 160)
+
+    try await withThrowingTaskGroup(of: CGImage.self) { group in
+        for _ in 0..<12 {
+            group.addTask {
+                try await renderTranslationOffMainActor(base: base, blocks: [block])
+            }
+        }
+        for try await image in group {
+            #expect(image.width == 240 && image.height == 160)
+        }
+    }
 }

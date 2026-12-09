@@ -64,9 +64,9 @@ struct EditorView: View {
                 }.help("实况选字与原图翻译（默认进入原文选字）")
             }
             ToolbarItemGroup(placement: .primaryAction) {
-                Button { Task { await captureStore.pinCurrentImage() } } label: { Label("置顶贴图", systemImage: "pin") }.disabled(!captureStore.canCopyOrSave).help("置顶贴图")
+                Button { Task { await captureStore.pinCurrentImage() } } label: { Label("置顶贴图", systemImage: "pin") }.disabled(!captureStore.canPerformOutput).help("置顶贴图")
                 Button { Task { await captureStore.saveImage() } } label: { Label("保存 \(saveFormatLabel)", systemImage: "square.and.arrow.down") }
-                    .disabled(!captureStore.canCopyOrSave).help("保存 \(saveFormatLabel)… (⌘S)")
+                    .disabled(!captureStore.canPerformOutput).help("保存 \(saveFormatLabel)… (⌘S)")
                     .modifier(ConditionalShortcut(active: !store.isEditingTextInput, key: "s", modifiers: .command))
             }
             ToolbarItem(placement: .confirmationAction) {
@@ -80,7 +80,7 @@ struct EditorView: View {
                     Label("复制", systemImage: copyFeedback ? "checkmark.circle.fill" : "checkmark")
                 }
                 .buttonStyle(.glassProminent).tint(copyFeedback ? .green : .accentColor)
-                .disabled(!captureStore.canCopyOrSave).help("复制图片到剪贴板 (⌘C)")
+                .disabled(!captureStore.canPerformOutput).help("复制图片到剪贴板 (⌘C)")
                 .modifier(ConditionalShortcut(active: !store.shouldYieldCopyShortcut, key: "c", modifiers: .command))
             }
         }
