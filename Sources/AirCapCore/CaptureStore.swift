@@ -293,12 +293,18 @@ public final class CaptureStore: ObservableObject {
             return false
         }
     }
+    private func failedOutput(_ message: String) -> CaptureOutputResult {
+        status = message
+        editor?.errorMessage = message
+        return .failed(message)
+    }
+
     @discardableResult
     func saveImage() async -> CaptureOutputResult {
         status = "正在准备保存图片"
         do {
             guard let out = try await outputImage() else {
-                return .failed("保存失败：没有可导出的图片")
+                return failedOutput("保存失败：没有可导出的图片")
             }
             if let saveImageHandler {
                 try await saveImageHandler(out.image, out.scale)
@@ -339,7 +345,7 @@ public final class CaptureStore: ObservableObject {
             status = "已取消保存"
             return .cancelled
         } catch {
-            return .failed("保存失败：\(error.localizedDescription)")
+            return failedOutput("保存失败：\(error.localizedDescription)")
         }
     }
 
@@ -348,7 +354,7 @@ public final class CaptureStore: ObservableObject {
         status = "正在后台合成并置顶图片"
         do {
             guard let out = try await outputImage() else {
-                return .failed("置顶失败：没有可导出的图片")
+                return failedOutput("置顶失败：没有可导出的图片")
             }
             if let pinImageHandler {
                 try await pinImageHandler(out.image, out.scale)
@@ -361,7 +367,7 @@ public final class CaptureStore: ObservableObject {
             status = "已置顶编辑后的图片；双击或点左上角 × 关闭，右键更多操作"
             return .pinned
         } catch {
-            return .failed("置顶失败：\(error.localizedDescription)")
+            return failedOutput("置顶失败：\(error.localizedDescription)")
         }
     }
 

@@ -186,8 +186,11 @@ private struct OverlaySplitMix64 {
     private var state: UInt64
     init(seed: UInt64) { state = seed }
     mutating func nextUInt64() -> UInt64 {
-        state &+= 0x9E3779B97F4A7C15; var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9; z = (z ^ (z >> 27)) &* 0x94D049BB133111EB; return z ^ (z >> 31)
+        state &+= 0x9E3779B97F4A7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        return z ^ (z >> 31)
     }
     mutating func nextDouble(in range: ClosedRange<Double>) -> Double {
         range.lowerBound + (Double(nextUInt64() >> 11) / Double(1 << 53)) * (range.upperBound - range.lowerBound)
@@ -243,8 +246,10 @@ func property12_translationOverlayWCAGContainmentAndSpeedup() throws {
     // Horizontal gradient sampling accuracy
     let gW = 160, gH = 80
     let gCtx = try #require(CGContext(data: nil, width: gW, height: gH, bitsPerComponent: 8, bytesPerRow: gW * 4, space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-    gCtx.setFillColor(red: 0.1, green: 0.2, blue: 0.3, alpha: 1); gCtx.fill(CGRect(x: 0, y: 0, width: gW / 2, height: gH))
-    gCtx.setFillColor(red: 0.85, green: 0.90, blue: 0.95, alpha: 1); gCtx.fill(CGRect(x: gW / 2, y: 0, width: gW / 2, height: gH))
+    gCtx.setFillColor(red: 0.1, green: 0.2, blue: 0.3, alpha: 1)
+    gCtx.fill(CGRect(x: 0, y: 0, width: gW / 2, height: gH))
+    gCtx.setFillColor(red: 0.85, green: 0.90, blue: 0.95, alpha: 1)
+    gCtx.fill(CGRect(x: gW / 2, y: 0, width: gW / 2, height: gH))
     let gradImg = try #require(gCtx.makeImage())
     let surf = TranslationOverlayRenderer.sampleBlockSurface(image: gradImg, normalizedRect: CGRect(x: 0.1, y: 0.2, width: 0.8, height: 0.6))
     #expect(surf.isHorizontal == true)
@@ -279,7 +284,8 @@ func property13_intelligenceStoreGenerationResetIsolation() async throws {
         data: nil, width: 200, height: 80, bitsPerComponent: 8, bytesPerRow: 200 * 4,
         space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
     ))
-    ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1); ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 80))
+    ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 80))
     let blankImg = try #require(ctx.makeImage())
     let store = ImageIntelligenceStore()
 
@@ -359,9 +365,11 @@ func pinnedPanelCopyFailureReportsVisibleErrorAndPreservesRetry() async throws {
     }
     let failed = await panel.copyImageAsync()
     #expect(!failed)
-    #expect(panel.lastCopyErrorMessage?.contains("复制失败") == true)
+    #expect(panel.lastActionErrorMessage?.contains("复制失败") == true)
     #expect(panel.intelligenceStore.errorMessage?.contains("复制失败") == true)
     #expect(panel.intelligenceStore.lastCopiedKind == nil)
+    let content = try #require(panel.contentView as? PinnedImageContentView)
+    #expect(content.actionFeedbackTitle == "复制失败")
 
     var copiedPixels: (Int, Int)?
     panel.copyHandler = { img, _ in
@@ -369,7 +377,7 @@ func pinnedPanelCopyFailureReportsVisibleErrorAndPreservesRetry() async throws {
     }
     let succeeded = await panel.copyImageAsync()
     #expect(succeeded)
-    #expect(panel.lastCopyErrorMessage == nil)
+    #expect(panel.lastActionErrorMessage == nil)
     #expect(panel.intelligenceStore.lastCopiedKind == .translatedImage)
     #expect(copiedPixels?.0 == 160 && copiedPixels?.1 == 100)
 }

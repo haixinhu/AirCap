@@ -113,6 +113,46 @@ extension UIInvariantTests {
     }
 
     @Test
+    func directEditorSaveFailureUpdatesStatusAndAlert() async throws {
+        defer { cleanUp() }
+        let editor = EditorStore(document: AnnotationDocument(image: try makeOutputResultImage(), scale: 2))
+        CaptureStore.shared.editor = editor
+        CaptureStore.shared.canCopyOrSave = true
+        CaptureStore.shared.saveImageHandler = { _, _ in
+            throw ImageOutputError.compositionFailed
+        }
+
+        guard case .failed(let message) = await CaptureStore.shared.saveImage() else {
+            Issue.record("保存失败没有返回 .failed")
+            return
+        }
+        #expect(CaptureStore.shared.status == message)
+        #expect(editor.errorMessage == message)
+        #expect(message.contains("保存失败"))
+        #expect(CaptureStore.shared.editor === editor)
+    }
+
+    @Test
+    func directEditorPinFailureUpdatesStatusAndAlert() async throws {
+        defer { cleanUp() }
+        let editor = EditorStore(document: AnnotationDocument(image: try makeOutputResultImage(), scale: 2))
+        CaptureStore.shared.editor = editor
+        CaptureStore.shared.canCopyOrSave = true
+        CaptureStore.shared.pinImageHandler = { _, _ in
+            throw ImageOutputError.compositionFailed
+        }
+
+        guard case .failed(let message) = await CaptureStore.shared.pinCurrentImage() else {
+            Issue.record("置顶失败没有返回 .failed")
+            return
+        }
+        #expect(CaptureStore.shared.status == message)
+        #expect(editor.errorMessage == message)
+        #expect(message.contains("置顶失败"))
+        #expect(CaptureStore.shared.editor === editor)
+    }
+
+    @Test
     func saveFormatLabelsTrackPreferences() throws {
         let preferences = AppPreferences.shared
         let original = preferences.exportFormat

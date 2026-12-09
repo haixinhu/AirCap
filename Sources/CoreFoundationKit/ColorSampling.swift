@@ -57,44 +57,89 @@ public enum PixelColorSampler {
         }
     }
 
-    private static let bufferCache = LRUCache<CGImageContentFingerprint, SRGBPixelBuffer>(capacity: 8)
-    private static let lastLock = OSAllocatedUnfairLock<(image: CGImage, buffer: SRGBPixelBuffer)?>(initialState: nil)
-    internal static let decodeHookLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+    private struct CacheState {
+        var entries: [CGImageContentFingerprint: SRGBPixelBuffer] = [:]
+        var order: [CGImageContentFingerprint] = []
+        var generation: UInt64 = 0
+        var last: (image: CGImage, buffer: SRGBPixelBuffer)?
+    }
 
-    public static var cacheEntryCount: Int { bufferCache.count }
-    internal static var hasLastLock: Bool { lastLock.withLock { $0 != nil } }
+    private static let cacheLock = OSAllocatedUnfairLock(initialState: CacheState())
+    internal static let decodeHookLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+    internal static let cacheCommitHookLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+
+    public static var cacheEntryCount: Int { cacheLock.withLock { $0.entries.count } }
+    internal static var hasLastLock: Bool { cacheLock.withLock { $0.last != nil } }
 
     public static func clearCache() {
-        lastLock.withLock { $0 = nil }
-        bufferCache.removeAll()
+        cacheLock.withLock { state in
+            state.last = nil
+            state.entries.removeAll(keepingCapacity: false)
+            state.order.removeAll(keepingCapacity: false)
+            state.generation &+= 1
+        }
+    }
+
+    private static func touch(_ key: CGImageContentFingerprint, in state: inout CacheState) {
+        if let index = state.order.firstIndex(of: key) {
+            state.order.remove(at: index)
+        }
+        state.order.append(key)
+    }
+
+    @inline(__always)
+    private static func color(
+        in buffer: SRGBPixelBuffer,
+        pixelX: Int,
+        pixelY: Int
+    ) -> SampledPixelColor {
+        let x = min(max(0, pixelX), buffer.width - 1)
+        let y = min(max(0, pixelY), buffer.height - 1)
+        let index = (y &* buffer.width &+ x) &* 4
+        return SampledPixelColor(
+            red: buffer.pixels[index],
+            green: buffer.pixels[index + 1],
+            blue: buffer.pixels[index + 2]
+        )
     }
 
     public static func sample(from image: CGImage, pixelX: Int, pixelY: Int) -> SampledPixelColor? {
-        if let hit = lastLock.withLock({ $0 }), hit.image === image {
-            let bw = hit.buffer.width
-            let bh = hit.buffer.height
-            let cx = pixelX < 0 ? 0 : (pixelX >= bw ? bw - 1 : pixelX)
-            let cy = pixelY < 0 ? 0 : (pixelY >= bh ? bh - 1 : pixelY)
-            let idx = (cy &* bw &+ cx) &* 4
-            let px = hit.buffer.pixels
-            return SampledPixelColor(red: px[idx], green: px[idx + 1], blue: px[idx + 2])
+        if let buffer = cacheLock.withLock({ state -> SRGBPixelBuffer? in
+            guard let last = state.last, last.image === image else { return nil }
+            return last.buffer
+        }) {
+            return color(in: buffer, pixelX: pixelX, pixelY: pixelY)
         }
-        let w = image.width
-        let h = image.height
-        guard w > 0, h > 0 else { return nil }
-        let clampedX = pixelX < 0 ? 0 : (pixelX >= w ? w - 1 : pixelX)
-        let clampedY = pixelY < 0 ? 0 : (pixelY >= h ? h - 1 : pixelY)
-        let key = CGImageContentFingerprint.forSession(image)
-        let startGen = bufferCache.generation
 
-        if let buffer = bufferCache.getOrInsert(key, produce: { decodeBuffer(for: image) }) {
-            if bufferCache.generation == startGen {
-                lastLock.withLock { $0 = (image, buffer) }
+        guard image.width > 0, image.height > 0 else { return nil }
+        let key = CGImageContentFingerprint.forSession(image)
+        let lookup: (buffer: SRGBPixelBuffer?, generation: UInt64) = cacheLock.withLock { state in
+            if let buffer = state.entries[key] {
+                touch(key, in: &state)
+                state.last = (image, buffer)
+                return (buffer, state.generation)
             }
-            let idx = (clampedY &* buffer.width &+ clampedX) &* 4
-            return SampledPixelColor(red: buffer.pixels[idx], green: buffer.pixels[idx + 1], blue: buffer.pixels[idx + 2])
+            return (nil, state.generation)
         }
-        return sampleUncached(from: image, pixelX: clampedX, pixelY: clampedY)
+        if let buffer = lookup.buffer {
+            return color(in: buffer, pixelX: pixelX, pixelY: pixelY)
+        }
+
+        guard let buffer = decodeBuffer(for: image) else {
+            return sampleUncached(from: image, pixelX: pixelX, pixelY: pixelY)
+        }
+        cacheLock.withLock { state in
+            cacheCommitHookLock.withLock { $0 }?()
+            guard state.generation == lookup.generation else { return }
+            state.entries[key] = buffer
+            touch(key, in: &state)
+            state.last = (image, buffer)
+            while state.order.count > 8 {
+                let oldest = state.order.removeFirst()
+                state.entries.removeValue(forKey: oldest)
+            }
+        }
+        return color(in: buffer, pixelX: pixelX, pixelY: pixelY)
     }
 
     public static func sampleUncached(from image: CGImage, pixelX: Int, pixelY: Int) -> SampledPixelColor? {

@@ -51,15 +51,15 @@ public struct PinnedImageState: Sendable, Equatable {
 }
 
 @MainActor
-private final class PinnedHUDModel: ObservableObject {
-    enum CopyFeedbackState: Equatable {
+final class PinnedHUDModel: ObservableObject {
+    enum ActionFeedbackState: Equatable {
         case idle
         case copied
-        case failed(String)
+        case failed(title: String, message: String)
     }
 
     @Published var isIntelligenceActive = false
-    @Published var copyFeedback: CopyFeedbackState = .idle
+    @Published var actionFeedback: ActionFeedbackState = .idle
 }
 
 private struct PinnedOverlayHUDView: View {
@@ -69,7 +69,7 @@ private struct PinnedOverlayHUDView: View {
     let onCopy: () -> Void
 
     private var copySymbol: String {
-        switch model.copyFeedback {
+        switch model.actionFeedback {
         case .idle: "doc.on.doc"
         case .copied: "checkmark"
         case .failed: "exclamationmark.triangle.fill"
@@ -77,15 +77,15 @@ private struct PinnedOverlayHUDView: View {
     }
 
     private var copyHelp: String {
-        switch model.copyFeedback {
+        switch model.actionFeedback {
         case .idle: "复制图片 (⌘C)"
         case .copied: "已复制"
-        case .failed(let message): message
+        case .failed(_, let message): message
         }
     }
 
     private var copyTint: Color? {
-        switch model.copyFeedback {
+        switch model.actionFeedback {
         case .idle: nil
         case .copied: .green
         case .failed: .red
@@ -124,8 +124,8 @@ private struct PinnedOverlayHUDView: View {
                 iconSize: 11.5,
                 action: onCopy
             )
-            if case .failed = model.copyFeedback {
-                Text("复制失败")
+            if case .failed(let title, _) = model.actionFeedback {
+                Text(title)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.red)
                     .padding(.horizontal, 5)
@@ -139,9 +139,16 @@ private struct PinnedOverlayHUDView: View {
     }
 }
 
-private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDelegate {
+final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDelegate {
     enum Action { case copy, save, resetZoom, resetOpacity, toggleIntelligence, toggleLiveText, toggleTranslation, openEditor, close, closeAll }
     enum ResizeEdge { case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left }
+
+    var actionFeedbackTitle: String? {
+        if case .failed(let title, _) = hudModel.actionFeedback {
+            return title
+        }
+        return nil
+    }
 
     private let image: NSImage
     private let cgImage: CGImage
@@ -158,7 +165,7 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     private var hoveredResizeEdge: ResizeEdge?, activeResizeEdge: ResizeEdge?
     private var resizeStartMouse: NSPoint = .zero, resizeStartFrame: NSRect = .zero
     private var isPointerInside = false
-    private var copyFeedbackTask: Task<Void, Never>?
+    private var actionFeedbackTask: Task<Void, Never>?
     private(set) var isLiveTextActive = false
     private(set) var isTranslationActive = false
 
@@ -436,24 +443,32 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     }
 
     func showCopySucceeded() {
-        scheduleCopyFeedback(.copied, duration: .seconds(1.1))
+        scheduleActionFeedback(.copied, duration: .seconds(1.1))
     }
 
     func showCopyFailed(_ message: String) {
+        showActionFailed(title: "复制失败", message: message)
+    }
+
+    func showSaveFailed(_ message: String) {
+        showActionFailed(title: "保存失败", message: message)
+    }
+
+    private func showActionFailed(title: String, message: String) {
         NSAnimationContext.runAnimationGroup {
             $0.duration = 0.12
             overlayHUDHost.animator().alphaValue = 1
         }
-        scheduleCopyFeedback(.failed(message), duration: .seconds(2.2))
+        scheduleActionFeedback(.failed(title: title, message: message), duration: .seconds(2.2))
     }
 
-    private func scheduleCopyFeedback(_ state: PinnedHUDModel.CopyFeedbackState, duration: Duration) {
-        copyFeedbackTask?.cancel()
-        hudModel.copyFeedback = state
-        copyFeedbackTask = Task { @MainActor [weak self] in
+    private func scheduleActionFeedback(_ state: PinnedHUDModel.ActionFeedbackState, duration: Duration) {
+        actionFeedbackTask?.cancel()
+        hudModel.actionFeedback = state
+        actionFeedbackTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: duration)
             guard !Task.isCancelled, let self else { return }
-            self.hudModel.copyFeedback = .idle
+            self.hudModel.actionFeedback = .idle
             if !self.isPointerInside && !self.isLiveTextActive && !self.isTranslationActive {
                 self.fadeOutOverlayHUD()
             }
@@ -487,7 +502,7 @@ public final class PinnedImagePanel: NSPanel {
     private let initialMode: PinnedInitialMode
     private var childBarPanel: NSPanel?
     private var cancellables: Set<AnyCancellable> = []
-    public private(set) var lastCopyErrorMessage: String?
+    public private(set) var lastActionErrorMessage: String?
     var copyHandler: @MainActor (CGImage, Double) async throws -> Void = { image, scale in
         try await ImageOutputService.copyToPasteboard(image: image, scale: scale)
     }
@@ -697,7 +712,7 @@ public final class PinnedImagePanel: NSPanel {
         do {
             let image = try exportableImage()
             try await copyHandler(image, imageScale)
-            lastCopyErrorMessage = nil
+            lastActionErrorMessage = nil
             (contentView as? PinnedImageContentView)?.showCopySucceeded()
             if shouldMarkTranslation {
                 intelligenceStore.markTranslatedImageCopied()
@@ -705,7 +720,7 @@ public final class PinnedImagePanel: NSPanel {
             return true
         } catch {
             let message = "复制失败：\(error.localizedDescription)"
-            lastCopyErrorMessage = message
+            lastActionErrorMessage = message
             intelligenceStore.errorMessage = message
             (contentView as? PinnedImageContentView)?.showCopyFailed(message)
             NSSound.beep()
@@ -747,14 +762,14 @@ public final class PinnedImagePanel: NSPanel {
                         initialDirectory: preferences.directoryURL
                     )
                 }
-                self.lastCopyErrorMessage = nil
+                self.lastActionErrorMessage = nil
             } catch ImageOutputError.saveCancelled {
                 return
             } catch {
                 let message = "保存失败：\(error.localizedDescription)"
-                self.lastCopyErrorMessage = message
+                self.lastActionErrorMessage = message
                 self.intelligenceStore.errorMessage = message
-                (self.contentView as? PinnedImageContentView)?.showCopyFailed(message)
+                (self.contentView as? PinnedImageContentView)?.showSaveFailed(message)
                 NSSound.beep()
             }
         }

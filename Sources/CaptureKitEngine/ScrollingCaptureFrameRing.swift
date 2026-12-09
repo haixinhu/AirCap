@@ -14,11 +14,12 @@ public struct ScrollingBufferPoolStats: Sendable, Equatable {
 
 public enum ScrollingFrameBufferError: Error {
     case bufferReleased
+    case bufferUnavailable
 }
 
 public final class PooledBGRABuffer: @unchecked Sendable {
     public let byteCount: Int
-    public let pointer: UnsafeMutableRawPointer
+    let pointer: UnsafeMutableRawPointer
     private let epoch: UInt64
     private weak var pool: ScrollingFrameBufferPool?
 
@@ -42,6 +43,16 @@ public final class PooledBGRABuffer: @unchecked Sendable {
     }
 
     public func withBytes<R>(bytesPerRow: Int, _ body: (UnsafeRawPointer, Int) throws -> R) throws -> R {
+        try withBorrowedPointer { pointer in
+            try body(UnsafeRawPointer(pointer), bytesPerRow)
+        }
+    }
+
+    public func withMutableBytes<R>(_ body: (UnsafeMutableRawPointer) throws -> R) throws -> R {
+        try withBorrowedPointer(body)
+    }
+
+    private func withBorrowedPointer<R>(_ body: (UnsafeMutableRawPointer) throws -> R) throws -> R {
         try stateLock.withLock { state in
             guard !state.isReleased else {
                 throw ScrollingFrameBufferError.bufferReleased
@@ -49,7 +60,7 @@ public final class PooledBGRABuffer: @unchecked Sendable {
             state.activeBorrows += 1
         }
         defer { finishBorrow() }
-        return try body(pointer, bytesPerRow)
+        return try body(pointer)
     }
 
     public func release() {
@@ -201,9 +212,26 @@ public final class ScrollingFrameBufferPool: @unchecked Sendable {
 
 public final class UncheckedPixelBufferBox: @unchecked Sendable {
     public let pixelBuffer: CVPixelBuffer
+    let lockBaseAddress: @Sendable (CVPixelBuffer, CVPixelBufferLockFlags) -> CVReturn
+    let unlockBaseAddress: @Sendable (CVPixelBuffer, CVPixelBufferLockFlags) -> CVReturn
+    let baseAddress: @Sendable (CVPixelBuffer) -> UnsafeMutableRawPointer?
 
     public init(_ pixelBuffer: CVPixelBuffer) {
         self.pixelBuffer = pixelBuffer
+        lockBaseAddress = { CVPixelBufferLockBaseAddress($0, $1) }
+        unlockBaseAddress = { CVPixelBufferUnlockBaseAddress($0, $1) }
+        baseAddress = { CVPixelBufferGetBaseAddress($0) }
+    }
+
+    init(
+        _ pixelBuffer: CVPixelBuffer,
+        lockBaseAddress: @escaping @Sendable (CVPixelBuffer, CVPixelBufferLockFlags) -> CVReturn,
+        baseAddress: @escaping @Sendable (CVPixelBuffer) -> UnsafeMutableRawPointer?
+    ) {
+        self.pixelBuffer = pixelBuffer
+        self.lockBaseAddress = lockBaseAddress
+        unlockBaseAddress = { CVPixelBufferUnlockBaseAddress($0, $1) }
+        self.baseAddress = baseAddress
     }
 }
 
@@ -244,21 +272,40 @@ public struct ScrollingCapturedFrame: Sendable {
     }
 
     public func withBGRABytes<R>(_ body: (UnsafeRawPointer, Int) throws -> R) throws -> R {
+        guard width > 0, height > 0, bytesPerRow > 0, width <= Int.max / 4, height <= Int.max / bytesPerRow else {
+            throw ScrollingFrameBufferError.bufferUnavailable
+        }
+        let requiredByteCount = bytesPerRow * height
+        guard bytesPerRow >= width * 4 else {
+            throw ScrollingFrameBufferError.bufferUnavailable
+        }
+
         if let pooledBuffer {
+            guard pooledBuffer.byteCount >= requiredByteCount else {
+                throw ScrollingFrameBufferError.bufferUnavailable
+            }
             return try pooledBuffer.withBytes(bytesPerRow: bytesPerRow, body)
         }
-        if let pb = pixelBufferBox?.pixelBuffer {
-            if CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess {
-                defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-                if let base = CVPixelBufferGetBaseAddress(pb) {
-                    return try body(base, CVPixelBufferGetBytesPerRow(pb))
-                }
+        if let pixelBufferBox {
+            let pb = pixelBufferBox.pixelBuffer
+            guard pixelBufferBox.lockBaseAddress(pb, .readOnly) == kCVReturnSuccess else {
+                throw ScrollingFrameBufferError.bufferUnavailable
             }
+            defer { _ = pixelBufferBox.unlockBaseAddress(pb, .readOnly) }
+            guard let base = pixelBufferBox.baseAddress(pb),
+                  CVPixelBufferGetWidth(pb) >= width,
+                  CVPixelBufferGetHeight(pb) >= height,
+                  CVPixelBufferGetBytesPerRow(pb) >= width * 4 else {
+                throw ScrollingFrameBufferError.bufferUnavailable
+            }
+            return try body(base, CVPixelBufferGetBytesPerRow(pb))
+        }
+        guard bgraPixels.count >= requiredByteCount else {
+            throw ScrollingFrameBufferError.bufferUnavailable
         }
         return try bgraPixels.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else {
-                let empty: [UInt8] = [0]
-                return try empty.withUnsafeBytes { try body($0.baseAddress!, bytesPerRow) }
+                throw ScrollingFrameBufferError.bufferUnavailable
             }
             return try body(base, bytesPerRow)
         }

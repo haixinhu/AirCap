@@ -201,13 +201,14 @@ func curvedArrowResizeHandlesNegativeWidthAndHeightWhilePreservingAnchor() throw
     #expect(abs(straightWestOvershot.bounds.maxX - 200) < 1e-6)
 }
 
-
 @Test
 func horizontalStraightArrowCrossesOppositeEdgeWithoutCollapsingOrFlipping() {
     let arrow = Annotation(kind: .arrow, start: CGPoint(x: 40, y: 100), end: CGPoint(x: 140, y: 100))
     let crossed = AnnotationResizeGeometry.resize(arrow, handle: .east, to: CGPoint(x: 0, y: 100))
 
     #expect(crossed.bounds.width == 4)
+    #expect(crossed.bounds.minX == 40)
+    #expect(crossed.bounds.maxX == 44)
     #expect(crossed.start.x < crossed.end.x)
     #expect(crossed.start.y == crossed.end.y)
 
@@ -222,6 +223,8 @@ func verticalStraightArrowCrossesOppositeEdgeWithoutCollapsingOrFlipping() {
     let crossed = AnnotationResizeGeometry.resize(arrow, handle: .south, to: CGPoint(x: 100, y: 0))
 
     #expect(crossed.bounds.height == 4)
+    #expect(crossed.bounds.minY == 40)
+    #expect(crossed.bounds.maxY == 44)
     #expect(crossed.start.y < crossed.end.y)
     #expect(crossed.start.x == crossed.end.x)
 
@@ -237,6 +240,8 @@ func diagonalStraightArrowCrossesBothEdgesWithoutCollapsingOrFlipping() {
 
     #expect(crossed.bounds.width == 4)
     #expect(crossed.bounds.height == 4)
+    #expect(crossed.bounds.minX == 40)
+    #expect(crossed.bounds.minY == 40)
     #expect(crossed.start.x < crossed.end.x)
     #expect(crossed.start.y > crossed.end.y)
 
@@ -244,4 +249,26 @@ func diagonalStraightArrowCrossesBothEdgesWithoutCollapsingOrFlipping() {
     #expect(restored.end.x == 160)
     #expect(restored.start.x < restored.end.x)
     #expect(restored.start.y > restored.end.y)
+}
+
+@Test
+func straightArrowCrossingPreservesWestAndNorthAnchorsWithoutFlipping() {
+    let horizontal = Annotation(kind: .arrow, start: CGPoint(x: 40, y: 100), end: CGPoint(x: 140, y: 100))
+    let westCrossed = AnnotationResizeGeometry.resize(horizontal, handle: .west, to: CGPoint(x: 200, y: 100))
+    #expect(westCrossed.bounds.minX == 136)
+    #expect(westCrossed.bounds.maxX == 140)
+    #expect(westCrossed.start.x < westCrossed.end.x)
+
+    let vertical = Annotation(kind: .arrow, start: CGPoint(x: 100, y: 40), end: CGPoint(x: 100, y: 140))
+    let northCrossed = AnnotationResizeGeometry.resize(vertical, handle: .north, to: CGPoint(x: 100, y: 200))
+    #expect(northCrossed.bounds.minY == 136)
+    #expect(northCrossed.bounds.maxY == 140)
+    #expect(northCrossed.start.y < northCrossed.end.y)
+
+    let diagonal = Annotation(kind: .arrow, start: CGPoint(x: 40, y: 100), end: CGPoint(x: 140, y: 40))
+    let northWestCrossed = AnnotationResizeGeometry.resize(diagonal, handle: .northWest, to: CGPoint(x: 200, y: 200))
+    #expect(northWestCrossed.bounds.maxX == 140)
+    #expect(northWestCrossed.bounds.maxY == 100)
+    #expect(northWestCrossed.start.x < northWestCrossed.end.x)
+    #expect(northWestCrossed.start.y > northWestCrossed.end.y)
 }

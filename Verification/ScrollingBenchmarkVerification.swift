@@ -50,7 +50,10 @@ extension CaptureStore {
             // Suite 4: Fast scroll (420-680 px/frame across 1600x9800)
             let fastOffsets = [0, 480, 1020, 1600, 2220, 2860, 3500, 4120, 4760, 5400, 6040, 6680, 7300, 7900, 8400]
             let fastRes = try await runBGRASession(master: normalMaster, offsets: fastOffsets, viewportH: vpH)
-            let hasFalseTooFast = fastRes.statuses.contains { if case .tooFast = $0 { return true }; return false }
+            let hasFalseTooFast = fastRes.statuses.contains {
+                if case .tooFast = $0 { return true }
+                return false
+            }
             guard !hasFalseTooFast,
                   abs(fastRes.stitched.height - totalH) <= 2,
                   try meanAbsoluteError(fastRes.stitched, normalMaster, insetX: 32) < 2.5 else {
@@ -238,8 +241,12 @@ extension CaptureStore {
         for (idx, data) in rawSlices.enumerated() {
             let t0 = ContinuousClock.now
             guard let buf = pool.acquire(byteCount: bprTight * viewportH) else { throw ScrollingBenchmarkError.frameGenerationFailed }
-            data.withUnsafeBytes { raw in
-                if let src = raw.baseAddress { memcpy(buf.pointer, src, bprTight * viewportH) }
+            try buf.withMutableBytes { destination in
+                data.withUnsafeBytes { raw in
+                    if let src = raw.baseAddress {
+                        memcpy(destination, src, bprTight * viewportH)
+                    }
+                }
             }
             let frame = ScrollingCapturedFrame(
                 sequence: UInt64(idx + 1), timestampSeconds: Double(idx) * 0.016,

@@ -171,4 +171,41 @@ struct ImageContentFingerprintTests {
 
         #expect(!PixelColorSampler.hasLastLock)
     }
+
+    @Test
+    func clearCacheRacingCacheCommitCannotResurrectImage() async throws {
+        PixelColorSampler.clearCache()
+        defer {
+            PixelColorSampler.cacheCommitHookLock.withLock { $0 = nil }
+            PixelColorSampler.clearCache()
+        }
+
+        let commitStarted = OSAllocatedUnfairLock(initialState: false)
+        let allowCommit = DispatchSemaphore(value: 0)
+        PixelColorSampler.cacheCommitHookLock.withLock {
+            $0 = {
+                commitStarted.withLock { $0 = true }
+                allowCommit.wait()
+            }
+        }
+
+        let image = try makeSolidImage(width: 64, height: 64, red: 0.3, green: 0.4, blue: 0.5)
+        let sampleTask = Task {
+            PixelColorSampler.sample(from: image, pixelX: 1, pixelY: 1)
+        }
+        while !commitStarted.withLock({ $0 }) {
+            await Task.yield()
+        }
+
+        let clearTask = Task {
+            PixelColorSampler.clearCache()
+        }
+        await Task.yield()
+        allowCommit.signal()
+        _ = await sampleTask.value
+        await clearTask.value
+
+        #expect(!PixelColorSampler.hasLastLock)
+        #expect(PixelColorSampler.cacheEntryCount == 0)
+    }
 }

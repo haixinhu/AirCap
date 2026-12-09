@@ -128,8 +128,14 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
         guard let srcBase = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
         let srcBPR = CVPixelBufferGetBytesPerRow(pixelBuffer), tightBPR = width * 4
         guard srcBPR >= tightBPR, let pooled = pool.acquire(byteCount: tightBPR * height) else { return nil }
-        copyTightBGRA(from: srcBase, srcBytesPerRow: srcBPR, into: pooled.pointer, width: width, height: height)
-        return (pooled, width, height, tightBPR)
+        do {
+            try pooled.withMutableBytes { destination in
+                copyTightBGRA(from: srcBase, srcBytesPerRow: srcBPR, into: destination, width: width, height: height)
+            }
+            return (pooled, width, height, tightBPR)
+        } catch {
+            return nil
+        }
     }
 
     public static func extractTightBGRA(from pixelBuffer: CVPixelBuffer) -> (data: Data, width: Int, height: Int, bytesPerRow: Int)? {

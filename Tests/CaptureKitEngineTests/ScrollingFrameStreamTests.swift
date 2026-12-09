@@ -542,12 +542,13 @@ func bufferPoolResetsBorrowCountAcrossResizesAndRejectsStaleEpochRecycles() thro
     #expect(pool.stats.borrowedCount == 0 && pool.stats.availableCount == 1)
 }
 
-
 @Test
 func pooledBufferDefersRecycleUntilAllActiveReadsFinish() async throws {
     let pool = ScrollingFrameBufferPool(capacity: 1)
     let buffer = try #require(pool.acquire(byteCount: 64))
-    buffer.pointer.assumingMemoryBound(to: UInt8.self).pointee = 0x42
+    try buffer.withMutableBytes { pointer in
+        pointer.assumingMemoryBound(to: UInt8.self).pointee = 0x42
+    }
 
     let entered = OSAllocatedUnfairLock(initialState: false)
     let allowExit = DispatchSemaphore(value: 0)
@@ -587,4 +588,82 @@ func pooledBufferRejectsReadsAfterRelease() throws {
             pointer.load(as: UInt8.self)
         }
     }
+}
+
+@Test
+func capturedFrameRejectsTruncatedDataAndInsufficientPooledStorage() throws {
+    let truncated = ScrollingCapturedFrame(
+        sequence: 1,
+        timestampSeconds: 0,
+        width: 16,
+        height: 16,
+        bytesPerRow: 64,
+        scale: 1,
+        bgraPixels: Data(count: 63)
+    )
+    #expect(throws: ScrollingFrameBufferError.bufferUnavailable) {
+        try truncated.withBGRABytes { _, _ in
+            Issue.record("短数据不应进入像素读取闭包")
+        }
+    }
+
+    let pool = ScrollingFrameBufferPool(capacity: 1)
+    let buffer = try #require(pool.acquire(byteCount: 64))
+    defer { buffer.release() }
+    let insufficient = ScrollingCapturedFrame(
+        sequence: 2,
+        timestampSeconds: 0,
+        width: 16,
+        height: 16,
+        bytesPerRow: 64,
+        scale: 1,
+        bgraPixels: Data(),
+        pooledBuffer: buffer
+    )
+    #expect(throws: ScrollingFrameBufferError.bufferUnavailable) {
+        try insufficient.withBGRABytes { _, _ in
+            Issue.record("容量不足的池化帧不应进入像素读取闭包")
+        }
+    }
+}
+
+@Test
+func capturedFrameRejectsPixelBufferLockFailureAndNilBaseAddress() throws {
+    var pixelBuffer: CVPixelBuffer?
+    #expect(CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        16,
+        16,
+        kCVPixelFormatType_32BGRA,
+        nil,
+        &pixelBuffer
+    ) == kCVReturnSuccess)
+    let pb = try #require(pixelBuffer)
+
+    func expectUnavailable(box: UncheckedPixelBufferBox) {
+        let frame = ScrollingCapturedFrame(
+            sequence: 1,
+            timestampSeconds: 0,
+            width: 16,
+            height: 16,
+            bytesPerRow: 64,
+            scale: 1,
+            bgraPixels: Data(),
+            pixelBufferBox: box
+        )
+        #expect(throws: ScrollingFrameBufferError.bufferUnavailable) {
+            try frame.withBGRABytes { _, _ in
+                Issue.record("不可用零拷贝帧不应进入像素读取闭包")
+            }
+        }
+    }
+
+    expectUnavailable(box: UncheckedPixelBufferBox(pb, lockBaseAddress: { _, _ in
+        kCVReturnError
+    }, baseAddress: { CVPixelBufferGetBaseAddress($0) }))
+    expectUnavailable(box: UncheckedPixelBufferBox(pb, lockBaseAddress: {
+        CVPixelBufferLockBaseAddress($0, $1)
+    }, baseAddress: { _ in
+        nil
+    }))
 }

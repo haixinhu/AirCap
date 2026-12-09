@@ -208,7 +208,7 @@ public enum TranslationService {
     @inline(__always)
     private static func isCJKPunctuationScalar(_ scalar: Unicode.Scalar) -> Bool {
         switch scalar.value {
-        case 0x3000...0x303F, 0xFF01...0xFF0F, 0xFF1A...0xFF20, 0xFF3B...0xFF40, 0xFF5B...0xFF65,
+        case 0x0029, 0x005D, 0x007D, 0x3000...0x303F, 0xFF01...0xFF0F, 0xFF1A...0xFF20, 0xFF3B...0xFF40, 0xFF5B...0xFF65,
              0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026, 0x00B7:
             return true
         default:
@@ -227,17 +227,6 @@ public enum TranslationService {
         }
     }
 
-    private static func openingRunPrecedesHan(
-        in scalars: String.UnicodeScalarView,
-        at start: String.UnicodeScalarIndex
-    ) -> Bool {
-        var index = start
-        while index < scalars.endIndex && isOpeningCJKPunctuationScalar(scalars[index]) {
-            index = scalars.index(after: index)
-        }
-        return index < scalars.endIndex && PixelColorSampler.isHanScalar(scalars[index])
-    }
-
     public static func mixedSegments(in text: String) -> [TranslationTextSegment] {
         let scalars = text.unicodeScalars
         guard !scalars.isEmpty else { return [] }
@@ -245,12 +234,27 @@ public enum TranslationService {
         var segStart = scalars.startIndex
         var currentHan: Bool?
         var currentLatin = false
+        var openingRunEnd = scalars.startIndex
+        var openingRunFollowsHan = false
 
         var idx = scalars.startIndex
         while idx < scalars.endIndex {
             let s = scalars[idx]
             let nextIdx = scalars.index(after: idx)
-            let opensBeforeHan = openingRunPrecedesHan(in: scalars, at: idx)
+            if idx == openingRunEnd {
+                openingRunFollowsHan = false
+                if isOpeningCJKPunctuationScalar(s) {
+                    var end = nextIdx
+                    while end < scalars.endIndex && isOpeningCJKPunctuationScalar(scalars[end]) {
+                        end = scalars.index(after: end)
+                    }
+                    openingRunEnd = end
+                    openingRunFollowsHan = end < scalars.endIndex && PixelColorSampler.isHanScalar(scalars[end])
+                } else {
+                    openingRunEnd = nextIdx
+                }
+            }
+            let opensBeforeHan = isOpeningCJKPunctuationScalar(s) && openingRunFollowsHan
             let isHan = PixelColorSampler.isHanScalar(s) || opensBeforeHan
             if let cur = currentHan {
                 let keepCJKPunctuation = cur && isCJKPunctuationScalar(s)

@@ -141,4 +141,14 @@ func mixedSegmentsKeepChinesePunctuationAttachedToHanClauses() {
     #expect(latinCurlyQuoted.map(\.text) == ["提示：", "“Hello”"])
     #expect(latinCurlyQuoted.map(\.containsHan) == [true, false])
     #expect(latinCurlyQuoted.map(\.text).joined() == "提示：“Hello”")
+
+    for (input, expected) in [
+        ("API (中文)", ["API ", "(中文)"]),
+        ("API [中文]", ["API ", "[中文]"]),
+        ("API {中文}", ["API ", "{中文}"])
+    ] {
+        let segments = TranslationService.mixedSegments(in: input)
+        #expect(segments.map(\.text) == expected)
+        #expect(segments.map(\.text).joined() == input)
+    }
 }
