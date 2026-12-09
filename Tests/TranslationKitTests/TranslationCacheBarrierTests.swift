@@ -45,6 +45,36 @@ struct TranslationCacheBarrierTests {
         #expect(TranslationService.cacheEntryCount == 0)
     }
 
+    @Test
+    func fullyCachedMixedTranslationSkipsAvailabilityAndSessionCreation() async throws {
+        TranslationService.clearCache()
+        defer {
+            TranslationService.clearCache()
+        }
+
+        try await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
+            texts.map { text in
+                switch text {
+                case "准备测试": return "Ready"
+                case "混排": return "Mixed"
+                default: return text
+                }
+            }
+        }) {
+            _ = try await TranslationService.translateBlocks(["准备测试", "混排 Hello"], direction: .chineseToEnglish)
+        }
+
+        let availabilityCalls = OSAllocatedUnfairLock(initialState: 0)
+        let result = try await TranslationService.$languageAvailabilityOverride.withValue({ _, _ in
+            availabilityCalls.withLock { $0 += 1 }
+            return (nil, .unsupported)
+        }) {
+            try await TranslationService.translateBlocks(["准备测试", "混排 Hello"], direction: .chineseToEnglish)
+        }
+        #expect(result.translatedTexts == ["Ready", "Mixed Hello"])
+        #expect(availabilityCalls.withLock { $0 } == 0)
+    }
+
     @Test @MainActor
     func downloadCoordinatorCoalescesSamePairAndRejectsConflictingReentrantPrepare() async {
         NSApplication.shared.setActivationPolicy(.accessory)

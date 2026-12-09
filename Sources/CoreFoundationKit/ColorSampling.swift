@@ -59,8 +59,10 @@ public enum PixelColorSampler {
 
     private static let bufferCache = LRUCache<CGImageContentFingerprint, SRGBPixelBuffer>(capacity: 8)
     private static let lastLock = OSAllocatedUnfairLock<(image: CGImage, buffer: SRGBPixelBuffer)?>(initialState: nil)
+    internal static let decodeHookLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
 
     public static var cacheEntryCount: Int { bufferCache.count }
+    internal static var hasLastLock: Bool { lastLock.withLock { $0 != nil } }
 
     public static func clearCache() {
         lastLock.withLock { $0 = nil }
@@ -83,9 +85,12 @@ public enum PixelColorSampler {
         let clampedX = pixelX < 0 ? 0 : (pixelX >= w ? w - 1 : pixelX)
         let clampedY = pixelY < 0 ? 0 : (pixelY >= h ? h - 1 : pixelY)
         let key = CGImageContentFingerprint.forSession(image)
+        let startGen = bufferCache.generation
 
         if let buffer = bufferCache.getOrInsert(key, produce: { decodeBuffer(for: image) }) {
-            lastLock.withLock { $0 = (image, buffer) }
+            if bufferCache.generation == startGen {
+                lastLock.withLock { $0 = (image, buffer) }
+            }
             let idx = (clampedY &* buffer.width &+ clampedX) &* 4
             return SampledPixelColor(red: buffer.pixels[idx], green: buffer.pixels[idx + 1], blue: buffer.pixels[idx + 2])
         }
@@ -117,6 +122,7 @@ public enum PixelColorSampler {
     }
 
     private static func decodeBuffer(for image: CGImage) -> SRGBPixelBuffer? {
+        decodeHookLock.withLock { $0 }?()
         let w = image.width
         let h = image.height
         var pixels = [UInt8](repeating: 0, count: w * h * 4)

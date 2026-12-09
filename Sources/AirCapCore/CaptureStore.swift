@@ -9,6 +9,13 @@ import SwiftUI
 import TranslationKit
 import VisionIntelKit
 
+enum CaptureOutputResult {
+    case saved
+    case pinned
+    case cancelled
+    case failed(String)
+}
+
 @MainActor
 public final class CaptureStore: ObservableObject {
     public static let shared = CaptureStore()
@@ -22,6 +29,8 @@ public final class CaptureStore: ObservableObject {
     typealias DocumentRenderHandler = @Sendable (AnnotationDocument) async throws -> CGImage
     typealias TranslationCompositeHandler = @Sendable (CGImage, [TranslatedTextBlock], Double, Double) async throws -> CGImage
     typealias PasteboardCopyHandler = @MainActor (CGImage, Double) async throws -> Void
+    typealias SaveImageHandler = @MainActor (CGImage, Double) async throws -> Void
+    typealias PinImageHandler = @MainActor (CGImage, Double) async throws -> Void
 
     private var captured: CapturedImage?
     private let session = CaptureSessionController()
@@ -41,6 +50,8 @@ public final class CaptureStore: ObservableObject {
     var pasteboardCopyHandler: PasteboardCopyHandler = { image, scale in
         try await ImageOutputService.copyToPasteboard(image: image, scale: scale)
     }
+    var saveImageHandler: SaveImageHandler?
+    var pinImageHandler: PinImageHandler?
 
     @concurrent
     private static func compositeTranslationOffscreen(
@@ -62,6 +73,8 @@ public final class CaptureStore: ObservableObject {
         pasteboardCopyHandler = { image, scale in
             try await ImageOutputService.copyToPasteboard(image: image, scale: scale)
         }
+        saveImageHandler = nil
+        pinImageHandler = nil
     }
 
     func resetSessionFlagForTesting() {
@@ -76,6 +89,16 @@ public final class CaptureStore: ObservableObject {
         }
         editorWindow.onWindowWillClose = { [weak self] in self?.handleEditorSessionEnded() }
         pinnedManager.onAllPanelsClosed = { [weak self] in self?.handleAllPinnedClosed() }
+        pinnedManager.exportPreferencesProvider = {
+            let preferences = AppPreferences.shared
+            return PinnedExportPreferences(
+                format: preferences.exportFormat,
+                quality: preferences.exportQuality,
+                filenameTemplate: preferences.filenameTemplate,
+                directoryURL: preferences.autoSaveDirectoryURL,
+                usesAutoSaveDirectory: preferences.autoSaveEnabled
+            )
+        }
     }
     var isEditorWindowVisible: Bool { editorWindow.allNonPanelWindow?.isVisible == true }
     var pinnedCount: Int { pinnedManager.panelCount }
@@ -207,10 +230,8 @@ public final class CaptureStore: ObservableObject {
             }
         case .save(let result):
             present(result)
-            await saveImage()
-            if !isEditorWindowVisible && !hasCompletedCurrentSession {
-                handleEditorSessionEnded()
-            }
+            let outcome = await saveImage()
+            handleOutputResult(outcome)
         case .edit(let result):
             present(result)
             showMainWindow()
@@ -233,10 +254,12 @@ public final class CaptureStore: ObservableObject {
             }
         case .save(let img, let ed):
             present(img, existingEditor: ed)
-            await saveImage()
+            let outcome = await saveImage()
+            handleOutputResult(outcome)
         case .pin(let img, let ed, let screenRect):
             present(img, existingEditor: ed)
-            await pinCurrentImage(anchorRect: screenRect.isEmpty ? nil : screenRect)
+            let result = await pinCurrentImage(anchorRect: screenRect.isEmpty ? nil : screenRect)
+            handleOutputResult(result)
         case .deepEdit(let img, let ed):
             present(img, existingEditor: ed)
             showMainWindow()
@@ -270,10 +293,22 @@ public final class CaptureStore: ObservableObject {
             return false
         }
     }
-    func saveImage() async {
+    @discardableResult
+    func saveImage() async -> CaptureOutputResult {
+        status = "正在准备保存图片"
         do {
-            status = "正在准备保存图片"
-            guard let out = try await outputImage() else { return }
+            guard let out = try await outputImage() else {
+                return .failed("保存失败：没有可导出的图片")
+            }
+            if let saveImageHandler {
+                try await saveImageHandler(out.image, out.scale)
+                hasCompletedCurrentSession = true
+                hideMainWindow()
+                handleEditorSessionEnded()
+                status = "已保存图片"
+                return .saved
+            }
+
             let prefs = AppPreferences.shared
             let url: URL
             if prefs.autoSaveEnabled, let dir = prefs.autoSaveDirectoryURL {
@@ -299,26 +334,53 @@ public final class CaptureStore: ObservableObject {
             hideMainWindow()
             handleEditorSessionEnded()
             status = "已保存：\(url.lastPathComponent)"
-        } catch ImageOutputError.saveCancelled { status = "已取消保存" }
-        catch { status = "保存失败：\(error.localizedDescription)" }
-    }
-    func pinCurrentImage(anchorRect: NSRect? = nil) async {
-        await performOutput(prepareStatus: "正在后台合成并置顶图片", errorPrefix: "置顶失败") { img, scale in
-            pinnedManager.present(image: img, scale: scale, anchorRect: anchorRect, mode: .standard)
-            return "已置顶编辑后的图片；双击或点左上角 × 关闭，右键更多操作"
+            return .saved
+        } catch ImageOutputError.saveCancelled {
+            status = "已取消保存"
+            return .cancelled
+        } catch {
+            return .failed("保存失败：\(error.localizedDescription)")
         }
     }
 
-    private func performOutput(prepareStatus: String, errorPrefix: String, deliver: (CGImage, Double) async throws -> String) async {
-        status = prepareStatus
+    @discardableResult
+    func pinCurrentImage(anchorRect: NSRect? = nil) async -> CaptureOutputResult {
+        status = "正在后台合成并置顶图片"
         do {
-            guard let out = try await outputImage() else { return }
-            let done = try await deliver(out.image, out.scale)
+            guard let out = try await outputImage() else {
+                return .failed("置顶失败：没有可导出的图片")
+            }
+            if let pinImageHandler {
+                try await pinImageHandler(out.image, out.scale)
+            } else {
+                pinnedManager.present(image: out.image, scale: out.scale, anchorRect: anchorRect, mode: .standard)
+            }
             hasCompletedCurrentSession = true
             hideMainWindow()
             handleEditorSessionEnded()
-            status = done
-        } catch { status = "\(errorPrefix)：\(error.localizedDescription)" }
+            status = "已置顶编辑后的图片；双击或点左上角 × 关闭，右键更多操作"
+            return .pinned
+        } catch {
+            return .failed("置顶失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func handleOutputResult(_ result: CaptureOutputResult) {
+        switch result {
+        case .saved, .pinned:
+            break
+        case .cancelled:
+            status = "已取消保存"
+            if !isEditorWindowVisible {
+                handleEditorSessionEnded()
+            }
+        case .failed(let message):
+            status = message
+            editor?.errorMessage = message
+            if !isEditorWindowVisible {
+                showMainWindow()
+            }
+        }
     }
 
     func closeAllPinned() {

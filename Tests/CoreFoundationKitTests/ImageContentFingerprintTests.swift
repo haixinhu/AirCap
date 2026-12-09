@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import os
 import Testing
 @testable import CoreFoundationKit
 
@@ -136,5 +137,38 @@ struct ImageContentFingerprintTests {
         let changed = try #require(PixelColorSampler.sample(from: imageB, pixelX: 1, pixelY: 1))
         #expect(changed.red > 200)
         #expect(changed.blue < 60)
+    }
+
+    @Test
+    func clearCacheDuringDecodeDoesNotRefillLastLock() async throws {
+        PixelColorSampler.clearCache()
+        defer {
+            PixelColorSampler.decodeHookLock.withLock { $0 = nil }
+            PixelColorSampler.clearCache()
+        }
+
+        let started = OSAllocatedUnfairLock(initialState: false)
+        let finish = DispatchSemaphore(value: 0)
+        PixelColorSampler.decodeHookLock.withLock {
+            $0 = {
+                started.withLock { $0 = true }
+                finish.wait()
+            }
+        }
+
+        let image = try makeSolidImage(width: 64, height: 64, red: 0.3, green: 0.4, blue: 0.5)
+        let sampleTask = Task {
+            PixelColorSampler.sample(from: image, pixelX: 1, pixelY: 1)
+        }
+
+        while !started.withLock({ $0 }) {
+            await Task.yield()
+        }
+        #expect(!PixelColorSampler.hasLastLock)
+        PixelColorSampler.clearCache()
+        finish.signal()
+        _ = await sampleTask.value
+
+        #expect(!PixelColorSampler.hasLastLock)
     }
 }

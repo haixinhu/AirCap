@@ -117,13 +117,25 @@ public enum AnnotationResizeGeometry {
                     rect.size.height = minH
                 }
             } else {
+                let minW = (movesWest || movesEast) ? 4.0 : min(4.0, orig.width)
+                let minH = (movesNorth || movesSouth) ? 4.0 : min(4.0, orig.height)
                 if rect.size.width < 0 {
-                    if movesWest { rect.origin.x = orig.maxX }
-                    rect.size.width = 0
+                    if minW > 0 {
+                        rect.origin.x = movesWest ? orig.maxX : orig.minX
+                        rect.size.width = -minW
+                    }
+                } else if rect.size.width < minW {
+                    if movesWest { rect.origin.x = orig.maxX - minW }
+                    rect.size.width = minW
                 }
                 if rect.size.height < 0 {
-                    if movesNorth { rect.origin.y = orig.maxY }
-                    rect.size.height = 0
+                    if minH > 0 {
+                        rect.origin.y = movesNorth ? orig.maxY : orig.minY
+                        rect.size.height = -minH
+                    }
+                } else if rect.size.height < minH {
+                    if movesNorth { rect.origin.y = orig.maxY - minH }
+                    rect.size.height = minH
                 }
             }
         } else {

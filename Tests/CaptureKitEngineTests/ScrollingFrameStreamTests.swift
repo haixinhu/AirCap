@@ -286,8 +286,8 @@ func bufferPoolReusesSlotsHandlesExhaustionAndMatchesZeroCopyPixelBuffer() throw
         sequence: 2, timestampSeconds: 0, width: pooled.width, height: pooled.height,
         bytesPerRow: pooled.bytesPerRow, scale: 2.0, bgraPixels: Data(), pooledBuffer: pooled.pooled
     )
-    let zcByte0 = zcFrame.withBGRABytes { ptr, _ in ptr.load(as: UInt8.self) }
-    let poolByte0 = poolFrame.withBGRABytes { ptr, _ in ptr.load(as: UInt8.self) }
+    let zcByte0 = try zcFrame.withBGRABytes { ptr, _ in ptr.load(as: UInt8.self) }
+    let poolByte0 = try poolFrame.withBGRABytes { ptr, _ in ptr.load(as: UInt8.self) }
     #expect(zcByte0 == 0x42 && poolByte0 == 0x42)
     poolFrame.pooledBuffer?.release()
 }
@@ -540,4 +540,51 @@ func bufferPoolResetsBorrowCountAcrossResizesAndRejectsStaleEpochRecycles() thro
 
     newA.release()
     #expect(pool.stats.borrowedCount == 0 && pool.stats.availableCount == 1)
+}
+
+
+@Test
+func pooledBufferDefersRecycleUntilAllActiveReadsFinish() async throws {
+    let pool = ScrollingFrameBufferPool(capacity: 1)
+    let buffer = try #require(pool.acquire(byteCount: 64))
+    buffer.pointer.assumingMemoryBound(to: UInt8.self).pointee = 0x42
+
+    let entered = OSAllocatedUnfairLock(initialState: false)
+    let allowExit = DispatchSemaphore(value: 0)
+    let readTask = Task {
+        try buffer.withBytes(bytesPerRow: 64) { pointer, _ in
+            entered.withLock { $0 = true }
+            allowExit.wait()
+            return pointer.load(as: UInt8.self)
+        }
+    }
+
+    while !entered.withLock({ $0 }) {
+        await Task.yield()
+    }
+    buffer.release()
+    #expect(pool.stats.borrowedCount == 1)
+    #expect(pool.stats.availableCount == 0)
+
+    allowExit.signal()
+    let byte = try await readTask.value
+    #expect(byte == 0x42)
+    #expect(pool.stats.borrowedCount == 0)
+    #expect(pool.stats.availableCount == 1)
+
+    buffer.release()
+    #expect(pool.stats.availableCount == 1)
+}
+
+@Test
+func pooledBufferRejectsReadsAfterRelease() throws {
+    let pool = ScrollingFrameBufferPool(capacity: 1)
+    let buffer = try #require(pool.acquire(byteCount: 64))
+    buffer.release()
+
+    #expect(throws: ScrollingFrameBufferError.bufferReleased) {
+        try buffer.withBytes(bytesPerRow: 64) { pointer, _ in
+            pointer.load(as: UInt8.self)
+        }
+    }
 }

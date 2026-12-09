@@ -8,6 +8,36 @@ import VisionKit
 
 public enum PinnedInitialMode: Sendable, Equatable { case standard, liveText, translation }
 
+public struct PinnedExportPreferences: Sendable {
+    public let format: ImageExportFormat
+    public let quality: Double
+    public let filenameTemplate: String
+    public let directoryURL: URL?
+    public let usesAutoSaveDirectory: Bool
+
+    public init(
+        format: ImageExportFormat,
+        quality: Double,
+        filenameTemplate: String,
+        directoryURL: URL?,
+        usesAutoSaveDirectory: Bool
+    ) {
+        self.format = format
+        self.quality = quality
+        self.filenameTemplate = filenameTemplate
+        self.directoryURL = directoryURL
+        self.usesAutoSaveDirectory = usesAutoSaveDirectory
+    }
+
+    public static let fallback = PinnedExportPreferences(
+        format: .png,
+        quality: 0.9,
+        filenameTemplate: "截图 {date} {time}",
+        directoryURL: nil,
+        usesAutoSaveDirectory: false
+    )
+}
+
 public struct PinnedImageState: Sendable, Equatable {
     public private(set) var zoom = 1.0, opacity = 1.0
     public init() {}
@@ -133,7 +163,11 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     private(set) var isTranslationActive = false
 
     init(image: NSImage, cgImage: CGImage, intelligenceStore: ImageIntelligenceStore, hasOpenEditor: @escaping () -> Bool, onAction: @escaping (Action) -> Void) {
-        self.image = image; self.cgImage = cgImage; self.intelligenceStore = intelligenceStore; self.hasOpenEditor = hasOpenEditor; self.onAction = onAction
+        self.image = image
+        self.cgImage = cgImage
+        self.intelligenceStore = intelligenceStore
+        self.hasOpenEditor = hasOpenEditor
+        self.onAction = onAction
         let model = self.hudModel
         var pendingCopy: (() -> Void)?
         let hudView = PinnedOverlayHUDView(
@@ -185,16 +219,21 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     }
 
     override func updateTrackingAreas() {
-        super.updateTrackingAreas(); if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        super.updateTrackingAreas()
+        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
         let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect], owner: self)
-        addTrackingArea(area); hoverTrackingArea = area
+        addTrackingArea(area)
+        hoverTrackingArea = area
     }
 
     override func mouseEntered(with event: NSEvent) {
         isPointerInside = true
         needsDisplay = true
         guard bounds.width >= 96, bounds.height >= 40 else { return }
-        NSAnimationContext.runAnimationGroup { $0.duration = 0.14; overlayHUDHost.animator().alphaValue = 1 }
+        NSAnimationContext.runAnimationGroup {
+            $0.duration = 0.14
+            overlayHUDHost.animator().alphaValue = 1
+        }
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -205,12 +244,20 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
             window?.invalidateCursorRects(for: self)
         }
         guard isTranslationActive, !intelligenceStore.showingOriginal, !intelligenceStore.blocks.isEmpty else {
-            if hoveredBlockID != nil { hoveredBlockID = nil; window?.invalidateCursorRects(for: self); needsDisplay = true }
+            if hoveredBlockID != nil {
+                hoveredBlockID = nil
+                window?.invalidateCursorRects(for: self)
+                needsDisplay = true
+            }
             translationInspector.hide()
             return
         }
         let hit = TranslationOverlayRenderer.hitTestRendered(at: local, blocks: intelligenceStore.blocks, in: bounds)
-        if hit?.block.id != hoveredBlockID { hoveredBlockID = hit?.block.id; window?.invalidateCursorRects(for: self); needsDisplay = true }
+        if hit?.block.id != hoveredBlockID {
+            hoveredBlockID = hit?.block.id
+            window?.invalidateCursorRects(for: self)
+            needsDisplay = true
+        }
         if let hit, let window {
             let blockScreenRect = window.convertToScreen(convert(hit.cardRect, to: nil))
             translationInspector.update(block: hit.block, anchorScreenRect: blockScreenRect, avoidScreenRect: window.frame, level: .floating)
@@ -221,22 +268,31 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
 
     override func mouseExited(with event: NSEvent) {
         isPointerInside = false
-        if hoveredResizeEdge != nil { hoveredResizeEdge = nil; window?.invalidateCursorRects(for: self) }
+        if hoveredResizeEdge != nil {
+            hoveredResizeEdge = nil
+            window?.invalidateCursorRects(for: self)
+        }
         if hoveredBlockID != nil { hoveredBlockID = nil }
         translationInspector.hide()
         needsDisplay = true
         guard !isLiveTextActive && !isTranslationActive else { return }
-        NSAnimationContext.runAnimationGroup { $0.duration = 0.16; overlayHUDHost.animator().alphaValue = 0 }
+        NSAnimationContext.runAnimationGroup {
+            $0.duration = 0.16
+            overlayHUDHost.animator().alphaValue = 0
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSGraphicsContext.current?.imageInterpolation = .high; image.draw(in: bounds)
+        NSGraphicsContext.current?.imageInterpolation = .high
+        image.draw(in: bounds)
         if isTranslationActive, !intelligenceStore.showingOriginal, !intelligenceStore.blocks.isEmpty {
             TranslationOverlayRenderer.draw(blocks: intelligenceStore.blocks, in: bounds, hoveredID: hoveredBlockID)
         }
         if isLiveTextActive || isTranslationActive {
             NSColor.controlAccentColor.withAlphaComponent(0.9).setStroke()
-            let b = NSBezierPath(rect: bounds.insetBy(dx: 1, dy: 1)); b.lineWidth = 2; b.stroke()
+            let b = NSBezierPath(rect: bounds.insetBy(dx: 1, dy: 1))
+            b.lineWidth = 2
+            b.stroke()
         }
         if isPointerInside && !isLiveTextActive && bounds.width >= 60 && bounds.height >= 40 {
             for (passColor, widthOffset) in [(NSColor.black.withAlphaComponent(0.28), CGFloat(2.2)), (NSColor.white.withAlphaComponent(0.85), CGFloat(1.2))] {
@@ -265,10 +321,15 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
         }
         if isTranslationActive, !intelligenceStore.showingOriginal, !intelligenceStore.blocks.isEmpty,
            let hit = TranslationOverlayRenderer.hitTest(at: local, blocks: intelligenceStore.blocks, in: bounds) {
-            intelligenceStore.copyBlock(hit); return
+            intelligenceStore.copyBlock(hit)
+            return
         }
-        if event.clickCount == 2 { onAction(.close); return }
-        window?.makeKeyAndOrderFront(nil); window?.performDrag(with: event)
+        if event.clickCount == 2 {
+            onAction(.close)
+            return
+        }
+        window?.makeKeyAndOrderFront(nil)
+        window?.performDrag(with: event)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -316,13 +377,18 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
     }
 
     func setMode(liveText: Bool, translation: Bool) {
-        isLiveTextActive = liveText; isTranslationActive = translation
-        if !translation { hoveredBlockID = nil; translationInspector.hide() }
+        isLiveTextActive = liveText
+        isTranslationActive = translation
+        if !translation {
+            hoveredBlockID = nil
+            translationInspector.hide()
+        }
         let intelActive = liveText || translation
         hudModel.isIntelligenceActive = intelActive
         if intelActive { overlayHUDHost.alphaValue = (bounds.width >= 96 && bounds.height >= 40) ? 1 : 0 }
         liveTextController.sync(in: self, below: overlayHUDHost, active: liveText, image: cgImage, delegate: self)
-        window?.invalidateCursorRects(for: self); needsDisplay = true
+        window?.invalidateCursorRects(for: self)
+        needsDisplay = true
     }
 
     func hideTranslationInspector() {
@@ -352,9 +418,14 @@ private final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDele
             (nil, nil, nil), ("取消置顶 (Esc)", "xmark.circle", #selector(closeTapped)), ("关闭全部置顶", "pin.slash", #selector(closeAllTapped))
         ]
         for (title, sym, act) in items {
-            guard let title, let sym, let act else { menu.addItem(.separator()); continue }
+            guard let title, let sym, let act else {
+                menu.addItem(.separator())
+                continue
+            }
             let item = NSMenuItem(title: title, action: act, keyEquivalent: "")
-            item.target = self; item.image = NSImage(systemSymbolName: sym, accessibilityDescription: nil); item.preferredImageVisibility = .visible
+            item.target = self
+            item.image = NSImage(systemSymbolName: sym, accessibilityDescription: nil)
+            item.preferredImageVisibility = .visible
             menu.addItem(item)
         }
         return menu
@@ -420,13 +491,17 @@ public final class PinnedImagePanel: NSPanel {
     var copyHandler: @MainActor (CGImage, Double) async throws -> Void = { image, scale in
         try await ImageOutputService.copyToPasteboard(image: image, scale: scale)
     }
+    public var exportPreferencesProvider: (() -> PinnedExportPreferences)?
+    public var saveHandler: ((CGImage, Double, PinnedExportPreferences) async throws -> Void)?
     public var onCloseAll: (() -> Void)?
     public var onOpenEditor: ((CGImage, Double) -> Void)?
 
     public convenience init(image: CGImage, scale: Double) { self.init(image: image, scale: scale, anchorRect: nil, mode: .standard) }
 
     public init(image: CGImage, scale: Double, anchorRect: NSRect?, mode: PinnedInitialMode) {
-        self.sourceImage = image; self.imageScale = scale; self.initialMode = mode
+        self.sourceImage = image
+        self.imageScale = scale
+        self.initialMode = mode
         let logical = NSSize(width: Double(image.width) / max(scale, 0.01), height: Double(image.height) / max(scale, 0.01))
         let sv = NSScreen.screens.first { scr in anchorRect.map { $0.intersects(scr.visibleFrame) } ?? false }?.visibleFrame
             ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
@@ -436,16 +511,26 @@ public final class PinnedImagePanel: NSPanel {
         baseContentSize = NSSize(width: logical.width * fit, height: logical.height * fit)
 
         super.init(contentRect: NSRect(origin: .zero, size: baseContentSize), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        level = .floating; collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]; hidesOnDeactivate = false
-        isMovable = true; isMovableByWindowBackground = true; acceptsMouseMovedEvents = true; hasShadow = true
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        hidesOnDeactivate = false
+        isMovable = true
+        isMovableByWindowBackground = true
+        acceptsMouseMovedEvents = true
+        hasShadow = true
 
         let content = PinnedImageContentView(image: NSImage(cgImage: image, size: logical), cgImage: image, intelligenceStore: intelligenceStore, hasOpenEditor: { [weak self] in self?.onOpenEditor != nil }) { [weak self] in
             switch $0 {
-            case .copy: self?.copyImage(); case .save: self?.saveImage(); case .resetZoom: self?.resetZoom(); case .resetOpacity: self?.resetOpacity()
+            case .copy: self?.copyImage()
+            case .save: self?.saveImage()
+            case .resetZoom: self?.resetZoom()
+            case .resetOpacity: self?.resetOpacity()
             case .toggleIntelligence: self?.toggleIntelligence()
-            case .toggleLiveText: self?.toggleLiveText(); case .toggleTranslation: self?.toggleTranslation()
+            case .toggleLiveText: self?.toggleLiveText()
+            case .toggleTranslation: self?.toggleTranslation()
             case .openEditor: self?.handoffToEditor()
-            case .close: self?.close(); case .closeAll: self?.onCloseAll?()
+            case .close: self?.close()
+            case .closeAll: self?.onCloseAll?()
             }
         }
         content.onResizeDrag = { [weak self] edge, startMouse, curMouse, startFrame in
@@ -488,14 +573,21 @@ public final class PinnedImagePanel: NSPanel {
     }
 
     private func setMode(liveText: Bool, translation: Bool) {
-        isLiveTextActive = liveText; isTranslationActive = translation && !liveText
+        isLiveTextActive = liveText
+        isTranslationActive = translation && !liveText
         (contentView as? PinnedImageContentView)?.setMode(liveText: isLiveTextActive, translation: isTranslationActive)
         syncChildBar()
-        if isTranslationActive { let img = sourceImage; Task { [weak self] in await self?.intelligenceStore.translateImage(img) } }
+        if isTranslationActive {
+            let img = sourceImage
+            Task { [weak self] in await self?.intelligenceStore.translateImage(img) }
+        }
     }
 
     public override var canBecomeKey: Bool { true }
-    public override func setFrame(_ frameRect: NSRect, display flag: Bool, animate animateFlag: Bool) { super.setFrame(frameRect, display: flag, animate: animateFlag); repositionChildBar() }
+    public override func setFrame(_ frameRect: NSRect, display flag: Bool, animate animateFlag: Bool) {
+        super.setFrame(frameRect, display: flag, animate: animateFlag)
+        repositionChildBar()
+    }
     public override func close() {
         cancellables.removeAll()
         intelligenceStore.reset()
@@ -513,9 +605,18 @@ public final class PinnedImagePanel: NSPanel {
     }
     public override func scrollWheel(with event: NSEvent) { applyScrollZoom(delta: event.scrollingDeltaY) }
 
-    public func applyScrollZoom(delta: Double) { state.applyScrollZoom(delta: delta); applyZoomFrame() }
-    public func applyPinchZoom(magnification: Double) { state.applyMagnification(magnification); applyCenteredZoomFrame() }
-    public func resetZoom() { state.resetZoom(); applyZoomFrame() }
+    public func applyScrollZoom(delta: Double) {
+        state.applyScrollZoom(delta: delta)
+        applyZoomFrame()
+    }
+    public func applyPinchZoom(magnification: Double) {
+        state.applyMagnification(magnification)
+        applyCenteredZoomFrame()
+    }
+    public func resetZoom() {
+        state.resetZoom()
+        applyZoomFrame()
+    }
     public override func magnify(with event: NSEvent) { applyPinchZoom(magnification: Double(event.magnification)) }
 
     private func applyZoomFrame() {
@@ -572,8 +673,16 @@ public final class PinnedImagePanel: NSPanel {
         setFrame(NSRect(origin: NSPoint(x: newX, y: newY), size: newSize), display: true, animate: false)
     }
 
-    public func resetOpacity() { state.resetOpacity(); alphaValue = state.opacity; hasShadow = state.shouldShowShadow }
-    public func applyOpacityKey(_ key: Int) { state.applyOpacityKey(key); alphaValue = state.opacity; hasShadow = state.shouldShowShadow }
+    public func resetOpacity() {
+        state.resetOpacity()
+        alphaValue = state.opacity
+        hasShadow = state.shouldShowShadow
+    }
+    public func applyOpacityKey(_ key: Int) {
+        state.applyOpacityKey(key)
+        alphaValue = state.opacity
+        hasShadow = state.shouldShowShadow
+    }
 
     private func exportableImage() throws -> CGImage {
         if isTranslationActive && !intelligenceStore.showingOriginal && !intelligenceStore.blocks.isEmpty {
@@ -614,13 +723,38 @@ public final class PinnedImagePanel: NSPanel {
         let scale = imageScale
         Task { @MainActor [weak self] in
             guard let self else { return }
+            let preferences = self.exportPreferencesProvider?() ?? .fallback
             do {
                 let image = try self.exportableImage()
-                _ = try await ImageOutputService.saveWithPanel(image: image, scale: scale)
+                if let saveHandler = self.saveHandler {
+                    try await saveHandler(image, scale, preferences)
+                } else if preferences.usesAutoSaveDirectory, let directory = preferences.directoryURL {
+                    _ = try await ImageOutputService.saveDirectly(
+                        image: image,
+                        scale: scale,
+                        format: preferences.format,
+                        quality: preferences.quality,
+                        filenameTemplate: preferences.filenameTemplate,
+                        directory: directory
+                    )
+                } else {
+                    _ = try await ImageOutputService.saveWithPanel(
+                        image: image,
+                        scale: scale,
+                        format: preferences.format,
+                        quality: preferences.quality,
+                        filenameTemplate: preferences.filenameTemplate,
+                        initialDirectory: preferences.directoryURL
+                    )
+                }
+                self.lastCopyErrorMessage = nil
             } catch ImageOutputError.saveCancelled {
                 return
             } catch {
-                self.intelligenceStore.errorMessage = "保存失败：\(error.localizedDescription)"
+                let message = "保存失败：\(error.localizedDescription)"
+                self.lastCopyErrorMessage = message
+                self.intelligenceStore.errorMessage = message
+                (self.contentView as? PinnedImageContentView)?.showCopyFailed(message)
                 NSSound.beep()
             }
         }
@@ -634,42 +768,85 @@ public final class PinnedImagePanel: NSPanel {
         }
         guard !flags.contains(.command) else {
             switch event.charactersIgnoringModifiers?.lowercased() {
-            case "w": close(); case "c": copyImage(); case "s": saveImage()
-            case "=", "+": state.setZoom(state.zoom * 1.15); applyCenteredZoomFrame()
-            case "-": state.setZoom(state.zoom / 1.15); applyCenteredZoomFrame()
+            case "w": close()
+            case "c": copyImage()
+            case "s": saveImage()
+            case "=", "+":
+                state.setZoom(state.zoom * 1.15)
+                applyCenteredZoomFrame()
+            case "-":
+                state.setZoom(state.zoom / 1.15)
+                applyCenteredZoomFrame()
             case "0": resetZoom()
             default: break
             }
             return
         }
-        if event.charactersIgnoringModifiers?.lowercased() == "t" { toggleIntelligence(); return }
+        if event.charactersIgnoringModifiers?.lowercased() == "t" {
+            toggleIntelligence()
+            return
+        }
         if let chars = event.charactersIgnoringModifiers, chars.count == 1, let key = Int(chars) { applyOpacityKey(key) }
     }
 
     private func syncChildBar() {
         guard isLiveTextActive || isTranslationActive else {
-            if let child = childBarPanel { removeChildWindow(child); child.close(); childBarPanel = nil }
+            if let child = childBarPanel {
+                removeChildWindow(child)
+                child.close()
+                childBarPanel = nil
+            }
             return
         }
         let barView = ImageIntelligenceActionBar(
             store: intelligenceStore, isTranslationMode: isTranslationActive,
-            onToggleTranslation: { [weak self] in guard let self else { return }; self.setMode(liveText: self.isTranslationActive, translation: !self.isTranslationActive) },
-            onCopyFullText: { [weak self] in guard let self else { return }; Task { await self.intelligenceStore.copyFullSourceText(from: self.sourceImage) } },
-            onSelectDirection: { [weak self] dir in guard let self else { return }; Task { await self.intelligenceStore.setDirection(dir, image: self.sourceImage) } },
-            onDownloadLanguagePack: { [weak self] in guard let self else { return }; Task { await self.intelligenceStore.prepareTranslationDownload(image: self.sourceImage) } },
+            onToggleTranslation: { [weak self] in
+                guard let self else { return }
+                self.setMode(liveText: self.isTranslationActive, translation: !self.isTranslationActive)
+            },
+            onCopyFullText: { [weak self] in
+                guard let self else { return }
+                Task { await self.intelligenceStore.copyFullSourceText(from: self.sourceImage) }
+            },
+            onSelectDirection: { [weak self] dir in
+                guard let self else { return }
+                Task { await self.intelligenceStore.setDirection(dir, image: self.sourceImage) }
+            },
+            onDownloadLanguagePack: { [weak self] in
+                guard let self else { return }
+                Task { await self.intelligenceStore.prepareTranslationDownload(image: self.sourceImage) }
+            },
             onOpenEditor: nil,
-            onClose: { [weak self] in guard let self else { return }; if self.initialMode == .standard { self.setMode(liveText: false, translation: false) } else { self.close() } }
+            onClose: { [weak self] in
+                guard let self else { return }
+                if self.initialMode == .standard {
+                    self.setMode(liveText: false, translation: false)
+                } else {
+                    self.close()
+                }
+            }
         )
         .padding(.horizontal, 10).padding(.vertical, 5).glassEffect(.regular, in: .capsule).padding(4).fixedSize()
 
         if let child = childBarPanel, let hosting = child.contentView as? NSHostingView<AnyView> {
-            hosting.rootView = AnyView(barView); repositionChildBar(); return
+            hosting.rootView = AnyView(barView)
+            repositionChildBar()
+            return
         }
-        let hosting = NSHostingView(rootView: AnyView(barView)); hosting.wantsLayer = true; hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        let hosting = NSHostingView(rootView: AnyView(barView))
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
         let bar = NSPanel(contentRect: NSRect(origin: .zero, size: hosting.fittingSize), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        bar.isOpaque = false; bar.backgroundColor = .clear; bar.hasShadow = true; bar.level = .floating
-        bar.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]; bar.contentView = hosting
-        childBarPanel = bar; addChildWindow(bar, ordered: .above); repositionChildBar(); bar.orderFrontRegardless()
+        bar.isOpaque = false
+        bar.backgroundColor = .clear
+        bar.hasShadow = true
+        bar.level = .floating
+        bar.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        bar.contentView = hosting
+        childBarPanel = bar
+        addChildWindow(bar, ordered: .above)
+        repositionChildBar()
+        bar.orderFrontRegardless()
     }
 
     private func repositionChildBar() {
@@ -677,7 +854,10 @@ public final class PinnedImagePanel: NSPanel {
         hosting.layoutSubtreeIfNeeded()
         let size = hosting.fittingSize, sv = (screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let x = max(sv.minX + 8, min(sv.maxX - size.width - 8, frame.midX - size.width / 2))
-        var y = frame.minY - size.height - 8; if y < sv.minY + 8 { y = min(sv.maxY - size.height - 8, frame.maxY + 8) }
+        var y = frame.minY - size.height - 8
+        if y < sv.minY + 8 {
+            y = min(sv.maxY - size.height - 8, frame.maxY + 8)
+        }
         childBarPanel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
     }
 }
@@ -685,6 +865,7 @@ public final class PinnedImagePanel: NSPanel {
 @MainActor
 public final class PinnedWindowManager: NSObject, NSWindowDelegate {
     private var panels: [PinnedImagePanel] = []
+    public var exportPreferencesProvider: () -> PinnedExportPreferences = { .fallback }
     public var onOpenInEditor: ((CGImage, Double) -> Void)?
     public var onAllPanelsClosed: (() -> Void)?
     public override init() {}
@@ -692,9 +873,14 @@ public final class PinnedWindowManager: NSObject, NSWindowDelegate {
     @discardableResult public func present(image: CGImage, scale: Double, anchorRect: NSRect? = nil, mode: PinnedInitialMode = .standard) -> PinnedImagePanel {
         panels.removeAll { !$0.isVisible }
         let panel = PinnedImagePanel(image: image, scale: scale, anchorRect: anchorRect, mode: mode)
-        panel.delegate = self; panel.onCloseAll = { [weak self] in self?.closeAll() }
+        panel.exportPreferencesProvider = exportPreferencesProvider
+        panel.delegate = self
+        panel.onCloseAll = { [weak self] in self?.closeAll() }
         panel.onOpenEditor = { [weak self] img, sc in self?.onOpenInEditor?(img, sc) }
-        panel.makeKeyAndOrderFront(nil); panel.orderFrontRegardless(); panels.append(panel); return panel
+        panel.makeKeyAndOrderFront(nil)
+        panel.orderFrontRegardless()
+        panels.append(panel)
+        return panel
     }
     public var panelCount: Int { panels.count }
     public func closeAll() {

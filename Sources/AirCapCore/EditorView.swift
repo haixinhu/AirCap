@@ -7,6 +7,9 @@ import TranslationKit
 struct EditorView: View {
     @ObservedObject var store: EditorStore
     @ObservedObject var captureStore: CaptureStore
+    @ObservedObject private var preferences = AppPreferences.shared
+
+    var saveFormatLabel: String { preferences.exportFormat.rawValue.uppercased() }
 
     @State private var copyFeedback = false
     @State private var feedbackTask: Task<Void, Never>?
@@ -62,8 +65,8 @@ struct EditorView: View {
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button { Task { await captureStore.pinCurrentImage() } } label: { Label("置顶贴图", systemImage: "pin") }.disabled(!captureStore.canCopyOrSave).help("置顶贴图")
-                Button { Task { await captureStore.saveImage() } } label: { Label("保存 \(AppPreferences.shared.exportFormat.rawValue.uppercased())", systemImage: "square.and.arrow.down") }
-                    .disabled(!captureStore.canCopyOrSave).help("保存 \(AppPreferences.shared.exportFormat.rawValue.uppercased())… (⌘S)")
+                Button { Task { await captureStore.saveImage() } } label: { Label("保存 \(saveFormatLabel)", systemImage: "square.and.arrow.down") }
+                    .disabled(!captureStore.canCopyOrSave).help("保存 \(saveFormatLabel)… (⌘S)")
                     .modifier(ConditionalShortcut(active: !store.isEditingTextInput, key: "s", modifiers: .command))
             }
             ToolbarItem(placement: .confirmationAction) {

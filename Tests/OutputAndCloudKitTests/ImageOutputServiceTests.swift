@@ -207,4 +207,5 @@ func filenameFormatterFiltersAllControlCharacters() {
 func encodingFailureUsesActualFormatName() {
     #expect(ImageOutputError.encodingFailed(format: "WEBP").localizedDescription == "无法编码 WEBP 图像")
     #expect(ImageOutputError.encodingFailed(format: "TIFF").localizedDescription == "无法编码 TIFF 图像")
+    #expect(ImageOutputError.compositionFailed.localizedDescription == "无法合成图像")
 }

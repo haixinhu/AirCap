@@ -200,3 +200,48 @@ func curvedArrowResizeHandlesNegativeWidthAndHeightWhilePreservingAnchor() throw
     let straightWestOvershot = AnnotationResizeGeometry.resize(straight, handle: .west, to: CGPoint(x: 250, y: 120))
     #expect(abs(straightWestOvershot.bounds.maxX - 200) < 1e-6)
 }
+
+
+@Test
+func horizontalStraightArrowCrossesOppositeEdgeWithoutCollapsingOrFlipping() {
+    let arrow = Annotation(kind: .arrow, start: CGPoint(x: 40, y: 100), end: CGPoint(x: 140, y: 100))
+    let crossed = AnnotationResizeGeometry.resize(arrow, handle: .east, to: CGPoint(x: 0, y: 100))
+
+    #expect(crossed.bounds.width == 4)
+    #expect(crossed.start.x < crossed.end.x)
+    #expect(crossed.start.y == crossed.end.y)
+
+    let restored = AnnotationResizeGeometry.resize(crossed, handle: .east, to: CGPoint(x: 160, y: 100))
+    #expect(restored.end.x == 160)
+    #expect(restored.start.x < restored.end.x)
+}
+
+@Test
+func verticalStraightArrowCrossesOppositeEdgeWithoutCollapsingOrFlipping() {
+    let arrow = Annotation(kind: .arrow, start: CGPoint(x: 100, y: 40), end: CGPoint(x: 100, y: 140))
+    let crossed = AnnotationResizeGeometry.resize(arrow, handle: .south, to: CGPoint(x: 100, y: 0))
+
+    #expect(crossed.bounds.height == 4)
+    #expect(crossed.start.y < crossed.end.y)
+    #expect(crossed.start.x == crossed.end.x)
+
+    let restored = AnnotationResizeGeometry.resize(crossed, handle: .south, to: CGPoint(x: 100, y: 160))
+    #expect(restored.end.y == 160)
+    #expect(restored.start.y < restored.end.y)
+}
+
+@Test
+func diagonalStraightArrowCrossesBothEdgesWithoutCollapsingOrFlipping() {
+    let arrow = Annotation(kind: .arrow, start: CGPoint(x: 40, y: 100), end: CGPoint(x: 140, y: 40))
+    let crossed = AnnotationResizeGeometry.resize(arrow, handle: .southEast, to: CGPoint(x: 0, y: 0))
+
+    #expect(crossed.bounds.width == 4)
+    #expect(crossed.bounds.height == 4)
+    #expect(crossed.start.x < crossed.end.x)
+    #expect(crossed.start.y > crossed.end.y)
+
+    let restored = AnnotationResizeGeometry.resize(crossed, handle: .southEast, to: CGPoint(x: 160, y: 60))
+    #expect(restored.end.x == 160)
+    #expect(restored.start.x < restored.end.x)
+    #expect(restored.start.y > restored.end.y)
+}

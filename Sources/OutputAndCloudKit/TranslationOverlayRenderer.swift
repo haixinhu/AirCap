@@ -22,10 +22,20 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Equatable {
         gradientEndRed: Double? = nil, gradientEndGreen: Double? = nil, gradientEndBlue: Double? = nil,
         gradientIsHorizontal: Bool = true, isDarkBackground: Bool, isComplexBackground: Bool = false
     ) {
-        self.id = id; self.sourceText = sourceText; self.translatedText = translatedText; self.normalizedRect = normalizedRect; self.lineCount = lineCount
-        self.backgroundRed = backgroundRed; self.backgroundGreen = backgroundGreen; self.backgroundBlue = backgroundBlue
-        self.gradientEndRed = gradientEndRed ?? backgroundRed; self.gradientEndGreen = gradientEndGreen ?? backgroundGreen; self.gradientEndBlue = gradientEndBlue ?? backgroundBlue
-        self.gradientIsHorizontal = gradientIsHorizontal; self.isDarkBackground = isDarkBackground; self.isComplexBackground = isComplexBackground
+        self.id = id
+        self.sourceText = sourceText
+        self.translatedText = translatedText
+        self.normalizedRect = normalizedRect
+        self.lineCount = lineCount
+        self.backgroundRed = backgroundRed
+        self.backgroundGreen = backgroundGreen
+        self.backgroundBlue = backgroundBlue
+        self.gradientEndRed = gradientEndRed ?? backgroundRed
+        self.gradientEndGreen = gradientEndGreen ?? backgroundGreen
+        self.gradientEndBlue = gradientEndBlue ?? backgroundBlue
+        self.gradientIsHorizontal = gradientIsHorizontal
+        self.isDarkBackground = isDarkBackground
+        self.isComplexBackground = isComplexBackground
     }
 }
 
@@ -44,7 +54,12 @@ public enum TranslationOverlayRenderer {
     private static let layoutCache = LRUCache<LayoutCacheKey, [RenderedTranslationBlock]>(capacity: 16)
     private static let darkInk = NSColor(srgbRed: 0.02, green: 0.02, blue: 0.025, alpha: 1.0)
     private static let lightInk = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-    private static var wrapStyle: NSParagraphStyle { let p = NSMutableParagraphStyle(); p.lineBreakMode = .byWordWrapping; p.lineSpacing = 1.5; return p }
+    private static var wrapStyle: NSParagraphStyle {
+        let p = NSMutableParagraphStyle()
+        p.lineBreakMode = .byWordWrapping
+        p.lineSpacing = 1.5
+        return p
+    }
 
     private static func makeParagraphStyle(fontSize: CGFloat, alignment: NSTextAlignment = .left) -> NSParagraphStyle {
         let p = NSMutableParagraphStyle()
@@ -123,7 +138,11 @@ public enum TranslationOverlayRenderer {
         guard imageRect.width > 4, imageRect.height > 4, !blocks.isEmpty else { return [] }
         var h = Hasher()
         for b in blocks {
-            h.combine(b.id); h.combine(b.translatedText); h.combine(b.lineCount); h.combine(b.isDarkBackground); h.combine(b.isComplexBackground)
+            h.combine(b.id)
+            h.combine(b.translatedText)
+            h.combine(b.lineCount)
+            h.combine(b.isDarkBackground)
+            h.combine(b.isComplexBackground)
             for v in [b.normalizedRect.minX, b.normalizedRect.minY, b.normalizedRect.width, b.normalizedRect.height] { h.combine(Int((v * 10_000).rounded())) }
             for v in [b.backgroundRed, b.backgroundGreen, b.backgroundBlue, b.gradientEndRed] { h.combine(Int((v * 255).rounded())) }
         }
@@ -234,23 +253,29 @@ public enum TranslationOverlayRenderer {
         var chosenKern: CGFloat = 0
         let startFont = NSFont.systemFont(ofSize: startSize, weight: weight)
         if measureText(block.translatedText, font: startFont, maxWidth: maxBaseW).height <= covered.height + 1.5 {
-            chosenFont = startFont; fitsInBase = true
+            chosenFont = startFont
+            fitsInBase = true
         } else {
             var lo = minSize, hi = startSize
             for _ in 0..<6 where (hi - lo) > 0.25 {
                 let mid = (lo + hi) * 0.5, cand = NSFont.systemFont(ofSize: mid, weight: weight)
                 if measureText(block.translatedText, font: cand, maxWidth: maxBaseW).height <= covered.height + 1.5 {
-                    chosenFont = cand; fitsInBase = true; lo = mid
+                    chosenFont = cand
+                    fitsInBase = true
+                    lo = mid
                 } else { hi = mid }
             }
             if !fitsInBase {
                 let minCand = NSFont.systemFont(ofSize: minSize, weight: weight)
                 if measureText(block.translatedText, font: minCand, maxWidth: maxBaseW).height <= covered.height + 1.5 {
-                    chosenFont = minCand; fitsInBase = true
+                    chosenFont = minCand
+                    fitsInBase = true
                 } else {
                     let tightKern = -0.02 * minSize
                     if measureText(block.translatedText, font: minCand, maxWidth: maxBaseW, kern: tightKern).height <= covered.height + 1.5 {
-                        chosenFont = minCand; chosenKern = tightKern; fitsInBase = true
+                        chosenFont = minCand
+                        chosenKern = tightKern
+                        fitsInBase = true
                     }
                 }
             }
@@ -290,7 +315,8 @@ public enum TranslationOverlayRenderer {
                 let mid = (lo + hi) * 0.5
                 let cand = NSFont.systemFont(ofSize: mid, weight: .regular)
                 if measureText(item.block.translatedText, font: cand, maxWidth: aw, kern: item.kern).height <= ah {
-                    font = cand; lo = mid
+                    font = cand
+                    lo = mid
                 } else { hi = mid }
             }
             if measureText(item.block.translatedText, font: font, maxWidth: aw, kern: item.kern).height > ah {
@@ -387,7 +413,7 @@ public enum TranslationOverlayRenderer {
 
     public static func renderCompositeImage(base: CGImage, blocks: [TranslatedTextBlock], imageInset: CGFloat = 0, scale: Double = 1.0) throws -> CGImage {
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: base.width, pixelsHigh: base.height, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-              let ctx = NSGraphicsContext(bitmapImageRep: rep) else { throw ImageOutputError.encodingFailed(format: "PNG") }
+              let ctx = NSGraphicsContext(bitmapImageRep: rep) else { throw ImageOutputError.compositionFailed }
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = ctx
         let full = NSRect(x: 0, y: 0, width: base.width, height: base.height)
@@ -396,7 +422,7 @@ public enum TranslationOverlayRenderer {
         if target.width > 4, target.height > 4 { draw(blocks: blocks, in: target) }
         ctx.flushGraphics()
         NSGraphicsContext.restoreGraphicsState()
-        guard let output = rep.cgImage else { throw ImageOutputError.encodingFailed(format: "PNG") }
+        guard let output = rep.cgImage else { throw ImageOutputError.compositionFailed }
         return output
     }
 
@@ -480,7 +506,11 @@ public final class ImageIntelligenceStore: ObservableObject {
         let gen = runGeneration
         lastTranslatedImageFingerprint = imageFingerprint
         lastTranslatedDirection = direction
-        isRunning = true; errorMessage = nil; downloadSource = nil; downloadTarget = nil; showingOriginal = false
+        isRunning = true
+        errorMessage = nil
+        downloadSource = nil
+        downloadTarget = nil
+        showingOriginal = false
         status = "正在识别并翻译图中文字…"
 
         let task = Task { @MainActor [weak self] in
@@ -494,24 +524,37 @@ public final class ImageIntelligenceStore: ObservableObject {
                 let ocrBlocks = filtered.isEmpty ? rawBlocks : filtered
                 self.recognizedText = ocrBlocks.map(\.sourceText).joined(separator: "\n\n")
                 guard !ocrBlocks.isEmpty else {
-                    self.blocks = []; self.translatedText = ""; self.status = "图中未检测到可翻译的文字"; self.errorMessage = "图中未检测到可翻译的文字"; return
+                    self.blocks = []
+                    self.translatedText = ""
+                    self.status = "图中未检测到可翻译的文字"
+                    self.errorMessage = "图中未检测到可翻译的文字"
+                    return
                 }
                 let batch = try await TranslationService.translateBlocks(ocrBlocks.map(\.sourceText), direction: self.direction)
                 guard self.runGeneration == gen, !Task.isCancelled else { return }
                 if batch.requiresDownload {
-                    self.downloadSource = batch.sourceLanguage; self.downloadTarget = batch.targetLanguage; self.errorMessage = batch.status; self.status = "需要下载离线语言包"; return
+                    self.downloadSource = batch.sourceLanguage
+                    self.downloadTarget = batch.targetLanguage
+                    self.errorMessage = batch.status
+                    self.status = "需要下载离线语言包"
+                    return
                 }
                 let built: [TranslatedTextBlock] = ocrBlocks.enumerated().map { idx, src in
                     let dst = batch.translatedTexts.indices.contains(idx) ? batch.translatedTexts[idx] : src.sourceText
                     let s = TranslationOverlayRenderer.sampleBlockSurfaceProfile(image: image, normalizedRect: src.normalizedRect)
                     return TranslatedTextBlock(id: src.id, sourceText: src.sourceText, translatedText: dst, normalizedRect: src.normalizedRect, lineCount: src.lineCount, backgroundRed: s.startR, backgroundGreen: s.startG, backgroundBlue: s.startB, gradientEndRed: s.endR, gradientEndGreen: s.endG, gradientEndBlue: s.endB, gradientIsHorizontal: s.isHorizontal, isDarkBackground: s.isDark, isComplexBackground: s.isComplex)
                 }
-                self.blocks = built; self.translatedText = built.map(\.translatedText).joined(separator: "\n\n")
+                self.blocks = built
+                self.translatedText = built.map(\.translatedText).joined(separator: "\n\n")
                 self.status = "已完成原图离线翻译 · 共 \(built.count) 段"
             } catch {
                 guard self.runGeneration == gen, !(error is CancellationError) else { return }
-                if case TranslationServiceError.unavailable(_, let src, let dst) = error { self.downloadSource = src; self.downloadTarget = dst }
-                self.errorMessage = error.localizedDescription; self.status = "翻译失败"
+                if case TranslationServiceError.unavailable(_, let src, let dst) = error {
+                    self.downloadSource = src
+                    self.downloadTarget = dst
+                }
+                self.errorMessage = error.localizedDescription
+                self.status = "翻译失败"
             }
         }
         activeTask = task
@@ -525,17 +568,27 @@ public final class ImageIntelligenceStore: ObservableObject {
 
     public func prepareTranslationDownload(image: CGImage) async {
         guard let source = downloadSource, let target = downloadTarget else { return }
-        isRunning = true; errorMessage = nil; status = "正在调用系统界面准备语言包…"
+        isRunning = true
+        errorMessage = nil
+        status = "正在调用系统界面准备语言包…"
         let prepared = await TranslationDownloadCoordinator().prepare(source: source, target: target)
         isRunning = false
-        guard prepared else { errorMessage = "语言包准备未完成，请重试或前往系统设置下载"; status = "翻译未完成"; return }
-        downloadSource = nil; downloadTarget = nil
+        guard prepared else {
+            errorMessage = "语言包准备未完成，请重试或前往系统设置下载"
+            status = "翻译未完成"
+            return
+        }
+        downloadSource = nil
+        downloadTarget = nil
         await translateImage(image, force: true)
     }
 
     public func copyFullSourceText(from image: CGImage) async {
         let text = recognizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? await extractFullText(from: image) : recognizedText
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { errorMessage = "未识别到文字"; return }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            errorMessage = "未识别到文字"
+            return
+        }
         copyToPasteboard(text, kind: .fullSource)
     }
 
@@ -546,7 +599,10 @@ public final class ImageIntelligenceStore: ObservableObject {
     private func copyToPasteboard(_ text: String, kind: CopiedKind) {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         NSPasteboard.general.clearContents()
-        guard NSPasteboard.general.setString(text, forType: .string) else { errorMessage = "系统剪贴板拒绝写入"; return }
+        guard NSPasteboard.general.setString(text, forType: .string) else {
+            errorMessage = "系统剪贴板拒绝写入"
+            return
+        }
         showCopiedFeedback(kind)
     }
 

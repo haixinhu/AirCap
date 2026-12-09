@@ -12,31 +12,68 @@ public struct ScrollingBufferPoolStats: Sendable, Equatable {
     public let exhaustions: UInt64
 }
 
+public enum ScrollingFrameBufferError: Error {
+    case bufferReleased
+}
+
 public final class PooledBGRABuffer: @unchecked Sendable {
     public let byteCount: Int
     public let pointer: UnsafeMutableRawPointer
     private let epoch: UInt64
     private weak var pool: ScrollingFrameBufferPool?
-    private let released = OSAllocatedUnfairLock(initialState: false)
+
+    private struct State {
+        var activeBorrows = 0
+        var isReleased = false
+    }
+
+    private let stateLock: OSAllocatedUnfairLock<State>
 
     init(byteCount: Int, pointer: UnsafeMutableRawPointer, pool: ScrollingFrameBufferPool?, epoch: UInt64 = 0) {
         self.byteCount = byteCount
         self.pointer = pointer
         self.pool = pool
         self.epoch = epoch
+        self.stateLock = OSAllocatedUnfairLock(initialState: State())
     }
 
     deinit {
         release()
     }
 
-    public func release() {
-        let shouldReturn = released.withLock { flag -> Bool in
-            guard !flag else { return false }
-            flag = true
-            return true
+    public func withBytes<R>(bytesPerRow: Int, _ body: (UnsafeRawPointer, Int) throws -> R) throws -> R {
+        try stateLock.withLock { state in
+            guard !state.isReleased else {
+                throw ScrollingFrameBufferError.bufferReleased
+            }
+            state.activeBorrows += 1
         }
-        guard shouldReturn else { return }
+        defer { finishBorrow() }
+        return try body(pointer, bytesPerRow)
+    }
+
+    public func release() {
+        let shouldRecycle = stateLock.withLock { state in
+            guard !state.isReleased else { return false }
+            state.isReleased = true
+            return state.activeBorrows == 0
+        }
+        if shouldRecycle {
+            recycleNow()
+        }
+    }
+
+    private func finishBorrow() {
+        let shouldRecycle = stateLock.withLock { state in
+            state.activeBorrows -= 1
+            return state.isReleased && state.activeBorrows == 0
+        }
+        if shouldRecycle {
+            recycleNow()
+        }
+    }
+
+    private func recycleNow() {
         if let pool {
             pool.recycle(pointer: pointer, byteCount: byteCount, epoch: epoch)
         } else {
@@ -206,9 +243,9 @@ public struct ScrollingCapturedFrame: Sendable {
         self.isFallbackSnapshot = isFallbackSnapshot
     }
 
-    public func withBGRABytes<R>(_ body: (UnsafeRawPointer, Int) throws -> R) rethrows -> R {
+    public func withBGRABytes<R>(_ body: (UnsafeRawPointer, Int) throws -> R) throws -> R {
         if let pooledBuffer {
-            return try body(UnsafeRawPointer(pooledBuffer.pointer), bytesPerRow)
+            return try pooledBuffer.withBytes(bytesPerRow: bytesPerRow, body)
         }
         if let pb = pixelBufferBox?.pixelBuffer {
             if CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess {

@@ -78,6 +78,7 @@ public enum TranslationService {
     private static let zhHans = Locale.Language(identifier: "zh-Hans")
     private static let translationCache = LRUCache<CacheKey, String>(capacity: 256)
     @TaskLocal internal static var testTranslatorOverride: (@Sendable ([String], Locale.Language, Locale.Language) async throws -> [String])? = nil
+    @TaskLocal internal static var languageAvailabilityOverride: (@Sendable (Locale.Language, Locale.Language) async -> (strategy: TranslationSession.Strategy?, status: LanguageAvailability.Status))? = nil
 
     public static var cacheEntryCount: Int { translationCache.count }
     public static var cacheGeneration: UInt64 { translationCache.generation }
@@ -151,6 +152,15 @@ public enum TranslationService {
             )
         }
 
+        if reqs.isEmpty && !mixedIndices.isEmpty,
+           let cachedOutputs = fullyCachedMixedTranslation(of: items, mixedIndices: mixedIndices, target: dst, outputs: outputs) {
+            return TranslationBatchResult(
+                translatedTexts: cachedOutputs,
+                status: "已完成原图分段离线翻译",
+                elapsed: start.duration(to: .now)
+            )
+        }
+
         if let override = testTranslatorOverride {
             if !reqs.isEmpty {
                 let translated = try await override(reqs.map(\.sourceText), src, dst)
@@ -209,11 +219,23 @@ public enum TranslationService {
     @inline(__always)
     private static func isOpeningCJKPunctuationScalar(_ scalar: Unicode.Scalar) -> Bool {
         switch scalar.value {
-        case 0x300A, 0x300C, 0x300E, 0x3010, 0x3014, 0xFF08, 0x201C, 0x2018:
+        case 0x0028, 0x005B, 0x007B, 0x3008, 0x300A, 0x300C, 0x300E, 0x3010, 0x3014, 0x3016, 0x3018, 0x301A,
+             0xFF08, 0xFF3B, 0xFF5B, 0x201C, 0x2018:
             return true
         default:
             return false
         }
+    }
+
+    private static func openingRunPrecedesHan(
+        in scalars: String.UnicodeScalarView,
+        at start: String.UnicodeScalarIndex
+    ) -> Bool {
+        var index = start
+        while index < scalars.endIndex && isOpeningCJKPunctuationScalar(scalars[index]) {
+            index = scalars.index(after: index)
+        }
+        return index < scalars.endIndex && PixelColorSampler.isHanScalar(scalars[index])
     }
 
     public static func mixedSegments(in text: String) -> [TranslationTextSegment] {
@@ -228,12 +250,11 @@ public enum TranslationService {
         while idx < scalars.endIndex {
             let s = scalars[idx]
             let nextIdx = scalars.index(after: idx)
-            let isOpeningBeforeHan = isOpeningCJKPunctuationScalar(s)
-                && nextIdx < scalars.endIndex
-                && PixelColorSampler.isHanScalar(scalars[nextIdx])
-            let isHan = PixelColorSampler.isHanScalar(s) || isOpeningBeforeHan
+            let opensBeforeHan = openingRunPrecedesHan(in: scalars, at: idx)
+            let isHan = PixelColorSampler.isHanScalar(s) || opensBeforeHan
             if let cur = currentHan {
                 let keepCJKPunctuation = cur && isCJKPunctuationScalar(s)
+                    && (!isOpeningCJKPunctuationScalar(s) || opensBeforeHan)
                 if cur != isHan && !s.properties.isGraphemeExtend && !keepCJKPunctuation {
                     result.append(TranslationTextSegment(text: String(scalars[segStart..<idx]), containsHan: cur, containsLatin: currentLatin))
                     segStart = idx
@@ -250,6 +271,36 @@ public enum TranslationService {
             result.append(TranslationTextSegment(text: String(scalars[segStart..<scalars.endIndex]), containsHan: currentHan, containsLatin: currentLatin))
         }
         return result
+    }
+
+    private static func fullyCachedMixedTranslation(
+        of items: [String],
+        mixedIndices: [Int],
+        target: Locale.Language,
+        outputs: [String]
+    ) -> [String]? {
+        let dstIsEn = target == enUS
+        let sourceID = (dstIsEn ? zhHans : enUS).minimalIdentifier
+        let targetID = target.minimalIdentifier
+        var outputs = outputs
+
+        for index in mixedIndices {
+            let segments = mixedSegments(in: items[index])
+            var translatedSegments = segments.map(\.text)
+            for (segmentIndex, segment) in segments.enumerated() {
+                guard !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      (dstIsEn && segment.containsHan) || (!dstIsEn && segment.containsLatin) else {
+                    continue
+                }
+                let key = CacheKey(sourceID: sourceID, targetID: targetID, text: segment.text)
+                guard let cached = translationCache.value(forKey: key) else {
+                    return nil
+                }
+                translatedSegments[segmentIndex] = cached
+            }
+            outputs[index] = translatedSegments.joined()
+        }
+        return outputs
     }
 
     private static func translateMixedText(
@@ -300,6 +351,9 @@ public enum TranslationService {
     }
 
     private static func resolvedStrategyAndStatus(source: Locale.Language, target: Locale.Language) async -> (strategy: TranslationSession.Strategy?, status: LanguageAvailability.Status) {
+        if let languageAvailabilityOverride {
+            return await languageAvailabilityOverride(source, target)
+        }
         if await LanguageAvailability(preferredStrategy: .highFidelity).status(from: source, to: target) == .installed {
             return (.highFidelity, .installed)
         }
