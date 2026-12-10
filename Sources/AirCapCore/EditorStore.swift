@@ -78,6 +78,22 @@ public final class EditorStore: ObservableObject {
     private var lastZoomHapticTime: ContinuousClock.Instant?
 
     public var isTallImage: Bool { document.image.height > 8192 || document.image.width > 8192 }
+    func exportRoute(using preferences: AppPreferences) -> ImageExportRoute {
+        let size = document.canvasSize
+        return ImageExportRoutingPolicy.resolve(
+            pixelWidth: max(1, Int((size.width * document.scale).rounded())),
+            pixelHeight: max(1, Int((size.height * document.scale).rounded())),
+            scale: document.scale,
+            requestedFormat: preferences.exportFormat
+        )
+    }
+    func exportFormatLabel(using preferences: AppPreferences) -> String {
+        exportRoute(using: preferences).effectiveFormat.rawValue.uppercased()
+    }
+    func saveHelp(using preferences: AppPreferences) -> String {
+        let savesDirectly = preferences.autoSaveEnabled && preferences.autoSaveDirectoryURL != nil
+        return "\(savesDirectly ? "自动保存" : "保存") \(exportFormatLabel(using: preferences))\(savesDirectly ? "" : "…") (⌘S)"
+    }
     var maxAutoFitZoom: Double { min(3.0, max(2.0, document.scale * 1.5)) }
     public var backdropPaddingRange: ClosedRange<Double> { BackdropPalette.paddingRange(for: document.baseCanvasSize) }
     public var canUndo: Bool { history.canUndo }

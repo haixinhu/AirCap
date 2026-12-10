@@ -227,9 +227,56 @@ public enum TranslationService {
         }
     }
 
+    @inline(__always)
+    private static func closingBracketValue(for scalar: Unicode.Scalar) -> UInt32? {
+        switch scalar.value {
+        case 0x0028: 0x0029
+        case 0x005B: 0x005D
+        case 0x007B: 0x007D
+        case 0x3008: 0x3009
+        case 0x300A: 0x300B
+        case 0x300C: 0x300D
+        case 0x300E: 0x300F
+        case 0x3010: 0x3011
+        case 0x3014: 0x3015
+        case 0x3016: 0x3017
+        case 0x3018: 0x3019
+        case 0x301A: 0x301B
+        case 0xFF08: 0xFF09
+        case 0xFF3B: 0xFF3D
+        case 0xFF5B: 0xFF5D
+        case 0x2018: 0x2019
+        case 0x201C: 0x201D
+        default: nil
+        }
+    }
+
+    private static func pairedBracketEnds(
+        in scalars: String.UnicodeScalarView
+    ) -> [String.UnicodeScalarIndex: String.UnicodeScalarIndex] {
+        guard scalars.contains(where: isOpeningCJKPunctuationScalar) else { return [:] }
+        var pairs: [String.UnicodeScalarIndex: String.UnicodeScalarIndex] = [:]
+        var stack: [(opening: Unicode.Scalar, index: String.UnicodeScalarIndex)] = []
+        var index = scalars.startIndex
+        while index < scalars.endIndex {
+            let scalar = scalars[index]
+            if isOpeningCJKPunctuationScalar(scalar) {
+                stack.append((scalar, index))
+            } else if let last = stack.last,
+                      let closingValue = closingBracketValue(for: last.opening),
+                      scalar.value == closingValue {
+                stack.removeLast()
+                pairs[last.index] = index
+            }
+            index = scalars.index(after: index)
+        }
+        return pairs
+    }
+
     public static func mixedSegments(in text: String) -> [TranslationTextSegment] {
         let scalars = text.unicodeScalars
         guard !scalars.isEmpty else { return [] }
+        let pairEnds = pairedBracketEnds(in: scalars)
         var result: [TranslationTextSegment] = []
         var segStart = scalars.startIndex
         var currentHan: Bool?
@@ -241,6 +288,31 @@ public enum TranslationService {
         while idx < scalars.endIndex {
             let s = scalars[idx]
             let nextIdx = scalars.index(after: idx)
+            if !pairEnds.isEmpty, let pairEnd = pairEnds[idx] {
+                let pair = scalars[idx...pairEnd]
+                let pairHan = pair.contains(where: PixelColorSampler.isHanScalar)
+                let pairLatin = pair.contains(where: PixelColorSampler.isLatinScalar)
+                if let cur = currentHan {
+                    if cur != pairHan {
+                        result.append(TranslationTextSegment(
+                            text: String(scalars[segStart..<idx]),
+                            containsHan: cur,
+                            containsLatin: currentLatin
+                        ))
+                        segStart = idx
+                        currentHan = pairHan
+                        currentLatin = pairLatin
+                    } else {
+                        currentLatin = currentLatin || pairLatin
+                    }
+                } else {
+                    currentHan = pairHan
+                    currentLatin = pairLatin
+                }
+                idx = scalars.index(after: pairEnd)
+                openingRunEnd = idx
+                continue
+            }
             if idx == openingRunEnd {
                 openingRunFollowsHan = false
                 if isOpeningCJKPunctuationScalar(s) {

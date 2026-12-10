@@ -9,7 +9,8 @@ struct EditorView: View {
     @ObservedObject var captureStore: CaptureStore
     @ObservedObject private var preferences = AppPreferences.shared
 
-    var saveFormatLabel: String { preferences.exportFormat.rawValue.uppercased() }
+    var saveFormatLabel: String { store.exportFormatLabel(using: preferences) }
+    var saveHelp: String { store.saveHelp(using: preferences) }
 
     @State private var copyFeedback = false
     @State private var feedbackTask: Task<Void, Never>?
@@ -66,7 +67,7 @@ struct EditorView: View {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button { Task { await captureStore.pinCurrentImage() } } label: { Label("置顶贴图", systemImage: "pin") }.disabled(!captureStore.canPerformOutput).help("置顶贴图")
                 Button { Task { await captureStore.saveImage() } } label: { Label("保存 \(saveFormatLabel)", systemImage: "square.and.arrow.down") }
-                    .disabled(!captureStore.canPerformOutput).help("保存 \(saveFormatLabel)… (⌘S)")
+                    .disabled(!captureStore.canPerformOutput).help(saveHelp)
                     .modifier(ConditionalShortcut(active: !store.isEditingTextInput, key: "s", modifiers: .command))
             }
             ToolbarItem(placement: .confirmationAction) {

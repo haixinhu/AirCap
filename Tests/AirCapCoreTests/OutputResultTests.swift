@@ -252,10 +252,53 @@ extension UIInvariantTests {
             onCancel: {}
         )
 
-        for format in [ImageExportFormat.png, .jpeg, .heic] {
+        for format in [ImageExportFormat.png, .jpeg, .heic, .webp] {
             preferences.exportFormat = format
             #expect(editorView.saveFormatLabel == format.rawValue.uppercased())
             #expect(inlineView.saveFormatLabel == format.rawValue.uppercased())
         }
+    }
+
+    @Test
+    func savePresentationUsesEffectiveRouteAndAutoSaveBehavior() throws {
+        let preferences = AppPreferences.shared
+        let originalFormat = preferences.exportFormat
+        let originalAutoSave = preferences.autoSaveEnabled
+        let originalDirectory = preferences.autoSaveDirectoryPath
+        defer {
+            preferences.exportFormat = originalFormat
+            preferences.autoSaveEnabled = originalAutoSave
+            preferences.autoSaveDirectoryPath = originalDirectory
+        }
+
+        let tallEditor = EditorStore(document: AnnotationDocument(
+            image: try makeOutputResultImage(width: 320, height: 18_000),
+            scale: 2
+        ))
+        let editorView = EditorView(store: tallEditor, captureStore: CaptureStore.shared)
+        let inlineView = InlineSelectionToolbar(
+            editor: tallEditor,
+            model: InlineSelectionToolbarModel(),
+            onPin: {},
+            onSave: {},
+            onOpenDeepEditor: {},
+            onCopyAndClose: {},
+            onCancel: {}
+        )
+
+        preferences.exportFormat = .heic
+        #expect(tallEditor.exportFormatLabel(using: preferences) == "PNG")
+        #expect(editorView.saveFormatLabel == "PNG")
+        #expect(inlineView.saveFormatLabel == "PNG")
+
+        preferences.autoSaveEnabled = true
+        preferences.autoSaveDirectoryPath = FileManager.default.temporaryDirectory.path
+        #expect(editorView.saveHelp == "自动保存 PNG (⌘S)")
+        #expect(inlineView.saveHelp == "自动保存 PNG (⌘S)")
+
+        preferences.autoSaveDirectoryPath = "   "
+        #expect(editorView.saveHelp == "保存 PNG… (⌘S)")
+        preferences.autoSaveEnabled = false
+        #expect(editorView.saveHelp == "保存 PNG… (⌘S)")
     }
 }

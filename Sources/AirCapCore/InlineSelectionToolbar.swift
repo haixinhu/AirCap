@@ -12,7 +12,8 @@ struct InlineSelectionToolbar: View {
     @ObservedObject var model: InlineSelectionToolbarModel
     @ObservedObject private var preferences = AppPreferences.shared
 
-    var saveFormatLabel: String { preferences.exportFormat.rawValue.uppercased() }
+    var saveFormatLabel: String { editor.exportFormatLabel(using: preferences) }
+    var saveHelp: String { editor.saveHelp(using: preferences) }
 
     var onPin, onSave, onOpenDeepEditor, onCopyAndClose, onCancel: () -> Void
     var onStartScrolling: (() -> Void)? = nil
@@ -45,7 +46,7 @@ struct InlineSelectionToolbar: View {
                         }
                         LiquidGlassDivider()
                         LiquidGlassIconButton(symbol: "pin", help: "置顶贴图", size: 32, height: 32, iconSize: 14.5, action: onPin)
-                        LiquidGlassIconButton(symbol: "square.and.arrow.down", help: "保存 \(saveFormatLabel) (⌘S)", size: 32, height: 32, iconSize: 14.5, action: onSave)
+                        LiquidGlassIconButton(symbol: "square.and.arrow.down", help: saveHelp, size: 32, height: 32, iconSize: 14.5, action: onSave)
                         LiquidGlassIconButton(symbol: "slider.horizontal.3", help: "进入深度编辑器（背景美化、放大镜、聚光灯、裁剪旋转）", size: 32, height: 32, iconSize: 14.5, action: onOpenDeepEditor)
                         LiquidGlassIconButton(symbol: "xmark", help: "取消 (Esc)", size: 32, height: 32, iconSize: 14.5, action: onCancel)
                     }

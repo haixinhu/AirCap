@@ -152,3 +152,23 @@ func mixedSegmentsKeepChinesePunctuationAttachedToHanClauses() {
         #expect(segments.map(\.text).joined() == input)
     }
 }
+
+@Test
+func mixedSegmentsKeepBracketPairsAtomicAcrossScripts() {
+    let mixedPair = TranslationService.mixedSegments(in: "请看「API 文档」")
+    #expect(mixedPair.map(\.text) == ["请看「API 文档」"])
+    #expect(mixedPair.map(\.containsHan) == [true])
+    #expect(mixedPair.map(\.containsLatin) == [true])
+    #expect(mixedPair.map(\.text).joined() == "请看「API 文档」")
+
+    let nestedPair = TranslationService.mixedSegments(in: "说明：(调用「API 文档」)")
+    #expect(nestedPair.map(\.text) == ["说明：(调用「API 文档」)"])
+    #expect(nestedPair.map(\.text).joined() == "说明：(调用「API 文档」)")
+
+    let latinPair = TranslationService.mixedSegments(in: "请看「API」")
+    #expect(latinPair.map(\.text) == ["请看", "「API」"])
+    #expect(latinPair.map(\.containsHan) == [true, false])
+
+    let unmatched = TranslationService.mixedSegments(in: "请看「API 文档")
+    #expect(unmatched.map(\.text).joined() == "请看「API 文档")
+}
