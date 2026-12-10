@@ -724,6 +724,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     }
 
     public func assembleImage(prependingHeader headerRGBA: Data? = nil, headerHeight: Int = 0, appendingFooter footerRGBA: Data? = nil, footerHeight: Int = 0) throws -> CGImage {
+        ScrollingBaselineProbe.record(.assembleTotal, isStart: true)
+        defer { ScrollingBaselineProbe.record(.assembleTotal, isStart: false) }
         let (spans, finalHeight, lease) = try orderedSpans(headerRGBA: headerRGBA, headerHeight: headerHeight, footerRGBA: footerRGBA, footerHeight: footerHeight)
         defer { releaseReaderLease(lease) }
 
@@ -740,6 +742,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 )
             }
         }
+        ScrollingBaselineProbe.record(.imageAssembly, isStart: true, bytes: assembled.count)
+        defer { ScrollingBaselineProbe.record(.imageAssembly, isStart: false) }
         return try makeSRGBImage(from: assembled, width: width, height: finalHeight)
     }
 
@@ -1158,6 +1162,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             guard let lease, lease.fd >= 0 else { throw StripStagingError.diskMapFailed }
 
             lease.onBeforePread?()
+            ScrollingBaselineProbe.record(.decryptionRead, isStart: true, bytes: byteCount)
+            defer { ScrollingBaselineProbe.record(.decryptionRead, isStart: false) }
 
             let chunkPlainLimit = span.chunkPlaintextSize
             let chunkStride = UInt64(chunkPlainLimit + gcmTagByteCount)

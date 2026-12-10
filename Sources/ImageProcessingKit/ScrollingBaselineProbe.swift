@@ -6,6 +6,9 @@ public enum ScrollingBaselinePhase: String, Sendable {
     case rgbaExtraction
     case thumbnail
     case encryptionWrite
+    case decryptionRead
+    case imageAssembly
+    case assembleTotal
 }
 
 public struct ScrollingBaselineEvent: Sendable {
