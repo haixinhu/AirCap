@@ -140,7 +140,7 @@ struct ImageContentFingerprintTests {
     }
 
     @Test
-    func clearCacheDuringDecodeDoesNotRefillLastLock() async throws {
+    func clearCacheDuringDecodeDoesNotRefillLastTile() async throws {
         PixelColorSampler.clearCache()
         defer {
             PixelColorSampler.decodeHookLock.withLock { $0 = nil }
@@ -149,14 +149,15 @@ struct ImageContentFingerprintTests {
 
         let started = OSAllocatedUnfairLock(initialState: false)
         let finish = DispatchSemaphore(value: 0)
+        let image = try makeSolidImage(width: 64, height: 64, red: 0.3, green: 0.4, blue: 0.5)
         PixelColorSampler.decodeHookLock.withLock {
-            $0 = {
+            $0 = { candidate, _, _ in
+                guard candidate === image else { return }
                 started.withLock { $0 = true }
                 finish.wait()
             }
         }
 
-        let image = try makeSolidImage(width: 64, height: 64, red: 0.3, green: 0.4, blue: 0.5)
         let sampleTask = Task {
             PixelColorSampler.sample(from: image, pixelX: 1, pixelY: 1)
         }
@@ -164,12 +165,12 @@ struct ImageContentFingerprintTests {
         while !started.withLock({ $0 }) {
             await Task.yield()
         }
-        #expect(!PixelColorSampler.hasLastLock)
+        #expect(!PixelColorSampler.hasLastTile)
         PixelColorSampler.clearCache()
         finish.signal()
         _ = await sampleTask.value
 
-        #expect(!PixelColorSampler.hasLastLock)
+        #expect(!PixelColorSampler.hasLastTile)
     }
 
     @Test
@@ -182,14 +183,15 @@ struct ImageContentFingerprintTests {
 
         let commitStarted = OSAllocatedUnfairLock(initialState: false)
         let allowCommit = DispatchSemaphore(value: 0)
+        let image = try makeSolidImage(width: 64, height: 64, red: 0.3, green: 0.4, blue: 0.5)
         PixelColorSampler.cacheCommitHookLock.withLock {
-            $0 = {
+            $0 = { candidate in
+                guard candidate === image else { return }
                 commitStarted.withLock { $0 = true }
                 allowCommit.wait()
             }
         }
 
-        let image = try makeSolidImage(width: 64, height: 64, red: 0.3, green: 0.4, blue: 0.5)
         let sampleTask = Task {
             PixelColorSampler.sample(from: image, pixelX: 1, pixelY: 1)
         }
@@ -205,31 +207,66 @@ struct ImageContentFingerprintTests {
         _ = await sampleTask.value
         await clearTask.value
 
-        #expect(!PixelColorSampler.hasLastLock)
+        #expect(!PixelColorSampler.hasLastTile)
         #expect(PixelColorSampler.cacheEntryCount == 0)
     }
 
     @Test
-    func pixelCacheEnforcesByteBudgetIncludingLastImageAndOversizedBuffers() throws {
+    func cacheCommitHookCanClearCacheWithoutDeadlocking() throws {
         PixelColorSampler.clearCache()
-        defer { PixelColorSampler.clearCache() }
-
-        let bufferBytes = 4096 * 4096 * 4
-        let imageA = try makeSolidImage(width: 4096, height: 4096, red: 0.9, green: 0.1, blue: 0.1)
-        let imageB = try makeSolidImage(width: 4096, height: 4096, red: 0.1, green: 0.9, blue: 0.1)
-        let imageC = try makeSolidImage(width: 4096, height: 4096, red: 0.1, green: 0.1, blue: 0.9)
-        for image in [imageA, imageB, imageC] {
-            _ = PixelColorSampler.sample(from: image, pixelX: 1, pixelY: 1)
+        defer {
+            PixelColorSampler.cacheCommitHookLock.withLock { $0 = nil }
+            PixelColorSampler.clearCache()
         }
-        #expect(PixelColorSampler.cacheEntryCount == 2)
-        #expect(PixelColorSampler.cacheByteCount == 2 * bufferBytes)
+        let image = try makeSolidImage(width: 64, height: 64, red: 0.3, green: 0.4, blue: 0.5)
+        PixelColorSampler.cacheCommitHookLock.withLock {
+            $0 = { candidate in
+                guard candidate === image else { return }
+                PixelColorSampler.clearCache()
+            }
+        }
 
-        PixelColorSampler.clearCache()
-        let oversizedImage = try makeSolidImage(width: 6000, height: 6000, red: 0.1, green: 0.1, blue: 0.9)
-        let oversized = try #require(PixelColorSampler.sample(from: oversizedImage, pixelX: 1, pixelY: 1))
-        #expect(oversized.blue > 200)
+        _ = try #require(PixelColorSampler.sample(from: image, pixelX: 1, pixelY: 1))
         #expect(PixelColorSampler.cacheEntryCount == 0)
-        #expect(PixelColorSampler.cacheByteCount == 0)
-        #expect(!PixelColorSampler.hasLastLock)
+        #expect(!PixelColorSampler.hasLastTile)
+    }
+
+    @Test
+    func pixelCacheDecodesOnlyLocalTilesAndBoundsMemory() throws {
+        PixelColorSampler.clearCache()
+        defer {
+            PixelColorSampler.decodeHookLock.withLock { $0 = nil }
+            PixelColorSampler.clearCache()
+        }
+
+        let decodedSizes = OSAllocatedUnfairLock<[(width: Int, height: Int)]>(initialState: [])
+        let image = try makeSolidImage(width: 600, height: 600, red: 0.2, green: 0.4, blue: 0.8)
+        PixelColorSampler.decodeHookLock.withLock {
+            $0 = { candidate, width, height in
+                guard candidate === image else { return }
+                decodedSizes.withLock { $0.append((width, height)) }
+            }
+        }
+        for (x, y) in [(0, 0), (63, 63), (64, 64), (599, 599)] {
+            _ = PixelColorSampler.sample(from: image, pixelX: x, pixelY: y)
+        }
+
+        #expect(decodedSizes.withLock { $0 }.map { $0.width } == [64, 64, 24])
+        #expect(decodedSizes.withLock { $0 }.map { $0.height } == [64, 64, 24])
+        #expect(PixelColorSampler.cacheEntryCount == 3)
+        #expect(PixelColorSampler.cacheByteCount == 2 * 64 * 64 * 4 + 24 * 24 * 4)
+
+        for (x, y) in [(-10, -10), (1_000, 1_000)] {
+            #expect(PixelColorSampler.sample(from: image, pixelX: x, pixelY: y) == PixelColorSampler.sampleUncached(from: image, pixelX: x, pixelY: y))
+        }
+        #expect(decodedSizes.withLock { $0.count } == 3)
+
+        for y in stride(from: 0, through: 512, by: 64) {
+            for x in stride(from: 0, through: 512, by: 64) {
+                _ = PixelColorSampler.sample(from: image, pixelX: x, pixelY: y)
+            }
+        }
+        #expect(PixelColorSampler.cacheEntryCount <= 64)
+        #expect(PixelColorSampler.cacheByteCount <= 64 * 64 * 64 * 4)
     }
 }

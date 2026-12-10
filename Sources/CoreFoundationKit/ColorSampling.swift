@@ -46,10 +46,20 @@ public struct SampledPixelColor: Sendable, Equatable {
 public enum PixelColorSampler {
     private static let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
-    private final class SRGBPixelBuffer: @unchecked Sendable {
+    private static let tileSize = 64
+    private static let maxCachedTiles = 64
+
+    private struct TileKey: Hashable {
+        let fingerprint: CGImageContentFingerprint
+        let x: Int
+        let y: Int
+    }
+
+    private final class SRGBTile: @unchecked Sendable {
         let width: Int
         let height: Int
         let pixels: [UInt8]
+
         init(width: Int, height: Int, pixels: [UInt8]) {
             self.width = width
             self.height = height
@@ -57,105 +67,140 @@ public enum PixelColorSampler {
         }
     }
 
+    private struct FastTileKey: Hashable {
+        let image: ObjectIdentifier
+        let x: Int
+        let y: Int
+    }
+
     private struct CacheState {
-        var entries: [CGImageContentFingerprint: SRGBPixelBuffer] = [:]
-        var order: [CGImageContentFingerprint] = []
+        struct RecentTile {
+            let key: TileKey
+            let image: CGImage
+            let buffer: SRGBTile
+        }
+
+        var entries: [TileKey: SRGBTile] = [:]
+        var order: [TileKey] = []
+        var recent: [FastTileKey: RecentTile] = [:]
+        var recentOrder: [FastTileKey] = []
         var generation: UInt64 = 0
-        var last: (key: CGImageContentFingerprint, image: CGImage, buffer: SRGBPixelBuffer)?
-        var totalBytes = 0
-        var byteBudget = 128 * 1024 * 1024
     }
 
     private static let cacheLock = OSAllocatedUnfairLock(initialState: CacheState())
-    internal static let decodeHookLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
-    internal static let cacheCommitHookLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+    internal static let decodeHookLock = OSAllocatedUnfairLock<(@Sendable (CGImage, Int, Int) -> Void)?>(initialState: nil)
+    internal static let cacheCommitHookLock = OSAllocatedUnfairLock<(@Sendable (CGImage) -> Void)?>(initialState: nil)
 
     public static var cacheEntryCount: Int { cacheLock.withLock { $0.entries.count } }
-    internal static var cacheByteCount: Int { cacheLock.withLock { $0.totalBytes } }
-    internal static var hasLastLock: Bool { cacheLock.withLock { $0.last != nil } }
+    internal static var cacheByteCount: Int {
+        cacheLock.withLock { state in
+            state.entries.values.reduce(0) { $0 + $1.pixels.count }
+        }
+    }
+    internal static var hasLastTile: Bool { cacheLock.withLock { !$0.recent.isEmpty } }
 
     public static func clearCache() {
         cacheLock.withLock { state in
-            state.last = nil
+            state.recent.removeAll(keepingCapacity: false)
+            state.recentOrder.removeAll(keepingCapacity: false)
             state.entries.removeAll(keepingCapacity: false)
             state.order.removeAll(keepingCapacity: false)
-            state.totalBytes = 0
             state.generation &+= 1
         }
     }
 
-    private static func touch(_ key: CGImageContentFingerprint, in state: inout CacheState) {
+    private static func touch(_ key: TileKey, in state: inout CacheState) {
         if let index = state.order.firstIndex(of: key) {
             state.order.remove(at: index)
         }
         state.order.append(key)
     }
 
+    private static func recordRecent(_ key: TileKey, image: CGImage, tile: SRGBTile, in state: inout CacheState) {
+        let fastKey = FastTileKey(image: ObjectIdentifier(image), x: key.x, y: key.y)
+        state.recentOrder.removeAll { $0 == fastKey }
+        state.recentOrder.append(fastKey)
+        state.recent[fastKey] = CacheState.RecentTile(key: key, image: image, buffer: tile)
+        if state.recentOrder.count > 16 {
+            let oldest = state.recentOrder.removeFirst()
+            state.recent.removeValue(forKey: oldest)
+        }
+    }
+
     private static func trimCache(_ state: inout CacheState) {
-        while state.order.count > 8 || state.totalBytes > state.byteBudget {
+        while !state.order.isEmpty && state.order.count > maxCachedTiles {
             let oldest = state.order.removeFirst()
-            if let removed = state.entries.removeValue(forKey: oldest) {
-                state.totalBytes -= removed.pixels.count
+            state.entries.removeValue(forKey: oldest)
+            let stale = state.recent.compactMap { key, value in
+                value.key == oldest ? key : nil
             }
-            if state.last?.key == oldest {
-                state.last = nil
+            for key in stale {
+                state.recent.removeValue(forKey: key)
             }
+            state.recentOrder.removeAll { stale.contains($0) }
         }
     }
 
     @inline(__always)
     private static func color(
-        in buffer: SRGBPixelBuffer,
+        in tile: SRGBTile,
         pixelX: Int,
         pixelY: Int
     ) -> SampledPixelColor {
-        let x = min(max(0, pixelX), buffer.width - 1)
-        let y = min(max(0, pixelY), buffer.height - 1)
-        let index = (y &* buffer.width &+ x) &* 4
+        let x = min(max(0, pixelX), tile.width - 1)
+        let y = min(max(0, pixelY), tile.height - 1)
+        let index = (y &* tile.width &+ x) &* 4
         return SampledPixelColor(
-            red: buffer.pixels[index],
-            green: buffer.pixels[index + 1],
-            blue: buffer.pixels[index + 2]
+            red: tile.pixels[index],
+            green: tile.pixels[index + 1],
+            blue: tile.pixels[index + 2]
         )
     }
 
     public static func sample(from image: CGImage, pixelX: Int, pixelY: Int) -> SampledPixelColor? {
-        if let buffer = cacheLock.withLock({ state -> SRGBPixelBuffer? in
-            guard let last = state.last, last.image === image else { return nil }
-            return last.buffer
+        guard image.width > 0, image.height > 0 else { return nil }
+        let x = min(max(0, pixelX), image.width - 1)
+        let y = min(max(0, pixelY), image.height - 1)
+        let tileX = (x / tileSize) * tileSize
+        let tileY = (y / tileSize) * tileSize
+        let localX = x - tileX
+        let localY = y - tileY
+
+        let fastKey = FastTileKey(image: ObjectIdentifier(image), x: tileX, y: tileY)
+        if let tile = cacheLock.withLock({ state -> SRGBTile? in
+            guard let recent = state.recent[fastKey], recent.image === image else { return nil }
+            return recent.buffer
         }) {
-            return color(in: buffer, pixelX: pixelX, pixelY: pixelY)
+            return color(in: tile, pixelX: localX, pixelY: localY)
         }
 
-        guard image.width > 0, image.height > 0 else { return nil }
-        let key = CGImageContentFingerprint.forSession(image)
-        let lookup: (buffer: SRGBPixelBuffer?, generation: UInt64) = cacheLock.withLock { state in
-            if let buffer = state.entries[key] {
+        let key = TileKey(fingerprint: CGImageContentFingerprint.forSession(image), x: tileX, y: tileY)
+        let lookup: (tile: SRGBTile?, generation: UInt64) = cacheLock.withLock { state in
+            if let tile = state.entries[key] {
                 touch(key, in: &state)
-                state.last = (key, image, buffer)
-                return (buffer, state.generation)
+                recordRecent(key, image: image, tile: tile, in: &state)
+                return (tile, state.generation)
             }
             return (nil, state.generation)
         }
-        if let buffer = lookup.buffer {
-            return color(in: buffer, pixelX: pixelX, pixelY: pixelY)
+        if let tile = lookup.tile {
+            return color(in: tile, pixelX: localX, pixelY: localY)
         }
 
-        guard let buffer = decodeBuffer(for: image) else {
-            return sampleUncached(from: image, pixelX: pixelX, pixelY: pixelY)
+        let width = min(tileSize, image.width - tileX)
+        let height = min(tileSize, image.height - tileY)
+        guard let tile = decodeTile(for: image, at: key, width: width, height: height) else {
+            return sampleUncached(from: image, pixelX: x, pixelY: y)
         }
+        cacheCommitHookLock.withLock { $0 }?(image)
         cacheLock.withLock { state in
-            cacheCommitHookLock.withLock { $0 }?()
-            guard state.generation == lookup.generation, buffer.pixels.count <= state.byteBudget else { return }
-            if let previous = state.entries.updateValue(buffer, forKey: key) {
-                state.totalBytes -= previous.pixels.count
-            }
-            state.totalBytes += buffer.pixels.count
+            guard state.generation == lookup.generation else { return }
+            state.entries.updateValue(tile, forKey: key)
             touch(key, in: &state)
-            state.last = (key, image, buffer)
+            recordRecent(key, image: image, tile: tile, in: &state)
             trimCache(&state)
         }
-        return color(in: buffer, pixelX: pixelX, pixelY: pixelY)
+        return color(in: tile, pixelX: localX, pixelY: localY)
     }
 
     public static func sampleUncached(from image: CGImage, pixelX: Int, pixelY: Int) -> SampledPixelColor? {
@@ -182,24 +227,24 @@ public enum PixelColorSampler {
         return SampledPixelColor(red: pixel[0], green: pixel[1], blue: pixel[2])
     }
 
-    private static func decodeBuffer(for image: CGImage) -> SRGBPixelBuffer? {
-        decodeHookLock.withLock { $0 }?()
-        let w = image.width
-        let h = image.height
-        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+    private static func decodeTile(for image: CGImage, at key: TileKey, width: Int, height: Int) -> SRGBTile? {
+        decodeHookLock.withLock { $0 }?(image, width, height)
+        let rect = CGRect(x: key.x, y: key.y, width: width, height: height)
+        guard let cropped = image.cropping(to: rect) else { return nil }
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
         guard let context = CGContext(
             data: &pixels,
-            width: w,
-            height: h,
+            width: width,
+            height: height,
             bitsPerComponent: 8,
-            bytesPerRow: w * 4,
+            bytesPerRow: width * 4,
             space: srgbColorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
             return nil
         }
-        context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        return SRGBPixelBuffer(width: w, height: h, pixels: pixels)
+        context.draw(cropped, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return SRGBTile(width: width, height: height, pixels: pixels)
     }
 
     /// IEC 61966-2-1 sRGB relative luminance in [0, 1].
