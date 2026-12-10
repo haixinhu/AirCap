@@ -3,7 +3,7 @@ import CoreFoundationKit
 import CoreGraphics
 import CoreVideo
 import Foundation
-import ImageProcessingKit
+@testable import ImageProcessingKit
 import os
 import ScreenCaptureKit
 import Testing
@@ -725,4 +725,101 @@ func ringDropsAndClearsDestroyFramesOutsideTheirLock() throws {
     try expectLockFreeDestruction(includeLatest: true) { ring in
         ring.clearAndFinish()
     }
+}
+
+
+@Test
+func blockedSynchronousWriteSaturatesFiveFrameRingBaseline() async throws {
+    let width = 32
+    let height = 150
+    let ring = ScrollingCaptureFrameRing(capacity: 5)
+    let enteredWrite = OSAllocatedUnfairLock(initialState: false)
+    let didPause = OSAllocatedUnfairLock(initialState: false)
+    let allowWrite = DispatchSemaphore(value: 0)
+    let buffer = StripDiskStagingBuffer(
+        width: width,
+        spillThresholdPixels: 512,
+        maxInMemoryReferenceStrips: 2,
+        chunkPlaintextSize: 1024,
+        beforeWriteHandler: {
+            let shouldWait = didPause.withLock { paused in
+                guard !paused else { return false }
+                paused = true
+                return true
+            }
+            if shouldWait {
+                enteredWrite.withLock { $0 = true }
+                allowWrite.wait()
+            }
+        }
+    )
+    defer {
+        allowWrite.signal()
+        buffer.purge()
+    }
+
+    func makeFrame(_ sequence: Int) -> ScrollingCapturedFrame {
+        var pixels = Data(count: width * height * 4)
+        pixels.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for index in 0..<raw.count {
+                base.storeBytes(of: UInt8((sequence + index) & 0xFF), toByteOffset: index, as: UInt8.self)
+            }
+        }
+        return ScrollingCapturedFrame(
+            sequence: UInt64(sequence),
+            timestampSeconds: Double(sequence - 1) * 0.0167,
+            width: width,
+            height: height,
+            bytesPerRow: width * 4,
+            scale: 1,
+            bgraPixels: pixels
+        )
+    }
+
+    let consumer = Task.detached(priority: .userInitiated) { () throws -> Int in
+        var stitchedFrames = 0
+        while let popped = await ring.nextFrameWithBackpressure() {
+            let frame = popped.frame
+            try frame.withBGRABytes { pointer, bytesPerRow in
+                let pixels = Data(bytes: pointer, count: bytesPerRow * height)
+                try buffer.appendStrip(rgbaPixels: pixels, height: height)
+            }
+            stitchedFrames += 1
+        }
+        return stitchedFrames
+    }
+
+    var maxBuffered = 0
+    for sequence in 1...6 {
+        ring.push(makeFrame(sequence))
+        maxBuffered = max(maxBuffered, ring.stats.bufferedCount)
+        try await Task.sleep(for: .microseconds(16_700))
+    }
+    for _ in 0..<100 where !enteredWrite.withLock({ $0 }) {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+
+    if enteredWrite.withLock({ $0 }) {
+        for sequence in 7...16 {
+            ring.push(makeFrame(sequence))
+            maxBuffered = max(maxBuffered, ring.stats.bufferedCount)
+            try await Task.sleep(for: .microseconds(16_700))
+        }
+    }
+    let blockedStats = ring.stats
+    allowWrite.signal()
+    ring.finish()
+    let stitchedFrames = try await consumer.value
+    let finalStats = ring.stats
+    let output = try buffer.assembleImage()
+
+    #expect(enteredWrite.withLock { $0 })
+    #expect(buffer.hasSpilledToDisk)
+    #expect(maxBuffered == 5)
+    #expect(blockedStats.droppedCount > 0)
+    #expect(stitchedFrames < Int(finalStats.pushedCount))
+    #expect(stitchedFrames == Int(finalStats.poppedCount))
+    #expect(finalStats.pushedCount == finalStats.poppedCount + finalStats.droppedCount + UInt64(finalStats.bufferedCount))
+    #expect(output.height == stitchedFrames * height)
 }

@@ -52,6 +52,53 @@ private nonisolated final class BaselineSurfaceTracker: @unchecked Sendable {
     }
 }
 
+private nonisolated final class BaselineWriteGate: @unchecked Sendable {
+    private struct State {
+        var entered = false
+        var completed = false
+        var observedFullRing = false
+        var timedOut = false
+        var blockedMilliseconds = 0.0
+        var droppedAtRelease: UInt64 = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func waitForFullRing(ring: ScrollingCaptureFrameRing) {
+        let shouldWait = lock.withLock { state in
+            guard !state.entered, !state.completed else { return false }
+            state.entered = true
+            return true
+        }
+        guard shouldWait else { return }
+        let start = ContinuousClock.now
+        while true {
+            let stats = ring.stats
+            let elapsed = start.duration(to: .now)
+            let milliseconds = Double(elapsed.components.seconds) * 1000
+                + Double(elapsed.components.attoseconds) / 1e15
+            let isFull = stats.bufferedCount >= ring.capacity && stats.droppedCount > 0
+            if isFull || milliseconds >= 3000 {
+                lock.withLock { state in
+                    state.completed = true
+                    state.observedFullRing = isFull
+                    state.timedOut = !isFull
+                    state.blockedMilliseconds = milliseconds
+                    state.droppedAtRelease = stats.droppedCount
+                }
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+    }
+
+    var metrics: (entered: Bool, observedFullRing: Bool, timedOut: Bool, blockedMilliseconds: Double, droppedAtRelease: UInt64) {
+        lock.withLock {
+            ($0.entered, $0.observedFullRing, $0.timedOut, $0.blockedMilliseconds, $0.droppedAtRelease)
+        }
+    }
+}
+
 private nonisolated final class BaselineRecorder: @unchecked Sendable {
     struct Peak {
         var value = 0
@@ -70,6 +117,14 @@ private nonisolated final class BaselineRecorder: @unchecked Sendable {
         var scratch = Peak()
         var maxFrameMilliseconds = 0.0
         var maxFrameIndex = -1
+        var activeFrameThreadID: UInt64?
+        var frameAESSealCount = 0
+        var framePwriteCount = 0
+        var finalizeStartResident = 0
+        var finalizeStartFootprint = 0
+        var finalizeResident = Peak()
+        var finalizeFootprint = Peak()
+        var finalizeSampleCount = 0
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -78,6 +133,13 @@ private nonisolated final class BaselineRecorder: @unchecked Sendable {
         let now = ContinuousClock.now
         lock.withLock { state in
             if event.isStart {
+                if let activeID = state.activeFrameThreadID, activeID == event.threadID {
+                    if event.phase == .aesSeal {
+                        state.frameAESSealCount += 1
+                    } else if event.phase == .diskPwrite {
+                        state.framePwriteCount += 1
+                    }
+                }
                 state.starts[event.phase] = now
                 if event.phase == .encryptionWrite {
                     state.writerBytes = event.bytes
@@ -104,18 +166,74 @@ private nonisolated final class BaselineRecorder: @unchecked Sendable {
         }
     }
 
-    func frame(milliseconds: Double, index: Int, stagingBytes: Int, surfaceBytes: Int) {
+    func beginFrame() {
+        let threadID = ScrollingBaselineProbe.currentThreadID()
+        lock.withLock { $0.activeFrameThreadID = threadID }
+    }
+
+    func endFrame() {
+        lock.withLock { $0.activeFrameThreadID = nil }
+    }
+
+    var frameThreadIO: (aesSeal: Int, pwrite: Int) {
+        lock.withLock { ($0.frameAESSealCount, $0.framePwriteCount) }
+    }
+
+    func sampleProcess() {
+        recordProcess(includeFinalize: false)
+    }
+
+    func beginFinalizing() {
         let process = Self.processBytes
+        lock.withLock { state in
+            state.finalizeStartResident = process.resident
+            state.finalizeStartFootprint = process.footprint
+        }
+        sampleFinalizingProcess()
+    }
+
+    func sampleFinalizingProcess() {
+        recordProcess(includeFinalize: true)
+    }
+
+    var finalizationMetrics: (startResident: Int, startFootprint: Int, resident: Peak, footprint: Peak, samples: Int) {
+        lock.withLock {
+            (
+                $0.finalizeStartResident,
+                $0.finalizeStartFootprint,
+                $0.finalizeResident,
+                $0.finalizeFootprint,
+                $0.finalizeSampleCount
+            )
+        }
+    }
+
+    private func recordProcess(includeFinalize: Bool) {
+        let process = Self.processBytes
+        let now = Date().timeIntervalSince1970
+        lock.withLock { state in
+            Self.update(&state.resident, value: process.resident, time: now)
+            Self.update(&state.footprint, value: process.footprint, time: now)
+            if includeFinalize {
+                state.finalizeSampleCount += 1
+                Self.update(&state.finalizeResident, value: process.resident, time: now)
+                Self.update(&state.finalizeFootprint, value: process.footprint, time: now)
+            }
+        }
+    }
+
+    private static func update(_ peak: inout Peak, value: Int, time: Double) {
+        if value > peak.value {
+            peak = Peak(value: value, time: time)
+        }
+    }
+
+    func frame(milliseconds: Double, index: Int, stagingBytes: Int, surfaceBytes _: Int) {
+        sampleProcess()
         lock.withLock { state in
             if milliseconds > state.maxFrameMilliseconds {
                 state.maxFrameMilliseconds = milliseconds
                 state.maxFrameIndex = index
-            }
-            if process.resident > state.resident.value {
-                state.resident = Peak(value: process.resident, time: Date().timeIntervalSince1970)
-            }
-            if process.footprint > state.footprint.value {
-                state.footprint = Peak(value: process.footprint, time: Date().timeIntervalSince1970)
             }
             if stagingBytes > state.staging.value {
                 state.staging = Peak(value: stagingBytes, time: Date().timeIntervalSince1970)
@@ -166,25 +284,89 @@ private struct BaselineRunResult: Sendable {
     let frameMilliseconds: [Double]
     let statuses: [ScrollingStitchStatus]
     let finalMilliseconds: Double
-    let meanAbsoluteError: Double
+    let meanAbsoluteError: Double?
+    let outputHeight: Int
+    let expectedHeight: Int
+    let stitchedFrames: Int
+    let ringStats: ScrollingFrameRingStats
+    var maxBuffered = 0
+    var producerIntervals: [Double] = []
+    var deadlineOverruns = 0
+}
+
+private struct BaselineSeries: Sendable {
+    let scenario: String
+    let width: Int
+    let sessions: Int
+    let producerTargetMicroseconds: Int?
+    var frameMilliseconds: [Double] = []
+    var finalMilliseconds = 0.0
+    var meanAbsoluteErrors: [Double] = []
+    var outputHeight = 0
+    var expectedHeight = 0
+    var stitchedFrames = 0
+    var ringPushed: UInt64 = 0
+    var ringPopped: UInt64 = 0
+    var ringDropped: UInt64 = 0
+    var maxBuffered = 0
+    var producerIntervals: [Double] = []
+    var deadlineOverruns = 0
+    var tooFastCount = 0
+
+    mutating func append(_ result: BaselineRunResult) {
+        frameMilliseconds.append(contentsOf: result.frameMilliseconds)
+        finalMilliseconds += result.finalMilliseconds
+        if let mae = result.meanAbsoluteError {
+            meanAbsoluteErrors.append(mae)
+        }
+        outputHeight = result.outputHeight
+        expectedHeight = result.expectedHeight
+        stitchedFrames += result.stitchedFrames
+        ringPushed += result.ringStats.pushedCount
+        ringPopped += result.ringStats.poppedCount
+        ringDropped += result.ringStats.droppedCount
+        maxBuffered = max(maxBuffered, result.maxBuffered)
+        producerIntervals.append(contentsOf: result.producerIntervals)
+        deadlineOverruns += result.deadlineOverruns
+        tooFastCount += result.statuses.reduce(into: 0) {
+            if case .tooFast = $1 { $0 += 1 }
+        }
+    }
 }
 
 extension CaptureStore {
     func runScrollingProductionBaseline() async {
         do {
             for width in [1600, 2560] {
-                let report = try await runProductionBaseline(width: width)
-                try report.write(
+                let legacyReport = try await runProductionBaseline(width: width)
+                try legacyReport.write(
                     to: VerificationPaths.outputURL(filename: "production-baseline-\(width).log"),
                     atomically: true,
                     encoding: .utf8
                 )
-                print(report)
+                print(legacyReport)
+
+                let pressureReport = try await runContinuous60FPSBaseline(width: width)
+                try pressureReport.write(
+                    to: VerificationPaths.outputURL(filename: "production-baseline-60fps-\(width).log"),
+                    atomically: true,
+                    encoding: .utf8
+                )
+                print(pressureReport)
+
+                let blockedReport = try await runContinuous60FPSBaseline(width: width, blockedWriter: true)
+                try blockedReport.write(
+                    to: VerificationPaths.outputURL(filename: "production-baseline-60fps-blocked-\(width).log"),
+                    atomically: true,
+                    encoding: .utf8
+                )
+                print(blockedReport)
             }
         } catch {
             print("生产参数基线采集失败：\(error.localizedDescription)")
         }
         ScrollingBaselineProbe.setHandler(nil)
+        ScrollingBaselineProbe.setBeforeWriteHandler(nil)
         NSApp.terminate(nil)
     }
 
@@ -194,42 +376,65 @@ extension CaptureStore {
         let recorder = BaselineRecorder()
         let surfaces = BaselineSurfaceTracker()
         ScrollingBaselineProbe.setHandler(nil)
+        ScrollingBaselineProbe.setBeforeWriteHandler(nil)
         ScrollingBaselineProbe.setHandler { event in
             recorder.record(event)
         }
 
-        var allTimes: [Double] = []
-        var finalMilliseconds = 0.0
-        var meanAbsoluteError = 0.0
+        var series = BaselineSeries(
+            scenario: "legacy3x15",
+            width: width,
+            sessions: 3,
+            producerTargetMicroseconds: nil
+        )
         for _ in 0..<3 {
-            let result = try await runBaselineSession(
+            series.append(try await runBaselineSession(
                 width: width,
                 viewportHeight: 1400,
                 offsets: offsets,
                 master: master,
                 recorder: recorder,
                 surfaces: surfaces
-            )
-            allTimes.append(contentsOf: result.frameMilliseconds)
-            finalMilliseconds += result.finalMilliseconds
-            meanAbsoluteError += result.meanAbsoluteError
+            ))
         }
-        let sorted = allTimes.sorted()
         ScrollingBaselineProbe.setHandler(nil)
-        return baselineReport(
+        return baselineReport(series: series, recorder: recorder, surfacePeak: surfaces.peak)
+    }
+
+    private func runContinuous60FPSBaseline(width: Int, blockedWriter: Bool = false) async throws -> String {
+        let offsets = (0..<60).map { $0 * 360 }
+        let master = try makeBaselineMaster(width: width, height: 1400 + offsets.last!)
+        let recorder = BaselineRecorder()
+        let surfaces = BaselineSurfaceTracker()
+        let writeGate = blockedWriter ? BaselineWriteGate() : nil
+        ScrollingBaselineProbe.setHandler(nil)
+        ScrollingBaselineProbe.setBeforeWriteHandler(nil)
+        ScrollingBaselineProbe.setHandler { event in
+            recorder.record(event)
+        }
+        defer { ScrollingBaselineProbe.setBeforeWriteHandler(nil) }
+
+        var series = BaselineSeries(
+            scenario: blockedWriter ? "continuous60_60fps_blockedWriter" : "continuous60_60fps",
             width: width,
-            sortedTimes: sorted,
-            maxFrame: recorder.maxFrame,
-            finalMilliseconds: finalMilliseconds,
-            meanAbsoluteError: meanAbsoluteError / 3,
-            phaseMilliseconds: { recorder.phaseMilliseconds($0) },
-            residentPeak: recorder.peak("resident"),
-            footprintPeak: recorder.peak("footprint"),
-            surfacePeak: surfaces.peak,
-            stagingPeak: recorder.peak("staging"),
-            writerPeak: recorder.peak("writer"),
-            scratchPeak: recorder.peak("scratch")
+            sessions: 1,
+            producerTargetMicroseconds: 16_700
         )
+        series.append(try await runBaselineSession(
+            width: width,
+            viewportHeight: 1400,
+            offsets: offsets,
+            master: master,
+            recorder: recorder,
+            surfaces: surfaces,
+            frameIntervalMicroseconds: 16_700,
+            adaptiveCatchUp: true,
+            deadlineScheduled: true,
+            enforceAccuracy: false,
+            writeGate: writeGate
+        ))
+        ScrollingBaselineProbe.setHandler(nil)
+        return baselineReport(series: series, recorder: recorder, surfacePeak: surfaces.peak, writeGate: writeGate)
     }
 
     private func runBaselineSession(
@@ -238,9 +443,19 @@ extension CaptureStore {
         offsets: [Int],
         master: CGImage,
         recorder: BaselineRecorder,
-        surfaces: BaselineSurfaceTracker
+        surfaces: BaselineSurfaceTracker,
+        frameIntervalMicroseconds: Int = 30_000,
+        adaptiveCatchUp: Bool = false,
+        deadlineScheduled: Bool = false,
+        enforceAccuracy: Bool = true,
+        writeGate: BaselineWriteGate? = nil
     ) async throws -> BaselineRunResult {
         let ring = ScrollingCaptureFrameRing(capacity: 5)
+        if let writeGate {
+            ScrollingBaselineProbe.setBeforeWriteHandler {
+                writeGate.waitForFullRing(ring: ring)
+            }
+        }
         let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(
             scale: 2.0,
             spillThresholdPixels: 4096,
@@ -250,22 +465,38 @@ extension CaptureStore {
         let consumer = Task.detached(priority: .userInitiated) { () throws -> BaselineRunResult in
             var frameMilliseconds: [Double] = []
             var statuses: [ScrollingStitchStatus] = []
+            var stitchedFrames = 0
             while let popped = await ring.nextFrameWithBackpressure() {
-                let start = ContinuousClock.now
-                let status = try popped.frame.withBGRABytes { pointer, bytesPerRow in
-                    try stitcher.appendBGRA(
-                        pointer,
-                        width: popped.frame.width,
-                        height: popped.frame.height,
-                        bytesPerRow: bytesPerRow,
-                        hadBackpressureDrop: popped.droppedBeforeFrame > 0
-                    )
+                let active: ScrollingPoppedFrame
+                var hadDrop = popped.droppedBeforeFrame > 0
+                if adaptiveCatchUp, popped.remainingBuffered >= 4 {
+                    active = ring.popAdaptiveCatchUp(maxSkip: 1) ?? popped
+                    hadDrop = hadDrop || active.droppedBeforeFrame > 0
+                } else {
+                    active = popped
                 }
+                defer { active.frame.pooledBuffer?.release() }
+
+                let start = ContinuousClock.now
+                let progress = try {
+                    recorder.beginFrame()
+                    defer { recorder.endFrame() }
+                    return try active.frame.withBGRABytes { pointer, bytesPerRow in
+                        try stitcher.appendBGRA(
+                            pointer,
+                            width: active.frame.width,
+                            height: active.frame.height,
+                            bytesPerRow: bytesPerRow,
+                            hadBackpressureDrop: hadDrop
+                        )
+                    }
+                }()
                 let elapsed = start.duration(to: .now)
                 let milliseconds = Double(elapsed.components.seconds) * 1000
                     + Double(elapsed.components.attoseconds) / 1e15
                 frameMilliseconds.append(milliseconds)
-                statuses.append(status.status)
+                statuses.append(progress.status)
+                stitchedFrames += 1
                 recorder.frame(
                     milliseconds: milliseconds,
                     index: frameMilliseconds.count - 1,
@@ -273,36 +504,63 @@ extension CaptureStore {
                     surfaceBytes: surfaces.peak.bytes
                 )
             }
-            let finalStart = ContinuousClock.now
-            let output = try stitcher.finalize()
-            let finalDuration = finalStart.duration(to: .now)
-            let finalMilliseconds = Double(finalDuration.components.seconds) * 1000
-                + Double(finalDuration.components.attoseconds) / 1e15
-            guard output.width == width,
-                  abs(output.height - (viewportHeight + offsets.last!)) <= 2 else {
-                throw ProductionBaselineError.accuracyFailed("输出尺寸错误：\(output.width)×\(output.height)，状态：\(statuses.suffix(12))")
+
+            let finalMeasurement = try await self.measureBaselineFinalize(stitcher: stitcher, recorder: recorder)
+            let output = finalMeasurement.image
+            let expectedHeight = viewportHeight + offsets.last!
+            let dimensionsMatch = output.width == width && abs(output.height - expectedHeight) <= 2
+            let hasTooFast = statuses.contains {
+                if case .tooFast = $0 { return true }
+                return false
             }
-            let mae = try baselineMeanAbsoluteError(output, master, insetX: 32)
-            guard mae < 2.5 else {
-                throw ProductionBaselineError.accuracyFailed("MAE 超标：\(mae)")
+            let ringStats = ring.stats
+            let canMeasureAccuracy = dimensionsMatch && !hasTooFast && stitchedFrames > 0
+            let mae = canMeasureAccuracy ? try baselineMeanAbsoluteError(output, master, insetX: 32) : nil
+            if enforceAccuracy {
+                guard dimensionsMatch else {
+                    throw ProductionBaselineError.accuracyFailed("输出尺寸错误：\(output.width)×\(output.height)，状态：\(statuses.suffix(12))")
+                }
+                guard let mae, mae < 2.5 else {
+                    throw ProductionBaselineError.accuracyFailed("MAE 超标或样本不完整：\(String(describing: mae))")
+                }
             }
             return BaselineRunResult(
                 frameMilliseconds: frameMilliseconds,
                 statuses: statuses,
-                finalMilliseconds: finalMilliseconds,
-                meanAbsoluteError: mae
+                finalMilliseconds: finalMeasurement.milliseconds,
+                meanAbsoluteError: mae,
+                outputHeight: output.height,
+                expectedHeight: expectedHeight,
+                stitchedFrames: stitchedFrames,
+                ringStats: ringStats
             )
         }
 
+        let scheduleStart = ContinuousClock.now
+        var previousPush: ContinuousClock.Instant?
+        var producerIntervals: [Double] = []
+        var deadlineOverruns = 0
+        var maxBuffered = 0
         for (index, offset) in offsets.enumerated() {
             let slice = try cropBaselineTopDown(master, y: offset, height: viewportHeight)
             guard let bgra = ScrollingFrameStreamEngine.convertCGImageToTightBGRA(slice) else {
                 throw ProductionBaselineError.imageGenerationFailed
             }
             let box = try makeBaselinePixelBufferBox(data: bgra.data, width: width, height: viewportHeight, tracker: surfaces)
+
+            if deadlineScheduled {
+                let deadline = scheduleStart + .microseconds(frameIntervalMicroseconds * index)
+                let now = ContinuousClock.now
+                if now < deadline {
+                    try await Task.sleep(for: now.duration(to: deadline))
+                } else if index > 0 {
+                    deadlineOverruns += 1
+                }
+            }
+
             ring.push(ScrollingCapturedFrame(
                 sequence: UInt64(index + 1),
-                timestampSeconds: Double(index) * 0.016,
+                timestampSeconds: Double(index) * (deadlineScheduled ? Double(frameIntervalMicroseconds) / 1_000_000 : 0.016),
                 width: width,
                 height: viewportHeight,
                 bytesPerRow: bgra.bytesPerRow,
@@ -310,38 +568,84 @@ extension CaptureStore {
                 bgraPixels: Data(),
                 pixelBufferBox: box
             ))
-            if index + 1 < offsets.count {
-                try await Task.sleep(for: .milliseconds(30))
+            if deadlineScheduled {
+                let pushedAt = ContinuousClock.now
+                if let previousPush {
+                    let interval = previousPush.duration(to: pushedAt)
+                    producerIntervals.append(
+                        Double(interval.components.seconds) * 1000
+                            + Double(interval.components.attoseconds) / 1e15
+                    )
+                }
+                previousPush = pushedAt
+            }
+            maxBuffered = max(maxBuffered, ring.stats.bufferedCount)
+
+            if !deadlineScheduled, index + 1 < offsets.count {
+                try await Task.sleep(for: .microseconds(frameIntervalMicroseconds))
             }
         }
         ring.finish()
-        let result = try await consumer.value
-        let hasTooFast = result.statuses.contains {
-            if case .tooFast = $0 { return true }
-            return false
-        }
-        guard !hasTooFast else {
-            throw ProductionBaselineError.accuracyFailed("快滚发生误报 tooFast")
+        var result = try await consumer.value
+        result.maxBuffered = maxBuffered
+        result.producerIntervals = producerIntervals
+        result.deadlineOverruns = deadlineOverruns
+        if enforceAccuracy {
+            let hasTooFast = result.statuses.contains {
+                if case .tooFast = $0 { return true }
+                return false
+            }
+            guard !hasTooFast else {
+                throw ProductionBaselineError.accuracyFailed("快滚发生误报 tooFast")
+            }
         }
         return result
     }
 
+    private nonisolated func measureBaselineFinalize(
+        stitcher: ScrollingStitcher,
+        recorder: BaselineRecorder
+    ) async throws -> (image: CGImage, milliseconds: Double) {
+        recorder.beginFinalizing()
+        let sampler = Task.detached(priority: .userInitiated) {
+            while !Task.isCancelled {
+                recorder.sampleFinalizingProcess()
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+            recorder.sampleFinalizingProcess()
+        }
+        let start = ContinuousClock.now
+        do {
+            let image = try stitcher.finalize()
+            let elapsed = start.duration(to: .now)
+            let milliseconds = Double(elapsed.components.seconds) * 1000
+                + Double(elapsed.components.attoseconds) / 1e15
+            sampler.cancel()
+            await sampler.value
+            recorder.sampleFinalizingProcess()
+            return (image, milliseconds)
+        } catch {
+            sampler.cancel()
+            await sampler.value
+            throw error
+        }
+    }
+
     private func baselineReport(
-        width: Int,
-        sortedTimes: [Double],
-        maxFrame: (milliseconds: Double, index: Int),
-        finalMilliseconds: Double,
-        meanAbsoluteError: Double,
-        phaseMilliseconds: (ScrollingBaselinePhase) -> Double,
-        residentPeak: BaselineRecorder.Peak,
-        footprintPeak: BaselineRecorder.Peak,
+        series: BaselineSeries,
+        recorder: BaselineRecorder,
         surfacePeak: (bytes: Int, time: Double, backed: Bool),
-        stagingPeak: BaselineRecorder.Peak,
-        writerPeak: BaselineRecorder.Peak,
-        scratchPeak: BaselineRecorder.Peak
+        writeGate: BaselineWriteGate? = nil
     ) -> String {
-        func percentile(_ fraction: Double) -> Double {
-            sortedTimes[min(sortedTimes.count - 1, Int(Double(sortedTimes.count) * fraction))]
+        let sortedTimes = series.frameMilliseconds.sorted()
+        let maxFrame = recorder.maxFrame
+        let finalMetrics = recorder.finalizationMetrics
+        let threadIO = recorder.frameThreadIO
+        let consumerSkipped = series.ringPopped - UInt64(series.stitchedFrames)
+        let statsConserved = series.ringPushed == series.ringPopped + series.ringDropped
+
+        func percentile(_ values: [Double], _ fraction: Double) -> Double {
+            values[min(values.count - 1, Int(Double(values.count) * fraction))]
         }
         func mib(_ bytes: Int) -> String {
             String(format: "%.3f", Double(bytes) / 1_048_576)
@@ -349,31 +653,85 @@ extension CaptureStore {
         func peak(_ name: String, _ peak: BaselineRecorder.Peak) -> String {
             String(format: "peak.%@=%@ MiB @ %.6f", name, mib(peak.value), peak.time)
         }
+        func phaseMilliseconds(_ phase: ScrollingBaselinePhase) -> Double {
+            recorder.phaseMilliseconds(phase)
+        }
 
         var lines = [
-            "width=\(width) sessions=3 frames=\(sortedTimes.count) ringCapacity=5 delivery=zeroCopyPixelBuffer spillThresholdPixels=4096",
-            String(format: "frame.p50=%.3f ms frame.p95=%.3f ms frame.p99=%.3f ms", percentile(0.50), percentile(0.95), percentile(0.99)),
+            "width=\(series.width) sessions=\(series.sessions) frames=\(sortedTimes.count) ringCapacity=5 delivery=zeroCopyPixelBuffer spillThresholdPixels=4096",
+            "scenario=\(series.scenario)",
+            String(format: "frame.p50=%.3f ms frame.p95=%.3f ms frame.p99=%.3f ms", percentile(sortedTimes, 0.50), percentile(sortedTimes, 0.95), percentile(sortedTimes, 0.99)),
             String(format: "frame.max=%.3f ms @ frame %d", maxFrame.milliseconds, maxFrame.index),
+            "ring.pushed=\(series.ringPushed) ring.popped=\(series.ringPopped) ring.dropped=\(series.ringDropped) ring.maxBuffered=\(series.maxBuffered) ring.conserved=\(statsConserved)",
+            "stitch.frames=\(series.stitchedFrames) consumer.skipped=\(consumerSkipped) tooFast=\(series.tooFastCount) output.height=\(series.outputHeight) expected.height=\(series.expectedHeight)"
+        ]
+
+        if let target = series.producerTargetMicroseconds {
+            lines.append(String(format: "producer.targetInterval=%.3f ms deadlineOverruns=%d", Double(target) / 1000, series.deadlineOverruns))
+            let intervals = series.producerIntervals.sorted()
+            if !intervals.isEmpty {
+                let totalSeconds = intervals.reduce(0, +) / 1000
+                let effectiveFPS = totalSeconds > 0 ? Double(intervals.count) / totalSeconds : 0
+                lines.append(String(
+                    format: "producer.interval.p50=%.3f ms p95=%.3f ms max=%.3f ms effectiveFPS=%.3f",
+                    percentile(intervals, 0.50),
+                    percentile(intervals, 0.95),
+                    intervals.last!,
+                    effectiveFPS
+                ))
+            }
+        }
+
+        if let writeGate {
+            let metrics = writeGate.metrics
+            lines.append(String(
+                format: "writeGate.entered=%@ fullRingObserved=%@ timedOut=%@ blocked=%.3f ms droppedAtRelease=%llu",
+                String(metrics.entered),
+                String(metrics.observedFullRing),
+                String(metrics.timedOut),
+                metrics.blockedMilliseconds,
+                metrics.droppedAtRelease
+            ))
+        }
+
+        lines.append(contentsOf: [
             String(format: "registration.total=%.3f ms", phaseMilliseconds(.registration)),
             String(format: "rgbaExtraction.total=%.3f ms", phaseMilliseconds(.rgbaExtraction)),
             String(format: "thumbnail.total=%.3f ms", phaseMilliseconds(.thumbnail)),
             String(format: "encryptionWrite.total=%.3f ms", phaseMilliseconds(.encryptionWrite)),
+            String(format: "aesSeal.total=%.3f ms", phaseMilliseconds(.aesSeal)),
+            String(format: "diskPwrite.total=%.3f ms", phaseMilliseconds(.diskPwrite)),
             String(format: "decryptionRead.total=%.3f ms", phaseMilliseconds(.decryptionRead)),
             String(format: "imageAssembly.total=%.3f ms", phaseMilliseconds(.imageAssembly)),
             String(format: "assembleTotal.total=%.3f ms", phaseMilliseconds(.assembleTotal)),
-            String(format: "finalize.total=%.3f ms", finalMilliseconds),
-            String(format: "meanAbsoluteError=%.4f", meanAbsoluteError),
-            peak("processResidentBytes", residentPeak),
-            peak("processPhysicalFootprint", footprintPeak)
-        ]
+            String(format: "finalize.total=%.3f ms", series.finalMilliseconds),
+            "frameThread.aesSealCalls=\(threadIO.aesSeal) frameThread.pwriteBatches=\(threadIO.pwrite)",
+            "finalize.processSamples=\(finalMetrics.samples) samplingTargetInterval=1 ms"
+        ])
+
+        if series.sessions == 1 {
+            lines.append("finalize.start.processResidentBytes=\(mib(finalMetrics.startResident)) MiB delta.processResidentBytes=\(mib(finalMetrics.resident.value - finalMetrics.startResident)) MiB")
+            lines.append("finalize.start.processPhysicalFootprint=\(mib(finalMetrics.startFootprint)) MiB delta.processPhysicalFootprint=\(mib(finalMetrics.footprint.value - finalMetrics.startFootprint)) MiB")
+        }
+        lines.append(peak("finalizeProcessResidentBytes", finalMetrics.resident))
+        lines.append(peak("finalizeProcessPhysicalFootprint", finalMetrics.footprint))
+
+        if series.meanAbsoluteErrors.isEmpty {
+            lines.append("meanAbsoluteError=N/A (frame loss or invalid output)")
+        } else {
+            let mean = series.meanAbsoluteErrors.reduce(0, +) / Double(series.meanAbsoluteErrors.count)
+            lines.append(String(format: "meanAbsoluteError=%.4f", mean))
+        }
+        lines.append(peak("processResidentBytes", recorder.peak("resident")))
+        lines.append(peak("processPhysicalFootprint", recorder.peak("footprint")))
         if surfacePeak.backed {
             lines.append(String(format: "peak.iosurfaceAllocBytes=%@ MiB @ %.6f", mib(surfacePeak.bytes), surfacePeak.time))
         } else {
             lines.append("peak.iosurfaceAllocBytes=N/A (no IOSurface backend)")
         }
-        lines.append(peak("stagingPlaintextBytes", stagingPeak))
-        lines.append(peak("writerQueueBytes", writerPeak))
-        lines.append(peak("encryptionScratchBytes", scratchPeak))
+        lines.append(peak("stagingPlaintextBytes", recorder.peak("staging")))
+        lines.append(peak("writerQueueBytes", recorder.peak("writer")))
+        lines.append(peak("encryptionScratchBytes", recorder.peak("scratch")))
         return lines.joined(separator: "\n") + "\n"
     }
 }

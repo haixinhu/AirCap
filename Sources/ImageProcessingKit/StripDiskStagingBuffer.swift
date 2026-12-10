@@ -122,6 +122,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     private let initialThumbWidth: Int
     private let chunkPlaintextSize: Int
     private let unlinkHandler: (@Sendable (String) -> Bool)?
+    private let beforeWriteHandler: (@Sendable () -> Void)?
     private let lock: OSAllocatedUnfairLock<State>
 
     public convenience init(
@@ -149,7 +150,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         maxThumbnailHeight: Int = 600,
         maxThumbnailWidth: Int = 220,
         chunkPlaintextSize: Int = 256 * 1024,
-        unlinkHandler: (@Sendable (String) -> Bool)? = nil
+        unlinkHandler: (@Sendable (String) -> Bool)? = nil,
+        beforeWriteHandler: (@Sendable () -> Void)? = nil
     ) {
         let clampedW = max(1, width)
         let clampedThumbW = max(32, maxThumbnailWidth)
@@ -166,6 +168,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         self.initialThumbWidth = initThumbW
         self.chunkPlaintextSize = max(256, chunkPlaintextSize)
         self.unlinkHandler = unlinkHandler
+        self.beforeWriteHandler = beforeWriteHandler
         self.lock = OSAllocatedUnfairLock(initialState: State(thumbScale: initScale, thumbWidth: initThumbW))
         self.stagingDirectoryURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("aircap-scroll-\(UUID().uuidString)", isDirectory: true)
@@ -1062,7 +1065,9 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             let sealed: AES.GCM.SealedBox
             do {
                 sealed = try scratch.prefix(scratchFilled).withUnsafeBytes { plainRaw in
-                    try AES.GCM.seal(plainRaw, using: key, nonce: nonce, authenticating: aad)
+                    ScrollingBaselineProbe.record(.aesSeal, isStart: true, bytes: scratchFilled)
+                    defer { ScrollingBaselineProbe.record(.aesSeal, isStart: false) }
+                    return try AES.GCM.seal(plainRaw, using: key, nonce: nonce, authenticating: aad)
                 }
             } catch {
                 state.nextWriteOffset = max(state.nextWriteOffset, baseOffset + worstCaseEncryptedBytes)
@@ -1075,6 +1080,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
             let wrote = record.withUnsafeBytes { recRaw -> Bool in
                 guard let base = recRaw.baseAddress else { return false }
+                beforeWriteHandler?()
+                ScrollingBaselineProbe.beforeWrite()
                 return Self.pwriteAll(fd: fd, buffer: base, count: record.count, offset: writeCursor)
             }
             guard wrote else {
@@ -1236,6 +1243,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     }
 
     private static func pwriteAll(fd: Int32, buffer: UnsafeRawPointer, count: Int, offset: UInt64) -> Bool {
+        ScrollingBaselineProbe.record(.diskPwrite, isStart: true, bytes: count)
+        defer { ScrollingBaselineProbe.record(.diskPwrite, isStart: false) }
         var written = 0
         while written < count {
             let n = Darwin.pwrite(fd, buffer.advanced(by: written), count - written, off_t(offset) + off_t(written))
