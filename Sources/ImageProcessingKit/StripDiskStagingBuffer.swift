@@ -198,6 +198,18 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         }
     }
 
+    public var stagingPlaintextBytes: Int {
+        lock.withLock { state in
+            var bytes = state.provisionalQueue.reduce(0) { $0 + $1.rgbaPixels.count }
+            for entry in state.headStrips + state.tailStrips {
+                if case .memory(let data) = entry.payload {
+                    bytes += data.count
+                }
+            }
+            return bytes
+        }
+    }
+
     public var isPurged: Bool { lock.withLock { $0.isPurged } }
     public var totalHeight: Int { lock.withLock { $0.totalHeight + $0.provisionalQueue.reduce(0) { $0 + $1.height } } }
     public var committedHeight: Int { lock.withLock { $0.totalHeight } }
@@ -1021,6 +1033,9 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         let (fd, key, salt) = try ensureBackingStore(&state)
         let totalPlaintextBytes = sources.reduce(0) { $0 + $1.count }
         guard totalPlaintextBytes > 0 else { throw StripStagingError.invalidDimensions }
+        let scratchPeakBytes = chunkPlaintextSize + 2 * (chunkPlaintextSize + Self.gcmTagByteCount)
+        ScrollingBaselineProbe.record(.encryptionWrite, isStart: true, bytes: totalPlaintextBytes, scratchBytes: scratchPeakBytes)
+        defer { ScrollingBaselineProbe.record(.encryptionWrite, isStart: false) }
 
         let spillSeq = state.nextSpillSeq
         guard spillSeq != 0 else { throw StripStagingError.diskWriteFailed }
@@ -1243,6 +1258,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     }
 
     private func makeThumbnailSlice(from rgbaPixels: Data, sourceHeight: Int, scale: Double, thumbWidth: Int) -> ThumbnailSlice? {
+        ScrollingBaselineProbe.record(.thumbnail, isStart: true)
+        defer { ScrollingBaselineProbe.record(.thumbnail, isStart: false) }
         let thumbH = max(1, Int((Double(sourceHeight) * scale).rounded()))
         var out = Data(count: thumbWidth * thumbH * 4)
         let err: vImage_Error = rgbaPixels.withUnsafeBytes { srcRaw in

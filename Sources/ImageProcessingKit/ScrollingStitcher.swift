@@ -231,6 +231,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
 
     public nonisolated var stagingDirectoryURL: URL? { stateLock.withLock { $0.staging?.stagingDirectoryURL } }
     public nonisolated var hasSpilledToDisk: Bool { stateLock.withLock { $0.staging?.hasSpilledToDisk ?? false } }
+    public nonisolated var stagingPlaintextBytes: Int { stateLock.withLock { $0.staging?.stagingPlaintextBytes ?? 0 } }
     public nonisolated var telemetry: ScrollingMotionTelemetry { stateLock.withLock { $0.telemetry } }
 
     @discardableResult
@@ -891,6 +892,8 @@ public final class ScrollingStitcher: @unchecked Sendable {
 
     private nonisolated func extractRGBASlice(from ptr: UnsafeRawPointer, isBGRA: Bool, width: Int, startRow: Int, rowCount: Int, bytesPerRow: Int) throws -> Data {
         guard rowCount > 0 else { return Data() }
+        ScrollingBaselineProbe.record(.rgbaExtraction, isStart: true)
+        defer { ScrollingBaselineProbe.record(.rgbaExtraction, isStart: false) }
         let tightBPR = width * 4, srcStart = ptr.advanced(by: startRow * bytesPerRow)
         if !isBGRA {
             if bytesPerRow == tightBPR { return Data(bytes: srcStart, count: rowCount * tightBPR) }
@@ -1162,6 +1165,8 @@ public final class ScrollingStitcher: @unchecked Sendable {
     // MARK: - Coarse-to-Fine Registration + Pixel Verification
 
     private nonisolated func registerAgainstAnchor(anchor: AnchorFrame, geom: FrameGeometry, safeTop: Int, safeBottom: Int) -> RegistrationResult {
+        ScrollingBaselineProbe.record(.registration, isStart: true)
+        defer { ScrollingBaselineProbe.record(.registration, isStart: false) }
         let coarseStart = ContinuousClock.now
         let safeH = safeBottom - safeTop
         let safeTop4 = safeTop / geom.vScaleTotal4

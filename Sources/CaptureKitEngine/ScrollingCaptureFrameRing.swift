@@ -215,7 +215,7 @@ public final class UncheckedPixelBufferBox: @unchecked Sendable {
     let lockBaseAddress: @Sendable (CVPixelBuffer, CVPixelBufferLockFlags) -> CVReturn
     let unlockBaseAddress: @Sendable (CVPixelBuffer, CVPixelBufferLockFlags) -> CVReturn
     let baseAddress: @Sendable (CVPixelBuffer) -> UnsafeMutableRawPointer?
-    var onDeinit: (@Sendable () -> Void)?
+    public var onDeinit: (@Sendable () -> Void)?
 
     deinit {
         onDeinit?()

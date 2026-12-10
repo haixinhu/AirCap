@@ -32,6 +32,9 @@ final class VerifyAppDelegate: AirCapAppDelegate {
             } else if arguments.contains("--intelligence-self-test") {
                 Task { await CaptureStore.shared.runIntelligenceSelfTest() }
                 return true
+            } else if arguments.contains("--scrolling-production-baseline") {
+                Task { await CaptureStore.shared.runScrollingProductionBaseline() }
+                return true
             } else if arguments.contains("--scrolling-benchmark") {
                 Task { await CaptureStore.shared.runScrollingBenchmarkSelfTest() }
                 return true
