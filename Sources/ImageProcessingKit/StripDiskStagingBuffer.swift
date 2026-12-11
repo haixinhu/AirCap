@@ -58,14 +58,45 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         let onBeforePread: (@Sendable () -> Void)?
     }
 
-    private enum Payload {
+    private struct WriterContext: Sendable {
+        let fd: Int32
+        let key: SymmetricKey
+        let sessionSalt: Data
+    }
+
+    private struct StripOCCIdentity: Equatable, Sendable {
+        let sessionGeneration: Int
+        let stripID: UUID
+        let contentVersion: Int
+    }
+
+    private enum Payload: Sendable {
         case memory(Data)
+        case queued(spillSeq: UInt64, pixels: Data)
+        case writing(spillSeq: UInt64, pixels: Data)
         case disk(DiskSpan)
+        case failed(StripStagingError, pixels: Data)
+    }
+
+    private struct SpillMember: Sendable {
+        let identity: StripOCCIdentity
+        let height: Int
+        let pixels: Data
+    }
+
+    private struct SpillSnapshot: Sendable {
+        let sessionGeneration: Int
+        let spillSeq: UInt64
+        let isHead: Bool
+        let members: [SpillMember]
+        let totalHeight: Int
+        let totalBytes: Int
     }
 
     private struct StripEntry {
         let id: UUID
         let height: Int
+        var contentVersion = 0
         var payload: Payload
     }
 
@@ -74,6 +105,14 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         let width: Int
         let height: Int
         let sourceHeight: Int
+    }
+
+    private struct ThumbnailMaintenance {
+        let revision: Int
+        let head: [ThumbnailSlice]
+        let tail: [ThumbnailSlice]
+        let scale: Double
+        let width: Int
     }
 
     private struct ProvisionalStrip {
@@ -99,12 +138,16 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         var totalHeight: Int = 0
         var thumbScale: Double
         var thumbWidth: Int
+        var thumbnailRevision = 0
         var backingFD: Int32 = -1
         var nextWriteOffset: UInt64 = 0
         var nextSpillSeq: UInt64 = 1
+        var sessionGeneration = 1
         var sessionKey: SymmetricKey?
         var sessionSalt = Data()
         var activeReaders: Int = 0
+        var activeWriters: Int = 0
+        var terminalError: StripStagingError?
         var fdClosePending = false
         var isPurged = false
         var onBeforeReaderPread: (@Sendable () -> Void)?
@@ -124,6 +167,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     private let unlinkHandler: (@Sendable (String) -> Bool)?
     private let beforeWriteHandler: (@Sendable () -> Void)?
     private let lock: OSAllocatedUnfairLock<State>
+    private let diskWriterQueue = DispatchQueue(label: "com.aircap.DiskWriterQueue", qos: .userInitiated)
 
     public convenience init(
         width: Int,
@@ -205,7 +249,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         lock.withLock { state in
             var bytes = state.provisionalQueue.reduce(0) { $0 + $1.rgbaPixels.count }
             for entry in state.headStrips + state.tailStrips {
-                if case .memory(let data) = entry.payload {
+                if let data = Self.pixelData(entry.payload) {
                     bytes += data.count
                 }
             }
@@ -239,6 +283,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     }
 
     internal var activeReaderCount: Int { lock.withLock { $0.activeReaders } }
+    internal var activeWriterCount: Int { lock.withLock { $0.activeWriters } }
+    public var failureError: StripStagingError? { lock.withLock { $0.terminalError } }
     internal var hasOpenBackingFD: Bool { lock.withLock { $0.backingFD >= 0 } }
     internal var backingFileOffset: UInt64 { lock.withLock { $0.nextWriteOffset } }
     internal var lastAssignedSpillSeq: UInt64 { lock.withLock { $0.nextSpillSeq - 1 } }
@@ -246,6 +292,30 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     internal var onBeforeReaderPread: (@Sendable () -> Void)? {
         get { lock.withLock { $0.onBeforeReaderPread } }
         set { lock.withLock { $0.onBeforeReaderPread = newValue } }
+    }
+
+    internal func waitForWritesToDrain() async {
+        await withCheckedContinuation { continuation in
+            diskWriterQueue.async {
+                continuation.resume()
+            }
+        }
+    }
+
+    internal func debugSetContentVersionForTesting(stripID: UUID, version: Int) {
+        lock.withLock { state in
+            for isHead in [false, true] {
+                var entries = isHead ? state.headStrips : state.tailStrips
+                if let idx = entries.firstIndex(where: { $0.id == stripID }) {
+                    entries[idx].contentVersion = version
+                }
+                if isHead {
+                    state.headStrips = entries
+                } else {
+                    state.tailStrips = entries
+                }
+            }
+        }
     }
 
     internal func debugBackingFileStat() -> (linkCount: UInt16, mode: UInt16, size: Int64)? {
@@ -296,30 +366,34 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         guard height > 0, rgbaPixels.count == height * bytesPerRow else {
             throw StripStagingError.invalidDimensions
         }
-        let (purged, initialScale, initialW) = lock.withLock { ($0.isPurged, $0.thumbScale, $0.thumbWidth) }
-        guard !purged else { throw StripStagingError.sessionPurged }
-
-        let prebuiltSlice = makeThumbnailSlice(from: rgbaPixels, sourceHeight: height, scale: initialScale, thumbWidth: initialW)
         let id = UUID()
-        return try lock.withLock { state in
-            guard !state.isPurged else { throw StripStagingError.sessionPurged }
-            let entry = StripEntry(id: id, height: height, payload: .memory(rgbaPixels))
-            let thumbSlice = (state.thumbScale == initialScale && state.thumbWidth == initialW)
-                ? prebuiltSlice
-                : makeThumbnailSlice(from: rgbaPixels, sourceHeight: height, scale: state.thumbScale, thumbWidth: state.thumbWidth)
-            if isHead {
-                state.headStrips.append(entry)
-                if let thumbSlice { state.headThumbnailSlices.append(thumbSlice) }
-            } else {
-                state.tailStrips.append(entry)
-                if let thumbSlice { state.tailThumbnailSlices.append(thumbSlice) }
+        while true {
+            let (purged, terminalError, initialScale, initialW) = lock.withLock { ($0.isPurged, $0.terminalError, $0.thumbScale, $0.thumbWidth) }
+            guard !purged else { throw StripStagingError.sessionPurged }
+            if let terminalError { throw terminalError }
+            let prebuiltSlice = makeThumbnailSlice(from: rgbaPixels, sourceHeight: height, scale: initialScale, thumbWidth: initialW)
+            let result = try lock.withLock { state -> (StagedStripMetadata, [SpillSnapshot])? in
+                try ensureActiveLocked(state)
+                guard state.thumbScale == initialScale, state.thumbWidth == initialW else { return nil }
+                let entry = StripEntry(id: id, height: height, payload: .memory(rgbaPixels))
+                if isHead {
+                    state.headStrips.append(entry)
+                    if let prebuiltSlice { state.headThumbnailSlices.append(prebuiltSlice) }
+                } else {
+                    state.tailStrips.append(entry)
+                    if let prebuiltSlice { state.tailThumbnailSlices.append(prebuiltSlice) }
+                }
+                state.totalHeight += height
+                state.thumbnailRevision += 1
+                let snapshots = try makeSpillSnapshotsLocked(&state)
+                let lastEntry = isHead ? state.headStrips.last : state.tailStrips.last
+                let isSpilled: Bool = if let lastEntry, case .disk = lastEntry.payload { true } else { false }
+                return (StagedStripMetadata(id: id, height: height, isSpilledToDisk: isSpilled), snapshots)
             }
-            state.totalHeight += height
-            compactAndNormalizeThumbnailsIfNeeded(&state)
-            try spillOldestIfNeeded(&state)
-            let lastEntry = isHead ? state.headStrips.last : state.tailStrips.last
-            let isSpilled: Bool = if let lastEntry, case .disk = lastEntry.payload { true } else { false }
-            return StagedStripMetadata(id: id, height: height, isSpilledToDisk: isSpilled)
+            guard let result else { continue }
+            scheduleSpillSnapshots(result.1)
+            compactAndNormalizeThumbnailsIfNeeded()
+            return result.0
         }
     }
 
@@ -328,7 +402,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             throw StripStagingError.invalidDimensions
         }
         try lock.withLock { state in
-            guard !state.isPurged else { throw StripStagingError.sessionPurged }
+            try ensureActiveLocked(state)
             state.provisionalQueue.append(ProvisionalStrip(
                 isHead: isHead,
                 rgbaPixels: rgbaPixels,
@@ -341,7 +415,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     public func commitProvisionalQueue() throws {
         let queued: [ProvisionalStrip] = try lock.withLock { state in
-            guard !state.isPurged else { throw StripStagingError.sessionPurged }
+            try ensureActiveLocked(state)
             let items = state.provisionalQueue
             state.provisionalQueue.removeAll(keepingCapacity: true)
             return items
@@ -366,44 +440,71 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     private func trimEdgeRows(_ count: Int, fromTop: Bool) throws -> Data? {
         guard count > 0 else { return nil }
-        return try lock.withLock { state in
-            guard !state.isPurged else { throw StripStagingError.sessionPurged }
-            let trimBytes = count * bytesPerRow
-            let useHead = fromTop ? !state.headStrips.isEmpty : state.tailStrips.isEmpty
-            guard !(useHead ? state.headStrips.isEmpty : state.tailStrips.isEmpty) else {
-                throw StripStagingError.stripOutOfRange
+        let trimBytes = count * bytesPerRow
+        while true {
+            let snapshot = try lock.withLock { state in
+                guard !state.isPurged else { throw StripStagingError.sessionPurged }
+                let useHead = fromTop ? !state.headStrips.isEmpty : state.tailStrips.isEmpty
+                guard !(useHead ? state.headStrips.isEmpty : state.tailStrips.isEmpty) else {
+                    throw StripStagingError.stripOutOfRange
+                }
+                let idx = fromTop
+                    ? (useHead ? state.headStrips.count - 1 : 0)
+                    : (useHead ? 0 : state.tailStrips.count - 1)
+                let entry = useHead ? state.headStrips[idx] : state.tailStrips[idx]
+                guard count < entry.height else { throw StripStagingError.stripOutOfRange }
+                let shouldRebuild = useHead
+                    ? !state.headThumbnailSlices.isEmpty && (fromTop || state.headThumbnailSlices.count == state.headStrips.count)
+                    : !state.tailThumbnailSlices.isEmpty && (!fromTop || state.tailThumbnailSlices.count == state.tailStrips.count)
+                return (
+                    useHead: useHead,
+                    entry: entry,
+                    shouldRebuild: shouldRebuild,
+                    scale: state.thumbScale,
+                    width: state.thumbWidth,
+                    revision: state.thumbnailRevision
+                )
             }
-            let idx = fromTop
-                ? (useHead ? state.headStrips.count - 1 : 0)
-                : (useHead ? 0 : state.tailStrips.count - 1)
-            let entry = useHead ? state.headStrips[idx] : state.tailStrips[idx]
-            guard count < entry.height else { throw StripStagingError.stripOutOfRange }
 
-            let oldData = try readStripData(entry.payload, state: &state)
+            let oldData = try readStripData(snapshot.entry.payload)
             let removed = fromTop ? Data(oldData.prefix(trimBytes)) : Data(oldData.suffix(trimBytes))
             let remaining = fromTop ? Data(oldData.suffix(oldData.count - trimBytes)) : Data(oldData.prefix(oldData.count - trimBytes))
-            let newHeight = entry.height - count
+            let newHeight = snapshot.entry.height - count
+            let rebuilt = snapshot.shouldRebuild
+                ? makeThumbnailSlice(from: remaining, sourceHeight: newHeight, scale: snapshot.scale, thumbWidth: snapshot.width)
+                : nil
 
-            let updated = StripEntry(id: entry.id, height: newHeight, payload: .memory(remaining))
-            if useHead {
-                state.headStrips[idx] = updated
-                if !state.headThumbnailSlices.isEmpty,
-                   (fromTop || state.headThumbnailSlices.count == state.headStrips.count),
-                   let rebuilt = makeThumbnailSlice(from: remaining, sourceHeight: newHeight, scale: state.thumbScale, thumbWidth: state.thumbWidth) {
-                    let tIdx = fromTop ? (state.headThumbnailSlices.count - 1) : 0
-                    state.headThumbnailSlices[tIdx] = rebuilt
+            if let committed = try lock.withLock({ state -> Data? in
+                guard !state.isPurged else { throw StripStagingError.sessionPurged }
+                guard state.thumbnailRevision == snapshot.revision else { return nil }
+                let entries = snapshot.useHead ? state.headStrips : state.tailStrips
+                guard let idx = entries.firstIndex(where: { $0.id == snapshot.entry.id }),
+                      entries[idx].contentVersion == snapshot.entry.contentVersion else { return nil }
+                let updated = StripEntry(
+                    id: snapshot.entry.id,
+                    height: newHeight,
+                    contentVersion: snapshot.entry.contentVersion + 1,
+                    payload: .memory(remaining)
+                )
+                if snapshot.useHead {
+                    state.headStrips[idx] = updated
+                    if let rebuilt {
+                        let tIdx = fromTop ? state.headThumbnailSlices.count - 1 : 0
+                        state.headThumbnailSlices[tIdx] = rebuilt
+                    }
+                } else {
+                    state.tailStrips[idx] = updated
+                    if let rebuilt {
+                        let tIdx = fromTop ? 0 : state.tailThumbnailSlices.count - 1
+                        state.tailThumbnailSlices[tIdx] = rebuilt
+                    }
                 }
-            } else {
-                state.tailStrips[idx] = updated
-                if !state.tailThumbnailSlices.isEmpty,
-                   (!fromTop || state.tailThumbnailSlices.count == state.tailStrips.count),
-                   let rebuilt = makeThumbnailSlice(from: remaining, sourceHeight: newHeight, scale: state.thumbScale, thumbWidth: state.thumbWidth) {
-                    let tIdx = fromTop ? 0 : (state.tailThumbnailSlices.count - 1)
-                    state.tailThumbnailSlices[tIdx] = rebuilt
-                }
+                state.totalHeight -= count
+                state.thumbnailRevision += 1
+                return removed
+            }) {
+                return committed
             }
-            state.totalHeight -= count
-            return removed
         }
     }
 
@@ -411,18 +512,34 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         guard rowCount > 0, rowsData.count == rowCount * bytesPerRow else {
             throw StripStagingError.invalidDimensions
         }
-        try lock.withLock { state in
-            guard !state.isPurged else { throw StripStagingError.sessionPurged }
-            guard let last = state.tailStrips.popLast() else { throw StripStagingError.stripOutOfRange }
-            var merged = try readStripData(last.payload, state: &state)
-            merged.append(rowsData)
-            let newHeight = last.height + rowCount
-            state.tailStrips.append(StripEntry(id: last.id, height: newHeight, payload: .memory(merged)))
-            state.totalHeight += rowCount
-            if !state.tailThumbnailSlices.isEmpty { state.tailThumbnailSlices.removeLast() }
-            if let rebuilt = makeThumbnailSlice(from: merged, sourceHeight: newHeight, scale: state.thumbScale, thumbWidth: state.thumbWidth) {
-                state.tailThumbnailSlices.append(rebuilt)
+        while true {
+            let snapshot = try lock.withLock { state in
+                guard !state.isPurged else { throw StripStagingError.sessionPurged }
+                guard let last = state.tailStrips.last else { throw StripStagingError.stripOutOfRange }
+                return (entry: last, scale: state.thumbScale, width: state.thumbWidth, revision: state.thumbnailRevision)
             }
+            var merged = try readStripData(snapshot.entry.payload)
+            merged.append(rowsData)
+            let newHeight = snapshot.entry.height + rowCount
+            let rebuilt = makeThumbnailSlice(from: merged, sourceHeight: newHeight, scale: snapshot.scale, thumbWidth: snapshot.width)
+            let mergedData = merged
+            let committed = lock.withLock { state in
+                guard !state.isPurged, state.thumbnailRevision == snapshot.revision,
+                      let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.entry.id }),
+                      state.tailStrips[idx].contentVersion == snapshot.entry.contentVersion else { return false }
+                state.tailStrips[idx] = StripEntry(
+                    id: snapshot.entry.id,
+                    height: newHeight,
+                    contentVersion: snapshot.entry.contentVersion + 1,
+                    payload: .memory(mergedData)
+                )
+                state.totalHeight += rowCount
+                if !state.tailThumbnailSlices.isEmpty { state.tailThumbnailSlices.removeLast() }
+                if let rebuilt { state.tailThumbnailSlices.append(rebuilt) }
+                state.thumbnailRevision += 1
+                return true
+            }
+            if committed { return }
         }
     }
 
@@ -438,19 +555,22 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     private func blendEdgeRows(with overlapRows: Data, rowCount: Int, atHead: Bool) throws -> Data? {
         guard rowCount > 0, overlapRows.count == rowCount * bytesPerRow else { return nil }
-        return try lock.withLock { state in
-            guard !state.isPurged else { throw StripStagingError.sessionPurged }
-            let useHead = atHead ? !state.headStrips.isEmpty : false
-            let targetOpt: StripEntry? = atHead
-                ? (useHead ? state.headStrips.last : state.tailStrips.first)
-                : state.tailStrips.last
-            guard let target = targetOpt, target.height >= rowCount else { return nil }
+        while true {
+            let snapshot: (useHead: Bool, entry: StripEntry)? = try lock.withLock { state in
+                guard !state.isPurged else { throw StripStagingError.sessionPurged }
+                let useHead = atHead ? !state.headStrips.isEmpty : false
+                let target: StripEntry? = atHead
+                    ? (useHead ? state.headStrips.last : state.tailStrips.first)
+                    : state.tailStrips.last
+                guard let target, target.height >= rowCount else { return nil }
+                return (useHead: useHead, entry: target)
+            }
+            guard let snapshot else { return nil }
 
-            var data = try readStripData(target.payload, state: &state)
+            var data = try readStripData(snapshot.entry.payload)
             let bandBytes = rowCount * bytesPerRow
             let bandStart = atHead ? 0 : (data.count - bandBytes)
             let original = Data(data[bandStart..<(bandStart + bandBytes)])
-
             data.withUnsafeMutableBytes { dstRaw in
                 overlapRows.withUnsafeBytes { srcRaw in
                     let dst = dstRaw.bindMemory(to: UInt8.self)
@@ -470,16 +590,31 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 }
             }
 
-            if atHead {
-                if useHead {
-                    state.headStrips[state.headStrips.count - 1].payload = .memory(data)
+            let blendedData = data
+            let committed = lock.withLock { state in
+                guard !state.isPurged else { return false }
+                if snapshot.useHead {
+                    guard let idx = state.headStrips.firstIndex(where: { $0.id == snapshot.entry.id }),
+                          idx == state.headStrips.count - 1,
+                          state.headStrips[idx].contentVersion == snapshot.entry.contentVersion else { return false }
+                    state.headStrips[idx].payload = .memory(blendedData)
+                    state.headStrips[idx].contentVersion += 1
                 } else {
-                    state.tailStrips[0].payload = .memory(data)
+                    guard let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.entry.id }),
+                          state.tailStrips[idx].contentVersion == snapshot.entry.contentVersion else { return false }
+                    if atHead {
+                        guard idx == 0 else { return false }
+                        state.tailStrips[0].payload = .memory(blendedData)
+                        state.tailStrips[0].contentVersion += 1
+                    } else {
+                        guard idx == state.tailStrips.count - 1 else { return false }
+                        state.tailStrips[idx].payload = .memory(blendedData)
+                        state.tailStrips[idx].contentVersion += 1
+                    }
                 }
-            } else {
-                state.tailStrips[state.tailStrips.count - 1].payload = .memory(data)
+                return true
             }
-            return original
+            if committed { return original }
         }
     }
 
@@ -487,25 +622,37 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         guard rowCount > 0, originalTail.count == rowCount * bytesPerRow else {
             throw StripStagingError.invalidDimensions
         }
-        try lock.withLock { state in
-            guard !state.isPurged else { throw StripStagingError.sessionPurged }
-            guard let last = state.tailStrips.last, last.height >= rowCount else {
-                throw StripStagingError.stripOutOfRange
+        while true {
+            let snapshot = try lock.withLock { state in
+                guard !state.isPurged else { throw StripStagingError.sessionPurged }
+                guard let last = state.tailStrips.last, last.height >= rowCount else {
+                    throw StripStagingError.stripOutOfRange
+                }
+                return last
             }
-            var data = try readStripData(last.payload, state: &state)
+            var data = try readStripData(snapshot.payload)
             data.replaceSubrange((data.count - originalTail.count)..<data.count, with: originalTail)
-            state.tailStrips[state.tailStrips.count - 1].payload = .memory(data)
+            let restoredData = data
+            let committed = lock.withLock { state in
+                guard !state.isPurged, let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.id }),
+                      state.tailStrips[idx].contentVersion == snapshot.contentVersion else { return false }
+                state.tailStrips[idx].payload = .memory(restoredData)
+                state.tailStrips[idx].contentVersion += 1
+                return true
+            }
+            if committed { return }
         }
     }
 
     @discardableResult
     public func undoLastStrip() -> Bool {
         lock.withLock { state in
-            guard !state.isPurged, state.tailStrips.count > 1, let removed = state.tailStrips.popLast() else {
-                return false
-            }
+            guard !state.isPurged, state.tailStrips.count > 1 else { return false }
+            state.tailStrips[state.tailStrips.count - 1].contentVersion += 1
+            let removed = state.tailStrips.removeLast()
             state.totalHeight -= removed.height
             if !state.tailThumbnailSlices.isEmpty { state.tailThumbnailSlices.removeLast() }
+            state.thumbnailRevision += 1
             return true
         }
     }
@@ -693,7 +840,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         let validFooterH = (footerRGBA != nil && footerHeight > 0 && footerRGBA?.count == footerHeight * bytesPerRow) ? footerHeight : 0
 
         let (orderedStrips, totalStripHeight, lease) = try lock.withLock { state -> ([StripEntry], Int, ReaderLease?) in
-            guard !state.isPurged else { throw StripStagingError.sessionPurged }
+            try ensureActiveLocked(state)
             let strips = Array(state.headStrips.reversed()) + state.tailStrips
             let needsDisk = strips.contains {
                 if case .disk = $0.payload { return true }
@@ -785,6 +932,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     public func purge() {
         let fdToClose: Int32 = lock.withLock { state in
             state.isPurged = true
+            state.sessionGeneration &+= 1
             state.headStrips.removeAll()
             state.tailStrips.removeAll()
             state.headThumbnailSlices.removeAll()
@@ -793,6 +941,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             state.totalHeight = 0
             state.thumbScale = initialThumbScale
             state.thumbWidth = initialThumbWidth
+            state.thumbnailRevision += 1
             state.sessionKey = nil
             if !state.sessionSalt.isEmpty {
                 state.sessionSalt.resetBytes(in: 0..<state.sessionSalt.count)
@@ -801,7 +950,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             state.onBeforeReaderPread = nil
 
             guard state.backingFD >= 0 else { return -1 }
-            if state.activeReaders == 0 {
+            if state.activeReaders == 0, state.activeWriters == 0 {
                 let fd = state.backingFD
                 state.backingFD = -1
                 state.fdClosePending = false
@@ -834,7 +983,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             if state.activeReaders > 0 {
                 state.activeReaders -= 1
             }
-            if state.activeReaders == 0, state.fdClosePending, state.backingFD >= 0 {
+            if state.activeReaders == 0, state.activeWriters == 0, state.fdClosePending, state.backingFD >= 0 {
                 let fd = state.backingFD
                 state.backingFD = -1
                 state.fdClosePending = false
@@ -847,34 +996,49 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         }
     }
 
+    private static func pixelData(_ payload: Payload) -> Data? {
+        switch payload {
+        case .memory(let data), .queued(_, let data), .writing(_, let data), .failed(_, let data):
+            data
+        case .disk:
+            nil
+        }
+    }
+
+    private func ensureActiveLocked(_ state: State) throws {
+        if state.isPurged { throw StripStagingError.sessionPurged }
+        if let error = state.terminalError { throw error }
+    }
+
     private func inMemoryHeight(_ state: State) -> Int {
         let headMem = state.headStrips.reduce(into: 0) {
-            if case .memory = $1.payload {
+            if Self.pixelData($1.payload) != nil {
                 $0 += $1.height
             }
         }
         let tailMem = state.tailStrips.reduce(into: 0) {
-            if case .memory = $1.payload {
+            if Self.pixelData($1.payload) != nil {
                 $0 += $1.height
             }
         }
         return headMem + tailMem
     }
 
-    private func mergePrefixIfNeeded(_ slices: inout [ThumbnailSlice], keepTrailing: Int) {
+    private func mergedThumbnailPrefix(_ slices: [ThumbnailSlice], keepTrailing: Int) -> [ThumbnailSlice] {
         let prefixCount = slices.count - keepTrailing
-        guard prefixCount > 12 else { return }
+        guard prefixCount > 12 else { return slices }
         let prefix = slices[0..<prefixCount]
-        guard let thumbW = prefix.first?.width, thumbW > 0 else { return }
+        guard let thumbW = prefix.first?.width, thumbW > 0 else { return slices }
         let rawH = prefix.reduce(0) { $0 + $1.height }
         let totalSourceH = prefix.reduce(0) { $0 + $1.sourceHeight }
-        guard rawH > 0 else { return }
+        guard rawH > 0 else { return slices }
 
         var mergedData = Data(capacity: thumbW * rawH * 4)
-        for s in prefix {
-            mergedData.append(s.pixels)
+        for slice in prefix {
+            mergedData.append(slice.pixels)
         }
-        slices.replaceSubrange(0..<prefixCount, with: [ThumbnailSlice(pixels: mergedData, width: thumbW, height: rawH, sourceHeight: totalSourceH)])
+        let merged = ThumbnailSlice(pixels: mergedData, width: thumbW, height: rawH, sourceHeight: totalSourceH)
+        return [merged] + slices[prefixCount...]
     }
 
     private func rescaleThumbnailSlice(_ slice: ThumbnailSlice, toWidth newThumbW: Int, scale: Double) -> ThumbnailSlice {
@@ -891,37 +1055,75 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         return err == kvImageNoError ? ThumbnailSlice(pixels: out, width: newThumbW, height: newH, sourceHeight: slice.sourceHeight) : slice
     }
 
-    private func compactAndNormalizeThumbnailsIfNeeded(_ state: inout State) {
-        mergePrefixIfNeeded(&state.tailThumbnailSlices, keepTrailing: max(2, maxInMemoryReferenceStrips))
-        mergePrefixIfNeeded(&state.headThumbnailSlices, keepTrailing: max(1, maxInMemoryReferenceStrips))
+    private func compactAndNormalizeThumbnailsIfNeeded() {
+        while true {
+            let plan = lock.withLock { state -> ThumbnailMaintenance? in
+                let needsMerge = state.tailThumbnailSlices.count - max(2, maxInMemoryReferenceStrips) > 12
+                    || state.headThumbnailSlices.count - max(1, maxInMemoryReferenceStrips) > 12
+                let totalHeight = state.headThumbnailSlices.reduce(0) { $0 + $1.height }
+                    + state.tailThumbnailSlices.reduce(0) { $0 + $1.height }
+                guard !state.isPurged, needsMerge || (totalHeight > maxThumbnailHeight * 2 && state.thumbWidth > 24) else {
+                    return nil
+                }
+                return ThumbnailMaintenance(
+                    revision: state.thumbnailRevision,
+                    head: state.headThumbnailSlices,
+                    tail: state.tailThumbnailSlices,
+                    scale: state.thumbScale,
+                    width: state.thumbWidth
+                )
+            }
+            guard let plan else { return }
 
-        var totalThumbH = state.headThumbnailSlices.reduce(0) { $0 + $1.height }
-            + state.tailThumbnailSlices.reduce(0) { $0 + $1.height }
-        while totalThumbH > maxThumbnailHeight * 2 && state.thumbWidth > 24 {
-            let nextScale = state.thumbScale * 0.5
-            let nextW = max(24, Int((Double(width) * nextScale).rounded()))
-            state.thumbScale = nextScale
-            state.thumbWidth = nextW
-            state.headThumbnailSlices = state.headThumbnailSlices.map { rescaleThumbnailSlice($0, toWidth: nextW, scale: nextScale) }
-            state.tailThumbnailSlices = state.tailThumbnailSlices.map { rescaleThumbnailSlice($0, toWidth: nextW, scale: nextScale) }
-            let newTotalH = state.headThumbnailSlices.reduce(0) { $0 + $1.height }
-                + state.tailThumbnailSlices.reduce(0) { $0 + $1.height }
-            if newTotalH >= totalThumbH { break }
-            totalThumbH = newTotalH
+            var head = mergedThumbnailPrefix(plan.head, keepTrailing: max(1, maxInMemoryReferenceStrips))
+            var tail = mergedThumbnailPrefix(plan.tail, keepTrailing: max(2, maxInMemoryReferenceStrips))
+            var scale = plan.scale
+            var thumbWidth = plan.width
+            var totalHeight = head.reduce(0) { $0 + $1.height } + tail.reduce(0) { $0 + $1.height }
+            while totalHeight > maxThumbnailHeight * 2 && thumbWidth > 24 {
+                scale *= 0.5
+                thumbWidth = max(24, Int((Double(width) * scale).rounded()))
+                head = head.map { rescaleThumbnailSlice($0, toWidth: thumbWidth, scale: scale) }
+                tail = tail.map { rescaleThumbnailSlice($0, toWidth: thumbWidth, scale: scale) }
+                let newHeight = head.reduce(0) { $0 + $1.height } + tail.reduce(0) { $0 + $1.height }
+                if newHeight >= totalHeight { break }
+                totalHeight = newHeight
+            }
+
+            let nextHead = head
+            let nextTail = tail
+            let nextScale = scale
+            let nextWidth = thumbWidth
+            let applied = lock.withLock { state in
+                guard !state.isPurged, state.thumbnailRevision == plan.revision else { return false }
+                state.headThumbnailSlices = nextHead
+                state.tailThumbnailSlices = nextTail
+                state.thumbScale = nextScale
+                state.thumbWidth = nextWidth
+                state.thumbnailRevision += 1
+                return true
+            }
+            if applied { return }
         }
     }
 
-    private func spillOldestIfNeeded(_ state: inout State) throws {
-        guard inMemoryHeight(state) > spillThresholdPixels else { return }
+    private func makeSpillSnapshotsLocked(_ state: inout State) throws -> [SpillSnapshot] {
+        guard inMemoryHeight(state) > spillThresholdPixels else { return [] }
+        try ensureActiveLocked(state)
         let keepTail = max(2, maxInMemoryReferenceStrips)
         let keepHead = max(1, maxInMemoryReferenceStrips / 2)
+        var snapshots: [SpillSnapshot] = []
 
         let tailMem = state.tailStrips.indices.filter {
             if case .memory = state.tailStrips[$0].payload { return true }
             return false
         }
         if tailMem.count > keepTail {
-            try coalesceAndSpill(isHead: false, memIndices: Array(tailMem.prefix(tailMem.count - keepTail)), state: &state)
+            snapshots.append(contentsOf: try makeSpillSnapshotsLocked(
+                isHead: false,
+                memIndices: Array(tailMem.prefix(tailMem.count - keepTail)),
+                state: &state
+            ))
         }
 
         let headMem = state.headStrips.indices.filter {
@@ -929,13 +1131,21 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             return false
         }
         if headMem.count > keepHead {
-            try coalesceAndSpill(isHead: true, memIndices: Array(headMem.prefix(headMem.count - keepHead)), state: &state)
+            snapshots.append(contentsOf: try makeSpillSnapshotsLocked(
+                isHead: true,
+                memIndices: Array(headMem.prefix(headMem.count - keepHead)),
+                state: &state
+            ))
         }
+        return snapshots
     }
 
-    private func coalesceAndSpill(isHead: Bool, memIndices: [Int], state: inout State) throws {
-        guard !memIndices.isEmpty else { return }
-        // Group contiguous indices in reverse order so subrange replacement doesn't shift earlier indices
+    private func makeSpillSnapshotsLocked(
+        isHead: Bool,
+        memIndices: [Int],
+        state: inout State
+    ) throws -> [SpillSnapshot] {
+        guard !memIndices.isEmpty else { return [] }
         var runs: [ClosedRange<Int>] = []
         var runStart = memIndices[0]
         var runEnd = memIndices[0]
@@ -950,45 +1160,117 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         }
         runs.append(runStart...runEnd)
 
+        var snapshots: [SpillSnapshot] = []
         for run in runs.reversed() {
-            if run.count == 1 {
-                let idx = run.lowerBound
-                let payload = isHead ? state.headStrips[idx].payload : state.tailStrips[idx].payload
-                if case .memory(let data) = payload {
-                    let diskSpan = try writeEncryptedSpan(sources: [data], state: &state)
-                    if isHead {
-                        state.headStrips[idx].payload = .disk(diskSpan)
-                    } else {
-                        state.tailStrips[idx].payload = .disk(diskSpan)
-                    }
-                }
-                continue
-            }
-            let mergedID = UUID()
-            var sources: [Data] = []
-            sources.reserveCapacity(run.count)
-            var totalH = 0
+            let generation = state.sessionGeneration
+            let spillSeq = state.nextSpillSeq
+            guard spillSeq != 0 else { throw StripStagingError.diskWriteFailed }
+            state.nextSpillSeq &+= 1
             let orderedIndices = isHead ? Array(run.reversed()) : Array(run)
+            var members: [SpillMember] = []
+            members.reserveCapacity(run.count)
+            var totalHeight = 0
+            var totalBytes = 0
             for idx in orderedIndices {
                 let entry = isHead ? state.headStrips[idx] : state.tailStrips[idx]
-                guard case .memory(let data) = entry.payload else { continue }
-                totalH += entry.height
-                sources.append(data)
+                guard case .memory(let data) = entry.payload else { throw StripStagingError.stripOutOfRange }
+                members.append(SpillMember(
+                    identity: StripOCCIdentity(
+                        sessionGeneration: generation,
+                        stripID: entry.id,
+                        contentVersion: entry.contentVersion
+                    ),
+                    height: entry.height,
+                    pixels: data
+                ))
+                totalHeight += entry.height
+                totalBytes += data.count
             }
-            let diskSpan = try writeEncryptedSpan(sources: sources, state: &state)
-            let mergedEntry = StripEntry(id: mergedID, height: totalH, payload: .disk(diskSpan))
-            if isHead {
-                state.headStrips.replaceSubrange(run, with: [mergedEntry])
-            } else {
-                state.tailStrips.replaceSubrange(run, with: [mergedEntry])
+            for idx in run {
+                let entry = isHead ? state.headStrips[idx] : state.tailStrips[idx]
+                guard case .memory(let data) = entry.payload else { throw StripStagingError.stripOutOfRange }
+                if isHead {
+                    state.headStrips[idx].payload = .queued(spillSeq: spillSeq, pixels: data)
+                } else {
+                    state.tailStrips[idx].payload = .queued(spillSeq: spillSeq, pixels: data)
+                }
+            }
+            state.activeWriters += 1
+            snapshots.append(SpillSnapshot(
+                sessionGeneration: generation,
+                spillSeq: spillSeq,
+                isHead: isHead,
+                members: members,
+                totalHeight: totalHeight,
+                totalBytes: totalBytes
+            ))
+        }
+        return snapshots
+    }
+
+    private func scheduleSpillSnapshots(_ snapshots: [SpillSnapshot]) {
+        for snapshot in snapshots {
+            diskWriterQueue.async {
+                self.processSpillSnapshot(snapshot)
             }
         }
     }
 
-    private func ensureBackingStore(_ state: inout State) throws -> (fd: Int32, key: SymmetricKey, salt: Data) {
-        guard !state.isPurged else { throw StripStagingError.sessionPurged }
-        if state.backingFD >= 0, let key = state.sessionKey, state.sessionSalt.count == Self.sessionSaltByteCount {
-            return (state.backingFD, key, state.sessionSalt)
+    private func processSpillSnapshot(_ snapshot: SpillSnapshot) {
+        do {
+            guard beginWriting(snapshot) else {
+                finishWriter()
+                return
+            }
+            let context = try ensureWriterContext(sessionGeneration: snapshot.sessionGeneration)
+            let baseOffset = try reserveWriteOffset(snapshot: snapshot, context: context)
+            let span = try writeEncryptedSpan(
+                sources: snapshot.members.map(\.pixels),
+                spillSeq: snapshot.spillSeq,
+                baseOffset: baseOffset,
+                context: context
+            )
+            completeWriting(snapshot, span: span)
+        } catch {
+            failWriting(snapshot, error: error)
+        }
+        finishWriter()
+    }
+
+    private func beginWriting(_ snapshot: SpillSnapshot) -> Bool {
+        lock.withLock { state in
+            guard !state.isPurged, state.terminalError == nil,
+                  state.sessionGeneration == snapshot.sessionGeneration,
+                  let indices = matchingIndicesLocked(snapshot, state: state) else { return false }
+            let members = membersInStorageOrder(snapshot)
+            for (idx, member) in zip(indices, members) {
+                let entry = isHead(snapshot) ? state.headStrips[idx] : state.tailStrips[idx]
+                guard case .queued(let spillSeq, _) = entry.payload,
+                      spillSeq == snapshot.spillSeq,
+                      entry.contentVersion == member.identity.contentVersion else { return false }
+            }
+            for idx in indices {
+                let entry = isHead(snapshot) ? state.headStrips[idx] : state.tailStrips[idx]
+                guard case .queued(let spillSeq, let data) = entry.payload else { return false }
+                if isHead(snapshot) {
+                    state.headStrips[idx].payload = .writing(spillSeq: spillSeq, pixels: data)
+                } else {
+                    state.tailStrips[idx].payload = .writing(spillSeq: spillSeq, pixels: data)
+                }
+            }
+            return true
+        }
+    }
+
+    private func ensureWriterContext(sessionGeneration: Int) throws -> WriterContext {
+        if let context = lock.withLock({ state -> WriterContext? in
+            guard !state.isPurged, state.terminalError == nil,
+                  state.sessionGeneration == sessionGeneration,
+                  state.backingFD >= 0, let key = state.sessionKey,
+                  state.sessionSalt.count == Self.sessionSaltByteCount else { return nil }
+            return WriterContext(fd: state.backingFD, key: key, sessionSalt: state.sessionSalt)
+        }) {
+            return context
         }
 
         do {
@@ -1008,13 +1290,11 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             try? FileManager.default.removeItem(at: stagingDirectoryURL)
             throw StripStagingError.diskWriteFailed
         }
-
         let unlinked = unlinkHandler?(fileURL.path) ?? (Darwin.unlink(fileURL.path) == 0)
         guard unlinked else {
             _ = Darwin.close(fd)
             _ = Darwin.unlink(fileURL.path)
             try? FileManager.default.removeItem(at: stagingDirectoryURL)
-            state.backingFD = -1
             throw StripStagingError.diskWriteFailed
         }
         _ = Darwin.rmdir(stagingDirectoryURL.path)
@@ -1028,31 +1308,148 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             _ = Darwin.close(fd)
             throw StripStagingError.diskWriteFailed
         }
-
         let key = SymmetricKey(size: .bits256)
-        state.backingFD = fd
-        state.sessionKey = key
-        state.sessionSalt = salt
-        return (fd, key, salt)
+        let sessionSalt = salt
+        let context = WriterContext(fd: fd, key: key, sessionSalt: sessionSalt)
+        let installed = lock.withLock { state in
+            guard !state.isPurged, state.terminalError == nil,
+                  state.sessionGeneration == sessionGeneration else { return false }
+            state.backingFD = fd
+            state.sessionKey = key
+            state.sessionSalt = sessionSalt
+            return true
+        }
+        guard installed else {
+            _ = Darwin.close(fd)
+            throw StripStagingError.sessionPurged
+        }
+        return context
     }
 
-    private func writeEncryptedSpan(sources: [Data], state: inout State) throws -> DiskSpan {
-        let (fd, key, salt) = try ensureBackingStore(&state)
+    private func reserveWriteOffset(snapshot: SpillSnapshot, context: WriterContext) throws -> UInt64 {
+        try lock.withLock { state in
+            guard !state.isPurged, state.terminalError == nil,
+                  state.sessionGeneration == snapshot.sessionGeneration,
+                  state.backingFD == context.fd else { throw StripStagingError.diskWriteFailed }
+            let baseOffset = state.nextWriteOffset
+            let chunkCount = (snapshot.totalBytes + chunkPlaintextSize - 1) / chunkPlaintextSize
+            state.nextWriteOffset += UInt64(snapshot.totalBytes + chunkCount * Self.gcmTagByteCount)
+            return baseOffset
+        }
+    }
+
+    private func completeWriting(_ snapshot: SpillSnapshot, span: DiskSpan) {
+        lock.withLock { state in
+            guard !state.isPurged, state.terminalError == nil,
+                  state.sessionGeneration == snapshot.sessionGeneration,
+                  let indices = matchingIndicesLocked(snapshot, state: state) else { return }
+            let members = membersInStorageOrder(snapshot)
+            for (idx, member) in zip(indices, members) {
+                let entry = isHead(snapshot) ? state.headStrips[idx] : state.tailStrips[idx]
+                guard case .writing(let spillSeq, _) = entry.payload,
+                      spillSeq == snapshot.spillSeq,
+                      entry.contentVersion == member.identity.contentVersion else { return }
+            }
+            if indices.count == 1, let idx = indices.first {
+                if isHead(snapshot) {
+                    state.headStrips[idx].payload = .disk(span)
+                } else {
+                    state.tailStrips[idx].payload = .disk(span)
+                }
+            } else if let first = indices.first, let last = indices.last {
+                let merged = StripEntry(id: UUID(), height: snapshot.totalHeight, payload: .disk(span))
+                if isHead(snapshot) {
+                    state.headStrips.replaceSubrange(first...last, with: [merged])
+                } else {
+                    state.tailStrips.replaceSubrange(first...last, with: [merged])
+                }
+            }
+        }
+    }
+
+    private func failWriting(_ snapshot: SpillSnapshot, error: Error) {
+        let failure = (error as? StripStagingError) ?? .diskWriteFailed
+        lock.withLock { state in
+            guard !state.isPurged, state.sessionGeneration == snapshot.sessionGeneration else { return }
+            if state.terminalError == nil {
+                state.terminalError = failure
+            }
+            for isHead in [false, true] {
+                var entries = isHead ? state.headStrips : state.tailStrips
+                for idx in entries.indices {
+                    switch entries[idx].payload {
+                    case .queued(_, let data), .writing(_, let data):
+                        entries[idx].payload = .failed(failure, pixels: data)
+                        entries[idx].contentVersion += 1
+                    case .memory, .disk, .failed:
+                        break
+                    }
+                }
+                if isHead {
+                    state.headStrips = entries
+                } else {
+                    state.tailStrips = entries
+                }
+            }
+            state.sessionGeneration &+= 1
+        }
+    }
+
+    private func finishWriter() {
+        let fdToClose: Int32 = lock.withLock { state in
+            if state.activeWriters > 0 {
+                state.activeWriters -= 1
+            }
+            guard state.fdClosePending, state.activeReaders == 0,
+                  state.activeWriters == 0, state.backingFD >= 0 else { return -1 }
+            let fd = state.backingFD
+            state.backingFD = -1
+            state.fdClosePending = false
+            return fd
+        }
+        if fdToClose >= 0 {
+            _ = Darwin.close(fdToClose)
+        }
+    }
+
+    private func isHead(_ snapshot: SpillSnapshot) -> Bool {
+        snapshot.isHead
+    }
+
+    private func membersInStorageOrder(_ snapshot: SpillSnapshot) -> [SpillMember] {
+        snapshot.isHead ? Array(snapshot.members.reversed()) : snapshot.members
+    }
+
+    private func matchingIndicesLocked(_ snapshot: SpillSnapshot, state: State) -> [Int]? {
+        let entries = snapshot.isHead ? state.headStrips : state.tailStrips
+        let members = membersInStorageOrder(snapshot)
+        guard let firstID = members.first?.identity.stripID,
+              let first = entries.firstIndex(where: { $0.id == firstID }),
+              first + members.count <= entries.count else { return nil }
+        let indices = Array(first..<(first + members.count))
+        for (idx, member) in zip(indices, members) {
+            guard entries[idx].id == member.identity.stripID,
+                  entries[idx].contentVersion == member.identity.contentVersion else { return nil }
+        }
+        return indices
+    }
+
+    private func writeEncryptedSpan(
+        sources: [Data],
+        spillSeq: UInt64,
+        baseOffset: UInt64,
+        context: WriterContext
+    ) throws -> DiskSpan {
+        let fd = context.fd
+        let key = context.key
+        let salt = context.sessionSalt
         let totalPlaintextBytes = sources.reduce(0) { $0 + $1.count }
         guard totalPlaintextBytes > 0 else { throw StripStagingError.invalidDimensions }
         let scratchPeakBytes = chunkPlaintextSize + 2 * (chunkPlaintextSize + Self.gcmTagByteCount)
         ScrollingBaselineProbe.record(.encryptionWrite, isStart: true, bytes: totalPlaintextBytes, scratchBytes: scratchPeakBytes)
         defer { ScrollingBaselineProbe.record(.encryptionWrite, isStart: false) }
 
-        let spillSeq = state.nextSpillSeq
-        guard spillSeq != 0 else { throw StripStagingError.diskWriteFailed }
-        state.nextSpillSeq &+= 1
-
-        let baseOffset = state.nextWriteOffset
         let chunkLimit = chunkPlaintextSize
-        let chunkCount = (totalPlaintextBytes + chunkLimit - 1) / chunkLimit
-        let worstCaseEncryptedBytes = UInt64(totalPlaintextBytes) + UInt64(chunkCount * Self.gcmTagByteCount)
-
         var scratch = Data(count: chunkLimit)
         var scratchFilled = 0
         var chunkIndex: UInt32 = 0
@@ -1070,7 +1467,6 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                     return try AES.GCM.seal(plainRaw, using: key, nonce: nonce, authenticating: aad)
                 }
             } catch {
-                state.nextWriteOffset = max(state.nextWriteOffset, baseOffset + worstCaseEncryptedBytes)
                 throw StripStagingError.diskWriteFailed
             }
 
@@ -1085,7 +1481,6 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 return Self.pwriteAll(fd: fd, buffer: base, count: record.count, offset: writeCursor)
             }
             guard wrote else {
-                state.nextWriteOffset = max(state.nextWriteOffset, baseOffset + worstCaseEncryptedBytes)
                 throw StripStagingError.diskWriteFailed
             }
 
@@ -1112,7 +1507,6 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         try flushScratch()
 
         let encryptedBytes = writeCursor - baseOffset
-        state.nextWriteOffset = writeCursor
         return DiskSpan(
             spillSeq: spillSeq,
             baseOffset: baseOffset,
@@ -1122,28 +1516,22 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         )
     }
 
-    private func readStripData(_ payload: Payload, state: inout State) throws -> Data {
-        switch payload {
-        case .memory(let data):
-            return data
-        case .disk(let span):
-            guard state.backingFD >= 0, let key = state.sessionKey else {
+    private func readStripData(_ payload: Payload) throws -> Data {
+        if let data = Self.pixelData(payload) { return data }
+        guard case .disk(let span) = payload else { throw StripStagingError.diskMapFailed }
+        let lease = try lock.withLock { state in
+            guard !state.isPurged, let lease = acquireReaderLeaseLocked(&state) else {
                 throw StripStagingError.diskMapFailed
             }
-            let lease = ReaderLease(
-                fd: state.backingFD,
-                key: key,
-                sessionSalt: state.sessionSalt,
-                trackedAsActiveReader: false,
-                onBeforePread: state.onBeforeReaderPread
-            )
-            var buffer = Data(count: span.plaintextByteCount)
-            try buffer.withUnsafeMutableBytes { outRaw in
-                guard let dst = outRaw.baseAddress else { throw StripStagingError.diskMapFailed }
-                try Self.copyPayloadSlice(payload, byteOffset: 0, byteCount: span.plaintextByteCount, into: dst, lease: lease)
-            }
-            return buffer
+            return lease
         }
+        defer { releaseReaderLease(lease) }
+        var buffer = Data(count: span.plaintextByteCount)
+        try buffer.withUnsafeMutableBytes { outRaw in
+            guard let dst = outRaw.baseAddress else { throw StripStagingError.diskMapFailed }
+            try Self.copyPayloadSlice(payload, byteOffset: 0, byteCount: span.plaintextByteCount, into: dst, lease: lease)
+        }
+        return buffer
     }
 
     private static func copyPayloadSlice(
@@ -1157,8 +1545,10 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         guard byteCount > 0 else { return }
 
         switch payload {
-        case .memory(let data):
-            guard byteOffset + byteCount <= data.count else { throw StripStagingError.stripOutOfRange }
+        case .memory, .queued, .writing, .failed:
+            guard let data = pixelData(payload), byteOffset + byteCount <= data.count else {
+                throw StripStagingError.stripOutOfRange
+            }
             data.withUnsafeBytes {
                 if let src = $0.baseAddress {
                     memcpy(dst, src.advanced(by: byteOffset), byteCount)

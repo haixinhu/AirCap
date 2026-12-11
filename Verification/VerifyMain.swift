@@ -39,7 +39,7 @@ final class VerifyAppDelegate: AirCapAppDelegate {
                 Task { await CaptureStore.shared.runScrollingBenchmarkSelfTest() }
                 return true
             } else if arguments.contains("--strip-sigkill-helper") {
-                runStripSigkillHelper()
+                Task { await runStripSigkillHelper() }
                 return true
             }
             return false

@@ -156,6 +156,9 @@ extension CaptureStore {
                 _ = try tallStitcher.append(image: try cropTopDown(tallMaster, y: tallH - 720, height: 720))
             }
 
+            for _ in 0..<100 where !tallStitcher.hasSpilledToDisk {
+                try await Task.sleep(for: .milliseconds(5))
+            }
             guard tallStitcher.hasSpilledToDisk,
                   let spillDir = tallStitcher.stagingDirectoryURL,
                   let thumb = tallStitcher.previewThumbnail(),

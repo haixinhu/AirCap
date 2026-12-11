@@ -313,6 +313,9 @@ func diskSpillEnforcesPermissionsThumbnailCapTileAssemblyAndZeroResidueCleanup()
         y += step
     }
 
+    for _ in 0..<100 where !stitcher.hasSpilledToDisk {
+        try await Task.sleep(for: .milliseconds(5))
+    }
     #expect(stitcher.hasSpilledToDisk)
     let stagingDir = try #require(stitcher.stagingDirectoryURL)
     #expect(!FileManager.default.fileExists(atPath: stagingDir.path))
@@ -686,6 +689,9 @@ func longScrollWithDynamicMidScreenWidgetAndSlowSubStrideNeverTriggersFalseTooFa
 
     #expect(lastSafeBand.lowerBound == 0)
     #expect(lastSafeBand.upperBound >= viewportH - 1)
+    for _ in 0..<100 where !stitcher.hasSpilledToDisk {
+        try await Task.sleep(for: .milliseconds(5))
+    }
     #expect(stitcher.hasSpilledToDisk)
     let stagingDir = try #require(stitcher.stagingDirectoryURL)
     #expect(!FileManager.default.fileExists(atPath: stagingDir.path))

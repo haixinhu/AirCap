@@ -729,7 +729,7 @@ func ringDropsAndClearsDestroyFramesOutsideTheirLock() throws {
 
 
 @Test
-func blockedSynchronousWriteSaturatesFiveFrameRingBaseline() async throws {
+func blockedWriterDoesNotBlockFrameConsumerOrLoseStrips() async throws {
     let width = 32
     let height = 150
     let ring = ScrollingCaptureFrameRing(capacity: 5)
@@ -790,10 +790,8 @@ func blockedSynchronousWriteSaturatesFiveFrameRingBaseline() async throws {
         return stitchedFrames
     }
 
-    var maxBuffered = 0
     for sequence in 1...6 {
         ring.push(makeFrame(sequence))
-        maxBuffered = max(maxBuffered, ring.stats.bufferedCount)
         try await Task.sleep(for: .microseconds(16_700))
     }
     for _ in 0..<100 where !enteredWrite.withLock({ $0 }) {
@@ -803,22 +801,22 @@ func blockedSynchronousWriteSaturatesFiveFrameRingBaseline() async throws {
     if enteredWrite.withLock({ $0 }) {
         for sequence in 7...16 {
             ring.push(makeFrame(sequence))
-            maxBuffered = max(maxBuffered, ring.stats.bufferedCount)
-            try await Task.sleep(for: .microseconds(16_700))
+                try await Task.sleep(for: .microseconds(16_700))
         }
     }
     let blockedStats = ring.stats
     allowWrite.signal()
     ring.finish()
     let stitchedFrames = try await consumer.value
+    await buffer.waitForWritesToDrain()
     let finalStats = ring.stats
     let output = try buffer.assembleImage()
 
     #expect(enteredWrite.withLock { $0 })
     #expect(buffer.hasSpilledToDisk)
-    #expect(maxBuffered == 5)
-    #expect(blockedStats.droppedCount > 0)
-    #expect(stitchedFrames < Int(finalStats.pushedCount))
+    #expect(blockedStats.poppedCount > 4)
+    #expect(blockedStats.droppedCount == 0)
+    #expect(stitchedFrames == 16)
     #expect(stitchedFrames == Int(finalStats.poppedCount))
     #expect(finalStats.pushedCount == finalStats.poppedCount + finalStats.droppedCount + UInt64(finalStats.bufferedCount))
     #expect(output.height == stitchedFrames * height)

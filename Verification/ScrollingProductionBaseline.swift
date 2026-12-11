@@ -78,7 +78,7 @@ private nonisolated final class BaselineWriteGate: @unchecked Sendable {
             let milliseconds = Double(elapsed.components.seconds) * 1000
                 + Double(elapsed.components.attoseconds) / 1e15
             let isFull = stats.bufferedCount >= ring.capacity && stats.droppedCount > 0
-            if isFull || milliseconds >= 3000 {
+            if isFull || milliseconds >= 100 {
                 lock.withLock { state in
                     state.completed = true
                     state.observedFullRing = isFull

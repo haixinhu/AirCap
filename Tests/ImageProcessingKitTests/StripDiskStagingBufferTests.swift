@@ -43,7 +43,7 @@ private func extractImageRGBA(_ image: CGImage) throws -> Data {
 }
 
 @Test
-func singleUnlinkedBackingFDHasZeroLinkCountAndZeroFilesystemResidue() throws {
+func singleUnlinkedBackingFDHasZeroLinkCountAndZeroFilesystemResidue() async throws {
     let buf = StripDiskStagingBuffer(
         width: 32,
         spillThresholdPixels: 512,
@@ -55,6 +55,7 @@ func singleUnlinkedBackingFDHasZeroLinkCountAndZeroFilesystemResidue() throws {
     for i in 0..<8 {
         _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 150, seed: UInt8(i * 19)), height: 150)
     }
+    await buf.waitForWritesToDrain()
 
     #expect(buf.hasSpilledToDisk)
     #expect(buf.hasOpenBackingFD)
@@ -73,6 +74,7 @@ func singleUnlinkedBackingFDHasZeroLinkCountAndZeroFilesystemResidue() throws {
     for i in 8..<12 {
         _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 150, seed: UInt8(i * 19)), height: 150)
     }
+    await buf.waitForWritesToDrain()
     #expect(buf.backingFileOffset > firstOffset)
     #expect(buf.lastAssignedSpillSeq > firstSeq)
     let st2 = try #require(buf.debugBackingFileStat())
@@ -81,7 +83,7 @@ func singleUnlinkedBackingFDHasZeroLinkCountAndZeroFilesystemResidue() throws {
 }
 
 @Test
-func chunkedAESGCMEncryptsAtRestAndDetectsBitFlipTampering() throws {
+func chunkedAESGCMEncryptsAtRestAndDetectsBitFlipTampering() async throws {
     let width = 64
     let stripH = 120
     let buf = StripDiskStagingBuffer(
@@ -105,6 +107,7 @@ func chunkedAESGCMEncryptsAtRestAndDetectsBitFlipTampering() throws {
     for _ in 0..<6 {
         _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: width, height: stripH, seed: 7), height: stripH)
     }
+    await buf.waitForWritesToDrain()
 
     #expect(buf.hasSpilledToDisk)
     let rawSize = Int(buf.backingFileOffset)
@@ -120,7 +123,7 @@ func chunkedAESGCMEncryptsAtRestAndDetectsBitFlipTampering() throws {
 }
 
 @Test
-func chunkBoundaryRandomAccessReadsMatchInMemoryPixelsExactly() throws {
+func chunkBoundaryRandomAccessReadsMatchInMemoryPixelsExactly() async throws {
     // 16px wide * 4 = 64 bytes/row; chunkPlaintextSize = 1024 (16 rows/chunk)
     let width = 16
     let rowBytes = width * 4
@@ -160,6 +163,7 @@ func chunkBoundaryRandomAccessReadsMatchInMemoryPixelsExactly() throws {
         _ = try diskBuf.appendStrip(rgbaPixels: pixels, height: 110)
         _ = try memBuf.appendStrip(rgbaPixels: pixels, height: 110)
     }
+    await diskBuf.waitForWritesToDrain()
 
     #expect(diskBuf.hasSpilledToDisk)
 
@@ -195,6 +199,7 @@ func chunkBoundaryRandomAccessReadsMatchInMemoryPixelsExactly() throws {
         _ = try diskBuf.appendStrip(rgbaPixels: pixels, height: 200)
         _ = try memBuf.appendStrip(rgbaPixels: pixels, height: 200)
     }
+    await diskBuf.waitForWritesToDrain()
 
     // 1. Full assembleImage parity
     let diskImage = try diskBuf.assembleImage()
@@ -222,7 +227,7 @@ func chunkBoundaryRandomAccessReadsMatchInMemoryPixelsExactly() throws {
 }
 
 @Test
-func unlinkFailureFailsClosedWithZeroResidue() throws {
+func unlinkFailureFailsClosedWithZeroResidue() async throws {
     let buf = StripDiskStagingBuffer(
         width: 32,
         spillThresholdPixels: 512,
@@ -234,8 +239,12 @@ func unlinkFailureFailsClosedWithZeroResidue() throws {
 
     _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 300, seed: 1), height: 300)
     _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 300, seed: 2), height: 300)
+    _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 300, seed: 3), height: 300)
+    await buf.waitForWritesToDrain()
+
+    #expect(buf.failureError == .diskWriteFailed)
     #expect(throws: StripStagingError.diskWriteFailed) {
-        _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 300, seed: 3), height: 300)
+        _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 300, seed: 4), height: 300)
     }
     #expect(!buf.hasOpenBackingFD)
     #expect(!FileManager.default.fileExists(atPath: buf.stagingDirectoryURL.path))
@@ -253,6 +262,7 @@ func concurrentPurgeDuringActiveReaderLeaseDefersFDCloseAndEnforcesTerminalState
     for i in 0..<6 {
         _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 150, seed: UInt8(i * 11)), height: 150)
     }
+    await buf.waitForWritesToDrain()
     #expect(buf.hasSpilledToDisk)
     #expect(buf.hasOpenBackingFD)
 
@@ -364,6 +374,7 @@ func concurrentPurgeDuringActiveReaderLeaseDefersFDCloseAndEnforcesTerminalState
                 stressBuf.purge()
             }
         }
+        await stressBuf.waitForWritesToDrain()
         #expect(stressBuf.isPurged)
         #expect(stressBuf.activeReaderCount == 0)
         #expect(!stressBuf.hasOpenBackingFD)
@@ -438,4 +449,138 @@ func sigkillAfterSpillLeavesNoNamedStripOrStagingResidue() throws {
     let stagingPath = String(stagingLine.dropFirst("staging=".count))
     #expect(!stagingPath.isEmpty)
     #expect(!FileManager.default.fileExists(atPath: stagingPath))
+}
+
+
+@Test
+func spillSnapshotIsSingleFlightAndStaleVersionDoesNotPublishDiskSpan() async throws {
+    let enteredWrite = OSAllocatedUnfairLock(initialState: false)
+    let didPause = OSAllocatedUnfairLock(initialState: false)
+    let allowWrite = DispatchSemaphore(value: 0)
+    let buf = StripDiskStagingBuffer(
+        width: 32,
+        spillThresholdPixels: 512,
+        maxInMemoryReferenceStrips: 2,
+        chunkPlaintextSize: 1024,
+        beforeWriteHandler: {
+            let shouldWait = didPause.withLock { paused in
+                guard !paused else { return false }
+                paused = true
+                return true
+            }
+            if shouldWait {
+                enteredWrite.withLock { $0 = true }
+                allowWrite.wait()
+            }
+        }
+    )
+    defer {
+        allowWrite.signal()
+        buf.purge()
+    }
+
+    var ids: [UUID] = []
+    var expected = Data()
+    for index in 0..<4 {
+        let pixels = makePatternStrip(width: 32, height: 150, seed: UInt8(index * 31))
+        expected.append(pixels)
+        let metadata = try buf.appendStrip(rgbaPixels: pixels, height: 150)
+        ids.append(metadata.id)
+    }
+    for _ in 0..<100 where !enteredWrite.withLock({ $0 }) {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+
+    #expect(enteredWrite.withLock { $0 })
+    #expect(buf.activeWriterCount == 1)
+    #expect(buf.lastAssignedSpillSeq == 1)
+    buf.debugSetContentVersionForTesting(stripID: ids[0], version: 99)
+    allowWrite.signal()
+    await buf.waitForWritesToDrain()
+
+    #expect(!buf.hasSpilledToDisk)
+    let image = try buf.assembleImage()
+    #expect(image.height == 600)
+    #expect(try extractImageRGBA(image) == expected)
+}
+
+@Test
+func purgeDuringBlockedWriterDefersFDCloseUntilWriterFinishes() async throws {
+    let enteredWrite = OSAllocatedUnfairLock(initialState: false)
+    let didPause = OSAllocatedUnfairLock(initialState: false)
+    let allowWrite = DispatchSemaphore(value: 0)
+    let buf = StripDiskStagingBuffer(
+        width: 32,
+        spillThresholdPixels: 512,
+        maxInMemoryReferenceStrips: 2,
+        chunkPlaintextSize: 1024,
+        beforeWriteHandler: {
+            let shouldWait = didPause.withLock { paused in
+                guard !paused else { return false }
+                paused = true
+                return true
+            }
+            if shouldWait {
+                enteredWrite.withLock { $0 = true }
+                allowWrite.wait()
+            }
+        }
+    )
+    defer {
+        allowWrite.signal()
+        buf.purge()
+    }
+
+    for index in 0..<4 {
+        _ = try buf.appendStrip(
+            rgbaPixels: makePatternStrip(width: 32, height: 150, seed: UInt8(index * 17)),
+            height: 150
+        )
+    }
+    for _ in 0..<100 where !enteredWrite.withLock({ $0 }) {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+
+    #expect(enteredWrite.withLock { $0 })
+    #expect(buf.activeWriterCount == 1)
+    #expect(buf.hasOpenBackingFD)
+    buf.purge()
+    #expect(buf.hasOpenBackingFD)
+
+    allowWrite.signal()
+    await buf.waitForWritesToDrain()
+    #expect(buf.activeWriterCount == 0)
+    #expect(!buf.hasOpenBackingFD)
+}
+
+
+@Test
+func diskEncryptionAndWriteRunOffCallingThread() async throws {
+    let callerThread = ScrollingBaselineProbe.currentThreadID()
+    let writerThread = OSAllocatedUnfairLock<UInt64?>(initialState: nil)
+    let buf = StripDiskStagingBuffer(
+        width: 32,
+        spillThresholdPixels: 512,
+        maxInMemoryReferenceStrips: 2,
+        chunkPlaintextSize: 1024,
+        beforeWriteHandler: {
+            writerThread.withLock { thread in
+                if thread == nil {
+                    thread = ScrollingBaselineProbe.currentThreadID()
+                }
+            }
+        }
+    )
+    defer { buf.purge() }
+
+    for index in 0..<4 {
+        _ = try buf.appendStrip(
+            rgbaPixels: makePatternStrip(width: 32, height: 150, seed: UInt8(index * 23)),
+            height: 150
+        )
+    }
+    await buf.waitForWritesToDrain()
+
+    let writer = try #require(writerThread.withLock { $0 })
+    #expect(writer != callerThread)
 }
