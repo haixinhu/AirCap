@@ -515,6 +515,11 @@ public final class ScrollingCaptureCoordinator {
                 minCommitStridePixels: 48
             ))
             self.stitcher = stitch
+            stitch.onError = { [weak self] error in
+                Task { @MainActor [weak self] in
+                    self?.failAndCleanup(error: error)
+                }
+            }
 
             model.pixelWidth = startInfo.pixelWidth
             model.initialHeight = startInfo.pixelHeight
@@ -559,6 +564,11 @@ public final class ScrollingCaptureCoordinator {
                                 )
                             }
                             return .stitched(progress)
+                        } catch let error as StripStagingError where error.isFatalStorageError {
+                            Task { @MainActor [weak self] in
+                                self?.failAndCleanup(error: error)
+                            }
+                            return .finished
                         } catch {
                             return .invalid
                         }

@@ -107,13 +107,14 @@ public struct ScrollingStitchProgress: Sendable, Equatable {
 }
 
 public enum ScrollingStitchError: LocalizedError {
-    case emptySession, dimensionMismatch, invalidImage, assemblyFailed
+    case emptySession, dimensionMismatch, invalidImage, assemblyFailed, alreadyFinalized
     public var errorDescription: String? {
         switch self {
         case .emptySession: "尚未采集到任何长截图帧"
         case .dimensionMismatch: "帧尺寸与当前会话不一致"
         case .invalidImage: "无法读取有效图像像素"
         case .assemblyFailed: "长截图合成失败"
+        case .alreadyFinalized: "长截图已完成合成"
         }
     }
 }
@@ -177,6 +178,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
         var undoStack: [UndoCheckpoint] = []
         var lastConfidence = 1.0
         var isPaused = false
+        var isFinalized = false
         var consecutiveMissCount = 0, rollbackStreak = 0
     }
 
@@ -251,7 +253,13 @@ public final class ScrollingStitcher: @unchecked Sendable {
     public let config: ScrollingStitchConfig
     private let stateLock = OSAllocatedUnfairLock(initialState: SessionState())
     private let processLock = OSAllocatedUnfairLock(initialState: ())
+    private let errorHandlerLock = OSAllocatedUnfairLock<(@Sendable (Error) -> Void)?>(initialState: nil)
     private let scratch = ScratchBuffers()
+
+    public nonisolated var onError: (@Sendable (Error) -> Void)? {
+        get { errorHandlerLock.withLock { $0 } }
+        set { errorHandlerLock.withLock { $0 = newValue } }
+    }
 
     public init(config: ScrollingStitchConfig = ScrollingStitchConfig()) { self.config = config }
     deinit { cancel() }
@@ -345,51 +353,79 @@ public final class ScrollingStitcher: @unchecked Sendable {
     }
 
     public nonisolated func finalize() throws -> CGImage {
-        let (staging, hData, hH, fData, fH) = stateLock.withLock { ($0.staging, $0.pendingHeaderRGBA, $0.pendingHeaderHeight, $0.pendingFooterRGBA, $0.pendingFooterHeight) }
-        guard let staging else { throw ScrollingStitchError.emptySession }
+        let (staging, hData, hH, fData, fH) = try stateLock.withLock { state in
+            guard let staging = state.staging else { throw ScrollingStitchError.emptySession }
+            guard !state.isFinalized else { throw ScrollingStitchError.alreadyFinalized }
+            state.isFinalized = true
+            return (staging, state.pendingHeaderRGBA, state.pendingHeaderHeight, state.pendingFooterRGBA, state.pendingFooterHeight)
+        }
         defer { cancel() }
-        return try staging.assembleImage(prependingHeader: hData, headerHeight: hH, appendingFooter: fData, footerHeight: fH)
+        try staging.seal()
+        return try staging.assembleImage(
+            prependingHeader: hData,
+            headerHeight: hH,
+            appendingFooter: fData,
+            footerHeight: fH
+        )
     }
 
     public nonisolated func finalizeTiles(tileHeight: Int = 4096) throws -> [CGImage] {
-        let (staging, hData, hH, fData, fH) = stateLock.withLock { ($0.staging, $0.pendingHeaderRGBA, $0.pendingHeaderHeight, $0.pendingFooterRGBA, $0.pendingFooterHeight) }
-        guard let staging else { throw ScrollingStitchError.emptySession }
+        let (staging, hData, hH, fData, fH) = try stateLock.withLock { state in
+            guard let staging = state.staging else { throw ScrollingStitchError.emptySession }
+            guard !state.isFinalized else { throw ScrollingStitchError.alreadyFinalized }
+            state.isFinalized = true
+            return (staging, state.pendingHeaderRGBA, state.pendingHeaderHeight, state.pendingFooterRGBA, state.pendingFooterHeight)
+        }
         defer { cancel() }
-        return try staging.assembleTiles(tileHeight: tileHeight, prependingHeader: hData, headerHeight: hH, appendingFooter: fData, footerHeight: fH)
+        try staging.seal()
+        return try staging.assembleTiles(
+            tileHeight: tileHeight,
+            prependingHeader: hData,
+            headerHeight: hH,
+            appendingFooter: fData,
+            footerHeight: fH
+        )
     }
 
     public nonisolated func cancel() {
-        let staging: StripDiskStagingBuffer? = stateLock.withLock { state in
-            let s = state.staging
-            state.staging = nil
-            state.currentAnchor = nil
-            state.recentAnchors.removeAll()
-            state.pendingHeaderRGBA = nil
-            state.pendingHeaderHeight = 0
-            state.pendingFooterRGBA = nil
-            state.pendingFooterHeight = 0
-            state.isProvisional = false
-            state.provisionalSnapshot = nil
-            state.undoStack.removeAll()
-            state.width = 0
-            state.height = 0
-            state.viewportY = 0
-            state.capturedMinY = 0
-            state.capturedMaxY = 0
-            state.prevDeltaY1 = nil
-            state.prevDeltaY2 = nil
-            state.isPaused = false
-            state.consecutiveMissCount = 0
-            state.rollbackStreak = 0
-            state.opaqueTopStreak = 0
-            state.opaqueBottomStreak = 0
-            state.relaxTopStreak = 0
-            state.relaxBottomStreak = 0
-            state.pendingSubStrideDeltaY = nil
-            state.subStrideStillCount = 0
-            return s
+        let staging: StripDiskStagingBuffer? = processLock.withLock {
+            stateLock.withLock { state in
+                let s = state.staging
+                state.staging = nil
+                state.currentAnchor = nil
+                state.recentAnchors.removeAll()
+                state.pendingHeaderRGBA = nil
+                state.pendingHeaderHeight = 0
+                state.pendingFooterRGBA = nil
+                state.pendingFooterHeight = 0
+                state.isProvisional = false
+                state.provisionalSnapshot = nil
+                state.undoStack.removeAll()
+                state.width = 0
+                state.height = 0
+                state.viewportY = 0
+                state.capturedMinY = 0
+                state.capturedMaxY = 0
+                state.prevDeltaY1 = nil
+                state.prevDeltaY2 = nil
+                state.isPaused = false
+                state.consecutiveMissCount = 0
+                state.rollbackStreak = 0
+                state.opaqueTopStreak = 0
+                state.opaqueBottomStreak = 0
+                state.relaxTopStreak = 0
+                state.relaxBottomStreak = 0
+                state.pendingSubStrideDeltaY = nil
+                state.subStrideStillCount = 0
+                return s
+            }
         }
         staging?.purge()
+    }
+
+    private nonisolated func reportError(_ error: Error) {
+        let handler = errorHandlerLock.withLock { $0 }
+        handler?(error)
     }
 
     // MARK: - Core Frame Processing
@@ -432,6 +468,9 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 if state.staging == nil {
                     let initialRGBA = try extractRGBASlice(from: ptrBox.raw, isBGRA: isBGRA, width: width, startRow: 0, rowCount: height, bytesPerRow: bytesPerRow)
                     let buf = StripDiskStagingBuffer(width: width, spillThresholdPixels: config.spillThresholdPixels)
+                    buf.onFailure = { [weak self] error in
+                        self?.reportError(error)
+                    }
                     try buf.appendStrip(rgbaPixels: initialRGBA, height: height)
                     fillProbeGrid(ptr: ptrBox.raw, bytesPerRow: bytesPerRow, geom: geom, dst: &scratch.curProbeGrid)
                     extractFeatures(ptr: ptrBox.raw, bytesPerRow: bytesPerRow, isBGRA: isBGRA, geom: geom)

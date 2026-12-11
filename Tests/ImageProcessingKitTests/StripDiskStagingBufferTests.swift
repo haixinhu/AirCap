@@ -236,6 +236,10 @@ func unlinkFailureFailsClosedWithZeroResidue() async throws {
         unlinkHandler: { _ in false }
     )
     defer { buf.purge() }
+    let reportedErrors = OSAllocatedUnfairLock<[StripStagingError]>(initialState: [])
+    buf.onFailure = { error in
+        reportedErrors.withLock { $0.append(error) }
+    }
 
     _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 300, seed: 1), height: 300)
     _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 300, seed: 2), height: 300)
@@ -243,6 +247,7 @@ func unlinkFailureFailsClosedWithZeroResidue() async throws {
     await buf.waitForWritesToDrain()
 
     #expect(buf.failureError == .diskWriteFailed)
+    #expect(reportedErrors.withLock { $0 } == [.diskWriteFailed])
     #expect(throws: StripStagingError.diskWriteFailed) {
         _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 300, seed: 4), height: 300)
     }
@@ -583,4 +588,51 @@ func diskEncryptionAndWriteRunOffCallingThread() async throws {
 
     let writer = try #require(writerThread.withLock { $0 })
     #expect(writer != callerThread)
+}
+
+
+@Test
+func sealConsumesOriginalPixelsAndPreservesRepeatedAssemblyReads() async throws {
+    let buf = StripDiskStagingBuffer(
+        width: 32,
+        spillThresholdPixels: 512,
+        maxInMemoryReferenceStrips: 2,
+        chunkPlaintextSize: 1024
+    )
+    defer { buf.purge() }
+
+    var expected = Data()
+    for index in 0..<8 {
+        let pixels = makePatternStrip(width: 32, height: 150, seed: UInt8(index * 19))
+        expected.append(pixels)
+        _ = try buf.appendStrip(rgbaPixels: pixels, height: 150)
+    }
+    await buf.waitForWritesToDrain()
+    #expect(buf.stagingPlaintextBytes > 0)
+
+    var snapshot = try buf.createSnapshot()
+    #expect(buf.stagingPlaintextBytes == 0)
+    #expect(throws: StripStagingError.sessionSealed) {
+        _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 10, seed: 99), height: 10)
+    }
+
+    let image = try buf.assembleImage(from: &snapshot)
+    #expect(image.height == 1200)
+    #expect(try extractImageRGBA(image) == expected)
+    #expect(snapshot.spans.allSatisfy {
+        if case .empty = $0.payload { return true }
+        return false
+    })
+
+    let tiles = try buf.assembleTiles(tileHeight: 277)
+    #expect(tiles.count == 5)
+    #expect(tiles.reduce(0) { $0 + $1.height } == 1200)
+    let largerTiles = try buf.assembleTiles(tileHeight: 400)
+    #expect(largerTiles.count == 3)
+    #expect(largerTiles.reduce(0) { $0 + $1.height } == 1200)
+    let cachedImage = try buf.assembleImage()
+    #expect(cachedImage === image)
+    let preview = try #require(buf.makeTailPreviewImage(maxWidth: 32, maxHeight: 150))
+    #expect(preview.image.width == 32)
+    #expect(preview.image.height == 150)
 }
