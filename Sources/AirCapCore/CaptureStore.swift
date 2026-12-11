@@ -5,6 +5,7 @@ import CaptureKitEngine
 import CoreFoundationKit
 import Foundation
 import OutputAndCloudKit
+import QuartzCore
 import SwiftUI
 import TranslationKit
 import VisionIntelKit
@@ -208,8 +209,7 @@ public final class CaptureStore: ObservableObject {
         var succeeded = false
         do {
             try ensurePermission()
-            hideMainWindow()
-            try await Task.sleep(for: .milliseconds(35))
+            await hideWindowsBeforeCapture()
             try await body()
             succeeded = true
         }
@@ -436,9 +436,26 @@ public final class CaptureStore: ObservableObject {
             throw CaptureError.screenRecordingPermissionMissing
         }
     }
-    private func hideMainWindow() {
+    func hideWindowsBeforeCapture() async {
+        await withCheckedContinuation { continuation in
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            CATransaction.setCompletionBlock { continuation.resume() }
+            hideMainWindow()
+            CATransaction.flush()
+            CATransaction.commit()
+        }
+    }
+
+    func hideMainWindow() {
         editorWindow.hide()
-        NSApp?.windows.filter { !($0 is NSPanel) }.forEach { $0.orderOut(nil) }
+        let preserved = Set([
+            PreferencesWindowController.shared.captureExemptWindow,
+            PermissionOnboardingWindowController.shared.captureExemptWindow
+        ].compactMap { $0 }.map(ObjectIdentifier.init))
+        NSApp?.windows
+            .filter { !($0 is NSPanel) && !preserved.contains(ObjectIdentifier($0)) }
+            .forEach { $0.orderOut(nil) }
     }
 
     func handleEditorSessionEnded() {

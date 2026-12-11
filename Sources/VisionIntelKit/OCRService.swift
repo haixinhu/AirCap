@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreML
 import CoreText
 import Foundation
+import os
 import Vision
 
 public struct OCRTextObservation: Sendable, Equatable {
@@ -76,37 +77,56 @@ public struct OCRPOCResult: Sendable {
 
 private enum OCRPOCError: Error { case timedOut }
 
-public enum OCRService {
+public actor OCRService {
+    private static let shared = OCRService()
     private static let resultCache = LRUCache<CGImageContentFingerprint, OCRPOCResult>(capacity: 12)
-    @MainActor private static var prewarmTask: Task<Void, Never>?
     @TaskLocal internal static var accurateRecognizeOverride: (@Sendable (CGImage) async throws -> [OCRTextObservation])? = nil
+    @TaskLocal internal static var fingerprintOverride: (@Sendable (CGImage) -> CGImageContentFingerprint?)? = nil
+
+    private struct FingerprintBridgeState {
+        var image: CGImage?
+        var continuation: CheckedContinuation<CGImageContentFingerprint?, Error>?
+        var isFinished = false
+    }
+
+    private let ocrQueue = DispatchQueue(label: "com.aircap.ocr")
+    private var prewarmTask: Task<Void, Never>?
 
     public static var cacheEntryCount: Int { resultCache.count }
     public static var cacheGeneration: UInt64 { resultCache.generation }
 
     public static func clearCache() { resultCache.removeAll() }
 
-    @MainActor
     public static func prewarm() async {
+        await shared.performPrewarm()
+    }
+
+    private func performPrewarm() async {
         if let existing = prewarmTask {
             await existing.value
             return
         }
-        let task = Task { @MainActor in
+        let task = Task {
             let start = ContinuousClock.now
-            if let warmImage = makeWarmupImage() { _ = try? await performAccurate(image: warmImage) }
+            if let warmImage = Self.makeWarmupImage() {
+                _ = try? await performAccurate(image: warmImage)
+            }
             PerfMetrics.record("ocr.prewarm", elapsed: start.duration(to: .now))
         }
         prewarmTask = task
         await task.value
     }
 
-    @MainActor
     public static func recognize(image: CGImage, timeoutSeconds: Double = 25) async throws -> OCRPOCResult {
+        try await shared.performRecognition(image: image, timeoutSeconds: timeoutSeconds)
+    }
+
+    private func performRecognition(image: CGImage, timeoutSeconds: Double) async throws -> OCRPOCResult {
         let start = ContinuousClock.now
-        let startGen = resultCache.generation
-        let key = CGImageContentFingerprint.strong(image)
-        if let key, let cached = resultCache.value(forKey: key) {
+        let startGen = Self.resultCache.generation
+        let key = try await fingerprint(for: image)
+        try Task.checkCancellation()
+        if let key, let cached = Self.resultCache.value(forKey: key) {
             let result = OCRPOCResult(lines: cached.lines, observations: cached.observations, blocks: cached.blocks, elapsed: start.duration(to: .now), usedFallback: cached.usedFallback, accurateTimedOut: cached.accurateTimedOut)
             PerfMetrics.record("ocr.recognize", elapsed: result.elapsed)
             return result
@@ -116,7 +136,7 @@ public enum OCRService {
         var timedOut = false
         do {
             let obs = try await withThrowingTaskGroup(of: [OCRTextObservation].self) { group in
-                group.addTask { try await performAccurate(image: image) }
+                group.addTask { try await self.performAccurate(image: image) }
                 group.addTask {
                     try await Task.sleep(for: .seconds(timeoutSeconds))
                     throw OCRPOCError.timedOut
@@ -126,9 +146,9 @@ public enum OCRService {
                 return first
             }
             if !obs.isEmpty {
-                let res = OCRPOCResult(lines: obs.map(\.text), observations: obs, blocks: clusterParagraphBlocks(from: obs), elapsed: start.duration(to: .now), usedFallback: false, accurateTimedOut: false)
+                let res = OCRPOCResult(lines: obs.map(\.text), observations: obs, blocks: Self.clusterParagraphBlocks(from: obs), elapsed: start.duration(to: .now), usedFallback: false, accurateTimedOut: false)
                 if let key {
-                    _ = resultCache.insert(res, forKey: key, ifGeneration: startGen)
+                    _ = Self.resultCache.insert(res, forKey: key, ifGeneration: startGen)
                 }
                 return res
             }
@@ -141,12 +161,53 @@ public enum OCRService {
             return OCRPOCResult(lines: [], observations: [], blocks: [], elapsed: start.duration(to: .now), usedFallback: false, accurateTimedOut: timedOut)
         }
         request.recognitionLanguages = langs
-        let mapped = mapObservations(try await request.perform(on: image))
-        let res = OCRPOCResult(lines: mapped.map(\.text), observations: mapped, blocks: clusterParagraphBlocks(from: mapped), elapsed: start.duration(to: .now), usedFallback: true, accurateTimedOut: timedOut)
+        let mapped = Self.mapObservations(try await request.perform(on: image))
+        let res = OCRPOCResult(lines: mapped.map(\.text), observations: mapped, blocks: Self.clusterParagraphBlocks(from: mapped), elapsed: start.duration(to: .now), usedFallback: true, accurateTimedOut: timedOut)
         if let key {
-            _ = resultCache.insert(res, forKey: key, ifGeneration: startGen)
+            _ = Self.resultCache.insert(res, forKey: key, ifGeneration: startGen)
         }
         return res
+    }
+
+    private func fingerprint(for image: CGImage) async throws -> CGImageContentFingerprint? {
+        let override = Self.fingerprintOverride
+        let box = OSAllocatedUnfairLock(initialState: FingerprintBridgeState(image: image))
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let shouldEnqueue = box.withLock { state -> Bool in
+                    guard !state.isFinished else { return false }
+                    state.continuation = continuation
+                    return true
+                }
+                guard shouldEnqueue else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                ocrQueue.async {
+                    guard let image = box.withLock({ $0.isFinished ? nil : $0.image }) else { return }
+                    let fingerprint = override?(image) ?? CGImageContentFingerprint.strong(image)
+                    let continuation = box.withLock { state -> CheckedContinuation<CGImageContentFingerprint?, Error>? in
+                        guard !state.isFinished else { return nil }
+                        state.isFinished = true
+                        state.image = nil
+                        let continuation = state.continuation
+                        state.continuation = nil
+                        return continuation
+                    }
+                    continuation?.resume(returning: fingerprint)
+                }
+            }
+        } onCancel: {
+            let continuation = box.withLock { state -> CheckedContinuation<CGImageContentFingerprint?, Error>? in
+                guard !state.isFinished else { return nil }
+                state.isFinished = true
+                state.image = nil
+                let continuation = state.continuation
+                state.continuation = nil
+                return continuation
+            }
+            continuation?.resume(throwing: CancellationError())
+        }
     }
 
     public static func clusterParagraphBlocks(from observations: [OCRTextObservation]) -> [OCRTextBlock] {
@@ -210,9 +271,8 @@ public enum OCRService {
         }
     }
 
-    @MainActor
-    private static func performAccurate(image: CGImage) async throws -> [OCRTextObservation] {
-        if let override = accurateRecognizeOverride {
+    private func performAccurate(image: CGImage) async throws -> [OCRTextObservation] {
+        if let override = Self.accurateRecognizeOverride {
             return try await override(image)
         }
         var req = RecognizeTextRequest()
@@ -226,7 +286,7 @@ public enum OCRService {
         }
         let obs = try await req.perform(on: image)
         try Task.checkCancellation()
-        return mapObservations(obs)
+        return Self.mapObservations(obs)
     }
 
     private static func makeWarmupImage() -> CGImage? {

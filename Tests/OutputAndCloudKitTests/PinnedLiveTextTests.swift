@@ -311,23 +311,23 @@ func translationInspectorPlacesOutsideSmallPinnedWindowWithoutClipping() {
     // Small pinned window in middle of screen -> card opens snugly above blockAnchor and extends beyond smallPinned
     let smallPinned = NSRect(x: 120, y: 360, width: 200, height: 80)
     let blockAnchor = NSRect(x: 130, y: 380, width: 180, height: 40)
-    let aboveOrigin = TranslationInspectorPanelController.inspectorOrigin(
+    let origin = TranslationInspectorPanelController.inspectorOrigin(
         cardSize: cardSize,
         anchorScreenRect: blockAnchor,
         avoidScreenRect: smallPinned,
         visibleFrame: visible
     )
-    #expect(aboveOrigin.y >= blockAnchor.maxY)
-    #expect(aboveOrigin.y - blockAnchor.maxY <= 8)
-    #expect(aboveOrigin.y + cardSize.height > smallPinned.maxY)
-    #expect(aboveOrigin.y + cardSize.height <= visible.maxY)
+    let card = NSRect(origin: origin, size: cardSize)
+    #expect(!card.intersects(smallPinned))
+    #expect(origin.y >= smallPinned.maxY)
+    #expect(visible.contains(card))
 
     // Paragraph near top edge of screen -> card falls back snugly below blockAnchor
     let topAnchor = NSRect(x: 130, y: 800, width: 180, height: 40)
     let belowOrigin = TranslationInspectorPanelController.inspectorOrigin(
         cardSize: cardSize,
         anchorScreenRect: topAnchor,
-        avoidScreenRect: NSRect(x: 120, y: 780, width: 200, height: 80),
+        avoidScreenRect: .zero,
         visibleFrame: visible
     )
     #expect(belowOrigin.y + cardSize.height <= topAnchor.minY)

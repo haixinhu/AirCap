@@ -10,6 +10,7 @@ public final class PreferencesWindowController: NSObject, NSToolbarDelegate {
     public private(set) var activeTab: PreferencesTab = .general
 
     public var windowForTesting: NSWindow? { window }
+    var captureExemptWindow: NSWindow? { window }
 
     private override init() {
         super.init()
@@ -49,6 +50,12 @@ public final class PreferencesWindowController: NSObject, NSToolbarDelegate {
         }
         NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
+    }
+
+    public func close() {
+        window?.close()
+        window = nil
+        hostingController = nil
     }
 
     public func selectTab(_ tab: PreferencesTab, animated: Bool = true) {

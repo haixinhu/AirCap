@@ -672,6 +672,16 @@ struct UIInvariantTests {
     }
 
     @Test
+    func canvasDragDirtyRectUnitesOldAndNewGeometry() {
+        let old = NSRect(x: 20, y: 30, width: 40, height: 50)
+        let new = NSRect(x: 60, y: 10, width: 30, height: 40)
+        #expect(EditorCanvasView.combinedDirtyRect(old, new) == NSUnionRect(old, new))
+        #expect(EditorCanvasView.combinedDirtyRect(old, nil) == old)
+        #expect(EditorCanvasView.combinedDirtyRect(nil, new) == new)
+        #expect(EditorCanvasView.combinedDirtyRect(nil, nil) == nil)
+    }
+
+    @Test
     func delayedCaptureHudPlacesOutsideSelectionAndCentersForFullScreen() {
         let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
         let hudSize = NSSize(width: 190, height: 52)

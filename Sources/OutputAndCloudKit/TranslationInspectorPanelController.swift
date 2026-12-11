@@ -1,9 +1,12 @@
 import AppKit
+import Observation
 import SwiftUI
 
 @MainActor
-private final class TranslationInspectorModel: ObservableObject {
-    @Published var block: TranslatedTextBlock?
+@Observable
+private final class TranslationInspectorModel {
+    var block: TranslatedTextBlock?
+    var maxHeight: CGFloat = 480
 }
 
 @MainActor
@@ -21,7 +24,6 @@ public final class TranslationInspectorPanelController {
         avoidScreenRect: NSRect = .zero,
         visibleFrame: NSRect
     ) -> NSPoint {
-        _ = avoidScreenRect
         let margin: CGFloat = 8
         let gap: CGFloat = 2
         let minX = visibleFrame.minX + margin
@@ -29,39 +31,50 @@ public final class TranslationInspectorPanelController {
         let minY = visibleFrame.minY + margin
         let maxY = max(minY, visibleFrame.maxY - cardSize.height - margin)
 
-        // 1. Snugly above anchorScreenRect
+        let centeredX = max(minX, min(maxX, anchorScreenRect.midX - cardSize.width / 2))
+        let centeredY = max(minY, min(maxY, anchorScreenRect.midY - cardSize.height / 2))
+        var candidates: [NSPoint] = []
         let aboveY = anchorScreenRect.maxY + gap
         if aboveY + cardSize.height <= visibleFrame.maxY - margin {
-            let x = max(minX, min(maxX, anchorScreenRect.midX - cardSize.width / 2))
-            return NSPoint(x: x, y: aboveY)
+            candidates.append(NSPoint(x: centeredX, y: aboveY))
         }
-
-        // 2. Snugly below anchorScreenRect
+        let aboveAvoidY = avoidScreenRect.maxY + gap
+        if !avoidScreenRect.isEmpty, aboveAvoidY + cardSize.height <= visibleFrame.maxY - margin {
+            candidates.append(NSPoint(x: centeredX, y: aboveAvoidY))
+        }
         let belowY = anchorScreenRect.minY - cardSize.height - gap
         if belowY >= visibleFrame.minY + margin {
-            let x = max(minX, min(maxX, anchorScreenRect.midX - cardSize.width / 2))
-            return NSPoint(x: x, y: belowY)
+            candidates.append(NSPoint(x: centeredX, y: belowY))
         }
-
-        // 3. Snugly to the right of anchorScreenRect
+        let belowAvoidY = avoidScreenRect.minY - cardSize.height - gap
+        if !avoidScreenRect.isEmpty, belowAvoidY >= visibleFrame.minY + margin {
+            candidates.append(NSPoint(x: centeredX, y: belowAvoidY))
+        }
         let rightX = anchorScreenRect.maxX + gap
         if rightX + cardSize.width <= visibleFrame.maxX - margin {
-            let y = max(minY, min(maxY, anchorScreenRect.midY - cardSize.height / 2))
-            return NSPoint(x: rightX, y: y)
+            candidates.append(NSPoint(x: rightX, y: centeredY))
         }
-
-        // 4. Snugly to the left of anchorScreenRect
+        let rightAvoidX = avoidScreenRect.maxX + gap
+        if !avoidScreenRect.isEmpty, rightAvoidX + cardSize.width <= visibleFrame.maxX - margin {
+            candidates.append(NSPoint(x: rightAvoidX, y: centeredY))
+        }
         let leftX = anchorScreenRect.minX - cardSize.width - gap
         if leftX >= visibleFrame.minX + margin {
-            let y = max(minY, min(maxY, anchorScreenRect.midY - cardSize.height / 2))
-            return NSPoint(x: leftX, y: y)
+            candidates.append(NSPoint(x: leftX, y: centeredY))
         }
+        let leftAvoidX = avoidScreenRect.minX - cardSize.width - gap
+        if !avoidScreenRect.isEmpty, leftAvoidX >= visibleFrame.minX + margin {
+            candidates.append(NSPoint(x: leftAvoidX, y: centeredY))
+        }
+        candidates.append(NSPoint(x: centeredX, y: centeredY))
 
-        // 5. Fallback clamped inside visibleFrame
-        return NSPoint(
-            x: max(minX, min(maxX, anchorScreenRect.midX - cardSize.width / 2)),
-            y: max(minY, min(maxY, anchorScreenRect.midY - cardSize.height / 2))
-        )
+        func overlapArea(at origin: NSPoint) -> CGFloat {
+            let overlap = NSRect(origin: origin, size: cardSize).intersection(avoidScreenRect)
+            return overlap.isNull ? 0 : overlap.width * overlap.height
+        }
+        return candidates.first(where: { overlapArea(at: $0) == 0 })
+            ?? candidates.min(by: { overlapArea(at: $0) < overlapArea(at: $1) })
+            ?? NSPoint(x: centeredX, y: centeredY)
     }
 
     public func update(
@@ -86,8 +99,10 @@ public final class TranslationInspectorPanelController {
             currentBlockID = block.id
             model.block = block
         }
+        if model.maxHeight != maxHeight {
+            model.maxHeight = maxHeight
+        }
 
-        hosting?.rootView = TranslationInspectorCardView(model: model, maxHeight: maxHeight)
         hosting?.layoutSubtreeIfNeeded()
         let fit = hosting?.fittingSize ?? NSSize(width: 280, height: 120)
         let cardSize = NSSize(
@@ -123,7 +138,7 @@ public final class TranslationInspectorPanelController {
 
     private func ensurePanel() -> NSPanel {
         if let panel { return panel }
-        let card = TranslationInspectorCardView(model: model, maxHeight: 480)
+        let card = TranslationInspectorCardView(model: model)
         let host = NSHostingView(rootView: card)
         host.wantsLayer = true
         host.layer?.backgroundColor = NSColor.clear.cgColor
@@ -147,8 +162,7 @@ public final class TranslationInspectorPanelController {
 }
 
 private struct TranslationInspectorCardView: View {
-    @ObservedObject var model: TranslationInspectorModel
-    let maxHeight: CGFloat
+    let model: TranslationInspectorModel
 
     var body: some View {
         if let block = model.block {
@@ -192,7 +206,7 @@ private struct TranslationInspectorCardView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .frame(minWidth: 220, maxWidth: 344, alignment: .leading)
-            .frame(maxHeight: maxHeight, alignment: .topLeading)
+            .frame(maxHeight: model.maxHeight, alignment: .topLeading)
             .glassEffect(.regular, in: .rect(cornerRadius: 14))
             .padding(6)
         }

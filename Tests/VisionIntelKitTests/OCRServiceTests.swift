@@ -176,6 +176,58 @@ struct OCRServiceTests {
         #expect(OCRService.cacheEntryCount == 0)
     }
 
+    @Test
+    func ocrCancellationReleasesQueuedImageWithoutLeakingContinuation() async throws {
+        let entered = OSAllocatedUnfairLock(initialState: false)
+        let allowFirst = DispatchSemaphore(value: 0)
+        let invocations = OSAllocatedUnfairLock(initialState: 0)
+        func recognizeTask(_ image: CGImage) -> Task<OCRPOCResult, Error> {
+            Task { try await OCRService.recognize(image: image) }
+        }
+
+        try await OCRService.$fingerprintOverride.withValue({ image in
+            let index = invocations.withLock { count in
+                count += 1
+                return count
+            }
+            if index == 1 {
+                entered.withLock { $0 = true }
+                allowFirst.wait()
+            }
+            return CGImageContentFingerprint.strong(image)
+        }) {
+            let first = recognizeTask(try makeSolidImage(width: 32, height: 32, red: 0.1, green: 0.2, blue: 0.3))
+            defer {
+                first.cancel()
+                allowFirst.signal()
+            }
+            while !entered.withLock({ $0 }) {
+                await Task.yield()
+            }
+
+            var queuedImage: CGImage? = try makeSolidImage(width: 32, height: 32, red: 0.4, green: 0.5, blue: 0.6)
+            weak let weakImage = queuedImage
+            let second = recognizeTask(try #require(queuedImage))
+            queuedImage = nil
+            await Task.yield()
+            second.cancel()
+            await #expect(throws: CancellationError.self) {
+                try await second.value
+            }
+            for _ in 0..<100 where weakImage != nil {
+                await Task.yield()
+            }
+            #expect(weakImage == nil)
+            #expect(invocations.withLock { $0 } == 1)
+
+            first.cancel()
+            allowFirst.signal()
+            await #expect(throws: Error.self) {
+                try await first.value
+            }
+        }
+    }
+
     private func makeSampleTextImage(_ text: String) throws -> CGImage {
         let width = 320
         let height = 96

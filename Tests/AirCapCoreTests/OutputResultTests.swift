@@ -35,6 +35,32 @@ extension UIInvariantTests {
     }
 
     @Test
+    func captureWindowHidingUsesTransactionAndPreservesAuxiliaryWindows() async {
+        let preferences = PreferencesWindowController.shared.configureWindowIfNeeded()
+        preferences.orderFront(nil)
+        PermissionOnboardingWindowController.shared.show()
+        let ordinary = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.titled], backing: .buffered, defer: false)
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.borderless], backing: .buffered, defer: false)
+        ordinary.isReleasedWhenClosed = false
+        panel.isReleasedWhenClosed = false
+        defer {
+            ordinary.close()
+            panel.close()
+            PreferencesWindowController.shared.close()
+            PermissionOnboardingWindowController.shared.close()
+        }
+        ordinary.orderFront(nil)
+        panel.orderFront(nil)
+
+        await CaptureStore.shared.hideWindowsBeforeCapture()
+
+        #expect(preferences.isVisible)
+        #expect(PermissionOnboardingWindowController.shared.captureExemptWindow?.isVisible == true)
+        #expect(!ordinary.isVisible)
+        #expect(panel.isVisible)
+    }
+
+    @Test
     func scrollingSaveFailurePreservesEditorAndShowsMainWindow() async throws {
         defer { cleanUp() }
         CaptureStore.shared.resetSessionFlagForTesting()

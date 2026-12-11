@@ -31,8 +31,11 @@ struct EditorCanvasRepresentable: NSViewRepresentable {
         (scroll as? ZoomableScrollView)?.editorStore = store
         guard let canvas = scroll.documentView as? EditorCanvasView else { return }
         canvas.store = store; wire(canvas); canvas.syncInlineEditorLifecycle()
+        let revisionChanged = canvas.lastRenderedRevision != renderRevision
+        canvas.lastRenderedRevision = renderRevision
         let size = store.document.canvasSize, target = NSRect(x: 0, y: 0, width: size.width * store.zoom, height: size.height * store.zoom)
-        if canvas.frame.size != target.size {
+        let frameChanged = canvas.frame.size != target.size
+        if frameChanged {
             let clip = scroll.contentView, old = canvas.frame.size, ob = clip.bounds
             let isInitialSize = old.width <= 1 && old.height <= 1
             canvas.frame = target
@@ -47,7 +50,10 @@ struct EditorCanvasRepresentable: NSViewRepresentable {
             }
             clip.setBoundsOrigin(clip.constrainBoundsRect(prop).origin); scroll.reflectScrolledClipView(clip); clip.needsDisplay = true
         }
-        canvas.syncLayerMode(); canvas.syncLiveTextOverlay(); canvas.invalidateCanvas()
+        canvas.syncLayerMode(); canvas.syncLiveTextOverlay()
+        if revisionChanged || frameChanged {
+            canvas.invalidateCanvas()
+        }
     }
 
     private func wire(_ canvas: EditorCanvasView) {
@@ -90,6 +96,7 @@ private final class ZoomableScrollView: NSScrollView {
 public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     public static weak var verificationCanvas: EditorCanvasView?
     var store: EditorStore!
+    var lastRenderedRevision: Int?
     private let liveTextController = LiveTextOverlayController()
     private let translationInspector = TranslationInspectorPanelController()
     private var hoveredTranslationBlockID: UUID?, hoverTrackingArea: NSTrackingArea?
@@ -197,10 +204,17 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         viewportCanvasView.needsDisplay = true
     }
 
-    func invalidateCanvas() {
+    func invalidateCanvas(dirtyRect: NSRect? = nil) {
         if store?.isTallImage == true {
             syncLayerMode()
-            viewportCanvasView?.needsDisplay = true
+            guard let viewportCanvasView else { return }
+            if let dirtyRect {
+                viewportCanvasView.setNeedsDisplay(viewportCanvasView.convert(dirtyRect, from: self))
+            } else {
+                viewportCanvasView.needsDisplay = true
+            }
+        } else if let dirtyRect {
+            setNeedsDisplay(dirtyRect)
         } else {
             needsDisplay = true
         }
@@ -313,9 +327,34 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         needsDisplay = true
     }
 
+    static func combinedDirtyRect(_ oldRect: NSRect?, _ newRect: NSRect?) -> NSRect? {
+        switch (oldRect, newRect) {
+        case let (old?, new?): NSUnionRect(old, new)
+        case let (old?, nil): old
+        case let (nil, new?): new
+        case (nil, nil): nil
+        }
+    }
+
+    private func currentInteractionBounds() -> NSRect? {
+        var rect = interactionEngine.dragRect ?? store.pendingCrop ?? store.selectedAnnotation?.visualBounds
+        for guide in interactionEngine.activeSnapGuides {
+            let guideRect = switch guide.axis {
+            case .vertical: NSRect(x: guide.position, y: guide.start, width: 0, height: guide.end - guide.start)
+            case .horizontal: NSRect(x: guide.start, y: guide.position, width: guide.end - guide.start, height: 0)
+            }
+            rect = Self.combinedDirtyRect(rect, guideRect)
+        }
+        return rect
+    }
+
     public override func mouseDragged(with event: NSEvent) {
         guard !store.isLiveTextActive && !store.isTranslationActive else { return }
-        interactionEngine.update(to: documentPoint(event), square: event.modifierFlags.contains(.shift), bypassSnap: event.modifierFlags.contains(.command), in: store); invalidateCanvas()
+        let oldSelectionRect = currentInteractionBounds()
+        interactionEngine.update(to: documentPoint(event), square: event.modifierFlags.contains(.shift), bypassSnap: event.modifierFlags.contains(.command), in: store)
+        let newSelectionRect = currentInteractionBounds()
+        let affected = Self.combinedDirtyRect(oldSelectionRect, newSelectionRect)
+        invalidateCanvas(dirtyRect: affected.map { viewRect($0).insetBy(dx: -64, dy: -64) })
     }
     public override func mouseUp(with event: NSEvent) {
         guard !store.isLiveTextActive && !store.isTranslationActive else { return }

@@ -7,6 +7,7 @@ public final class PermissionOnboardingWindowController {
     public static let shared = PermissionOnboardingWindowController()
 
     private var window: NSWindow?
+    var captureExemptWindow: NSWindow? { window }
 
     private init() {}
 
@@ -31,6 +32,7 @@ public final class PermissionOnboardingWindowController {
 
     public func close() {
         window?.close()
+        window = nil
     }
 }
 
