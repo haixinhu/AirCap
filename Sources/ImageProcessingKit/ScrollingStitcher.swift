@@ -15,6 +15,8 @@ public struct ScrollingStitchConfig: Sendable, Equatable {
     public var maxAlignedPixelMAD: Double
     public var allowBidirectional: Bool
     public var minCommitStridePixels: Int
+    public var highWatermarkBytes: Int
+    public var lowWatermarkBytes: Int
 
     public init(
         scale: Double = 2.0,
@@ -27,7 +29,9 @@ public struct ScrollingStitchConfig: Sendable, Equatable {
         recoveryGraceFrames: Int = 2,
         maxAlignedPixelMAD: Double = 12.0,
         allowBidirectional: Bool = true,
-        minCommitStridePixels: Int = 0
+        minCommitStridePixels: Int = 0,
+        highWatermarkBytes: Int = 60 * 1024 * 1024,
+        lowWatermarkBytes: Int = 40 * 1024 * 1024
     ) {
         self.scale = max(1.0, scale)
         self.horizontalInsetPoints = max(0.0, horizontalInsetPoints)
@@ -40,6 +44,8 @@ public struct ScrollingStitchConfig: Sendable, Equatable {
         self.maxAlignedPixelMAD = max(4.0, min(30.0, maxAlignedPixelMAD))
         self.allowBidirectional = allowBidirectional
         self.minCommitStridePixels = max(0, min(128, minCommitStridePixels))
+        self.lowWatermarkBytes = max(1, lowWatermarkBytes)
+        self.highWatermarkBytes = max(self.lowWatermarkBytes + 1, highWatermarkBytes)
     }
 }
 
@@ -269,6 +275,11 @@ public final class ScrollingStitcher: @unchecked Sendable {
     public nonisolated var stagingPlaintextBytes: Int { stateLock.withLock { $0.staging?.stagingPlaintextBytes ?? 0 } }
     public nonisolated var telemetry: ScrollingMotionTelemetry { stateLock.withLock { $0.telemetry } }
 
+    public nonisolated func waitForMemoryCapacity() async {
+        let staging = stateLock.withLock { $0.staging }
+        await staging?.waitUntilMemoryRecovers()
+    }
+
     @discardableResult
     public nonisolated func append(image: CGImage) throws -> ScrollingStitchProgress {
         let w = image.width, h = image.height
@@ -467,7 +478,12 @@ public final class ScrollingStitcher: @unchecked Sendable {
             let snapshot = try stateLock.withLock { state -> (isFirst: Bool, anchor: AnchorFrame, recent: [AnchorFrame], minY: Int, maxY: Int, pTop: Int, pBot: Int, tStreak: Int, bStreak: Int, oTopStreak: Int, oBotStreak: Int, isProv: Bool, provTop: Int, provBot: Int, staging: StripDiskStagingBuffer, hH: Int, fH: Int, d1: Int?, d2: Int?) in
                 if state.staging == nil {
                     let initialRGBA = try extractRGBASlice(from: ptrBox.raw, isBGRA: isBGRA, width: width, startRow: 0, rowCount: height, bytesPerRow: bytesPerRow)
-                    let buf = StripDiskStagingBuffer(width: width, spillThresholdPixels: config.spillThresholdPixels)
+                    let buf = StripDiskStagingBuffer(
+                        width: width,
+                        spillThresholdPixels: config.spillThresholdPixels,
+                        highWatermarkBytes: config.highWatermarkBytes,
+                        lowWatermarkBytes: config.lowWatermarkBytes
+                    )
                     buf.onFailure = { [weak self] error in
                         self?.reportError(error)
                     }

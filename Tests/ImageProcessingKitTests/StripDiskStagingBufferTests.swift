@@ -636,3 +636,221 @@ func sealConsumesOriginalPixelsAndPreservesRepeatedAssemblyReads() async throws 
     #expect(preview.image.width == 32)
     #expect(preview.image.height == 150)
 }
+
+
+@Test
+func backpressureResumesOnlyAfterWriterActuallyReleasesPixels() async throws {
+    let enteredWrite = OSAllocatedUnfairLock(initialState: false)
+    let didPause = OSAllocatedUnfairLock(initialState: false)
+    let allowWrite = DispatchSemaphore(value: 0)
+    let buf = StripDiskStagingBuffer(
+        width: 32,
+        spillThresholdPixels: 512,
+        maxInMemoryReferenceStrips: 2,
+        chunkPlaintextSize: 1024,
+        highWatermarkBytes: 60_000,
+        lowWatermarkBytes: 48_000,
+        beforeWriteHandler: {
+            let shouldWait = didPause.withLock { paused in
+                guard !paused else { return false }
+                paused = true
+                return true
+            }
+            if shouldWait {
+                enteredWrite.withLock { $0 = true }
+                allowWrite.wait()
+            }
+        }
+    )
+    defer {
+        allowWrite.signal()
+        buf.purge()
+    }
+
+    for index in 0..<4 {
+        _ = try buf.appendStrip(
+            rgbaPixels: makePatternStrip(width: 32, height: 150, seed: UInt8(index * 17)),
+            height: 150
+        )
+    }
+    #expect(buf.residentStripBytes == 4 * 32 * 150 * 4)
+    for _ in 0..<100 where !enteredWrite.withLock({ $0 }) {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+
+    let resumed = OSAllocatedUnfairLock(initialState: false)
+    let waiter = Task {
+        await buf.waitUntilMemoryRecovers()
+        resumed.withLock { $0 = true }
+    }
+    for _ in 0..<100 where buf.backpressureWaiterCount == 0 {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(buf.backpressureWaiterCount == 1)
+    #expect(buf.isUnderBackpressure)
+    #expect(!resumed.withLock { $0 })
+
+    allowWrite.signal()
+    await waiter.value
+    await buf.waitForWritesToDrain()
+    #expect(resumed.withLock { $0 })
+    #expect(buf.residentStripBytes <= 48_000)
+    #expect(!buf.isUnderBackpressure)
+    #expect(buf.activeWriterCount == 0)
+}
+
+@Test
+func backpressureWaitersCancelIndependentlyAndWakeOnSeal() async throws {
+    let enteredWrite = OSAllocatedUnfairLock(initialState: false)
+    let didPause = OSAllocatedUnfairLock(initialState: false)
+    let allowWrite = DispatchSemaphore(value: 0)
+    let buf = StripDiskStagingBuffer(
+        width: 32,
+        spillThresholdPixels: 512,
+        maxInMemoryReferenceStrips: 2,
+        chunkPlaintextSize: 1024,
+        highWatermarkBytes: 60_000,
+        lowWatermarkBytes: 48_000,
+        beforeWriteHandler: {
+            let shouldWait = didPause.withLock { paused in
+                guard !paused else { return false }
+                paused = true
+                return true
+            }
+            if shouldWait {
+                enteredWrite.withLock { $0 = true }
+                allowWrite.wait()
+            }
+        }
+    )
+    defer {
+        allowWrite.signal()
+        buf.purge()
+    }
+
+    for index in 0..<4 {
+        _ = try buf.appendStrip(
+            rgbaPixels: makePatternStrip(width: 32, height: 150, seed: UInt8(index * 23)),
+            height: 150
+        )
+    }
+    for _ in 0..<100 where !enteredWrite.withLock({ $0 }) {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+
+    let firstResumed = OSAllocatedUnfairLock(initialState: false)
+    let secondResumed = OSAllocatedUnfairLock(initialState: false)
+    let first = Task {
+        await buf.waitUntilMemoryRecovers()
+        firstResumed.withLock { $0 = true }
+    }
+    let second = Task {
+        await buf.waitUntilMemoryRecovers()
+        secondResumed.withLock { $0 = true }
+    }
+    for _ in 0..<100 where buf.backpressureWaiterCount < 2 {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(buf.backpressureWaiterCount == 2)
+
+    first.cancel()
+    for _ in 0..<100 where !firstResumed.withLock({ $0 }) {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(firstResumed.withLock { $0 })
+    #expect(!secondResumed.withLock { $0 })
+
+    try buf.seal()
+    await first.value
+    await second.value
+    #expect(secondResumed.withLock { $0 })
+    #expect(buf.backpressureWaiterCount == 0)
+    allowWrite.signal()
+    await buf.waitForWritesToDrain()
+}
+
+@Test
+func backpressureWaiterWakesOnPurge() async throws {
+    let enteredWrite = OSAllocatedUnfairLock(initialState: false)
+    let didPause = OSAllocatedUnfairLock(initialState: false)
+    let allowWrite = DispatchSemaphore(value: 0)
+    let buf = StripDiskStagingBuffer(
+        width: 32,
+        spillThresholdPixels: 512,
+        maxInMemoryReferenceStrips: 2,
+        chunkPlaintextSize: 1024,
+        highWatermarkBytes: 60_000,
+        lowWatermarkBytes: 48_000,
+        beforeWriteHandler: {
+            let shouldWait = didPause.withLock { paused in
+                guard !paused else { return false }
+                paused = true
+                return true
+            }
+            if shouldWait {
+                enteredWrite.withLock { $0 = true }
+                allowWrite.wait()
+            }
+        }
+    )
+    defer { allowWrite.signal() }
+
+    for index in 0..<4 {
+        _ = try buf.appendStrip(
+            rgbaPixels: makePatternStrip(width: 32, height: 150, seed: UInt8(index * 29)),
+            height: 150
+        )
+    }
+    for _ in 0..<100 where !enteredWrite.withLock({ $0 }) {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+
+    let resumed = OSAllocatedUnfairLock(initialState: false)
+    let waiter = Task {
+        await buf.waitUntilMemoryRecovers()
+        resumed.withLock { $0 = true }
+    }
+    for _ in 0..<100 where buf.backpressureWaiterCount == 0 {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(buf.backpressureWaiterCount == 1)
+
+    buf.purge()
+    await waiter.value
+    #expect(resumed.withLock { $0 })
+    #expect(buf.backpressureWaiterCount == 0)
+    allowWrite.signal()
+    await buf.waitForWritesToDrain()
+}
+
+
+@Test
+func backpressureWaiterWakesOnWriteFailure() async throws {
+    let buf = StripDiskStagingBuffer(
+        width: 32,
+        spillThresholdPixels: 512,
+        maxInMemoryReferenceStrips: 1,
+        chunkPlaintextSize: 1024,
+        unlinkHandler: { _ in false },
+        highWatermarkBytes: 60_000,
+        lowWatermarkBytes: 48_000
+    )
+    defer { buf.purge() }
+
+    for index in 0..<3 {
+        _ = try buf.appendStrip(
+            rgbaPixels: makePatternStrip(width: 32, height: 300, seed: UInt8(index * 17)),
+            height: 300
+        )
+    }
+    let resumed = OSAllocatedUnfairLock(initialState: false)
+    let waiter = Task {
+        await buf.waitUntilMemoryRecovers()
+        resumed.withLock { $0 = true }
+    }
+    await waiter.value
+
+    #expect(resumed.withLock { $0 })
+    #expect(buf.failureError == .diskWriteFailed)
+    #expect(!buf.isUnderBackpressure)
+}

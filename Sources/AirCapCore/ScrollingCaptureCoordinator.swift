@@ -547,6 +547,7 @@ public final class ScrollingCaptureCoordinator {
                 var lastDispatchedTag = ""
                 while !Task.isCancelled {
                     let step: FrameStep = await {
+                        await stitch.waitForMemoryCapacity()
                         guard let active = await startInfo.ring.nextAdaptiveFrameWithBackpressure(
                             maxSkip: 1,
                             minimumBuffered: 5

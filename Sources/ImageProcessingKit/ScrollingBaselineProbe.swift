@@ -9,6 +9,7 @@ public enum ScrollingBaselinePhase: String, Sendable {
     case encryptionWrite
     case aesSeal
     case diskPwrite
+    case backpressureWait
     case decryptionRead
     case imageAssembly
     case assembleTotal

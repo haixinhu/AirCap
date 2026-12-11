@@ -161,6 +161,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         var activeReaders: Int = 0
         var activeWriters: Int = 0
         var terminalError: StripStagingError?
+        var backpressureWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+        var isUnderBackpressure = false
         var fdClosePending = false
         var isPurged = false
         var isSealed = false
@@ -176,6 +178,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     public let maxInMemoryReferenceStrips: Int
     public let maxThumbnailHeight: Int
     public let maxThumbnailWidth: Int
+    public let highWatermarkBytes: Int
+    public let lowWatermarkBytes: Int
     public let stagingDirectoryURL: URL
 
     private let bytesPerRow: Int
@@ -193,7 +197,9 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         spillThresholdPixels: Int = 8192,
         maxInMemoryReferenceStrips: Int = 2,
         maxThumbnailHeight: Int = 600,
-        maxThumbnailWidth: Int = 220
+        maxThumbnailWidth: Int = 220,
+        highWatermarkBytes: Int = 60 * 1024 * 1024,
+        lowWatermarkBytes: Int = 40 * 1024 * 1024
     ) {
         self.init(
             width: width,
@@ -202,7 +208,9 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             maxThumbnailHeight: maxThumbnailHeight,
             maxThumbnailWidth: maxThumbnailWidth,
             chunkPlaintextSize: Self.defaultChunkPlaintextSize,
-            unlinkHandler: nil
+            unlinkHandler: nil,
+            highWatermarkBytes: highWatermarkBytes,
+            lowWatermarkBytes: lowWatermarkBytes
         )
     }
 
@@ -214,6 +222,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         maxThumbnailWidth: Int = 220,
         chunkPlaintextSize: Int = 256 * 1024,
         unlinkHandler: (@Sendable (String) -> Bool)? = nil,
+        highWatermarkBytes: Int = 60 * 1024 * 1024,
+        lowWatermarkBytes: Int = 40 * 1024 * 1024,
         beforeWriteHandler: (@Sendable () -> Void)? = nil
     ) {
         let clampedW = max(1, width)
@@ -227,6 +237,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         self.maxInMemoryReferenceStrips = max(1, maxInMemoryReferenceStrips)
         self.maxThumbnailHeight = max(64, maxThumbnailHeight)
         self.maxThumbnailWidth = clampedThumbW
+        self.lowWatermarkBytes = max(1, lowWatermarkBytes)
+        self.highWatermarkBytes = max(self.lowWatermarkBytes + 1, highWatermarkBytes)
         self.initialThumbScale = initScale
         self.initialThumbWidth = initThumbW
         self.chunkPlaintextSize = max(256, chunkPlaintextSize)
@@ -264,17 +276,11 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         }
     }
 
-    public var stagingPlaintextBytes: Int {
-        lock.withLock { state in
-            var bytes = state.provisionalQueue.reduce(0) { $0 + $1.rgbaPixels.count }
-            for entry in state.headStrips + state.tailStrips {
-                if let data = Self.pixelData(entry.payload) {
-                    bytes += data.count
-                }
-            }
-            return bytes
-        }
+    public var residentStripBytes: Int {
+        lock.withLock { residentStripBytesLocked($0) }
     }
+
+    public var stagingPlaintextBytes: Int { residentStripBytes }
 
     public var isPurged: Bool { lock.withLock { $0.isPurged } }
     public var totalHeight: Int { lock.withLock { $0.totalHeight + $0.provisionalQueue.reduce(0) { $0 + $1.height } } }
@@ -303,6 +309,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     internal var activeReaderCount: Int { lock.withLock { $0.activeReaders } }
     internal var activeWriterCount: Int { lock.withLock { $0.activeWriters } }
+    internal var backpressureWaiterCount: Int { lock.withLock { $0.backpressureWaiters.count } }
+    internal var isUnderBackpressure: Bool { lock.withLock { $0.isUnderBackpressure } }
     public var failureError: StripStagingError? { lock.withLock { $0.terminalError } }
     public var onFailure: (@Sendable (StripStagingError) -> Void)? {
         get { lock.withLock { $0.onFailure } }
@@ -858,13 +866,15 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         if hasProvisionalStrips {
             try commitProvisionalQueue()
         }
-        try lock.withLock { state in
+        let resumes: [CheckedContinuation<Void, Never>] = try lock.withLock { state in
             guard !state.isPurged else { throw StripStagingError.sessionPurged }
             if let error = state.terminalError { throw error }
-            guard !state.isSealed else { return }
+            guard !state.isSealed else { return [] }
             state.isSealed = true
             state.sessionGeneration &+= 1
+            return backpressureWaitersToResumeLocked(&state)
         }
+        resumeBackpressureWaiters(resumes)
     }
 
     public func createSnapshot(
@@ -883,7 +893,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         try seal()
         let validHeaderH = (headerRGBA != nil && headerHeight > 0 && headerRGBA?.count == headerHeight * bytesPerRow) ? headerHeight : 0
         let validFooterH = (footerRGBA != nil && footerHeight > 0 && footerRGBA?.count == footerHeight * bytesPerRow) ? footerHeight : 0
-        return try lock.withLock { state in
+        let result = try lock.withLock { state in
             guard !state.isPurged else { throw StripStagingError.sessionPurged }
             if let error = state.terminalError { throw error }
             let strips = Array(state.headStrips.reversed()) + state.tailStrips
@@ -917,8 +927,11 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             for idx in state.tailStrips.indices where Self.pixelData(state.tailStrips[idx].payload) != nil {
                 state.tailStrips[idx].payload = .empty
             }
-            return StripAssemblySnapshot(totalHeight: finalHeight, spans: spans, lease: lease)
+            let snapshot = StripAssemblySnapshot(totalHeight: finalHeight, spans: spans, lease: lease)
+            return (snapshot, backpressureWaitersToResumeLocked(&state))
         }
+        resumeBackpressureWaiters(result.1)
+        return result.0
     }
 
     private func snapshotPayloadForAssembly(_ payload: Payload) throws -> Payload {
@@ -1058,8 +1071,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     }
 
     public func purge() {
-        lock.withLock { state in
-            guard !state.isPurged else { return }
+        let resumes: [CheckedContinuation<Void, Never>] = lock.withLock { state in
+            guard !state.isPurged else { return [] }
             state.isPurged = true
             state.sessionGeneration &+= 1
             state.headStrips.removeAll()
@@ -1082,7 +1095,9 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             state.onFailure = nil
             state.onBeforeReaderPread = nil
             state.fdClosePending = state.fdClosePending || state.backingFD >= 0
+            return backpressureWaitersToResumeLocked(&state)
         }
+        resumeBackpressureWaiters(resumes)
         checkAndPerformPhysicalClose()
     }
 
@@ -1120,6 +1135,75 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             }
         }
         checkAndPerformPhysicalClose()
+    }
+
+    private func residentStripBytesLocked(_ state: State) -> Int {
+        var bytes = state.provisionalQueue.reduce(0) { $0 + $1.rgbaPixels.count }
+        for entry in state.headStrips + state.tailStrips {
+            if let data = Self.pixelData(entry.payload) {
+                bytes += data.count
+            }
+        }
+        return bytes
+    }
+
+    public func waitUntilMemoryRecovers() async {
+        let (needsWait, resumes) = lock.withLock { state in
+            let resumes = backpressureWaitersToResumeLocked(&state)
+            return (state.isUnderBackpressure, resumes)
+        }
+        resumeBackpressureWaiters(resumes)
+        guard needsWait else { return }
+        let id = UUID()
+        ScrollingBaselineProbe.record(.backpressureWait, isStart: true, bytes: residentStripBytes)
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let (shouldWait, resumes) = lock.withLock { state in
+                    let resumes = backpressureWaitersToResumeLocked(&state)
+                    return (state.isUnderBackpressure, resumes)
+                }
+                resumeBackpressureWaiters(resumes)
+                if shouldWait {
+                    lock.withLock { state in
+                        state.backpressureWaiters[id] = continuation
+                    }
+                } else {
+                    continuation.resume()
+                }
+            }
+        } onCancel: {
+            let cancelled = lock.withLock { state in
+                state.backpressureWaiters.removeValue(forKey: id)
+            }
+            cancelled?.resume()
+        }
+        ScrollingBaselineProbe.record(.backpressureWait, isStart: false)
+    }
+
+    private func backpressureWaitersToResumeLocked(_ state: inout State) -> [CheckedContinuation<Void, Never>] {
+        if state.isUnderBackpressure {
+            if residentStripBytesLocked(state) <= lowWatermarkBytes
+                || state.isSealed
+                || state.isPurged
+                || state.terminalError != nil {
+                state.isUnderBackpressure = false
+                let waiters = Array(state.backpressureWaiters.values)
+                state.backpressureWaiters.removeAll()
+                return waiters
+            }
+        } else if residentStripBytesLocked(state) > highWatermarkBytes,
+                  !state.isSealed,
+                  !state.isPurged,
+                  state.terminalError == nil {
+            state.isUnderBackpressure = true
+        }
+        return []
+    }
+
+    private func resumeBackpressureWaiters(_ waiters: [CheckedContinuation<Void, Never>]) {
+        for waiter in waiters {
+            waiter.resume()
+        }
     }
 
     private static func pixelData(_ payload: Payload) -> Data? {
@@ -1344,11 +1428,9 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     }
 
     private func processSpillSnapshot(_ snapshot: SpillSnapshot) {
+        defer { releaseWriterLeaseAsync() }
         do {
-            guard beginWriting(snapshot) else {
-                releaseWriterLease()
-                return
-            }
+            guard beginWriting(snapshot) else { return }
             let context = try ensureWriterContext(sessionGeneration: snapshot.sessionGeneration)
             let baseOffset = try reserveWriteOffset(snapshot: snapshot, context: context)
             let span = try writeEncryptedSpan(
@@ -1361,7 +1443,12 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         } catch {
             failWriting(snapshot, error: error)
         }
-        releaseWriterLease()
+    }
+
+    private func releaseWriterLeaseAsync() {
+        diskWriterQueue.async {
+            self.releaseWriterLease()
+        }
     }
 
     private func beginWriting(_ snapshot: SpillSnapshot) -> Bool {
@@ -1496,8 +1583,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     private func failWriting(_ snapshot: SpillSnapshot, error: Error) {
         let failure = (error as? StripStagingError) ?? .diskWriteFailed
-        let callback: (@Sendable (StripStagingError) -> Void)? = lock.withLock { state in
-            guard !state.isPurged, state.sessionGeneration == snapshot.sessionGeneration else { return nil }
+        let outcome: (callback: (@Sendable (StripStagingError) -> Void)?, resumes: [CheckedContinuation<Void, Never>]) = lock.withLock { state in
+            guard !state.isPurged, state.sessionGeneration == snapshot.sessionGeneration else { return (nil, []) }
             let shouldNotify = state.terminalError == nil
             if shouldNotify {
                 state.terminalError = failure
@@ -1520,17 +1607,20 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 }
             }
             state.sessionGeneration &+= 1
-            return shouldNotify ? state.onFailure : nil
+            return (shouldNotify ? state.onFailure : nil, backpressureWaitersToResumeLocked(&state))
         }
-        callback?(failure)
+        resumeBackpressureWaiters(outcome.resumes)
+        outcome.callback?(failure)
     }
 
     private func releaseWriterLease() {
-        lock.withLock { state in
+        let resumes = lock.withLock { state in
             if state.activeWriters > 0 {
                 state.activeWriters -= 1
             }
+            return backpressureWaitersToResumeLocked(&state)
         }
+        resumeBackpressureWaiters(resumes)
         checkAndPerformPhysicalClose()
     }
 

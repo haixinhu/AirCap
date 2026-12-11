@@ -120,6 +120,9 @@ private nonisolated final class BaselineRecorder: @unchecked Sendable {
         var activeFrameThreadID: UInt64?
         var frameAESSealCount = 0
         var framePwriteCount = 0
+        var backpressureActivations = 0
+        var activeBackpressureWaiters = 0
+        var backpressureWaiterPeak = 0
         var finalizeStartResident = 0
         var finalizeStartFootprint = 0
         var finalizeResident = Peak()
@@ -133,6 +136,11 @@ private nonisolated final class BaselineRecorder: @unchecked Sendable {
         let now = ContinuousClock.now
         lock.withLock { state in
             if event.isStart {
+                if event.phase == .backpressureWait {
+                    state.activeBackpressureWaiters += 1
+                    state.backpressureActivations += 1
+                    state.backpressureWaiterPeak = max(state.backpressureWaiterPeak, state.activeBackpressureWaiters)
+                }
                 if let activeID = state.activeFrameThreadID, activeID == event.threadID {
                     if event.phase == .aesSeal {
                         state.frameAESSealCount += 1
@@ -152,6 +160,9 @@ private nonisolated final class BaselineRecorder: @unchecked Sendable {
                     }
                 }
             } else {
+                if event.phase == .backpressureWait {
+                    state.activeBackpressureWaiters = max(0, state.activeBackpressureWaiters - 1)
+                }
                 if let start = state.starts.removeValue(forKey: event.phase) {
                     let duration = start.duration(to: now)
                     let milliseconds = Double(duration.components.seconds) * 1000
@@ -177,6 +188,10 @@ private nonisolated final class BaselineRecorder: @unchecked Sendable {
 
     var frameThreadIO: (aesSeal: Int, pwrite: Int) {
         lock.withLock { ($0.frameAESSealCount, $0.framePwriteCount) }
+    }
+
+    var backpressureMetrics: (activations: Int, waiterPeak: Int) {
+        lock.withLock { ($0.backpressureActivations, $0.backpressureWaiterPeak) }
     }
 
     func sampleProcess() {
@@ -467,6 +482,7 @@ extension CaptureStore {
             var statuses: [ScrollingStitchStatus] = []
             var stitchedFrames = 0
             while true {
+                await stitcher.waitForMemoryCapacity()
                 let active: ScrollingPoppedFrame? = if adaptiveCatchUp {
                     await ring.nextAdaptiveFrameWithBackpressure(maxSkip: 1, minimumBuffered: 5)
                 } else {
@@ -640,6 +656,7 @@ extension CaptureStore {
         let maxFrame = recorder.maxFrame
         let finalMetrics = recorder.finalizationMetrics
         let threadIO = recorder.frameThreadIO
+        let backpressure = recorder.backpressureMetrics
         let consumerSkipped = series.ringPopped - UInt64(series.stitchedFrames)
         let statsConserved = series.ringPushed == series.ringPopped + series.ringDropped
 
@@ -705,6 +722,8 @@ extension CaptureStore {
             String(format: "assembleTotal.total=%.3f ms", phaseMilliseconds(.assembleTotal)),
             String(format: "finalize.total=%.3f ms", series.finalMilliseconds),
             "frameThread.aesSealCalls=\(threadIO.aesSeal) frameThread.pwriteBatches=\(threadIO.pwrite)",
+            String(format: "backpressure.activations=%d waiterPeak=%d", backpressure.activations, backpressure.waiterPeak),
+            String(format: "backpressureWait.total=%.3f ms", phaseMilliseconds(.backpressureWait)),
             "finalize.processSamples=\(finalMetrics.samples) samplingTargetInterval=1 ms"
         ])
 
