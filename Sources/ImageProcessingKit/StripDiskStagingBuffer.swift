@@ -280,7 +280,14 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         lock.withLock { residentStripBytesLocked($0) }
     }
 
-    public var stagingPlaintextBytes: Int { residentStripBytes }
+    public var stagingPlaintextBytes: Int {
+        lock.withLock { state in
+            state.provisionalQueue.reduce(0) { $0 + $1.rgbaPixels.count }
+                + (state.headStrips + state.tailStrips).reduce(0) {
+                    $0 + (Self.pixelData($1.payload)?.count ?? 0)
+                }
+        }
+    }
 
     public var isPurged: Bool { lock.withLock { $0.isPurged } }
     public var totalHeight: Int { lock.withLock { $0.totalHeight + $0.provisionalQueue.reduce(0) { $0 + $1.height } } }
@@ -474,7 +481,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         let trimBytes = count * bytesPerRow
         while true {
             let snapshot = try lock.withLock { state in
-                guard !state.isPurged else { throw StripStagingError.sessionPurged }
+                try ensureActiveLocked(state)
                 let useHead = fromTop ? !state.headStrips.isEmpty : state.tailStrips.isEmpty
                 guard !(useHead ? state.headStrips.isEmpty : state.tailStrips.isEmpty) else {
                     throw StripStagingError.stripOutOfRange
@@ -506,7 +513,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 : nil
 
             if let committed = try lock.withLock({ state -> Data? in
-                guard !state.isPurged else { throw StripStagingError.sessionPurged }
+                try ensureActiveLocked(state)
                 guard state.thumbnailRevision == snapshot.revision else { return nil }
                 let entries = snapshot.useHead ? state.headStrips : state.tailStrips
                 guard let idx = entries.firstIndex(where: { $0.id == snapshot.entry.id }),
@@ -545,7 +552,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         }
         while true {
             let snapshot = try lock.withLock { state in
-                guard !state.isPurged else { throw StripStagingError.sessionPurged }
+                try ensureActiveLocked(state)
                 guard let last = state.tailStrips.last else { throw StripStagingError.stripOutOfRange }
                 return (entry: last, scale: state.thumbScale, width: state.thumbWidth, revision: state.thumbnailRevision)
             }
@@ -554,8 +561,9 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             let newHeight = snapshot.entry.height + rowCount
             let rebuilt = makeThumbnailSlice(from: merged, sourceHeight: newHeight, scale: snapshot.scale, thumbWidth: snapshot.width)
             let mergedData = merged
-            let committed = lock.withLock { state in
-                guard !state.isPurged, state.thumbnailRevision == snapshot.revision,
+            let committed = try lock.withLock { state in
+                try ensureActiveLocked(state)
+                guard state.thumbnailRevision == snapshot.revision,
                       let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.entry.id }),
                       state.tailStrips[idx].contentVersion == snapshot.entry.contentVersion else { return false }
                 state.tailStrips[idx] = StripEntry(
@@ -588,7 +596,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         guard rowCount > 0, overlapRows.count == rowCount * bytesPerRow else { return nil }
         while true {
             let snapshot: (useHead: Bool, entry: StripEntry)? = try lock.withLock { state in
-                guard !state.isPurged else { throw StripStagingError.sessionPurged }
+                try ensureActiveLocked(state)
                 let useHead = atHead ? !state.headStrips.isEmpty : false
                 let target: StripEntry? = atHead
                     ? (useHead ? state.headStrips.last : state.tailStrips.first)
@@ -622,8 +630,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             }
 
             let blendedData = data
-            let committed = lock.withLock { state in
-                guard !state.isPurged else { return false }
+            let committed = try lock.withLock { state in
+                try ensureActiveLocked(state)
                 if snapshot.useHead {
                     guard let idx = state.headStrips.firstIndex(where: { $0.id == snapshot.entry.id }),
                           idx == state.headStrips.count - 1,
@@ -655,7 +663,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         }
         while true {
             let snapshot = try lock.withLock { state in
-                guard !state.isPurged else { throw StripStagingError.sessionPurged }
+                try ensureActiveLocked(state)
                 guard let last = state.tailStrips.last, last.height >= rowCount else {
                     throw StripStagingError.stripOutOfRange
                 }
@@ -664,8 +672,9 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             var data = try readStripData(snapshot.payload)
             data.replaceSubrange((data.count - originalTail.count)..<data.count, with: originalTail)
             let restoredData = data
-            let committed = lock.withLock { state in
-                guard !state.isPurged, let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.id }),
+            let committed = try lock.withLock { state in
+                try ensureActiveLocked(state)
+                guard let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.id }),
                       state.tailStrips[idx].contentVersion == snapshot.contentVersion else { return false }
                 state.tailStrips[idx].payload = .memory(restoredData)
                 state.tailStrips[idx].contentVersion += 1
@@ -678,7 +687,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     @discardableResult
     public func undoLastStrip() -> Bool {
         lock.withLock { state in
-            guard !state.isPurged, state.tailStrips.count > 1 else { return false }
+            guard !state.isPurged, !state.isSealed, state.terminalError == nil,
+                  state.tailStrips.count > 1 else { return false }
             state.tailStrips[state.tailStrips.count - 1].contentVersion += 1
             let removed = state.tailStrips.removeLast()
             state.totalHeight -= removed.height
@@ -1140,8 +1150,11 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     private func residentStripBytesLocked(_ state: State) -> Int {
         var bytes = state.provisionalQueue.reduce(0) { $0 + $1.rgbaPixels.count }
         for entry in state.headStrips + state.tailStrips {
-            if let data = Self.pixelData(entry.payload) {
+            switch entry.payload {
+            case .queued(_, let data), .writing(_, let data):
                 bytes += data.count
+            default:
+                break
             }
         }
         return bytes
@@ -1183,6 +1196,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     private func backpressureWaitersToResumeLocked(_ state: inout State) -> [CheckedContinuation<Void, Never>] {
         if state.isUnderBackpressure {
             if residentStripBytesLocked(state) <= lowWatermarkBytes
+                || state.activeWriters == 0
                 || state.isSealed
                 || state.isPurged
                 || state.terminalError != nil {

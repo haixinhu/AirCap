@@ -492,6 +492,13 @@ func translationCompositeRendersSafelyFromConcurrentBackgroundActor() async thro
         isComplexBackground: true
     )
 
+    ctx.textMatrix = CGAffineTransform(scaleX: 2, y: 2)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+    TranslationOverlayRenderer.draw(blocks: [block], in: NSRect(x: 0, y: 0, width: 240, height: 160))
+    #expect(ctx.textMatrix.a == 1 && ctx.textMatrix.d == 1)
+    NSGraphicsContext.restoreGraphicsState()
+
     let composited = try await renderTranslationOffMainActor(base: base, blocks: [block])
     #expect(composited.width == 240 && composited.height == 160)
 

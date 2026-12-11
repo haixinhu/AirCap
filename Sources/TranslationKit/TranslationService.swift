@@ -273,6 +273,14 @@ public enum TranslationService {
         return pairs
     }
 
+    private static func atomicBracketLanguages(
+        _ pair: String.UnicodeScalarView.SubSequence, currentHan: Bool?
+    ) -> (han: Bool, latin: Bool)? {
+        let han = pair.contains(where: PixelColorSampler.isHanScalar)
+        let latin = pair.contains(where: PixelColorSampler.isLatinScalar)
+        return han != latin || (currentHan == true && !han && !latin) ? (han, latin) : nil
+    }
+
     public static func mixedSegments(in text: String) -> [TranslationTextSegment] {
         let scalars = text.unicodeScalars
         guard !scalars.isEmpty else { return [] }
@@ -288,10 +296,15 @@ public enum TranslationService {
         while idx < scalars.endIndex {
             let s = scalars[idx]
             let nextIdx = scalars.index(after: idx)
-            if !pairEnds.isEmpty, let pairEnd = pairEnds[idx] {
-                let pair = scalars[idx...pairEnd]
-                let pairHan = pair.contains(where: PixelColorSampler.isHanScalar)
-                let pairLatin = pair.contains(where: PixelColorSampler.isLatinScalar)
+            if !pairEnds.isEmpty, let pairEnd = pairEnds[idx],
+               let languages = atomicBracketLanguages(scalars[idx...pairEnd], currentHan: currentHan) {
+                let pairHan = languages.han
+                let pairLatin = languages.latin
+                if pairHan == pairLatin {
+                    idx = scalars.index(after: pairEnd)
+                    openingRunEnd = idx
+                    continue
+                }
                 if let cur = currentHan {
                     if cur != pairHan {
                         result.append(TranslationTextSegment(

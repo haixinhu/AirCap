@@ -156,14 +156,21 @@ func mixedSegmentsKeepChinesePunctuationAttachedToHanClauses() {
 @Test
 func mixedSegmentsKeepBracketPairsAtomicAcrossScripts() {
     let mixedPair = TranslationService.mixedSegments(in: "请看「API 文档」")
-    #expect(mixedPair.map(\.text) == ["请看「API 文档」"])
-    #expect(mixedPair.map(\.containsHan) == [true])
-    #expect(mixedPair.map(\.containsLatin) == [true])
+    #expect(mixedPair.map(\.text) == ["请看", "「API ", "文档」"])
+    #expect(mixedPair.map(\.containsHan) == [true, false, true])
+    #expect(mixedPair.map(\.containsLatin) == [false, true, false])
     #expect(mixedPair.map(\.text).joined() == "请看「API 文档」")
 
     let nestedPair = TranslationService.mixedSegments(in: "说明：(调用「API 文档」)")
-    #expect(nestedPair.map(\.text) == ["说明：(调用「API 文档」)"])
+    #expect(nestedPair.map(\.text) == ["说明：(调用", "「API ", "文档」)"])
+    #expect(nestedPair.allSatisfy { $0.containsHan != $0.containsLatin })
     #expect(nestedPair.map(\.text).joined() == "说明：(调用「API 文档」)")
+
+    for text in ["版本（2.0）更新", "第（1）章说明"] {
+        let segments = TranslationService.mixedSegments(in: text)
+        #expect(segments.map(\.text) == [text])
+        #expect(segments[0].containsHan && !segments[0].containsLatin)
+    }
 
     let latinPair = TranslationService.mixedSegments(in: "请看「API」")
     #expect(latinPair.map(\.text) == ["请看", "「API」"])

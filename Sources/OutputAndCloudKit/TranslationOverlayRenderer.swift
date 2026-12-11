@@ -500,6 +500,7 @@ public enum TranslationOverlayRenderer {
         )
         let textPath = CGPath(rect: item.textRect, transform: nil)
         let frame = CTFramesetterCreateFrame(setter, CFRange(location: 0, length: 0), textPath, nil)
+        context.textMatrix = .identity
         CTFrameDraw(frame, context)
     }
 

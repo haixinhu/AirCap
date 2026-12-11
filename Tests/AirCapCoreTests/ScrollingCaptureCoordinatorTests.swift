@@ -16,6 +16,7 @@ private final class MockScrollingFrameStreamEngine: ScrollingFrameStreamControll
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
     var onStreamStopped: (@Sendable (Error?) -> Void)?
+    var beforeStop: (@Sendable () async -> Void)?
     private let startScale: Double
     private let pixelWidth: Int
     private let pixelHeight: Int
@@ -53,6 +54,7 @@ private final class MockScrollingFrameStreamEngine: ScrollingFrameStreamControll
     }
 
     func stop(discardBuffered: Bool) async {
+        await beforeStop?()
         let (ring, tailFrames) = lock.withLock { state -> (ScrollingCaptureFrameRing?, [ScrollingCapturedFrame]) in
             state.stopDiscardFlags.append(discardBuffered)
             let frames = state.tailFramesOnStop
@@ -167,7 +169,19 @@ struct ScrollingCaptureCoordinatorTests {
 
         // Inject tail frame right as stop(discardBuffered: false) runs so only FIFO drain stitches it
         mockEngine.setTailFramesOnStop([tailFrame])
+        let stopEntered = OSAllocatedUnfairLock(initialState: false)
+        let stopGate = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(initialState: nil)
+        mockEngine.beforeStop = {
+            stopEntered.withLock { $0 = true }
+            await withCheckedContinuation { continuation in
+                stopGate.withLock { $0 = continuation }
+            }
+        }
         coordinator.finish()
+        try await waitUntil { stopEntered.withLock { $0 } }
+        coordinator.cancel()
+        #expect(mockEngine.stopDiscardFlags.isEmpty)
+        stopGate.withLock { $0 }?.resume()
 
         let outcome = try await captureTask.value
         guard case .copy(let captured) = outcome else {

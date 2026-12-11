@@ -615,6 +615,12 @@ func sealConsumesOriginalPixelsAndPreservesRepeatedAssemblyReads() async throws 
     #expect(throws: StripStagingError.sessionSealed) {
         _ = try buf.appendStrip(rgbaPixels: makePatternStrip(width: 32, height: 10, seed: 99), height: 10)
     }
+    let row = makePatternStrip(width: 32, height: 1, seed: 1)
+    #expect(throws: StripStagingError.sessionSealed) { _ = try buf.trimBottomRows(1) }
+    #expect(throws: StripStagingError.sessionSealed) { _ = try buf.blendTailRows(with: row, rowCount: 1) }
+    #expect(throws: StripStagingError.sessionSealed) { try buf.restoreTailRows(row, rowCount: 1) }
+    #expect(throws: StripStagingError.sessionSealed) { try buf.appendTailRows(row, rowCount: 1) }
+    #expect(!buf.undoLastStrip())
 
     let image = try buf.assembleImage(from: &snapshot)
     #expect(image.height == 1200)
@@ -648,8 +654,8 @@ func backpressureResumesOnlyAfterWriterActuallyReleasesPixels() async throws {
         spillThresholdPixels: 512,
         maxInMemoryReferenceStrips: 2,
         chunkPlaintextSize: 1024,
-        highWatermarkBytes: 60_000,
-        lowWatermarkBytes: 48_000,
+        highWatermarkBytes: 30_000,
+        lowWatermarkBytes: 20_000,
         beforeWriteHandler: {
             let shouldWait = didPause.withLock { paused in
                 guard !paused else { return false }
@@ -673,7 +679,7 @@ func backpressureResumesOnlyAfterWriterActuallyReleasesPixels() async throws {
             height: 150
         )
     }
-    #expect(buf.residentStripBytes == 4 * 32 * 150 * 4)
+    #expect(buf.residentStripBytes == 2 * 32 * 150 * 4)
     for _ in 0..<100 where !enteredWrite.withLock({ $0 }) {
         try await Task.sleep(for: .milliseconds(5))
     }
@@ -694,9 +700,11 @@ func backpressureResumesOnlyAfterWriterActuallyReleasesPixels() async throws {
     await waiter.value
     await buf.waitForWritesToDrain()
     #expect(resumed.withLock { $0 })
-    #expect(buf.residentStripBytes <= 48_000)
+    #expect(buf.residentStripBytes == 0)
+    #expect(buf.stagingPlaintextBytes == 2 * 32 * 150 * 4)
     #expect(!buf.isUnderBackpressure)
     #expect(buf.activeWriterCount == 0)
+    await buf.waitUntilMemoryRecovers()
 }
 
 @Test
@@ -709,8 +717,8 @@ func backpressureWaitersCancelIndependentlyAndWakeOnSeal() async throws {
         spillThresholdPixels: 512,
         maxInMemoryReferenceStrips: 2,
         chunkPlaintextSize: 1024,
-        highWatermarkBytes: 60_000,
-        lowWatermarkBytes: 48_000,
+        highWatermarkBytes: 30_000,
+        lowWatermarkBytes: 20_000,
         beforeWriteHandler: {
             let shouldWait = didPause.withLock { paused in
                 guard !paused else { return false }
@@ -779,8 +787,8 @@ func backpressureWaiterWakesOnPurge() async throws {
         spillThresholdPixels: 512,
         maxInMemoryReferenceStrips: 2,
         chunkPlaintextSize: 1024,
-        highWatermarkBytes: 60_000,
-        lowWatermarkBytes: 48_000,
+        highWatermarkBytes: 30_000,
+        lowWatermarkBytes: 20_000,
         beforeWriteHandler: {
             let shouldWait = didPause.withLock { paused in
                 guard !paused else { return false }
@@ -832,8 +840,8 @@ func backpressureWaiterWakesOnWriteFailure() async throws {
         maxInMemoryReferenceStrips: 1,
         chunkPlaintextSize: 1024,
         unlinkHandler: { _ in false },
-        highWatermarkBytes: 60_000,
-        lowWatermarkBytes: 48_000
+        highWatermarkBytes: 30_000,
+        lowWatermarkBytes: 20_000
     )
     defer { buf.purge() }
 
@@ -853,4 +861,6 @@ func backpressureWaiterWakesOnWriteFailure() async throws {
     #expect(resumed.withLock { $0 })
     #expect(buf.failureError == .diskWriteFailed)
     #expect(!buf.isUnderBackpressure)
+    #expect(throws: StripStagingError.diskWriteFailed) { _ = try buf.trimBottomRows(1) }
+    #expect(!buf.undoLastStrip())
 }

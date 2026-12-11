@@ -644,6 +644,7 @@ public final class ScrollingCaptureCoordinator {
     }
 
     private func applyUIUpdate(progress: ScrollingStitchProgress, thumbnail: CGImage?, isCroppedTop: Bool, isCroppedBottom: Bool) {
+        guard hudModel?.phase != .finalizing else { return }
         let prevPhase = hudModel?.phase
         let prevExtended = hudModel?.hasExtendedContent ?? false
         hudModel?.applyProgress(progress, thumbnailImage: thumbnail, isCroppedTop: isCroppedTop, isCroppedBottom: isCroppedBottom)
@@ -731,7 +732,7 @@ public final class ScrollingCaptureCoordinator {
     }
 
     func cancel() {
-        guard continuation != nil else { return }
+        guard continuation != nil, hudModel?.phase != .finalizing else { return }
         let consumer = consumerTask
         consumerTask = nil
         consumer?.cancel()
