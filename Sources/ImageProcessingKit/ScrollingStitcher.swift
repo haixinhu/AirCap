@@ -203,11 +203,38 @@ public final class ScrollingStitcher: @unchecked Sendable {
         }
     }
 
-    private struct RegistrationResult {
+    internal struct RegistrationResult {
         let deltaY: Int
         let confidence, p25AlignedMAD, p60AlignedMAD: Double
         let isAmbiguousPeriodic, residualsReadyForDeltaY: Bool
         let coarseSearchMs: Double
+        let p85AlignedMAD: Double
+        let secondPeakZNCC: Double
+        let peakZNCCMargin: Double
+
+        init(
+            deltaY: Int,
+            confidence: Double,
+            p25AlignedMAD: Double,
+            p60AlignedMAD: Double,
+            isAmbiguousPeriodic: Bool,
+            residualsReadyForDeltaY: Bool,
+            coarseSearchMs: Double,
+            p85AlignedMAD: Double = 999,
+            secondPeakZNCC: Double = -1,
+            peakZNCCMargin: Double = 1
+        ) {
+            self.deltaY = deltaY
+            self.confidence = confidence
+            self.p25AlignedMAD = p25AlignedMAD
+            self.p60AlignedMAD = p60AlignedMAD
+            self.isAmbiguousPeriodic = isAmbiguousPeriodic
+            self.residualsReadyForDeltaY = residualsReadyForDeltaY
+            self.coarseSearchMs = coarseSearchMs
+            self.p85AlignedMAD = p85AlignedMAD
+            self.secondPeakZNCC = secondPeakZNCC
+            self.peakZNCCMargin = peakZNCCMargin
+        }
     }
 
     private struct FrameGeometry {
@@ -264,16 +291,28 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 state.currentAnchor = checkpoint.prevAnchor
                 if state.recentAnchors.isEmpty { state.recentAnchors.append(checkpoint.prevAnchor) }
                 else { state.recentAnchors[state.recentAnchors.count - 1] = checkpoint.prevAnchor }
-                state.viewportY = checkpoint.prevViewportY; state.capturedMinY = checkpoint.prevCapturedMinY; state.capturedMaxY = checkpoint.prevCapturedMaxY
-                state.safeTop = checkpoint.prevSafeTop; state.safeBottom = checkpoint.prevSafeBottom
-                state.persistentSafeTop = checkpoint.prevPersistentTop; state.persistentSafeBottom = checkpoint.prevPersistentBottom
-                state.topResidualStreak = checkpoint.prevTopStreak; state.bottomResidualStreak = checkpoint.prevBottomStreak
-                state.opaqueTopStreak = 0; state.opaqueBottomStreak = 0
-                state.relaxTopStreak = 0; state.relaxBottomStreak = 0
-                state.pendingSubStrideDeltaY = nil; state.subStrideStillCount = 0
-                state.pendingHeaderRGBA = checkpoint.prevPendingHeaderRGBA; state.pendingHeaderHeight = checkpoint.prevPendingHeaderHeight
-                state.pendingFooterRGBA = checkpoint.prevPendingFooterRGBA; state.pendingFooterHeight = checkpoint.prevPendingFooterHeight
-                state.isPaused = false; state.consecutiveMissCount = 0; state.rollbackStreak = 0
+                state.viewportY = checkpoint.prevViewportY
+                state.capturedMinY = checkpoint.prevCapturedMinY
+                state.capturedMaxY = checkpoint.prevCapturedMaxY
+                state.safeTop = checkpoint.prevSafeTop
+                state.safeBottom = checkpoint.prevSafeBottom
+                state.persistentSafeTop = checkpoint.prevPersistentTop
+                state.persistentSafeBottom = checkpoint.prevPersistentBottom
+                state.topResidualStreak = checkpoint.prevTopStreak
+                state.bottomResidualStreak = checkpoint.prevBottomStreak
+                state.opaqueTopStreak = 0
+                state.opaqueBottomStreak = 0
+                state.relaxTopStreak = 0
+                state.relaxBottomStreak = 0
+                state.pendingSubStrideDeltaY = nil
+                state.subStrideStillCount = 0
+                state.pendingHeaderRGBA = checkpoint.prevPendingHeaderRGBA
+                state.pendingHeaderHeight = checkpoint.prevPendingHeaderHeight
+                state.pendingFooterRGBA = checkpoint.prevPendingFooterRGBA
+                state.pendingFooterHeight = checkpoint.prevPendingFooterHeight
+                state.isPaused = false
+                state.consecutiveMissCount = 0
+                state.rollbackStreak = 0
                 return makeProgress(state: state, status: .stationary, confidence: state.lastConfidence)
             }
         }
@@ -321,13 +360,33 @@ public final class ScrollingStitcher: @unchecked Sendable {
 
     public nonisolated func cancel() {
         let staging: StripDiskStagingBuffer? = stateLock.withLock { state in
-            let s = state.staging; state.staging = nil; state.currentAnchor = nil; state.recentAnchors.removeAll()
-            state.pendingHeaderRGBA = nil; state.pendingHeaderHeight = 0; state.pendingFooterRGBA = nil; state.pendingFooterHeight = 0
-            state.isProvisional = false; state.provisionalSnapshot = nil; state.undoStack.removeAll()
-            state.width = 0; state.height = 0; state.viewportY = 0; state.capturedMinY = 0; state.capturedMaxY = 0
-            state.prevDeltaY1 = nil; state.prevDeltaY2 = nil; state.isPaused = false; state.consecutiveMissCount = 0; state.rollbackStreak = 0
-            state.opaqueTopStreak = 0; state.opaqueBottomStreak = 0; state.relaxTopStreak = 0; state.relaxBottomStreak = 0
-            state.pendingSubStrideDeltaY = nil; state.subStrideStillCount = 0
+            let s = state.staging
+            state.staging = nil
+            state.currentAnchor = nil
+            state.recentAnchors.removeAll()
+            state.pendingHeaderRGBA = nil
+            state.pendingHeaderHeight = 0
+            state.pendingFooterRGBA = nil
+            state.pendingFooterHeight = 0
+            state.isProvisional = false
+            state.provisionalSnapshot = nil
+            state.undoStack.removeAll()
+            state.width = 0
+            state.height = 0
+            state.viewportY = 0
+            state.capturedMinY = 0
+            state.capturedMaxY = 0
+            state.prevDeltaY1 = nil
+            state.prevDeltaY2 = nil
+            state.isPaused = false
+            state.consecutiveMissCount = 0
+            state.rollbackStreak = 0
+            state.opaqueTopStreak = 0
+            state.opaqueBottomStreak = 0
+            state.relaxTopStreak = 0
+            state.relaxBottomStreak = 0
+            state.pendingSubStrideDeltaY = nil
+            state.subStrideStillCount = 0
             return s
         }
         staging?.purge()
@@ -350,6 +409,19 @@ public final class ScrollingStitcher: @unchecked Sendable {
         )
     }
 
+    internal nonisolated static func passesBackpressureDropGate(
+        _ result: RegistrationResult,
+        safeHeight: Int
+    ) -> Bool {
+        guard safeHeight > 0, !result.isAmbiguousPeriodic else { return false }
+        let overlap = safeHeight - abs(result.deltaY)
+        guard overlap >= max(32, safeHeight / 6) else { return false }
+        guard result.confidence >= 0.92,
+              result.p60AlignedMAD <= 5.0,
+              result.p85AlignedMAD <= 8.0 else { return false }
+        return result.secondPeakZNCC < 0.90 || result.peakZNCCMargin >= 0.04
+    }
+
     private nonisolated func processRawFrame(_ ptr: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int, isBGRA: Bool, hadBackpressureDrop: Bool) throws -> ScrollingStitchProgress {
         let ptrBox = UncheckedRawPtr(raw: ptr)
         return try processLock.withLock {
@@ -364,13 +436,28 @@ public final class ScrollingStitcher: @unchecked Sendable {
                     fillProbeGrid(ptr: ptrBox.raw, bytesPerRow: bytesPerRow, geom: geom, dst: &scratch.curProbeGrid)
                     extractFeatures(ptr: ptrBox.raw, bytesPerRow: bytesPerRow, isBGRA: isBGRA, geom: geom)
                     let first = AnchorFrame(originY: 0, fullResSamples: scratch.curFullResSamples, ds2Luma: scratch.curDS2Luma, probeGrid: scratch.curProbeGrid, col4Energies: scratch.curCol4Energies)
-                    state.width = width; state.height = height; state.staging = buf
-                    state.viewportY = 0; state.capturedMinY = 0; state.capturedMaxY = height
-                    state.currentAnchor = first; state.recentAnchors = [first]
-                    state.safeTop = 0; state.safeBottom = height; state.persistentSafeTop = 0; state.persistentSafeBottom = height
-                    state.opaqueTopStreak = 0; state.opaqueBottomStreak = 0; state.relaxTopStreak = 0; state.relaxBottomStreak = 0
-                    state.pendingSubStrideDeltaY = nil; state.subStrideStillCount = 0
-                    state.lastConfidence = 1.0; state.isPaused = false; state.consecutiveMissCount = 0; state.rollbackStreak = 0
+                    state.width = width
+                    state.height = height
+                    state.staging = buf
+                    state.viewportY = 0
+                    state.capturedMinY = 0
+                    state.capturedMaxY = height
+                    state.currentAnchor = first
+                    state.recentAnchors = [first]
+                    state.safeTop = 0
+                    state.safeBottom = height
+                    state.persistentSafeTop = 0
+                    state.persistentSafeBottom = height
+                    state.opaqueTopStreak = 0
+                    state.opaqueBottomStreak = 0
+                    state.relaxTopStreak = 0
+                    state.relaxBottomStreak = 0
+                    state.pendingSubStrideDeltaY = nil
+                    state.subStrideStillCount = 0
+                    state.lastConfidence = 1.0
+                    state.isPaused = false
+                    state.consecutiveMissCount = 0
+                    state.rollbackStreak = 0
                     return (true, first, [first], 0, height, 0, height, 0, 0, 0, 0, false, 0, height, buf, 0, 0, nil, nil)
                 }
                 guard state.width == width, state.height == height, let curAnchor = state.currentAnchor, let buf = state.staging else {
@@ -390,7 +477,9 @@ public final class ScrollingStitcher: @unchecked Sendable {
             fillProbeGrid(ptr: ptr, bytesPerRow: bytesPerRow, geom: geom, dst: &scratch.curProbeGrid)
             if isProbeGridStationary(prev: snapshot.anchor.probeGrid, cur: scratch.curProbeGrid) {
                 return stateLock.withLock {
-                    $0.consecutiveMissCount = 0; $0.rollbackStreak = 0; $0.isPaused = false
+                    $0.consecutiveMissCount = 0
+                    $0.rollbackStreak = 0
+                    $0.isPaused = false
                     return makeProgress(state: $0, status: .stationary, confidence: $0.lastConfidence)
                 }
             }
@@ -401,7 +490,9 @@ public final class ScrollingStitcher: @unchecked Sendable {
             // 3. Sparse 128-row motion confirmation
             if isSparseRowsStationary(prevSamples: snapshot.anchor.fullResSamples, curSamples: scratch.curFullResSamples, height: height) {
                 return stateLock.withLock {
-                    $0.consecutiveMissCount = 0; $0.rollbackStreak = 0; $0.isPaused = false
+                    $0.consecutiveMissCount = 0
+                    $0.rollbackStreak = 0
+                    $0.isPaused = false
                     return makeProgress(state: $0, status: .stationary, confidence: $0.lastConfidence)
                 }
             }
@@ -412,26 +503,45 @@ public final class ScrollingStitcher: @unchecked Sendable {
 
             if snapshot.isProv {
                 let provRes = registerAgainstAnchor(anchor: snapshot.anchor, geom: geom, safeTop: snapshot.provTop, safeBottom: snapshot.provBot)
-                let provValid = !provRes.isAmbiguousPeriodic && provRes.confidence >= 0.84 && (provRes.p60AlignedMAD <= 6.0 || (provRes.confidence >= 0.97 && provRes.p25AlignedMAD <= 4.0))
+                let provBackpressureGate = !hadBackpressureDrop
+                    || Self.passesBackpressureDropGate(provRes, safeHeight: snapshot.provBot - snapshot.provTop)
+                let provValid = !provRes.isAmbiguousPeriodic && provRes.confidence >= 0.84 && (provRes.p60AlignedMAD <= 6.0 || (provRes.confidence >= 0.97 && provRes.p25AlignedMAD <= 4.0)) && provBackpressureGate
                 if provValid {
                     try snapshot.staging.commitProvisionalQueue()
-                    effectivePersistentTop = snapshot.provTop; effectivePersistentBottom = snapshot.provBot
+                    effectivePersistentTop = snapshot.provTop
+                    effectivePersistentBottom = snapshot.provBot
                     let pt = effectivePersistentTop, pb = effectivePersistentBottom
                     stateLock.withLock {
-                        $0.persistentSafeTop = pt; $0.persistentSafeBottom = pb; $0.safeTop = pt; $0.safeBottom = pb
-                        $0.isProvisional = false; $0.provisionalSnapshot = nil; $0.telemetry.provisionalPromotions += 1
+                        $0.persistentSafeTop = pt
+                        $0.persistentSafeBottom = pb
+                        $0.safeTop = pt
+                        $0.safeBottom = pb
+                        $0.isProvisional = false
+                        $0.provisionalSnapshot = nil
+                        $0.telemetry.provisionalPromotions += 1
                     }
                 } else {
                     snapshot.staging.discardProvisionalQueue()
                     if let restored = stateLock.withLock({ state -> AnchorFrame? in
-                        defer { state.isProvisional = false; state.provisionalSnapshot = nil; state.telemetry.provisionalRollbacks += 1 }
+                        defer {
+                            state.isProvisional = false
+                            state.provisionalSnapshot = nil
+                            state.telemetry.provisionalRollbacks += 1
+                        }
                         guard let snap = state.provisionalSnapshot else { return nil }
-                        state.viewportY = snap.viewportY; state.capturedMinY = snap.capturedMinY; state.capturedMaxY = snap.capturedMaxY
-                        state.currentAnchor = snap.currentAnchor; state.recentAnchors = snap.recentAnchors
-                        state.safeTop = snap.safeTop; state.safeBottom = snap.safeBottom
-                        state.persistentSafeTop = snap.persistentSafeTop; state.persistentSafeBottom = snap.persistentSafeBottom
-                        state.pendingHeaderRGBA = snap.pendingHeaderRGBA; state.pendingHeaderHeight = snap.pendingHeaderHeight
-                        state.pendingFooterRGBA = snap.pendingFooterRGBA; state.pendingFooterHeight = snap.pendingFooterHeight
+                        state.viewportY = snap.viewportY
+                        state.capturedMinY = snap.capturedMinY
+                        state.capturedMaxY = snap.capturedMaxY
+                        state.currentAnchor = snap.currentAnchor
+                        state.recentAnchors = snap.recentAnchors
+                        state.safeTop = snap.safeTop
+                        state.safeBottom = snap.safeBottom
+                        state.persistentSafeTop = snap.persistentSafeTop
+                        state.persistentSafeBottom = snap.persistentSafeBottom
+                        state.pendingHeaderRGBA = snap.pendingHeaderRGBA
+                        state.pendingHeaderHeight = snap.pendingHeaderHeight
+                        state.pendingFooterRGBA = snap.pendingFooterRGBA
+                        state.pendingFooterHeight = snap.pendingFooterHeight
                         return snap.currentAnchor
                     }) {
                         activeAnchor = restored
@@ -458,7 +568,12 @@ public final class ScrollingStitcher: @unchecked Sendable {
             }
 
             if isSparseRowsStationary(prevSamples: activeAnchor.fullResSamples, curSamples: scratch.curFullResSamples, height: height) {
-                return stateLock.withLock { $0.consecutiveMissCount = 0; $0.rollbackStreak = 0; $0.isPaused = false; return makeProgress(state: $0, status: .stationary, confidence: $0.lastConfidence) }
+                return stateLock.withLock {
+                    $0.consecutiveMissCount = 0
+                    $0.rollbackStreak = 0
+                    $0.isPaused = false
+                    return makeProgress(state: $0, status: .stationary, confidence: $0.lastConfidence)
+                }
             }
 
             // 5. Resilient low-texture energy gate
@@ -482,7 +597,10 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 let zeroCheck = verifyZeroShiftDirect(anchor: activeAnchor, safeTop: effectivePersistentTop, safeBottom: effectivePersistentBottom)
                 if zeroCheck.confidence >= config.minConfidence && zeroCheck.p60MAD <= config.maxAlignedPixelMAD {
                     return stateLock.withLock {
-                        $0.lastConfidence = zeroCheck.confidence; $0.consecutiveMissCount = 0; $0.rollbackStreak = 0; $0.isPaused = false
+                        $0.lastConfidence = zeroCheck.confidence
+                        $0.consecutiveMissCount = 0
+                        $0.rollbackStreak = 0
+                        $0.isPaused = false
                         return makeProgress(state: $0, status: .stationary, confidence: zeroCheck.confidence)
                     }
                 }
@@ -492,28 +610,39 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 || (primaryRes.confidence >= 0.97 && primaryRes.p25AlignedMAD <= 4.0)
             let wideStepAllowed = abs(primaryRes.deltaY) <= normalMaxStep
                 || (abs(primaryRes.deltaY) <= maxAllowedStep && primaryRes.confidence >= 0.88 && primaryRes.p60AlignedMAD <= 5.0)
-            if !primaryRes.isAmbiguousPeriodic, primaryRes.confidence >= config.minConfidence, passedPixelGate, wideStepAllowed {
+            let passedBackpressureGate = !hadBackpressureDrop
+                || Self.passesBackpressureDropGate(primaryRes, safeHeight: safeHeight)
+            if !primaryRes.isAmbiguousPeriodic, primaryRes.confidence >= config.minConfidence, passedPixelGate, wideStepAllowed, passedBackpressureGate {
                 if let pred = predictedDeltaY, abs(primaryRes.deltaY) > 2 {
                     stateLock.withLock {
                         $0.telemetry.predictionAttempts += 1
-                        if abs(pred - primaryRes.deltaY) <= 24 { $0.telemetry.predictionHits += 1; $0.telemetry.estimatedSavedMs += primaryRes.coarseSearchMs }
+                        if abs(pred - primaryRes.deltaY) <= 24 {
+                            $0.telemetry.predictionHits += 1
+                            $0.telemetry.estimatedSavedMs += primaryRes.coarseSearchMs
+                        }
                         else { $0.telemetry.predictionFallbacks += 1 }
                     }
                 }
                 if !config.allowBidirectional && primaryRes.deltaY < -2 {
                     return stateLock.withLock {
-                        $0.lastConfidence = primaryRes.confidence; $0.consecutiveMissCount = 0
+                        $0.lastConfidence = primaryRes.confidence
+                        $0.consecutiveMissCount = 0
                         if abs(primaryRes.deltaY) < 12 && $0.rollbackStreak == 0 {
-                            $0.rollbackStreak = 1; $0.isPaused = false
+                            $0.rollbackStreak = 1
+                            $0.isPaused = false
                             return makeProgress(state: $0, status: .recovering(confidence: primaryRes.confidence, missCount: 1), confidence: primaryRes.confidence)
                         }
-                        $0.rollbackStreak += 1; $0.isPaused = true
+                        $0.rollbackStreak += 1
+                        $0.isPaused = true
                         return makeProgress(state: $0, status: .rolledBack(deltaY: primaryRes.deltaY), confidence: primaryRes.confidence)
                     }
                 }
                 if abs(primaryRes.deltaY) <= 2 {
                     return stateLock.withLock {
-                        $0.lastConfidence = primaryRes.confidence; $0.consecutiveMissCount = 0; $0.rollbackStreak = 0; $0.isPaused = false
+                        $0.lastConfidence = primaryRes.confidence
+                        $0.consecutiveMissCount = 0
+                        $0.rollbackStreak = 0
+                        $0.isPaused = false
                         return makeProgress(state: $0, status: .stationary, confidence: primaryRes.confidence)
                     }
                 }
@@ -526,7 +655,9 @@ public final class ScrollingStitcher: @unchecked Sendable {
                             state.subStrideStillCount = 0
                         }
                         if state.subStrideStillCount < 3 {
-                            state.consecutiveMissCount = 0; state.rollbackStreak = 0; state.isPaused = false
+                            state.consecutiveMissCount = 0
+                            state.rollbackStreak = 0
+                            state.isPaused = false
                             return true
                         }
                         state.pendingSubStrideDeltaY = nil
@@ -537,7 +668,10 @@ public final class ScrollingStitcher: @unchecked Sendable {
                         return stateLock.withLock { makeProgress(state: $0, status: .stationary, confidence: primaryRes.confidence) }
                     }
                 } else if config.minCommitStridePixels > 0 {
-                    stateLock.withLock { $0.pendingSubStrideDeltaY = nil; $0.subStrideStillCount = 0 }
+                    stateLock.withLock {
+                        $0.pendingSubStrideDeltaY = nil
+                        $0.subStrideStillCount = 0
+                    }
                 }
 
                 return try applyMatchedDisplacement(
@@ -546,7 +680,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
                     curPtr: ptr, curBPR: bytesPerRow, curIsBGRA: isBGRA, geom: geom,
                     candidateTop: candidateTop, candidateBottom: candidateBottom, opaqueTop: opaqueTop, opaqueBottom: opaqueBottom,
                     snapshot: (effectivePersistentTop, effectivePersistentBottom, snapshot.tStreak, snapshot.bStreak, snapshot.oTopStreak, snapshot.oBotStreak),
-                    staging: snapshot.staging, provisionalMode: false
+                    staging: snapshot.staging, provisionalMode: false, hadBackpressureDrop: hadBackpressureDrop
                 )
             }
 
@@ -556,8 +690,10 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 if insetBottom - insetTop >= 48 {
                     let provRes = registerAgainstAnchor(anchor: activeAnchor, geom: geom, safeTop: insetTop, safeBottom: insetBottom)
                     let provMaxStep = Int(Double(insetBottom - insetTop) * 0.78)
+                    let provBackpressureGate = !hadBackpressureDrop
+                        || Self.passesBackpressureDropGate(provRes, safeHeight: insetBottom - insetTop)
                     if !provRes.isAmbiguousPeriodic, provRes.confidence >= 0.86, provRes.p60AlignedMAD <= 5.0,
-                       abs(provRes.deltaY) > 2, abs(provRes.deltaY) <= provMaxStep, (config.allowBidirectional || provRes.deltaY > 0) {
+                       abs(provRes.deltaY) > 2, abs(provRes.deltaY) <= provMaxStep, (config.allowBidirectional || provRes.deltaY > 0), provBackpressureGate {
                         computeAlignedRowMADs(prevSamples: activeAnchor.fullResSamples, curSamples: scratch.curFullResSamples, safeTop: 0, safeBottom: height, deltaY: provRes.deltaY, out: &scratch.alignedResiduals)
                         let (inferredTop, inferredBottom) = inferProvisionalSafeBand(alignedResiduals: scratch.alignedResiduals, height: height, fallbackTop: insetTop, fallbackBottom: insetBottom)
                         let snapAnchor = activeAnchor
@@ -569,14 +705,16 @@ public final class ScrollingStitcher: @unchecked Sendable {
                                 pendingHeaderRGBA: $0.pendingHeaderRGBA, pendingHeaderHeight: $0.pendingHeaderHeight,
                                 pendingFooterRGBA: $0.pendingFooterRGBA, pendingFooterHeight: $0.pendingFooterHeight
                             )
-                            $0.isProvisional = true; $0.provisionalSafeTop = inferredTop; $0.provisionalSafeBottom = inferredBottom
+                            $0.isProvisional = true
+                            $0.provisionalSafeTop = inferredTop
+                            $0.provisionalSafeBottom = inferredBottom
                         }
                         return try applyMatchedDisplacement(
                             deltaY: provRes.deltaY, confidence: provRes.confidence, reuseAlignedResiduals: false,
                             activeAnchor: activeAnchor, recentAnchors: snapshot.recent, capturedMinY: activeMinY, capturedMaxY: activeMaxY,
                             curPtr: ptr, curBPR: bytesPerRow, curIsBGRA: isBGRA, geom: geom, candidateTop: inferredTop, candidateBottom: inferredBottom,
                             opaqueTop: inferredTop, opaqueBottom: inferredBottom,
-                            snapshot: (inferredTop, inferredBottom, 0, 0, 0, 0), staging: snapshot.staging, provisionalMode: true
+                            snapshot: (inferredTop, inferredBottom, 0, 0, 0, 0), staging: snapshot.staging, provisionalMode: true, hadBackpressureDrop: hadBackpressureDrop
                         )
                     }
                 }
@@ -597,7 +735,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
         curPtr: UnsafeRawPointer, curBPR: Int, curIsBGRA: Bool, geom: FrameGeometry,
         candidateTop: Int, candidateBottom: Int, opaqueTop: Int, opaqueBottom: Int,
         snapshot: (persistentTop: Int, persistentBottom: Int, topStreak: Int, bottomStreak: Int, opaqueTopStreak: Int, opaqueBottomStreak: Int),
-        staging: StripDiskStagingBuffer, provisionalMode: Bool
+        staging: StripDiskStagingBuffer, provisionalMode: Bool, hadBackpressureDrop: Bool
     ) throws -> ScrollingStitchProgress {
         // Verify newly proposed opaque edge trims don't actually scroll WITH rawDeltaY (e.g. uniform scrolling banner)
         var verifiedTop = candidateTop
@@ -638,7 +776,8 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 var y = 0
                 while y < snapshot.persistentTop {
                     if rowP85Diff(prevSamples: activeAnchor.fullResSamples, curSamples: scratch.curFullResSamples, y: y) > 4 { changed += 1 }
-                    total += 1; y += step
+                    total += 1
+                    y += step
                 }
                 if total > 0 && Double(changed) / Double(total) >= 0.6 {
                     computeAlignedRowMADs(prevSamples: activeAnchor.fullResSamples, curSamples: scratch.curFullResSamples, safeTop: 0, safeBottom: snapshot.persistentTop, deltaY: rawDeltaY, out: &scratch.alignedResiduals)
@@ -652,7 +791,8 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 var y = snapshot.persistentBottom
                 while y < geom.height {
                     if rowP85Diff(prevSamples: activeAnchor.fullResSamples, curSamples: scratch.curFullResSamples, y: y) > 4 { changed += 1 }
-                    total += 1; y += step
+                    total += 1
+                    y += step
                 }
                 if total > 0 && Double(changed) / Double(total) >= 0.6 {
                     computeAlignedRowMADs(prevSamples: activeAnchor.fullResSamples, curSamples: scratch.curFullResSamples, safeTop: snapshot.persistentBottom, safeBottom: geom.height, deltaY: rawDeltaY, out: &scratch.alignedResiduals)
@@ -671,7 +811,9 @@ public final class ScrollingStitcher: @unchecked Sendable {
             for hist in recentAnchors.reversed() where hist.originY != activeAnchor.originY && abs(viewportY - hist.originY) <= searchRadius {
                 let loopRes = registerAgainstAnchor(anchor: hist, geom: geom, safeTop: refinedTop, safeBottom: refinedBottom)
                 let candidateY = hist.originY + loopRes.deltaY
-                if !loopRes.isAmbiguousPeriodic, loopRes.confidence >= 0.94, loopRes.p60AlignedMAD <= 2.5, abs(candidateY - viewportY) <= 16 {
+                let loopBackpressureGate = !hadBackpressureDrop
+                    || Self.passesBackpressureDropGate(loopRes, safeHeight: safeH)
+                if !loopRes.isAmbiguousPeriodic, loopRes.confidence >= 0.94, loopRes.p60AlignedMAD <= 2.5, abs(candidateY - viewportY) <= 16, loopBackpressureGate {
                     viewportY = candidateY
                     stateLock.withLock { $0.telemetry.loopClosureSnaps += 1 }
                     break
@@ -715,10 +857,14 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 return stateLock.withLock { state in
                     if isHead {
                         state.capturedMinY -= clampedRows
-                        if edgeBandH > 0 { state.pendingHeaderRGBA = edgeBandData; state.pendingHeaderHeight = edgeBandH }
+                        if edgeBandH > 0 {
+                            state.pendingHeaderRGBA = edgeBandData
+                            state.pendingHeaderHeight = edgeBandH
+                        }
                     } else {
                         state.capturedMaxY += clampedRows
-                        state.pendingFooterRGBA = edgeBandData; state.pendingFooterHeight = edgeBandH
+                        state.pendingFooterRGBA = edgeBandData
+                        state.pendingFooterHeight = edgeBandH
                     }
                     finalizeStateUpdate(&state, viewportY: resolvedViewportY, newAnchor: newAnchor, refinedTop: refinedTop, refinedBottom: refinedBottom, topStreak: nextTopStreak, bottomStreak: nextBottomStreak, opaqueTopStreak: nextOpaqueTopStreak, opaqueBottomStreak: nextOpaqueBottomStreak, relaxTop: finalRelaxTop, relaxBottom: finalRelaxBottom, frameHeight: height, rawDeltaY: rawDeltaY, confidence: confidence, commitBand: false)
                     let totalH = state.pendingHeaderHeight + staging.totalHeight + state.pendingFooterHeight
@@ -728,17 +874,32 @@ public final class ScrollingStitcher: @unchecked Sendable {
 
             return try stateLock.withLock { state in
                 if isHead {
-                    if plannedTrim > 0 { _ = try staging.trimTopRows(plannedTrim); state.capturedMinY += plannedTrim }
+                    if plannedTrim > 0 {
+                        _ = try staging.trimTopRows(plannedTrim)
+                        state.capturedMinY += plannedTrim
+                    }
                     if let overlapSlice { _ = try staging.blendHeadRows(with: overlapSlice, rowCount: featherRows) }
                     try staging.prependStrip(rgbaPixels: finalStripData, height: clampedRows)
                     state.capturedMinY -= clampedRows
-                    if edgeBandH > 0 { state.pendingHeaderRGBA = edgeBandData; state.pendingHeaderHeight = edgeBandH }
+                    if edgeBandH > 0 {
+                        state.pendingHeaderRGBA = edgeBandData
+                        state.pendingHeaderHeight = edgeBandH
+                    }
                 } else {
                     let prevPendingData = state.pendingFooterRGBA
                     var trimmedData: Data?, trimmedCount = 0
-                    if plannedTrim > 0 { trimmedData = try staging.trimBottomRows(plannedTrim); trimmedCount = plannedTrim; state.capturedMaxY -= plannedTrim }
+                    if plannedTrim > 0 {
+                        trimmedData = try staging.trimBottomRows(plannedTrim)
+                        trimmedCount = plannedTrim
+                        state.capturedMaxY -= plannedTrim
+                    }
                     var originalTail: Data?, blendedCount = 0
-                    if let overlapSlice { originalTail = try staging.blendTailRows(with: overlapSlice, rowCount: featherRows); if originalTail != nil { blendedCount = featherRows } }
+                    if let overlapSlice {
+                        originalTail = try staging.blendTailRows(with: overlapSlice, rowCount: featherRows)
+                        if originalTail != nil {
+                            blendedCount = featherRows
+                        }
+                    }
                     let checkpoint = UndoCheckpoint(
                         prevAnchor: activeAnchor, prevViewportY: state.viewportY, prevCapturedMinY: state.capturedMinY, prevCapturedMaxY: state.capturedMaxY,
                         prevSafeTop: state.safeTop, prevSafeBottom: state.safeBottom, prevPersistentTop: state.persistentSafeTop, prevPersistentBottom: state.persistentSafeBottom,
@@ -751,7 +912,8 @@ public final class ScrollingStitcher: @unchecked Sendable {
                     state.undoStack.append(checkpoint)
                     if state.undoStack.count > Self.maxUndoCheckpoints { state.undoStack.removeFirst(state.undoStack.count - Self.maxUndoCheckpoints) }
                     state.capturedMaxY += clampedRows
-                    state.pendingFooterRGBA = edgeBandData; state.pendingFooterHeight = edgeBandH
+                    state.pendingFooterRGBA = edgeBandData
+                    state.pendingFooterHeight = edgeBandH
                 }
                 finalizeStateUpdate(&state, viewportY: resolvedViewportY, newAnchor: newAnchor, refinedTop: refinedTop, refinedBottom: refinedBottom, topStreak: nextTopStreak, bottomStreak: nextBottomStreak, opaqueTopStreak: nextOpaqueTopStreak, opaqueBottomStreak: nextOpaqueBottomStreak, relaxTop: finalRelaxTop, relaxBottom: finalRelaxBottom, frameHeight: height, rawDeltaY: rawDeltaY, confidence: confidence, commitBand: true)
                 let reportedH = state.pendingHeaderHeight + staging.totalHeight + state.pendingFooterHeight
@@ -776,26 +938,41 @@ public final class ScrollingStitcher: @unchecked Sendable {
         state.currentAnchor = newAnchor
         appendRecentAnchor(&state.recentAnchors, anchor: newAnchor)
         if commitBand {
-            state.safeTop = refinedTop; state.safeBottom = refinedBottom
-            state.topResidualStreak = topStreak; state.bottomResidualStreak = bottomStreak
-            state.opaqueTopStreak = opaqueTopStreak; state.opaqueBottomStreak = opaqueBottomStreak
+            state.safeTop = refinedTop
+            state.safeBottom = refinedBottom
+            state.topResidualStreak = topStreak
+            state.bottomResidualStreak = bottomStreak
+            state.opaqueTopStreak = opaqueTopStreak
+            state.opaqueBottomStreak = opaqueBottomStreak
             if opaqueTopStreak >= 2 || topStreak >= 2 { state.persistentSafeTop = refinedTop }
             if opaqueBottomStreak >= 2 || bottomStreak >= 2 { state.persistentSafeBottom = refinedBottom }
             if relaxTop {
                 state.relaxTopStreak += 1
-                if state.relaxTopStreak >= 2 { state.persistentSafeTop = 0; state.safeTop = 0; state.relaxTopStreak = 0 }
+                if state.relaxTopStreak >= 2 {
+                    state.persistentSafeTop = 0
+                    state.safeTop = 0
+                    state.relaxTopStreak = 0
+                }
             } else {
                 state.relaxTopStreak = 0
             }
             if relaxBottom {
                 state.relaxBottomStreak += 1
-                if state.relaxBottomStreak >= 2 { state.persistentSafeBottom = frameHeight; state.safeBottom = frameHeight; state.relaxBottomStreak = 0 }
+                if state.relaxBottomStreak >= 2 {
+                    state.persistentSafeBottom = frameHeight
+                    state.safeBottom = frameHeight
+                    state.relaxBottomStreak = 0
+                }
             } else {
                 state.relaxBottomStreak = 0
             }
         }
-        state.lastConfidence = confidence; state.isPaused = false; state.consecutiveMissCount = 0; state.rollbackStreak = 0
-        state.prevDeltaY2 = state.prevDeltaY1; state.prevDeltaY1 = rawDeltaY
+        state.lastConfidence = confidence
+        state.isPaused = false
+        state.consecutiveMissCount = 0
+        state.rollbackStreak = 0
+        state.prevDeltaY2 = state.prevDeltaY1
+        state.prevDeltaY1 = rawDeltaY
     }
 
     private nonisolated func appendRecentAnchor(_ list: inout [AnchorFrame], anchor: AnchorFrame) {
@@ -834,12 +1011,25 @@ public final class ScrollingStitcher: @unchecked Sendable {
             guard abs(oldAnchor.originY - activeAnchor.originY) <= maxAllowedStep * 2 else { continue }
             let res = registerAgainstAnchor(anchor: oldAnchor, geom: geom, safeTop: safeTop, safeBottom: safeBottom)
             guard !res.isAmbiguousPeriodic, res.confidence >= recoveryThreshold, res.p60AlignedMAD <= config.maxAlignedPixelMAD else { continue }
+            if hadBackpressureDrop, !Self.passesBackpressureDropGate(res, safeHeight: safeHeight) { continue }
             let effectiveDelta = (oldAnchor.originY + res.deltaY) - activeAnchor.originY
             if abs(effectiveDelta) <= 2 {
-                return stateLock.withLock { $0.lastConfidence = res.confidence; $0.consecutiveMissCount = 0; $0.rollbackStreak = 0; $0.isPaused = false; return makeProgress(state: $0, status: .stationary, confidence: res.confidence) }
+                return stateLock.withLock {
+                    $0.lastConfidence = res.confidence
+                    $0.consecutiveMissCount = 0
+                    $0.rollbackStreak = 0
+                    $0.isPaused = false
+                    return makeProgress(state: $0, status: .stationary, confidence: res.confidence)
+                }
             }
             if !config.allowBidirectional && effectiveDelta < -2 {
-                return stateLock.withLock { $0.lastConfidence = res.confidence; $0.consecutiveMissCount = 0; $0.rollbackStreak += 1; $0.isPaused = true; return makeProgress(state: $0, status: .rolledBack(deltaY: effectiveDelta), confidence: res.confidence) }
+                return stateLock.withLock {
+                    $0.lastConfidence = res.confidence
+                    $0.consecutiveMissCount = 0
+                    $0.rollbackStreak += 1
+                    $0.isPaused = true
+                    return makeProgress(state: $0, status: .rolledBack(deltaY: effectiveDelta), confidence: res.confidence)
+                }
             }
             if abs(effectiveDelta) <= maxAllowedStep {
                 if safeHeight - abs(effectiveDelta) >= 16 {
@@ -851,17 +1041,18 @@ public final class ScrollingStitcher: @unchecked Sendable {
                     activeAnchor: activeAnchor, recentAnchors: recentAnchors, capturedMinY: minY, capturedMaxY: maxY,
                     curPtr: curPtr, curBPR: curBPR, curIsBGRA: curIsBGRA, geom: geom, candidateTop: safeTop, candidateBottom: safeBottom,
                     opaqueTop: safeTop, opaqueBottom: safeBottom,
-                    snapshot: snap, staging: staging, provisionalMode: false
+                    snapshot: snap, staging: staging, provisionalMode: false, hadBackpressureDrop: hadBackpressureDrop
                 )
             }
         }
 
         return stateLock.withLock { state in
             state.consecutiveMissCount += 1
-            if state.consecutiveMissCount <= config.recoveryGraceFrames + (hadBackpressureDrop ? 1 : 0) {
+            if state.consecutiveMissCount <= config.recoveryGraceFrames {
                 return makeProgress(state: state, status: .recovering(confidence: primaryRes.confidence, missCount: state.consecutiveMissCount), confidence: state.lastConfidence)
             }
-            state.lastConfidence = primaryRes.confidence; state.isPaused = true
+            state.lastConfidence = primaryRes.confidence
+            state.isPaused = true
             return makeProgress(state: state, status: .tooFast(confidence: primaryRes.confidence), confidence: primaryRes.confidence)
         }
     }
@@ -884,7 +1075,9 @@ public final class ScrollingStitcher: @unchecked Sendable {
         let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let ok = rgba.withUnsafeMutableBytes { outRaw -> Bool in
             guard let ctx = CGContext(data: outRaw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: bpr, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
-            ctx.interpolationQuality = .none; ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h)); return true
+            ctx.interpolationQuality = .none
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
         }
         guard ok else { throw ScrollingStitchError.invalidImage }
         return rgba
@@ -964,7 +1157,9 @@ public final class ScrollingStitcher: @unchecked Sendable {
                     scratch.fullResXByteOffsets[col * 12 + s] = x * 4
                 }
             }
-            scratch.cachedFullResWidth = geom.width; scratch.cachedFullResInsetX = geom.insetX; scratch.cachedFullResActiveW = geom.activeWidth
+            scratch.cachedFullResWidth = geom.width
+            scratch.cachedFullResInsetX = geom.insetX
+            scratch.cachedFullResActiveW = geom.activeWidth
         }
 
         if scratch.cachedDS2W != geom.ds2W || scratch.cachedDS2InsetX != geom.insetX || scratch.cachedDS2ActiveW != geom.activeWidth {
@@ -978,7 +1173,9 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 scratch.ds2XByteOffsets0[dx] = x0 * 4
                 scratch.ds2XByteOffsets1[dx] = x1 * 4
             }
-            scratch.cachedDS2W = geom.ds2W; scratch.cachedDS2InsetX = geom.insetX; scratch.cachedDS2ActiveW = geom.activeWidth
+            scratch.cachedDS2W = geom.ds2W
+            scratch.cachedDS2InsetX = geom.insetX
+            scratch.cachedDS2ActiveW = geom.activeWidth
         }
 
         let fullCount = geom.height * cols
@@ -1069,7 +1266,8 @@ public final class ScrollingStitcher: @unchecked Sendable {
         var count = 0, c = 0
         while c < Self.fullResCols {
             scratch.rowSamples[count] = abs(Int(prevSamples[base + c]) - Int(curSamples[base + c]))
-            count += 1; c += 2
+            count += 1
+            c += 2
         }
         scratch.rowSamples[0..<count].sort()
         return scratch.rowSamples[min(count - 1, Int(Double(count - 1) * 0.85))]
@@ -1082,7 +1280,8 @@ public final class ScrollingStitcher: @unchecked Sendable {
             let p85 = rowP85Diff(prevSamples: prevSamples, curSamples: curSamples, y: y)
             scratch.sparseRowDiffs[sampleCount] = p85
             if p85 > 4 { changedRows += 1 }
-            sampleCount += 1; y += stepY
+            sampleCount += 1
+            y += stepY
         }
         guard sampleCount > 0 else { return false }
         scratch.sparseRowDiffs[0..<sampleCount].sort()
@@ -1095,7 +1294,8 @@ public final class ScrollingStitcher: @unchecked Sendable {
         var count = 0, c = 0
         while c < Self.fullResCols {
             scratch.rowSamples[count] = abs(Int(prevSamples[base + c]) - Int(curSamples[base + c]))
-            count += 1; c += 2
+            count += 1
+            c += 2
         }
         scratch.rowSamples[0..<count].sort()
         return scratch.rowSamples[max(0, count - 2)]
@@ -1126,8 +1326,11 @@ public final class ScrollingStitcher: @unchecked Sendable {
             var count = 0, y = cs
             while y < ce && count < maxCount {
                 let base = y * Self.fullResCols + colOffset
-                scratch.vecA[count] = Float(samples[base]); scratch.vecA[count + 1] = Float(samples[base + 4]); scratch.vecA[count + 2] = Float(samples[base + 8])
-                count += 3; y += stepY
+                scratch.vecA[count] = Float(samples[base])
+                scratch.vecA[count + 1] = Float(samples[base + 4])
+                scratch.vecA[count + 2] = Float(samples[base + 8])
+                count += 3
+                y += stepY
             }
             guard count >= 6 else { continue }
             let n = vDSP_Length(count)
@@ -1148,8 +1351,13 @@ public final class ScrollingStitcher: @unchecked Sendable {
         scratch.ensureFloatCapacity(maxCount)
         var count = 0, y = cs
         while y < ce && count < maxCount {
-            let base = y * Self.fullResCols; var c = 0
-            while c < Self.fullResCols && count < maxCount { scratch.vecA[count] = Float(samples[base + c]); count += 1; c += 2 }
+            let base = y * Self.fullResCols
+            var c = 0
+            while c < Self.fullResCols && count < maxCount {
+                scratch.vecA[count] = Float(samples[base + c])
+                count += 1
+                c += 2
+            }
             y += stepY
         }
         guard count > 0 else { return 0 }
@@ -1252,7 +1460,10 @@ public final class ScrollingStitcher: @unchecked Sendable {
         let isAmbiguousAtDS2 = topPeaks2.count >= 2 && (topPeaks2[0].score < 0.90 || topPeaks2[0].score - topPeaks2[1].score <= 0.08)
         let peaksToRefine = isAmbiguousAtDS2 ? Array(topPeaks2.prefix(2)) : Array(topPeaks2.prefix(1))
 
-        struct RefinedPeak { let deltaY: Int; let zncc, p25MAD, p60MAD, p85MAD: Double }
+        struct RefinedPeak {
+            let deltaY: Int
+            let zncc, p25MAD, p60MAD, p85MAD: Double
+        }
         var refinedPeaks: [RefinedPeak] = []
         refinedPeaks.reserveCapacity(peaksToRefine.count)
         var lastComputedResidualsDelta: Int?
@@ -1263,7 +1474,10 @@ public final class ScrollingStitcher: @unchecked Sendable {
             for delta in (centerFull - 2)...(centerFull + 2) {
                 guard safeH - abs(delta) >= max(16, safeH / 8) else { continue }
                 let score = multiColumnZNCCFullRes(prevSamples: anchor.fullResSamples, curSamples: scratch.curFullResSamples, safeTop: safeTop, safeHeight: safeH, deltaY: delta, activeWidth: geom.activeWidth)
-                if score > bestScore { bestScore = score; bestDelta = delta }
+                if score > bestScore {
+                    bestScore = score
+                    bestDelta = delta
+                }
             }
             if bestScore > -0.5 {
                 computeAlignedRowMADs(prevSamples: anchor.fullResSamples, curSamples: scratch.curFullResSamples, safeTop: safeTop, safeBottom: safeBottom, deltaY: bestDelta, out: &scratch.alignedResiduals)
@@ -1287,17 +1501,35 @@ public final class ScrollingStitcher: @unchecked Sendable {
         }
 
         let best = sortedRefined[0]
-        if sortedRefined.count >= 2 {
-            let second = sortedRefined[1]
-            if abs(best.deltaY - second.deltaY) >= 10,
-               best.zncc >= 0.96, second.zncc >= 0.96, best.p85MAD <= 2.5, second.p85MAD <= 2.5,
-               abs(best.zncc - second.zncc) < 0.008, abs(best.p85MAD - second.p85MAD) < 0.6 {
-                if abs(best.deltaY) <= 2 { return RegistrationResult(deltaY: best.deltaY, confidence: best.zncc, p25AlignedMAD: best.p25MAD, p60AlignedMAD: best.p60MAD, isAmbiguousPeriodic: false, residualsReadyForDeltaY: lastComputedResidualsDelta == best.deltaY, coarseSearchMs: coarseMs) }
-                if abs(second.deltaY) <= 2 { return RegistrationResult(deltaY: second.deltaY, confidence: second.zncc, p25AlignedMAD: second.p25MAD, p60AlignedMAD: second.p60MAD, isAmbiguousPeriodic: false, residualsReadyForDeltaY: lastComputedResidualsDelta == second.deltaY, coarseSearchMs: coarseMs) }
-                return RegistrationResult(deltaY: best.deltaY, confidence: best.zncc, p25AlignedMAD: best.p25MAD, p60AlignedMAD: best.p60MAD, isAmbiguousPeriodic: true, residualsReadyForDeltaY: false, coarseSearchMs: coarseMs)
-            }
+        let second = sortedRefined.dropFirst().first
+
+        func makeResult(_ peak: RefinedPeak, isAmbiguous: Bool = false) -> RegistrationResult {
+            let alternative = peak.deltaY == best.deltaY ? second : best
+            let secondZNCC = alternative?.zncc ?? -1
+            let margin = alternative.map { max(0, peak.zncc - $0.zncc) } ?? 1
+            return RegistrationResult(
+                deltaY: peak.deltaY,
+                confidence: peak.zncc,
+                p25AlignedMAD: peak.p25MAD,
+                p60AlignedMAD: peak.p60MAD,
+                isAmbiguousPeriodic: isAmbiguous,
+                residualsReadyForDeltaY: lastComputedResidualsDelta == peak.deltaY,
+                coarseSearchMs: coarseMs,
+                p85AlignedMAD: peak.p85MAD,
+                secondPeakZNCC: secondZNCC,
+                peakZNCCMargin: margin
+            )
         }
-        return RegistrationResult(deltaY: best.deltaY, confidence: best.zncc, p25AlignedMAD: best.p25MAD, p60AlignedMAD: best.p60MAD, isAmbiguousPeriodic: false, residualsReadyForDeltaY: lastComputedResidualsDelta == best.deltaY, coarseSearchMs: coarseMs)
+
+        if let second,
+           abs(best.deltaY - second.deltaY) >= 10,
+           best.zncc >= 0.96, second.zncc >= 0.96, best.p85MAD <= 2.5, second.p85MAD <= 2.5,
+           abs(best.zncc - second.zncc) < 0.008, abs(best.p85MAD - second.p85MAD) < 0.6 {
+            if abs(best.deltaY) <= 2 { return makeResult(best) }
+            if abs(second.deltaY) <= 2 { return makeResult(second) }
+            return makeResult(best, isAmbiguous: true)
+        }
+        return makeResult(best)
     }
 
     private nonisolated func verifyZeroShiftDirect(anchor: AnchorFrame, safeTop: Int, safeBottom: Int) -> (confidence: Double, p60MAD: Double) {
@@ -1316,10 +1548,13 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 guard let baseA = ptrA.baseAddress?.advanced(by: startA), let baseB = ptrB.baseAddress?.advanced(by: startB) else { return nil }
                 let len = vDSP_Length(length)
                 var meanA: Float = 0, meanB: Float = 0, sqA: Float = 0, sqB: Float = 0, dot: Float = 0
-                vDSP_meanv(baseA, 1, &meanA, len); vDSP_meanv(baseB, 1, &meanB, len)
+                vDSP_meanv(baseA, 1, &meanA, len)
+                vDSP_meanv(baseB, 1, &meanB, len)
                 var negA = -meanA, negB = -meanB
-                vDSP_vsadd(baseA, 1, &negA, &scratch.centeredA, 1, len); vDSP_vsadd(baseB, 1, &negB, &scratch.centeredB, 1, len)
-                vDSP_svesq(scratch.centeredA, 1, &sqA, len); vDSP_svesq(scratch.centeredB, 1, &sqB, len)
+                vDSP_vsadd(baseA, 1, &negA, &scratch.centeredA, 1, len)
+                vDSP_vsadd(baseB, 1, &negB, &scratch.centeredB, 1, len)
+                vDSP_svesq(scratch.centeredA, 1, &sqA, len)
+                vDSP_svesq(scratch.centeredB, 1, &sqB, len)
                 let denom = sqrt(Double(sqA) * Double(sqB))
                 guard denom > 1e-3 else { return nil }
                 vDSP_dotpr(scratch.centeredA, 1, scratch.centeredB, 1, &dot, len)
@@ -1365,7 +1600,8 @@ public final class ScrollingStitcher: @unchecked Sendable {
                                 while x < cw && idx < n {
                                     vA[idx] = Float(prevBase[pBase + x])
                                     vB[idx] = Float(curBase[cBase + x])
-                                    idx += 1; x += strideX
+                                    idx += 1
+                                    x += strideX
                                 }
                                 y += strideY
                             }
@@ -1403,12 +1639,18 @@ public final class ScrollingStitcher: @unchecked Sendable {
                             for y in 0..<overlapH {
                                 let pRow = prevBasePtr.advanced(by: (pRowStart + y) * Self.fullResCols + colOffset)
                                 let cRow = curBasePtr.advanced(by: (cRowStart + y) * Self.fullResCols + colOffset)
-                                vA[idx] = Float(pRow[0]); vB[idx] = Float(cRow[0])
-                                vA[idx + 1] = Float(pRow[2]); vB[idx + 1] = Float(cRow[2])
-                                vA[idx + 2] = Float(pRow[4]); vB[idx + 2] = Float(cRow[4])
-                                vA[idx + 3] = Float(pRow[6]); vB[idx + 3] = Float(cRow[6])
-                                vA[idx + 4] = Float(pRow[8]); vB[idx + 4] = Float(cRow[8])
-                                vA[idx + 5] = Float(pRow[10]); vB[idx + 5] = Float(cRow[10])
+                                vA[idx] = Float(pRow[0])
+                                vB[idx] = Float(cRow[0])
+                                vA[idx + 1] = Float(pRow[2])
+                                vB[idx + 1] = Float(cRow[2])
+                                vA[idx + 2] = Float(pRow[4])
+                                vB[idx + 2] = Float(cRow[4])
+                                vA[idx + 3] = Float(pRow[6])
+                                vB[idx + 3] = Float(cRow[6])
+                                vA[idx + 4] = Float(pRow[8])
+                                vB[idx + 4] = Float(cRow[8])
+                                vA[idx + 5] = Float(pRow[10])
+                                vB[idx + 5] = Float(cRow[10])
                                 idx += 6
                             }
                         }
@@ -1430,10 +1672,13 @@ public final class ScrollingStitcher: @unchecked Sendable {
         let n = vDSP_Length(count)
         guard n >= 8 else { return nil }
         var meanA: Float = 0, meanB: Float = 0, sqA: Float = 0, sqB: Float = 0, dot: Float = 0
-        vDSP_meanv(scratch.vecA, 1, &meanA, n); vDSP_meanv(scratch.vecB, 1, &meanB, n)
+        vDSP_meanv(scratch.vecA, 1, &meanA, n)
+        vDSP_meanv(scratch.vecB, 1, &meanB, n)
         var negA = -meanA, negB = -meanB
-        vDSP_vsadd(scratch.vecA, 1, &negA, &scratch.centeredA, 1, n); vDSP_vsadd(scratch.vecB, 1, &negB, &scratch.centeredB, 1, n)
-        vDSP_svesq(scratch.centeredA, 1, &sqA, n); vDSP_svesq(scratch.centeredB, 1, &sqB, n)
+        vDSP_vsadd(scratch.vecA, 1, &negA, &scratch.centeredA, 1, n)
+        vDSP_vsadd(scratch.vecB, 1, &negB, &scratch.centeredB, 1, n)
+        vDSP_svesq(scratch.centeredA, 1, &sqA, n)
+        vDSP_svesq(scratch.centeredB, 1, &sqB, n)
         guard sqrt(Double(sqA) / Double(count)) >= minStdDev, sqrt(Double(sqB) / Double(count)) >= minStdDev else { return nil }
         vDSP_dotpr(scratch.centeredA, 1, scratch.centeredB, 1, &dot, n)
         return Double(dot) / sqrt(Double(sqA) * Double(sqB))
@@ -1454,7 +1699,11 @@ public final class ScrollingStitcher: @unchecked Sendable {
                     let pRow = pBasePtr.advanced(by: (pRowStart + rowOffset) * Self.fullResCols)
                     let cRow = cBasePtr.advanced(by: (cRowStart + rowOffset) * Self.fullResCols)
                     var count = 0, c = 0
-                    while c < Self.fullResCols { scratch.rowSamples[count] = abs(Int(pRow[c]) - Int(cRow[c])); count += 1; c += 2 }
+                    while c < Self.fullResCols {
+                        scratch.rowSamples[count] = abs(Int(pRow[c]) - Int(cRow[c]))
+                        count += 1
+                        c += 2
+                    }
                     scratch.rowSamples[0..<count].sort()
                     out.append((cRowStart + rowOffset, Double(scratch.rowSamples[count / 2])))
                 }
@@ -1478,7 +1727,10 @@ public final class ScrollingStitcher: @unchecked Sendable {
         let maxGlassMargin = Int(Double(height) * 0.25)
         var topElevated = 0, topGap = 0
         for (idx, entry) in alignedResiduals.prefix(maxGlassMargin).enumerated() {
-            if entry.mad > 3.0 { topElevated = idx + 1; topGap = 0 }
+            if entry.mad > 3.0 {
+                topElevated = idx + 1
+                topGap = 0
+            }
             else {
                 topGap += 1
                 if topElevated == 0 && topGap >= 20 { break }
@@ -1487,7 +1739,10 @@ public final class ScrollingStitcher: @unchecked Sendable {
         }
         var bottomElevated = 0, bottomGap = 0
         for (idx, entry) in alignedResiduals.suffix(maxGlassMargin).reversed().enumerated() {
-            if entry.mad > 3.0 { bottomElevated = idx + 1; bottomGap = 0 }
+            if entry.mad > 3.0 {
+                bottomElevated = idx + 1
+                bottomGap = 0
+            }
             else {
                 bottomGap += 1
                 if bottomElevated == 0 && bottomGap >= 20 { break }
@@ -1500,7 +1755,10 @@ public final class ScrollingStitcher: @unchecked Sendable {
         if nextTopStreak >= 2 { outTop = min(maxGlassMargin, max(outTop, safeTop + topElevated)) }
         if nextBottomStreak >= 2 { outBottom = max(height - maxGlassMargin, min(outBottom, safeBottom - bottomElevated)) }
         let minSafeH = max(48, Int(Double(height) * 0.50))
-        if outBottom - outTop < minSafeH { outTop = max(safeTop, prevPersistentTop); outBottom = min(safeBottom, prevPersistentBottom) }
+        if outBottom - outTop < minSafeH {
+            outTop = max(safeTop, prevPersistentTop)
+            outBottom = min(safeBottom, prevPersistentBottom)
+        }
         return (outTop, outBottom, nextTopStreak, nextBottomStreak)
     }
 }

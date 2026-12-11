@@ -466,15 +466,14 @@ extension CaptureStore {
             var frameMilliseconds: [Double] = []
             var statuses: [ScrollingStitchStatus] = []
             var stitchedFrames = 0
-            while let popped = await ring.nextFrameWithBackpressure() {
-                let active: ScrollingPoppedFrame
-                var hadDrop = popped.droppedBeforeFrame > 0
-                if adaptiveCatchUp, popped.remainingBuffered >= 4 {
-                    active = ring.popAdaptiveCatchUp(maxSkip: 1) ?? popped
-                    hadDrop = hadDrop || active.droppedBeforeFrame > 0
+            while true {
+                let active: ScrollingPoppedFrame? = if adaptiveCatchUp {
+                    await ring.nextAdaptiveFrameWithBackpressure(maxSkip: 1, minimumBuffered: 5)
                 } else {
-                    active = popped
+                    await ring.nextFrameWithBackpressure()
                 }
+                guard let active else { break }
+                let hadDrop = active.droppedBeforeFrame > 0
                 defer { active.frame.pooledBuffer?.release() }
 
                 let start = ContinuousClock.now

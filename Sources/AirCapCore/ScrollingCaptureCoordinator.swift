@@ -542,11 +542,11 @@ public final class ScrollingCaptureCoordinator {
                 var lastDispatchedTag = ""
                 while !Task.isCancelled {
                     let step: FrameStep = await {
-                        guard let popped = await startInfo.ring.nextFrameWithBackpressure() else { return .finished }
-                        let active = popped.remainingBuffered >= 4
-                            ? (startInfo.ring.popAdaptiveCatchUp(maxSkip: 1) ?? popped)
-                            : popped
-                        let hadDrop = popped.droppedBeforeFrame > 0 || active.droppedBeforeFrame > 0
+                        guard let active = await startInfo.ring.nextAdaptiveFrameWithBackpressure(
+                            maxSkip: 1,
+                            minimumBuffered: 5
+                        ) else { return .finished }
+                        let hadDrop = active.droppedBeforeFrame > 0
                         defer { active.frame.pooledBuffer?.release() }
                         do {
                             let progress = try active.frame.withBGRABytes { base, bpr in

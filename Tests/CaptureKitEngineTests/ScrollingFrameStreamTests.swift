@@ -823,3 +823,36 @@ func blockedSynchronousWriteSaturatesFiveFrameRingBaseline() async throws {
     #expect(finalStats.pushedCount == finalStats.poppedCount + finalStats.droppedCount + UInt64(finalStats.bufferedCount))
     #expect(output.height == stitchedFrames * height)
 }
+
+
+@Test
+func adaptiveConsumptionIsAtomicAndPreservesOverlapAfterOverflow() async throws {
+    let ring = ScrollingCaptureFrameRing(capacity: 5)
+    for sequence in UInt64(1)...7 {
+        ring.push(makeDummyScrollingFrame(sequence: sequence))
+    }
+
+    let afterOverflow = try #require(await ring.nextAdaptiveFrameWithBackpressure(
+        maxSkip: 1,
+        minimumBuffered: 5
+    ))
+    #expect(afterOverflow.frame.sequence == 3)
+    #expect(afterOverflow.droppedBeforeFrame == 2)
+    #expect(afterOverflow.remainingBuffered == 4)
+
+    ring.push(makeDummyScrollingFrame(sequence: 8))
+    let catchUp = try #require(await ring.nextAdaptiveFrameWithBackpressure(
+        maxSkip: 1,
+        minimumBuffered: 5
+    ))
+    #expect(catchUp.frame.sequence == 5)
+    #expect(catchUp.droppedBeforeFrame == 1)
+    #expect(catchUp.remainingBuffered == 3)
+
+    let stats = ring.stats
+    #expect(stats.pushedCount == 8)
+    #expect(stats.poppedCount == 2)
+    #expect(stats.droppedCount == 3)
+    #expect(stats.bufferedCount == 3)
+    assertRingStatsConservation(stats)
+}

@@ -333,7 +333,13 @@ public struct ScrollingPoppedFrame: Sendable {
 public final class ScrollingCaptureFrameRing: @unchecked Sendable {
     private struct Waiter {
         let id: UUID
-        let continuation: CheckedContinuation<ScrollingCapturedFrame?, Never>
+        let reportsBackpressure: Bool
+        let continuation: CheckedContinuation<ScrollingPoppedFrame?, Never>
+    }
+
+    private struct Consumption {
+        let popped: ScrollingPoppedFrame
+        let dropped: [ScrollingCapturedFrame]
     }
 
     private struct State {
@@ -367,7 +373,7 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
     public func push(_ frame: ScrollingCapturedFrame) {
         enum Action {
             case ignore
-            case deliver(CheckedContinuation<ScrollingCapturedFrame?, Never>)
+            case deliver(CheckedContinuation<ScrollingPoppedFrame?, Never>, ScrollingPoppedFrame)
             case buffered(dropped: ScrollingCapturedFrame?)
         }
 
@@ -376,8 +382,8 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
             state.pushedCount += 1
             if !state.waiters.isEmpty {
                 let waiter = state.waiters.removeFirst()
-                state.poppedCount += 1
-                return .deliver(waiter.continuation)
+                let popped = deliverToWaiterLocked(frame, waiter: waiter, state: &state)
+                return .deliver(waiter.continuation, popped)
             }
             var dropped: ScrollingCapturedFrame?
             if state.buffer.count >= capacity {
@@ -388,8 +394,8 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
             return .buffered(dropped: dropped)
         }
 
-        if case .deliver(let continuation) = action {
-            continuation.resume(returning: frame)
+        if case .deliver(let continuation, let popped) = action {
+            continuation.resume(returning: popped)
         }
         withExtendedLifetime(action) {}
     }
@@ -398,7 +404,7 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
     public func pushIfEmpty(_ frame: ScrollingCapturedFrame) -> Bool {
         enum Action {
             case ignore
-            case deliver(CheckedContinuation<ScrollingCapturedFrame?, Never>)
+            case deliver(CheckedContinuation<ScrollingPoppedFrame?, Never>, ScrollingPoppedFrame)
             case buffered
         }
 
@@ -407,8 +413,8 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
             state.pushedCount += 1
             if !state.waiters.isEmpty {
                 let waiter = state.waiters.removeFirst()
-                state.poppedCount += 1
-                return .deliver(waiter.continuation)
+                let popped = deliverToWaiterLocked(frame, waiter: waiter, state: &state)
+                return .deliver(waiter.continuation, popped)
             }
             state.buffer.append(frame)
             return .buffered
@@ -417,8 +423,8 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
         switch action {
         case .ignore:
             return false
-        case .deliver(let continuation):
-            continuation.resume(returning: frame)
+        case .deliver(let continuation, let popped):
+            continuation.resume(returning: popped)
             return true
         case .buffered:
             return true
@@ -447,30 +453,75 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
     }
 
     public func nextFrame() async -> ScrollingCapturedFrame? {
+        await nextPoppedFrame(adaptiveMaxSkip: nil, minimumBufferedForCatchUp: 1, reportsBackpressure: false)?.frame
+    }
+
+    public func nextFrameWithBackpressure() async -> ScrollingPoppedFrame? {
+        await nextPoppedFrame(adaptiveMaxSkip: nil, minimumBufferedForCatchUp: 1, reportsBackpressure: true)
+    }
+
+    public func nextAdaptiveFrameWithBackpressure(
+        maxSkip: Int = 1,
+        minimumBuffered: Int = 5
+    ) async -> ScrollingPoppedFrame? {
+        await nextPoppedFrame(
+            adaptiveMaxSkip: maxSkip,
+            minimumBufferedForCatchUp: max(1, minimumBuffered),
+            reportsBackpressure: true
+        )
+    }
+
+    public func popAdaptiveCatchUp(maxSkip: Int = 1) -> ScrollingPoppedFrame? {
+        let consumption = lock.withLock { state in
+            consumeBufferedFrameLocked(
+                &state,
+                adaptiveMaxSkip: maxSkip,
+                minimumBufferedForCatchUp: 1,
+                reportsBackpressure: true
+            )
+        }
+        withExtendedLifetime(consumption?.dropped) {}
+        return consumption?.popped
+    }
+
+    private func nextPoppedFrame(
+        adaptiveMaxSkip: Int?,
+        minimumBufferedForCatchUp: Int,
+        reportsBackpressure: Bool
+    ) async -> ScrollingPoppedFrame? {
         let waiterID = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 enum Immediate {
-                    case frame(ScrollingCapturedFrame)
+                    case consumed(Consumption)
                     case finished
                     case wait
                 }
 
                 let immediate: Immediate = lock.withLock { state in
-                    if !state.buffer.isEmpty {
-                        state.poppedCount += 1
-                        return .frame(state.buffer.removeFirst())
+                    if let consumption = consumeBufferedFrameLocked(
+                        &state,
+                        adaptiveMaxSkip: adaptiveMaxSkip,
+                        minimumBufferedForCatchUp: minimumBufferedForCatchUp,
+                        reportsBackpressure: reportsBackpressure
+                    ) {
+                        return .consumed(consumption)
                     }
                     if state.isFinished || Task.isCancelled {
                         return .finished
                     }
-                    state.waiters.append(Waiter(id: waiterID, continuation: continuation))
+                    state.waiters.append(Waiter(
+                        id: waiterID,
+                        reportsBackpressure: reportsBackpressure,
+                        continuation: continuation
+                    ))
                     return .wait
                 }
 
                 switch immediate {
-                case .frame(let f):
-                    continuation.resume(returning: f)
+                case .consumed(let consumption):
+                    withExtendedLifetime(consumption.dropped) {}
+                    continuation.resume(returning: consumption.popped)
                 case .finished:
                     continuation.resume(returning: nil)
                 case .wait:
@@ -478,7 +529,7 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
                 }
             }
         } onCancel: {
-            let cancelled: CheckedContinuation<ScrollingCapturedFrame?, Never>? = lock.withLock { state in
+            let cancelled: CheckedContinuation<ScrollingPoppedFrame?, Never>? = lock.withLock { state in
                 guard let idx = state.waiters.firstIndex(where: { $0.id == waiterID }) else {
                     return nil
                 }
@@ -488,41 +539,58 @@ public final class ScrollingCaptureFrameRing: @unchecked Sendable {
         }
     }
 
-    public func nextFrameWithBackpressure() async -> ScrollingPoppedFrame? {
-        guard let frame = await nextFrame() else { return nil }
-        return lock.withLock { state in
-            let droppedDelta = state.droppedCount - state.lastReportedDroppedCount
-            state.lastReportedDroppedCount = state.droppedCount
-            return ScrollingPoppedFrame(
-                frame: frame,
-                droppedBeforeFrame: droppedDelta,
-                remainingBuffered: state.buffer.count
-            )
+    private func consumeBufferedFrameLocked(
+        _ state: inout State,
+        adaptiveMaxSkip: Int?,
+        minimumBufferedForCatchUp: Int,
+        reportsBackpressure: Bool
+    ) -> Consumption? {
+        guard !state.buffer.isEmpty else { return nil }
+        let previousDrops = state.droppedCount - state.lastReportedDroppedCount
+        let skipCount: Int
+        if let adaptiveMaxSkip,
+           previousDrops == 0,
+           state.buffer.count >= minimumBufferedForCatchUp {
+            skipCount = max(0, min(adaptiveMaxSkip, state.buffer.count - 1))
+        } else {
+            skipCount = 0
         }
+        let dropped = Array(state.buffer.prefix(skipCount))
+        if skipCount > 0 {
+            state.buffer.removeFirst(skipCount)
+            state.droppedCount += UInt64(skipCount)
+        }
+        let frame = state.buffer.removeFirst()
+        state.poppedCount += 1
+        let droppedDelta = state.droppedCount - state.lastReportedDroppedCount
+        if reportsBackpressure {
+            state.lastReportedDroppedCount = state.droppedCount
+        }
+        return Consumption(
+            popped: ScrollingPoppedFrame(
+                frame: frame,
+                droppedBeforeFrame: reportsBackpressure ? droppedDelta : 0,
+                remainingBuffered: state.buffer.count
+            ),
+            dropped: dropped
+        )
     }
 
-    public func popAdaptiveCatchUp(maxSkip: Int = 1) -> ScrollingPoppedFrame? {
-        let result: (popped: ScrollingPoppedFrame?, dropped: [ScrollingCapturedFrame]) = lock.withLock { state in
-            guard !state.buffer.isEmpty else { return (nil, []) }
-            let clampedSkip = max(0, min(maxSkip, state.buffer.count - 1))
-            let dropped = Array(state.buffer.prefix(clampedSkip))
-            if clampedSkip > 0 {
-                state.buffer.removeFirst(clampedSkip)
-                state.droppedCount += UInt64(clampedSkip)
-            }
-            let frame = state.buffer.removeFirst()
-            state.poppedCount += 1
-            let droppedDelta = state.droppedCount - state.lastReportedDroppedCount
+    private func deliverToWaiterLocked(
+        _ frame: ScrollingCapturedFrame,
+        waiter: Waiter,
+        state: inout State
+    ) -> ScrollingPoppedFrame {
+        state.poppedCount += 1
+        let droppedDelta = state.droppedCount - state.lastReportedDroppedCount
+        if waiter.reportsBackpressure {
             state.lastReportedDroppedCount = state.droppedCount
-            let popped = ScrollingPoppedFrame(
-                frame: frame,
-                droppedBeforeFrame: droppedDelta,
-                remainingBuffered: state.buffer.count
-            )
-            return (popped, dropped)
         }
-        withExtendedLifetime(result.dropped) {}
-        return result.popped
+        return ScrollingPoppedFrame(
+            frame: frame,
+            droppedBeforeFrame: waiter.reportsBackpressure ? droppedDelta : 0,
+            remainingBuffered: state.buffer.count
+        )
     }
 
     public func clear() {

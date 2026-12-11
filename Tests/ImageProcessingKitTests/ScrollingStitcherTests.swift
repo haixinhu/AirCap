@@ -830,3 +830,110 @@ func tailPreviewKeepsFullTargetWidthAndFlagsTopCropOnTallScroll() throws {
     #expect(!shortResult.isCroppedTop && !shortResult.isCroppedBottom)
     shortBuf.purge()
 }
+
+
+@Test
+func backpressureDropGateRejectsHighResidualCompetingPeaksAndInsufficientOverlap() {
+    func result(
+        deltaY: Int = 360,
+        p85: Double = 4,
+        secondPeak: Double = 0.80,
+        margin: Double = 0.10,
+        ambiguous: Bool = false
+    ) -> ScrollingStitcher.RegistrationResult {
+        ScrollingStitcher.RegistrationResult(
+            deltaY: deltaY,
+            confidence: 0.97,
+            p25AlignedMAD: 1,
+            p60AlignedMAD: 2,
+            isAmbiguousPeriodic: ambiguous,
+            residualsReadyForDeltaY: true,
+            coarseSearchMs: 1,
+            p85AlignedMAD: p85,
+            secondPeakZNCC: secondPeak,
+            peakZNCCMargin: margin
+        )
+    }
+
+    #expect(ScrollingStitcher.passesBackpressureDropGate(result(), safeHeight: 1400))
+    #expect(!ScrollingStitcher.passesBackpressureDropGate(result(p85: 8.01), safeHeight: 1400))
+    #expect(!ScrollingStitcher.passesBackpressureDropGate(result(secondPeak: 0.96, margin: 0.039), safeHeight: 1400))
+    #expect(ScrollingStitcher.passesBackpressureDropGate(result(secondPeak: 0.96, margin: 0.04), safeHeight: 1400))
+    #expect(!ScrollingStitcher.passesBackpressureDropGate(result(deltaY: 1200), safeHeight: 1400))
+    #expect(!ScrollingStitcher.passesBackpressureDropGate(result(deltaY: 1400), safeHeight: 1400))
+    #expect(!ScrollingStitcher.passesBackpressureDropGate(result(ambiguous: true), safeHeight: 1400))
+}
+
+
+private func appendBGRAImageForBackpressureTest(
+    _ image: CGImage,
+    to stitcher: ScrollingStitcher,
+    hadDrop: Bool
+) throws -> ScrollingStitchProgress {
+    let width = image.width
+    let height = image.height
+    var pixels = Data(count: width * height * 4)
+    try pixels.withUnsafeMutableBytes { raw in
+        let context = try #require(CGContext(
+            data: raw.baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        ))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    }
+    return try pixels.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { throw ScrollingStitchError.invalidImage }
+        return try stitcher.appendBGRA(
+            base,
+            width: width,
+            height: height,
+            bytesPerRow: width * 4,
+            hadBackpressureDrop: hadDrop
+        )
+    }
+}
+
+@Test
+func backpressureDropWithZeroOverlapPausesInsteadOfAppendingAcrossGap() throws {
+    let width = 440
+    let viewportHeight = 500
+    let master = try makeRichPageMaster(width: width, height: 1800)
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(
+        scale: 1,
+        recoveryGraceFrames: 1,
+        allowBidirectional: false
+    ))
+    defer { stitcher.cancel() }
+
+    _ = try appendBGRAImageForBackpressureTest(
+        try cropTopDown(master, y: 0, height: viewportHeight),
+        to: stitcher,
+        hadDrop: false
+    )
+    _ = try appendBGRAImageForBackpressureTest(
+        try cropTopDown(master, y: 120, height: viewportHeight),
+        to: stitcher,
+        hadDrop: false
+    )
+
+    let farFrame = try cropTopDown(master, y: 1100, height: viewportHeight)
+    let recovering = try appendBGRAImageForBackpressureTest(farFrame, to: stitcher, hadDrop: true)
+    guard case .recovering(_, let missCount) = recovering.status else {
+        Issue.record("Expected recovering after a dropped zero-overlap frame, got \(recovering.status)")
+        return
+    }
+    #expect(missCount == 1)
+    #expect(recovering.totalHeight == 620)
+
+    let paused = try appendBGRAImageForBackpressureTest(farFrame, to: stitcher, hadDrop: true)
+    guard case .tooFast = paused.status else {
+        Issue.record("Expected tooFast after repeated zero-overlap misses, got \(paused.status)")
+        return
+    }
+    #expect(paused.isPaused)
+    #expect(paused.totalHeight == 620)
+}
