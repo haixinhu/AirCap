@@ -71,7 +71,7 @@ private final class CenteringClipView: NSClipView {
         let outerR = backdrop.map { $0.outerCornerRadius > 0.5 ? min($0.outerCornerRadius * zoom, min(docFrame.width, docFrame.height) * 0.45) : 0 } ?? 0
         NSGraphicsContext.saveGraphicsState()
         let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.45 : 0.16); shadow.shadowBlurRadius = 24; shadow.shadowOffset = NSSize(width: 0, height: -6); shadow.set()
-        NSColor.white.setFill(); (outerR > 0 ? NSBezierPath(roundedRect: docFrame, xRadius: outerR, yRadius: outerR) : NSBezierPath(rect: docFrame)).fill()
+        NSColor.windowBackgroundColor.setFill(); (outerR > 0 ? NSBezierPath(roundedRect: docFrame, xRadius: outerR, yRadius: outerR) : NSBezierPath(rect: docFrame)).fill()
         NSGraphicsContext.restoreGraphicsState()
         (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(0.10)).setStroke()
         let insetFrame = docFrame.insetBy(dx: -0.25, dy: -0.25)
@@ -236,7 +236,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     public override func draw(_ dirtyRect: NSRect) {
         guard store?.isTallImage != true else { return }
         PerfMetrics.measure("canvas.draw") {
-            if store.document.backdrop == nil { NSColor.white.setFill(); bounds.fill() }
+            if store.document.backdrop == nil { NSColor.windowBackgroundColor.setFill(); bounds.fill() }
             AnnotationRenderer.draw(document: store.document, in: bounds, zoom: store.zoom, selectedID: store.selectedID, hiddenID: textSession.activeAnnotationID, visibleRect: dirtyRect)
             drawVectorOverlaysAfterBase()
         }
@@ -245,7 +245,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     private func drawViewportContents(in canvasRect: NSRect, dirtyRect: NSRect) {
         guard let store else { return }
         if store.document.backdrop == nil {
-            NSColor.white.setFill()
+            NSColor.windowBackgroundColor.setFill()
             dirtyRect.fill()
         }
         AnnotationRenderer.draw(

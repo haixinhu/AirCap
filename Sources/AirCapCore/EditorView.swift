@@ -8,6 +8,10 @@ struct EditorView: View {
     @ObservedObject var store: EditorStore
     @ObservedObject var captureStore: CaptureStore
     @ObservedObject private var preferences = AppPreferences.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var motionAnimation: Animation { reduceMotion ? .easeInOut(duration: 0.2) : .spring(duration: 0.25, bounce: 0.2) }
+    private var pillTransition: AnyTransition { reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity) }
 
     var saveFormatLabel: String { store.exportFormatLabel(using: preferences) }
     var saveHelp: String { store.saveHelp(using: preferences) }
@@ -52,7 +56,7 @@ struct EditorView: View {
             ToolbarItemGroup(placement: .principal) {
                 toolToggle(for: .crop)
                 Button { store.rotate() } label: { Label("顺时针旋转 90°", systemImage: "rotate.right") }.help("顺时针旋转 90°")
-                Toggle(isOn: Binding(get: { store.isBackdropPanelActive }, set: { _ in withAnimation(.spring(duration: 0.25, bounce: 0.2)) { store.toggleBackdropPanel() } })) {
+                Toggle(isOn: Binding(get: { store.isBackdropPanelActive }, set: { _ in withAnimation(motionAnimation) { store.toggleBackdropPanel() } })) {
                     Label("背景美化", systemImage: store.document.backdrop != nil ? "sparkles.rectangle.stack.fill" : "sparkles.rectangle.stack")
                 }
                 .disabled(store.isTallImage)
@@ -60,7 +64,7 @@ struct EditorView: View {
             }
             ToolbarSpacer(.fixed, placement: .principal)
             ToolbarItemGroup(placement: .principal) {
-                Toggle(isOn: Binding(get: { store.isIntelligenceActive }, set: { v in withAnimation(.spring(duration: 0.25, bounce: 0.2)) { store.setIntelligenceActive(v) } })) {
+                Toggle(isOn: Binding(get: { store.isIntelligenceActive }, set: { v in withAnimation(motionAnimation) { store.setIntelligenceActive(v) } })) {
                     Label("文字与翻译", systemImage: "text.viewfinder")
                 }.help("实况选字与原图翻译（默认进入原文选字）")
             }
@@ -96,24 +100,24 @@ struct EditorView: View {
     private func toolToggle(for tool: EditorTool) -> some View {
         Toggle(isOn: Binding(
             get: { !store.isBackdropPanelActive && !store.isLiveTextActive && !store.isTranslationActive && store.tool == tool },
-            set: { if $0 { withAnimation(.spring(duration: 0.25, bounce: 0.2)) { store.selectTool(tool) } } }
+            set: { if $0 { withAnimation(motionAnimation) { store.selectTool(tool) } } }
         )) { Label(tool.title, systemImage: tool.symbolName) }.help(tool.title)
     }
 
     private func triggerCopyFeedback() {
         feedbackTask?.cancel()
-        withAnimation(.spring(duration: 0.2)) { copyFeedback = true }
+        withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : .spring(duration: 0.2)) { copyFeedback = true }
         feedbackTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.3))
             if !Task.isCancelled {
-                withAnimation(.easeOut(duration: 0.25)) { copyFeedback = false }
+                withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : .easeOut(duration: 0.25)) { copyFeedback = false }
             }
         }
     }
 
     @ViewBuilder
     private func glassPill<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        content().padding(.horizontal, 12).padding(.vertical, 6).glassEffect(.regular, in: .capsule).transition(.scale(scale: 0.94).combined(with: .opacity))
+        content().padding(.horizontal, 12).padding(.vertical, 6).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8)).transition(pillTransition)
     }
 
     @ViewBuilder
@@ -133,10 +137,10 @@ struct EditorView: View {
                         HStack(spacing: 10) {
                             Image(systemName: "crop").foregroundStyle(Color.accentColor)
                             Text("已框选裁剪区域").font(.caption.weight(.medium))
-                            Button("取消") { store.pendingCrop = nil }.buttonStyle(.glass).controlSize(.small)
-                            Button("应用裁剪") { store.applyCrop() }.buttonStyle(.glassProminent).controlSize(.small)
+                            Button("取消") { store.pendingCrop = nil }.buttonStyle(.plain).controlSize(.small)
+                            Button("应用裁剪") { store.applyCrop() }.buttonStyle(.plain).controlSize(.small).foregroundStyle(Color.accentColor)
                             if store.canResetCrop {
-                                Button("恢复原图") { store.resetCrop() }.buttonStyle(.glass).controlSize(.small)
+                                Button("恢复原图") { store.resetCrop() }.buttonStyle(.plain).controlSize(.small)
                             }
                         }
                     }
@@ -145,7 +149,7 @@ struct EditorView: View {
                         HStack(spacing: 10) {
                             Image(systemName: "crop").foregroundStyle(Color.accentColor)
                             Text("已裁剪图像").font(.caption.weight(.medium))
-                            Button("恢复原图") { store.resetCrop() }.buttonStyle(.glass).controlSize(.small)
+                            Button("恢复原图") { store.resetCrop() }.buttonStyle(.plain).controlSize(.small)
                         }
                     }
                 }
@@ -180,7 +184,7 @@ struct EditorView: View {
                     if store.isIntelligenceActive {
                         ImageIntelligenceActionBar(
                             store: store.translationStore, isTranslationMode: store.isTranslationActive, isAnalyzingLiveText: store.isLiveTextAnalyzing,
-                            onToggleTranslation: { withAnimation(.spring(duration: 0.25, bounce: 0.2)) { store.toggleTranslationInIntelligenceMode() } },
+                            onToggleTranslation: { withAnimation(motionAnimation) { store.toggleTranslationInIntelligenceMode() } },
                             onCopyFullText: { Task { await store.translationStore.copyFullSourceText(from: store.document.image) } },
                             onSelectDirection: { dir in Task { await store.translationStore.setDirection(dir, image: store.document.image) } },
                             onDownloadLanguagePack: { Task { await store.translationStore.prepareTranslationDownload(image: store.document.image) } }
@@ -213,7 +217,7 @@ struct EditorView: View {
                 readoutText: "\(Int(store.backdropPadding.rounded()))"
             ) { store.updateBackdropPaddingLive(isEditing: $0) }
             LiquidGlassDivider()
-            LiquidGlassIconButton(symbol: "trash", help: "移除背景美化", tint: .red, size: 26, height: 24, iconSize: 13) { withAnimation(.spring(duration: 0.25)) { store.removeBackdrop() } }
+            LiquidGlassIconButton(symbol: "trash", help: "移除背景美化", tint: .red, size: 26, height: 24, iconSize: 13) { withAnimation(motionAnimation) { store.removeBackdrop() } }
         }
     }
 

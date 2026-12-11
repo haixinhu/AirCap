@@ -5,7 +5,7 @@ typealias LiquidGlassIconButton = GlassIconButton
 
 struct LiquidGlassDivider: View {
     var body: some View {
-        Rectangle().fill(Color.primary.opacity(0.14)).frame(width: 1, height: 20).padding(.horizontal, 3)
+        Divider().frame(height: 20).padding(.horizontal, 3)
     }
 }
 
@@ -127,8 +127,7 @@ struct LiquidGlassCounterStepper: View {
 }
 
 struct StudioWorkbenchBackground: View {
-    @Environment(\.colorScheme) private var colorScheme
     var body: some View {
-        colorScheme == .dark ? Color(red: 0.110, green: 0.110, blue: 0.118) : Color(red: 0.961, green: 0.961, blue: 0.969)
+        Color(nsColor: .windowBackgroundColor)
     }
 }

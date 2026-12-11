@@ -617,7 +617,7 @@ struct UIInvariantTests {
     }
 
     @Test
-    func preferencesExportPresetsNamingPresetsDefaultScrollingHotKeyAndNativeToolbar() throws {
+    func preferencesExportPresetsNamingPresetsDefaultScrollingHotKeyAndNativeSettings() throws {
         let suiteName = "com.aircap.tests.presets.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -658,17 +658,36 @@ struct UIInvariantTests {
         prefs.filenameTemplate = "Custom_{width}"
         #expect(prefs.filenameNamingPreset == .custom)
 
-        let controller = PreferencesWindowController.shared
-        let win = controller.configureWindowIfNeeded()
-        #expect(win.toolbarStyle == .preference)
-        #expect(win.toolbar?.items.count == 3)
+        let standardDefaults = UserDefaults.standard
+        let key = AirCapSettingsView.currentTabStorageKey
+        let previousTab = standardDefaults.object(forKey: key)
+        defer {
+            if let previousTab {
+                standardDefaults.set(previousTab, forKey: key)
+            } else {
+                standardDefaults.removeObject(forKey: key)
+            }
+        }
+        let settings = AirCapSettingsView(preferences: prefs)
+        settings.currentTab = .hotKeys
+        #expect(standardDefaults.string(forKey: key) == PreferencesTab.hotKeys.rawValue)
+        settings.currentTab = .captureAndExport
+        #expect(standardDefaults.string(forKey: key) == PreferencesTab.captureAndExport.rawValue)
+        #expect(PreferencesTab.allCases.count == 3)
+    }
 
-        controller.selectTab(.hotKeys, animated: false)
-        #expect(win.title == "快捷键")
-        controller.selectTab(.captureAndExport, animated: false)
-        #expect(win.title == "截图与导出")
-        controller.selectTab(.general, animated: false)
-        #expect(win.title == "通用")
+    @Test
+    func dockIconStylePersistsThroughNativeAppStorage() {
+        let manager = DockIconManager.shared
+        let original = manager.selectedStyle
+        defer { manager.set(original) }
+
+        manager.set(.dark)
+        #expect(UserDefaults.standard.string(forKey: DockIconManager.storageKey) == DockIconStyle.dark.rawValue)
+        manager.set(.light)
+        #expect(UserDefaults.standard.string(forKey: DockIconManager.storageKey) == DockIconStyle.light.rawValue)
+        manager.restore()
+        #expect(manager.selectedStyle == .light)
     }
 
     @Test

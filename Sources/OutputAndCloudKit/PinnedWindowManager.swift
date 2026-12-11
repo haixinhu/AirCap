@@ -93,7 +93,8 @@ private struct PinnedOverlayHUDView: View {
     }
 
     var body: some View {
-        HStack(spacing: 2) {
+        FloatingToolbar {
+            HStack(spacing: 2) {
             GlassIconButton(
                 symbol: "xmark",
                 help: "取消置顶 (Esc / 双击)",
@@ -102,9 +103,8 @@ private struct PinnedOverlayHUDView: View {
                 iconSize: 10.5,
                 action: onClose
             )
-            Rectangle()
-                .fill(Color.primary.opacity(0.14))
-                .frame(width: 1, height: 14)
+            Divider()
+                .frame(height: 14)
                 .padding(.horizontal, 2)
             GlassIconButton(
                 symbol: "text.viewfinder",
@@ -130,10 +130,8 @@ private struct PinnedOverlayHUDView: View {
                     .foregroundStyle(.red)
                     .padding(.horizontal, 5)
             }
+            }
         }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 3)
-        .glassEffect(.regular, in: .capsule)
         .padding(4)
         .fixedSize()
     }
@@ -852,7 +850,7 @@ public final class PinnedImagePanel: NSPanel {
                 }
             }
         )
-        .padding(.horizontal, 10).padding(.vertical, 5).glassEffect(.regular, in: .capsule).padding(4).fixedSize()
+        .padding(.horizontal, 10).padding(.vertical, 5).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8)).padding(4).fixedSize()
 
         if let child = childBarPanel, let hosting = child.contentView as? NSHostingView<AnyView> {
             hosting.rootView = AnyView(barView)

@@ -11,6 +11,10 @@ struct InlineSelectionToolbar: View {
     @ObservedObject var editor: EditorStore
     @ObservedObject var model: InlineSelectionToolbarModel
     @ObservedObject private var preferences = AppPreferences.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var motionAnimation: Animation { reduceMotion ? .easeInOut(duration: 0.2) : .spring(duration: 0.22, bounce: 0.2) }
+    private var panelTransition: AnyTransition { reduceMotion ? .opacity : .scale.combined(with: .opacity) }
 
     var saveFormatLabel: String { editor.exportFormatLabel(using: preferences) }
     var saveHelp: String { editor.saveHelp(using: preferences) }
@@ -25,10 +29,10 @@ struct InlineSelectionToolbar: View {
         GlassEffectContainer(spacing: 10) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    HStack(spacing: 4) {
+                    FloatingToolbar {
                         ForEach(Self.inlineTools) { tool in
                             LiquidGlassIconButton(symbol: tool.symbolName, help: tool.title, isSelected: !editor.isIntelligenceActive && editor.tool == tool, size: 34, height: 32, iconSize: 15.5, namespace: inlineNamespace, id: "inline-tool") {
-                                withAnimation(.spring(duration: 0.22, bounce: 0.2)) {
+                                withAnimation(motionAnimation) {
                                     editor.selectTool(editor.tool == tool ? .select : tool)
                                 }
                             }
@@ -37,7 +41,7 @@ struct InlineSelectionToolbar: View {
                         LiquidGlassIconButton(symbol: "arrow.uturn.backward", help: "撤销 (⌘Z)", isDisabled: !editor.canUndo && !editor.isEditingInlineText, size: 32, height: 32, iconSize: 14.5) { editor.undo() }
                         LiquidGlassDivider()
                         LiquidGlassIconButton(symbol: "text.viewfinder", help: "实况选字与原图翻译", isSelected: editor.isIntelligenceActive, size: 32, height: 32, iconSize: 14.5) {
-                            withAnimation(.spring(duration: 0.22, bounce: 0.2)) {
+                            withAnimation(motionAnimation) {
                                 editor.setIntelligenceActive(!editor.isIntelligenceActive)
                             }
                         }
@@ -50,7 +54,6 @@ struct InlineSelectionToolbar: View {
                         LiquidGlassIconButton(symbol: "slider.horizontal.3", help: "进入深度编辑器（背景美化、放大镜、聚光灯、裁剪旋转）", size: 32, height: 32, iconSize: 14.5, action: onOpenDeepEditor)
                         LiquidGlassIconButton(symbol: "xmark", help: "取消 (Esc)", size: 32, height: 32, iconSize: 14.5, action: onCancel)
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 5).glassEffect(.regular, in: .capsule)
 
                     Button(action: onCopyAndClose) {
                         Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(.white)
@@ -62,21 +65,21 @@ struct InlineSelectionToolbar: View {
                 }
 
                 if editor.isIntelligenceActive {
-                    ImageIntelligenceActionBar(
-                        store: editor.translationStore, isTranslationMode: editor.isTranslationActive, isAnalyzingLiveText: model.isAnalyzingLiveText,
-                        onToggleTranslation: { withAnimation(.spring(duration: 0.22, bounce: 0.2)) { editor.toggleTranslationInIntelligenceMode() } },
-                        onCopyFullText: { Task { await editor.translationStore.copyFullSourceText(from: editor.document.image) } },
-                        onSelectDirection: { dir in Task { await editor.translationStore.setDirection(dir, image: editor.document.image) } },
-                        onDownloadLanguagePack: { Task { await editor.translationStore.prepareTranslationDownload(image: editor.document.image) } }
-                    )
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .glassEffect(.regular, in: .capsule)
-                    .transition(.scale.combined(with: .opacity))
+                    FloatingToolbar {
+                        ImageIntelligenceActionBar(
+                            store: editor.translationStore, isTranslationMode: editor.isTranslationActive, isAnalyzingLiveText: model.isAnalyzingLiveText,
+                            onToggleTranslation: { withAnimation(motionAnimation) { editor.toggleTranslationInIntelligenceMode() } },
+                            onCopyFullText: { Task { await editor.translationStore.copyFullSourceText(from: editor.document.image) } },
+                            onSelectDirection: { dir in Task { await editor.translationStore.setDirection(dir, image: editor.document.image) } },
+                            onDownloadLanguagePack: { Task { await editor.translationStore.prepareTranslationDownload(image: editor.document.image) } }
+                        )
+                    }
+                    .transition(panelTransition)
                 } else if let kind = AnnotationContextKind.resolve(for: editor) {
-                    AnnotationAttributesBar(store: editor, kind: kind, compact: true)
-                        .padding(.horizontal, 14).padding(.vertical, 6)
-                        .glassEffect(.regular, in: .capsule)
-                        .transition(.scale.combined(with: .opacity))
+                    FloatingToolbar {
+                        AnnotationAttributesBar(store: editor, kind: kind, compact: true)
+                    }
+                    .transition(panelTransition)
                 }
             }
         }

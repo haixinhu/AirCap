@@ -449,13 +449,6 @@ public final class CaptureStore: ObservableObject {
 
     func hideMainWindow() {
         editorWindow.hide()
-        let preserved = Set([
-            PreferencesWindowController.shared.captureExemptWindow,
-            PermissionOnboardingWindowController.shared.captureExemptWindow
-        ].compactMap { $0 }.map(ObjectIdentifier.init))
-        NSApp?.windows
-            .filter { !($0 is NSPanel) && !preserved.contains(ObjectIdentifier($0)) }
-            .forEach { $0.orderOut(nil) }
     }
 
     func handleEditorSessionEnded() {

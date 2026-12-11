@@ -36,27 +36,25 @@ extension UIInvariantTests {
 
     @Test
     func captureWindowHidingUsesTransactionAndPreservesAuxiliaryWindows() async {
-        let preferences = PreferencesWindowController.shared.configureWindowIfNeeded()
-        preferences.orderFront(nil)
+        CaptureStore.shared.showMainWindow()
+        #expect(CaptureStore.shared.isEditorWindowVisible)
+        let auxiliary = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 160), styleMask: [.titled], backing: .buffered, defer: false)
+        auxiliary.isReleasedWhenClosed = false
+        auxiliary.orderFront(nil)
         PermissionOnboardingWindowController.shared.show()
-        let ordinary = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.titled], backing: .buffered, defer: false)
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.borderless], backing: .buffered, defer: false)
-        ordinary.isReleasedWhenClosed = false
         panel.isReleasedWhenClosed = false
         defer {
-            ordinary.close()
+            auxiliary.close()
             panel.close()
-            PreferencesWindowController.shared.close()
             PermissionOnboardingWindowController.shared.close()
         }
-        ordinary.orderFront(nil)
         panel.orderFront(nil)
 
         await CaptureStore.shared.hideWindowsBeforeCapture()
 
-        #expect(preferences.isVisible)
-        #expect(PermissionOnboardingWindowController.shared.captureExemptWindow?.isVisible == true)
-        #expect(!ordinary.isVisible)
+        #expect(!CaptureStore.shared.isEditorWindowVisible)
+        #expect(auxiliary.isVisible)
         #expect(panel.isVisible)
     }
 

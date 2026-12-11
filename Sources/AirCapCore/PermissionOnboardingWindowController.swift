@@ -7,7 +7,6 @@ public final class PermissionOnboardingWindowController {
     public static let shared = PermissionOnboardingWindowController()
 
     private var window: NSWindow?
-    var captureExemptWindow: NSWindow? { window }
 
     private init() {}
 
@@ -52,6 +51,7 @@ private struct PermissionOnboardingView: View {
                     Image(systemName: "camera.viewfinder")
                         .font(.system(size: 26, weight: .medium))
                         .foregroundStyle(Color.accentColor)
+                        .accessibilityHidden(true)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -180,6 +180,7 @@ private struct PermissionToggleDemoCard: View {
 
     @State private var isDemoOn = false
     @State private var animTask: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var effectiveOn: Bool {
         isAlreadyGranted || isDemoOn
@@ -203,6 +204,7 @@ private struct PermissionToggleDemoCard: View {
                     Image(systemName: "camera.viewfinder")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
+                        .accessibilityHidden(true)
                 }
 
                 Text("AirCap")
@@ -226,7 +228,10 @@ private struct PermissionToggleDemoCard: View {
                         .frame(width: 16, height: 16)
                         .padding(2)
                 }
-                .animation(.spring(response: 0.45, dampingFraction: 0.78), value: effectiveOn)
+                .animation(reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.45, dampingFraction: 0.78), value: effectiveOn)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("AirCap 屏幕录制权限示例")
+                .accessibilityValue(effectiveOn ? "已开启" : "已关闭")
             }
         }
         .padding(.horizontal, 11)
@@ -243,11 +248,21 @@ private struct PermissionToggleDemoCard: View {
             animTask?.cancel()
             animTask = nil
         }
+        .onChange(of: reduceMotion) { _, reduce in
+            if reduce {
+                animTask?.cancel()
+                isDemoOn = true
+            }
+        }
     }
 
     private func startDemoLoop() {
         animTask?.cancel()
         isDemoOn = false
+        guard !reduceMotion else {
+            isDemoOn = true
+            return
+        }
         animTask = Task { @MainActor in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(650))

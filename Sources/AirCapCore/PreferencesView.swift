@@ -27,38 +27,34 @@ public enum PreferencesTab: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    public var toolbarIdentifier: NSToolbarItem.Identifier {
-        NSToolbarItem.Identifier("aircap.prefs.\(rawValue)")
-    }
-
-    public var contentSize: NSSize {
-        switch self {
-        case .general: NSSize(width: 520, height: 265)
-        case .hotKeys: NSSize(width: 520, height: 340)
-        case .captureAndExport: NSSize(width: 520, height: 410)
-        }
-    }
 }
 
-public struct PreferencesView: View {
+public struct AirCapSettingsView: View {
+    static let currentTabStorageKey = "aircap.settings.currentTab"
+
+    @AppStorage(AirCapSettingsView.currentTabStorageKey) var currentTab: PreferencesTab = .general
     @ObservedObject var preferences: AppPreferences
 
-    public init(preferences: AppPreferences) {
+    public init(preferences: AppPreferences = .shared) {
         self.preferences = preferences
     }
 
     public var body: some View {
-        TabView {
+        TabView(selection: $currentTab) {
             GeneralSettingsView(preferences: preferences)
                 .tabItem { Label(PreferencesTab.general.title, systemImage: PreferencesTab.general.symbolName) }
+                .tag(PreferencesTab.general)
 
             HotKeysSettingsView(preferences: preferences)
                 .tabItem { Label(PreferencesTab.hotKeys.title, systemImage: PreferencesTab.hotKeys.symbolName) }
+                .tag(PreferencesTab.hotKeys)
 
             CaptureExportSettingsView(preferences: preferences)
                 .tabItem { Label(PreferencesTab.captureAndExport.title, systemImage: PreferencesTab.captureAndExport.symbolName) }
+                .tag(PreferencesTab.captureAndExport)
         }
-        .frame(width: 520)
+        .formStyle(.grouped)
+        .frame(minWidth: 450, idealWidth: 450)
     }
 }
 
@@ -74,6 +70,15 @@ public struct GeneralSettingsView: View {
         Form {
             Section("外观与启动") {
                 Toggle("纯菜单栏模式（隐藏 Dock 图标）", isOn: $preferences.hideDockIcon)
+                Picker("Dock 图标", selection: Binding(
+                    get: { DockIconManager.shared.selectedStyle },
+                    set: { DockIconManager.shared.set($0) }
+                )) {
+                    ForEach(DockIconStyle.allCases) { style in
+                        Text(style.title).tag(style)
+                    }
+                }
+                .pickerStyle(.menu)
                 Toggle("开机自动启动", isOn: $preferences.launchAtLogin)
                 if let err = preferences.launchAtLoginError {
                     Text(err)

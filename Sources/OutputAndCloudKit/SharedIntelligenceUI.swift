@@ -6,6 +6,23 @@ import TranslationKit
 import VisionIntelKit
 import VisionKit
 
+public struct FloatingToolbar<Content: View>: View {
+    let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: some View {
+        HStack(spacing: 4) {
+            content
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
 public struct GlassIconButton: View {
     let symbol, help: String
     var isSelected = false, isTintedActive = false, isDisabled = false
@@ -14,7 +31,6 @@ public struct GlassIconButton: View {
     var namespace: Namespace.ID?
     var id: String?
     let action: () -> Void
-    @State private var isHovering = false
 
     public init(symbol: String, help: String, isSelected: Bool = false, isTintedActive: Bool = false, isDisabled: Bool = false, tint: Color? = nil, size: CGFloat = 34, height: CGFloat = 32, iconSize: CGFloat = 15.5, namespace: Namespace.ID? = nil, id: String? = nil, action: @escaping () -> Void) {
         self.symbol = symbol; self.help = help; self.isSelected = isSelected; self.isTintedActive = isTintedActive
@@ -24,29 +40,27 @@ public struct GlassIconButton: View {
 
     public var body: some View {
         Button(action: action) {
-            ZStack {
-                if isSelected {
-                    let fill = (tint ?? Color.accentColor).opacity(0.92)
-                    if let namespace, let id {
-                        Capsule().fill(fill).matchedGeometryEffect(id: "liquid-glass-selection-\(id)", in: namespace)
-                    } else { Capsule().fill(fill) }
-                } else if isTintedActive {
-                    Capsule().fill((tint ?? Color.accentColor).opacity(isHovering ? 0.22 : 0.15))
-                } else if isHovering && !isDisabled {
-                    Capsule().fill(Color.primary.opacity(0.08))
+            Image(systemName: symbol)
+                .font(.system(size: iconSize, weight: (isSelected || isTintedActive) ? .semibold : .medium))
+                .foregroundStyle(iconForegroundStyle)
+                .frame(width: size, height: height)
+                .background {
+                    if isSelected || isTintedActive {
+                        Capsule().fill((tint ?? Color.accentColor).opacity(0.16))
+                    }
                 }
-                Image(systemName: symbol)
-                    .font(.system(size: iconSize, weight: (isSelected || isTintedActive) ? .semibold : .medium))
-                    .foregroundStyle(iconForegroundStyle)
-            }
-            .frame(width: size, height: height).contentShape(Capsule())
+                .contentShape(Capsule())
         }
-        .buttonStyle(.plain).disabled(isDisabled).onHover { isHovering = $0 }.help(help)
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .help(help)
+        .accessibilityLabel(help)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private var iconForegroundStyle: AnyShapeStyle {
         if isDisabled { return AnyShapeStyle(.primary.opacity(0.28)) }
-        if isSelected { return AnyShapeStyle(.white) }
+        if isSelected { return AnyShapeStyle(tint ?? Color.accentColor) }
         if isTintedActive { return AnyShapeStyle(tint ?? Color.accentColor) }
         if let tint { return AnyShapeStyle(tint) }
         return AnyShapeStyle(.primary)
@@ -57,7 +71,6 @@ public struct GlassValueMenu<MenuContent: View>: View {
     let title: String
     let help: String
     @ViewBuilder let menuContent: () -> MenuContent
-    @State private var isHovering = false
 
     public init(title: String, help: String, @ViewBuilder content: @escaping () -> MenuContent) {
         self.title = title; self.help = help; self.menuContent = content
@@ -71,13 +84,12 @@ public struct GlassValueMenu<MenuContent: View>: View {
             .foregroundStyle(.primary)
             .padding(.horizontal, 8)
             .frame(height: 22)
-            .background(Capsule().fill(Color.primary.opacity(isHovering ? 0.10 : 0.055)))
+            .background(.regularMaterial, in: Capsule())
             .contentShape(Capsule())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .onHover { isHovering = $0 }
         .help(help)
     }
 }
@@ -90,7 +102,6 @@ public struct GlassActionPillButton: View {
     var isDisabled = false
     var tint: Color?
     let action: () -> Void
-    @State private var isHovering = false
 
     public init(symbol: String, title: String, help: String, isLit: Bool = false, isDisabled: Bool = false, tint: Color? = nil, action: @escaping () -> Void) {
         self.symbol = symbol; self.title = title; self.help = help
@@ -111,8 +122,9 @@ public struct GlassActionPillButton: View {
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
-        .onHover { isHovering = $0 }
         .help(help)
+        .accessibilityLabel(help)
+        .accessibilityAddTraits(isLit ? .isSelected : [])
     }
 
     private var foreground: AnyShapeStyle {
@@ -122,9 +134,7 @@ public struct GlassActionPillButton: View {
     }
 
     private var backgroundColor: Color {
-        if isLit { return (tint ?? Color.accentColor).opacity(isHovering ? 0.22 : 0.16) }
-        if isHovering && !isDisabled { return Color.primary.opacity(0.08) }
-        return .clear
+        isLit ? (tint ?? Color.accentColor).opacity(0.16) : .clear
     }
 }
 
