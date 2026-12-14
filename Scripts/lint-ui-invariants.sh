@@ -47,9 +47,9 @@ ban_pattern "Disallowed legacy intelligence symbols (eye.slash, photo.on.rectang
     Sources/AirCapCore/InlineSelectionToolbar.swift \
     Sources/AirCapCore/CaptureSessionController.swift
 
-# 4. Menu items must use native keyEquivalent, not glyphs embedded in titles
-if grep -rnE 'addItem\([^)]*[⌘⌥⌃]' Sources/AirCapCore/AirCapDelegate.swift >/dev/null 2>&1; then
-    printf '[LINT FAIL] Hardcoded modifier glyphs found in AirCapDelegate menu item titles\n' >&2
+# 4. Menu items must use native keyEquivalent / keyboardShortcut, not glyphs embedded in titles
+if grep -rnE '(hotKeyMenuButton|Label|Button)\([^)]*[⌘⌥⌃]' Sources/AirCapCore/AirCapAppRuntime.swift >/dev/null 2>&1; then
+    printf '[LINT FAIL] Hardcoded modifier glyphs found in AirCapAppRuntime menu item titles\n' >&2
     fail=1
 fi
 

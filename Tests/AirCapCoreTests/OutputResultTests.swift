@@ -36,8 +36,17 @@ extension UIInvariantTests {
 
     @Test
     func captureWindowHidingUsesTransactionAndPreservesAuxiliaryWindows() async {
-        let preferences = PreferencesWindowController.shared.configureWindowIfNeeded()
-        preferences.orderFront(nil)
+        let settingsWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 450, height: 300),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        settingsWindow.toolbarStyle = .preference
+        settingsWindow.identifier = NSUserInterfaceItemIdentifier("com_apple_SwiftUI_Settings_window")
+        settingsWindow.isReleasedWhenClosed = false
+        settingsWindow.orderFront(nil)
+
         PermissionOnboardingWindowController.shared.show()
         let ordinary = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.titled], backing: .buffered, defer: false)
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.borderless], backing: .buffered, defer: false)
@@ -46,7 +55,7 @@ extension UIInvariantTests {
         defer {
             ordinary.close()
             panel.close()
-            PreferencesWindowController.shared.close()
+            settingsWindow.close()
             PermissionOnboardingWindowController.shared.close()
         }
         ordinary.orderFront(nil)
@@ -54,7 +63,7 @@ extension UIInvariantTests {
 
         await CaptureStore.shared.hideWindowsBeforeCapture()
 
-        #expect(preferences.isVisible)
+        #expect(settingsWindow.isVisible)
         #expect(PermissionOnboardingWindowController.shared.captureExemptWindow?.isVisible == true)
         #expect(!ordinary.isVisible)
         #expect(panel.isVisible)

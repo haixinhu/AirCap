@@ -450,11 +450,16 @@ public final class CaptureStore: ObservableObject {
     func hideMainWindow() {
         editorWindow.hide()
         let preserved = Set([
-            PreferencesWindowController.shared.captureExemptWindow,
             PermissionOnboardingWindowController.shared.captureExemptWindow
         ].compactMap { $0 }.map(ObjectIdentifier.init))
         NSApp?.windows
-            .filter { !($0 is NSPanel) && !preserved.contains(ObjectIdentifier($0)) }
+            .filter { window in
+                let isSwiftUISettings = window.toolbarStyle == .preference
+                    || window.identifier?.rawValue == "com_apple_SwiftUI_Settings_window"
+                return !(window is NSPanel)
+                    && !isSwiftUISettings
+                    && !preserved.contains(ObjectIdentifier(window))
+            }
             .forEach { $0.orderOut(nil) }
     }
 

@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 import CoreFoundationKit
 import Foundation
 import ImageProcessingKit
+import OutputAndCloudKit
 import SwiftUI
 
 public enum ScrollingCaptureOutcome: Sendable {
@@ -147,79 +148,16 @@ final class ScrollingHUDModel: ObservableObject {
     }
 }
 
-private struct ScrollingFinishButton: View {
-    let isHighlighted: Bool
-    let isDisabled: Bool
-    let action: () -> Void
-    @State private var isHovering = false
-
-    private var activeAccentColor: Color {
-        let srgb = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? NSColor.systemBlue
-        return Color(red: srgb.redComponent, green: srgb.greenComponent, blue: srgb.blueComponent)
-    }
-
-    private var fillColor: Color {
-        if isDisabled {
-            return Color.primary.opacity(0.08)
-        }
-        if isHighlighted {
-            return activeAccentColor.opacity(isHovering ? 1.0 : 0.90)
-        }
-        return Color.primary.opacity(isHovering ? 0.16 : 0.11)
-    }
-
-    private var foregroundColor: Color {
-        if isDisabled {
-            return Color.primary.opacity(0.32)
-        }
-        if isHighlighted {
-            return .white
-        }
-        return Color.primary.opacity(0.85)
-    }
-
-    private var borderColor: Color {
-        if isDisabled {
-            return Color.primary.opacity(0.06)
-        }
-        if isHighlighted {
-            return Color.white.opacity(0.24)
-        }
-        return Color.primary.opacity(0.14)
-    }
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 12.5, weight: .bold))
-                Text("复制")
-                    .font(.system(size: 12.5, weight: .semibold))
-            }
-            .foregroundStyle(foregroundColor)
-            .padding(.horizontal, 12)
-            .frame(height: 30)
-            .background(Capsule().fill(fillColor))
-            .overlay(Capsule().strokeBorder(borderColor, lineWidth: 0.75))
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(isDisabled)
-        .onHover { isHovering = $0 }
-        .animation(.easeInOut(duration: 0.2), value: isHighlighted)
-    }
-}
-
 private struct ScrollingCaptureHUDView: View {
     @ObservedObject var model: ScrollingHUDModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let onCancel: () -> Void
     let onEdit: () -> Void
     let onSave: () -> Void
     let onFinish: () -> Void
 
     var body: some View {
-        GlassEffectContainer(spacing: 10) {
-            VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.up.and.down.text.horizontal")
                         .font(.system(size: 13, weight: .semibold))
@@ -321,47 +259,53 @@ private struct ScrollingCaptureHUDView: View {
                 }
 
                 HStack(spacing: 5) {
-                    LiquidGlassIconButton(
+                    FloatingToolbarButton(
                         symbol: "xmark",
                         help: "取消 (Esc)",
                         isDisabled: model.phase == .finalizing,
-                        size: 28,
+                        width: 28,
                         height: 28,
                         iconSize: 12.5,
                         action: onCancel
                     )
                     Spacer(minLength: 6)
-                    LiquidGlassIconButton(
+                    FloatingToolbarButton(
                         symbol: "slider.horizontal.3",
                         help: "在编辑器中标注",
                         isDisabled: !model.canComplete,
-                        size: 28,
+                        width: 28,
                         height: 28,
                         iconSize: 12.5,
                         action: onEdit
                     )
-                    LiquidGlassIconButton(
+                    FloatingToolbarButton(
                         symbol: "square.and.arrow.down",
                         help: "保存图片",
                         isDisabled: !model.canComplete,
-                        size: 28,
+                        width: 28,
                         height: 28,
                         iconSize: 13,
                         action: onSave
                     )
-                    ScrollingFinishButton(
-                        isHighlighted: model.hasExtendedContent,
+                    FloatingToolbarButton(
+                        symbol: "checkmark",
+                        title: "复制",
+                        help: model.hasExtendedContent ? "复制到剪贴板并完成" : "滚动页面延展内容后复制，也可直接复制",
+                        isProminent: model.hasExtendedContent,
                         isDisabled: !model.canComplete,
+                        height: 28,
+                        horizontalPadding: 12,
+                        iconSize: 12.5,
+                        fontSize: 12.5,
+                        iconWeight: .bold,
                         action: onFinish
                     )
-                    .help(model.hasExtendedContent ? "复制到剪贴板并完成" : "滚动页面延展内容后复制，也可直接复制")
                 }
-            }
-            .padding(12)
-            .frame(width: 214)
-            .animation(.easeOut(duration: 0.22), value: model.hasExtendedContent)
-            .glassEffect(.regular, in: .rect(cornerRadius: 16))
         }
+        .padding(12)
+        .frame(width: 214)
+        .animation(reduceMotion ? .easeInOut(duration: 0.2) : .easeOut(duration: 0.22), value: model.hasExtendedContent)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
         .padding(8)
     }
 }

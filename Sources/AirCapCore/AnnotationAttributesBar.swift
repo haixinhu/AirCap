@@ -22,8 +22,11 @@ enum AnnotationContextKind: Equatable {
 
     private static func kind(for k: AnnotationKind) -> AnnotationContextKind {
         switch k {
-        case .counter: .counter; case .text: .text; case .blur: .blur
-        case .magnifier: .magnifier; case .spotlight: .spotlight
+        case .counter: .counter
+        case .text: .text
+        case .blur: .blur
+        case .magnifier: .magnifier
+        case .spotlight: .spotlight
         case .rectangle, .ellipse, .arrow, .freehand: .shape
         }
     }
@@ -56,23 +59,41 @@ struct AnnotationAttributesBar: View {
 
             switch kind {
             case .counter:
-                LiquidGlassDivider()
-                LiquidGlassOptionStrip(selection: $store.counterDiameter, presets: Self.counterSizes, tolerance: 5) { store.applyLiveCounterDiameter() }
-                LiquidGlassDivider()
-                LiquidGlassCounterStepper(value: $store.nextCounterValue) { store.updateSelectedCounterNumber($0) }
+                FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                LiquidGlassOptionStrip(selection: $store.counterDiameter, presets: Self.counterSizes, tolerance: 5) {
+                    store.applyLiveCounterDiameter()
+                }
+                FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                LiquidGlassCounterStepper(value: $store.nextCounterValue) {
+                    store.updateSelectedCounterNumber($0)
+                }
 
             case .text:
-                LiquidGlassDivider()
-                GlassValueMenu(title: "\(Int(store.textSize.rounded()))pt", help: "文字字号") {
+                FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                FloatingToolbarMenu(title: "\(Int(store.textSize.rounded()))pt", help: "文字字号") {
                     ForEach(Self.textSizePresets, id: \.self) { size in
-                        Button { store.textSize = size; store.applyLiveTextSize() } label: {
-                            if abs(store.textSize - size) < 0.5 { Label("\(Int(size)) pt", systemImage: "checkmark") } else { Text("\(Int(size)) pt") }
+                        Button {
+                            store.textSize = size
+                            store.applyLiveTextSize()
+                        } label: {
+                            if abs(store.textSize - size) < 0.5 {
+                                Label("\(Int(size)) pt", systemImage: "checkmark")
+                            } else {
+                                Text("\(Int(size)) pt")
+                            }
                         }
                     }
                 }
-                LiquidGlassDivider()
-                GlassActionPillButton(symbol: "character.textbox", title: "底色", help: store.textBackgroundEnabled ? "关闭文字底色（切换为纯文字）" : "开启文字底色", isLit: store.textBackgroundEnabled) {
-                    store.textBackgroundEnabled.toggle(); store.applyLiveTextBackground()
+                FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                FloatingToolbarButton(
+                    symbol: "character.textbox",
+                    title: "底色",
+                    help: store.textBackgroundEnabled ? "关闭文字底色（切换为纯文字）" : "开启文字底色",
+                    isSelected: store.textBackgroundEnabled,
+                    iconSize: 12
+                ) {
+                    store.textBackgroundEnabled.toggle()
+                    store.applyLiveTextBackground()
                 }
 
             case .blur:
@@ -84,12 +105,13 @@ struct AnnotationAttributesBar: View {
                 LiquidGlassCompactSlider(value: $store.magnification, range: 1.5...4.0, symbol: "plus.magnifyingglass", sliderWidth: compact ? 86 : 106, help: "放大倍率", readoutText: String(format: "%.1f×", store.magnification)) {
                     store.applyLiveMagnification(isEditing: $0)
                 }
-                LiquidGlassDivider()
-                GlassActionPillButton(
+                FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                FloatingToolbarButton(
                     symbol: "rectangle",
                     title: "矩形",
                     help: store.magnifierShape == .roundedRect ? "切回圆形放大镜" : "切换为圆角矩形放大镜",
-                    isLit: store.magnifierShape == .roundedRect
+                    isSelected: store.magnifierShape == .roundedRect,
+                    iconSize: 12
                 ) {
                     store.magnifierShape = store.magnifierShape == .roundedRect ? .oval : .roundedRect
                     store.applyLiveMagnifierShape()
@@ -99,27 +121,31 @@ struct AnnotationAttributesBar: View {
                 LiquidGlassCompactSlider(value: $store.spotlightDimOpacity, range: 0.15...0.85, symbol: "sun.min", sliderWidth: compact ? 96 : 116, help: "聚光灯背景暗度", readoutText: "\(Int((store.spotlightDimOpacity * 100).rounded()))%") {
                     store.applyLiveSpotlightOpacity(isEditing: $0)
                 }
-                LiquidGlassDivider()
-                GlassActionPillButton(
+                FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                FloatingToolbarButton(
                     symbol: "circle",
                     title: "圆形",
                     help: store.spotlightShape == .oval ? "切回圆角矩形聚光灯" : "切换为圆形 / 椭圆聚光灯",
-                    isLit: store.spotlightShape == .oval
+                    isSelected: store.spotlightShape == .oval,
+                    iconSize: 12
                 ) {
                     store.spotlightShape = store.spotlightShape == .oval ? .roundedRect : .oval
                     store.applyLiveSpotlightShape()
                 }
 
             case .shape:
-                LiquidGlassDivider()
-                LiquidGlassOptionStrip(selection: $store.lineWidth, presets: Self.strokeSizes, tolerance: 1.3) { store.applyLiveLineWidth(isEditing: false) }
+                FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                LiquidGlassOptionStrip(selection: $store.lineWidth, presets: Self.strokeSizes, tolerance: 1.3) {
+                    store.applyLiveLineWidth(isEditing: false)
+                }
                 if store.isFillableShapeContext {
-                    LiquidGlassDivider()
-                    GlassActionPillButton(
+                    FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                    FloatingToolbarButton(
                         symbol: "square.fill",
                         title: "填充",
                         help: store.shapeFillEnabled ? "切换为空心描边" : "切换为实心填充",
-                        isLit: store.shapeFillEnabled
+                        isSelected: store.shapeFillEnabled,
+                        iconSize: 12
                     ) {
                         store.shapeFillEnabled.toggle()
                         store.applyLiveShapeFill()
@@ -128,8 +154,15 @@ struct AnnotationAttributesBar: View {
             }
 
             if store.selectedID != nil {
-                LiquidGlassDivider()
-                LiquidGlassIconButton(symbol: "trash", help: "删除选中 (Delete)", tint: .red, size: compact ? 28 : 26, height: compact ? 26 : 24, iconSize: compact ? 13.5 : 13) {
+                FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                FloatingToolbarButton(
+                    symbol: "trash",
+                    help: "删除选中 (Delete)",
+                    tint: .red,
+                    width: compact ? 28 : 26,
+                    height: compact ? 26 : 24,
+                    iconSize: compact ? 13.5 : 13
+                ) {
                     store.deleteSelected()
                 }
             }

@@ -3,20 +3,9 @@ import SwiftUI
 
 @main
 struct AirCapVerifyApp: App {
-    @NSApplicationDelegateAdaptor(VerifyAppDelegate.self) private var appDelegate
-
-    var body: some Scene {
-        Settings {
-            EmptyView()
-        }
-    }
-}
-
-@MainActor
-final class VerifyAppDelegate: AirCapAppDelegate {
-    override init() {
-        super.init()
-        launchSelfTestHandler = { arguments in
+    @MainActor
+    init() {
+        AirCapAppBootstrap.shared.start { arguments in
             if arguments.contains("--phaseb-self-test") {
                 Task { await CaptureStore.shared.runPhaseBSelfTest() }
                 return true
@@ -43,6 +32,12 @@ final class VerifyAppDelegate: AirCapAppDelegate {
                 return true
             }
             return false
+        }
+    }
+
+    var body: some Scene {
+        Settings {
+            EmptyView()
         }
     }
 }

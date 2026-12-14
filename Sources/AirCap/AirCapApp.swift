@@ -3,11 +3,23 @@ import SwiftUI
 
 @main
 struct AirCapApp: App {
-    @NSApplicationDelegateAdaptor(AirCapAppDelegate.self) private var appDelegate
+    @AppStorage(DockIconManager.storageKey) private var dockIconStyle: DockIconStyle = .automatic
+
+    @MainActor
+    init() {
+        DockIconManager.shared.apply(dockIconStyle)
+        AirCapAppBootstrap.shared.start()
+    }
 
     var body: some Scene {
+        MenuBarExtra {
+            AirCapMenuBarContent()
+        } label: {
+            AirCapMenuBarLabel()
+        }
+
         Settings {
-            PreferencesView(preferences: AppPreferences.shared)
+            AirCapSettingsView()
         }
     }
 }

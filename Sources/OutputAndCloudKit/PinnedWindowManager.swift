@@ -93,33 +93,30 @@ private struct PinnedOverlayHUDView: View {
     }
 
     var body: some View {
-        HStack(spacing: 2) {
-            GlassIconButton(
+        FloatingToolbar(spacing: 2, horizontalPadding: 4, verticalPadding: 3) {
+            FloatingToolbarButton(
                 symbol: "xmark",
                 help: "取消置顶 (Esc / 双击)",
-                size: 24,
+                width: 24,
                 height: 24,
                 iconSize: 10.5,
                 action: onClose
             )
-            Rectangle()
-                .fill(Color.primary.opacity(0.14))
-                .frame(width: 1, height: 14)
-                .padding(.horizontal, 2)
-            GlassIconButton(
+            FloatingToolbarDivider(height: 14, horizontalPadding: 2)
+            FloatingToolbarButton(
                 symbol: "text.viewfinder",
                 help: "文字识别与翻译 (T)",
-                isTintedActive: model.isIntelligenceActive,
-                size: 24,
+                isSelected: model.isIntelligenceActive,
+                width: 24,
                 height: 24,
                 iconSize: 11.5,
                 action: onToggleIntelligence
             )
-            GlassIconButton(
+            FloatingToolbarButton(
                 symbol: copySymbol,
                 help: copyHelp,
                 tint: copyTint,
-                size: 24,
+                width: 24,
                 height: 24,
                 iconSize: 11.5,
                 action: onCopy
@@ -131,9 +128,6 @@ private struct PinnedOverlayHUDView: View {
                     .padding(.horizontal, 5)
             }
         }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 3)
-        .glassEffect(.regular, in: .capsule)
         .padding(4)
         .fixedSize()
     }
@@ -824,35 +818,39 @@ public final class PinnedImagePanel: NSPanel {
             }
             return
         }
-        let barView = ImageIntelligenceActionBar(
-            store: intelligenceStore, isTranslationMode: isTranslationActive,
-            onToggleTranslation: { [weak self] in
-                guard let self else { return }
-                self.setMode(liveText: self.isTranslationActive, translation: !self.isTranslationActive)
-            },
-            onCopyFullText: { [weak self] in
-                guard let self else { return }
-                Task { await self.intelligenceStore.copyFullSourceText(from: self.sourceImage) }
-            },
-            onSelectDirection: { [weak self] dir in
-                guard let self else { return }
-                Task { await self.intelligenceStore.setDirection(dir, image: self.sourceImage) }
-            },
-            onDownloadLanguagePack: { [weak self] in
-                guard let self else { return }
-                Task { await self.intelligenceStore.prepareTranslationDownload(image: self.sourceImage) }
-            },
-            onOpenEditor: nil,
-            onClose: { [weak self] in
-                guard let self else { return }
-                if self.initialMode == .standard {
-                    self.setMode(liveText: false, translation: false)
-                } else {
-                    self.close()
+        let barView = FloatingToolbar(spacing: 4, horizontalPadding: 10, verticalPadding: 5) {
+            ImageIntelligenceActionBar(
+                store: intelligenceStore,
+                isTranslationMode: isTranslationActive,
+                onToggleTranslation: { [weak self] in
+                    guard let self else { return }
+                    self.setMode(liveText: self.isTranslationActive, translation: !self.isTranslationActive)
+                },
+                onCopyFullText: { [weak self] in
+                    guard let self else { return }
+                    Task { await self.intelligenceStore.copyFullSourceText(from: self.sourceImage) }
+                },
+                onSelectDirection: { [weak self] dir in
+                    guard let self else { return }
+                    Task { await self.intelligenceStore.setDirection(dir, image: self.sourceImage) }
+                },
+                onDownloadLanguagePack: { [weak self] in
+                    guard let self else { return }
+                    Task { await self.intelligenceStore.prepareTranslationDownload(image: self.sourceImage) }
+                },
+                onOpenEditor: nil,
+                onClose: { [weak self] in
+                    guard let self else { return }
+                    if self.initialMode == .standard {
+                        self.setMode(liveText: false, translation: false)
+                    } else {
+                        self.close()
+                    }
                 }
-            }
-        )
-        .padding(.horizontal, 10).padding(.vertical, 5).glassEffect(.regular, in: .capsule).padding(4).fixedSize()
+            )
+        }
+        .padding(4)
+        .fixedSize()
 
         if let child = childBarPanel, let hosting = child.contentView as? NSHostingView<AnyView> {
             hosting.rootView = AnyView(barView)

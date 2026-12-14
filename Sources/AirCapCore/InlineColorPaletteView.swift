@@ -36,6 +36,14 @@ struct CompactColorWheelView: View {
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { v in isDraggingControl = true; isHexFieldFocused = false; updateWheel(at: v.location); applyColor(isEditing: true) }
                 .onEnded { v in updateWheel(at: v.location); applyColor(isEditing: false); isDraggingControl = false })
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("色相与饱和度")
+            .accessibilityValue("色相 \(Int(hue * 360)) 度，饱和度 \(Int(saturation * 100))%")
+            .accessibilityAdjustableAction { direction in
+                adjustHue(by: direction == .increment ? 0.02 : -0.02)
+            }
+            .accessibilityAction(named: "增加饱和度") { adjustSaturation(by: 0.05) }
+            .accessibilityAction(named: "减少饱和度") { adjustSaturation(by: -0.05) }
 
             ZStack(alignment: .leading) {
                 Capsule().fill(LinearGradient(colors: [Color(hue: hue, saturation: saturation, brightness: minBrightness), Color(hue: hue, saturation: saturation, brightness: maxBrightness)], startPoint: .leading, endPoint: .trailing))
@@ -50,10 +58,18 @@ struct CompactColorWheelView: View {
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { v in isDraggingControl = true; isHexFieldFocused = false; updateBrightness(at: v.location.x); applyColor(isEditing: true) }
                 .onEnded { v in updateBrightness(at: v.location.x); applyColor(isEditing: false); isDraggingControl = false })
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("亮度")
+            .accessibilityValue("\(Int(brightness * 100))%")
+            .accessibilityAdjustableAction { direction in
+                adjustBrightness(by: direction == .increment ? 0.05 : -0.05)
+            }
 
             HStack(spacing: 8) {
                 Circle().fill(currentColor).frame(width: 16, height: 16).overlay(Circle().stroke(Color.primary.opacity(0.18), lineWidth: 0.8))
+                    .accessibilityHidden(true)
                 TextField("#RRGGBB", text: $hexText)
+                    .accessibilityLabel("十六进制颜色值")
                     .textFieldStyle(.roundedBorder).controlSize(.small)
                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                     .focused($isHexFieldFocused).frame(width: 78)
@@ -108,8 +124,28 @@ struct CompactColorWheelView: View {
         brightness = minBrightness + min(1, max(0, Double(x / wheelSize))) * (maxBrightness - minBrightness)
     }
 
+    private func adjustHue(by delta: Double) {
+        hue = (hue + delta).truncatingRemainder(dividingBy: 1)
+        if hue < 0 {
+            hue += 1
+        }
+        applyColor(isEditing: false)
+    }
+
+    private func adjustSaturation(by delta: Double) {
+        saturation = min(1, max(0, saturation + delta))
+        applyColor(isEditing: false)
+    }
+
+    private func adjustBrightness(by delta: Double) {
+        brightness = min(maxBrightness, max(minBrightness, brightness + delta))
+        applyColor(isEditing: false)
+    }
+
     private func applyColor(isEditing: Bool) {
-        selectedColor = currentColor; hexText = hexString; onUpdate(isEditing)
+        selectedColor = currentColor
+        hexText = hexString
+        onUpdate(isEditing)
     }
 
     private func commitHexInput(normalize: Bool) {
@@ -155,7 +191,10 @@ struct InlineAnnotationColorPicker: View {
                     Circle().fill(item.color).frame(width: 18, height: 18)
                         .overlay(Circle().stroke(isClose(selectedColor, item.color) ? Color.accentColor : Color.primary.opacity(0.22), lineWidth: isClose(selectedColor, item.color) ? 2.2 : 0.8))
                 }
-                .buttonStyle(.plain).help(item.name)
+                .buttonStyle(.plain)
+                .help(item.name)
+                .accessibilityLabel(item.name)
+                .accessibilityAddTraits(isClose(selectedColor, item.color) ? .isSelected : [])
             }
             if usePopover {
                 Button { showCustom.toggle() } label: {
@@ -163,7 +202,10 @@ struct InlineAnnotationColorPicker: View {
                         .frame(width: 18, height: 18)
                         .overlay(Circle().stroke(isCustomSelected ? Color.accentColor : Color.primary.opacity(0.25), lineWidth: isCustomSelected ? 2.2 : 0.8))
                 }
-                .buttonStyle(.plain).help("更多颜色")
+                .buttonStyle(.plain)
+                .help("更多颜色")
+                .accessibilityLabel("更多颜色")
+                .accessibilityHint("打开自定义色轮")
                 .popover(isPresented: $showCustom, arrowEdge: .bottom) {
                     CompactColorWheelView(selectedColor: $selectedColor, minBrightness: 0.0, maxBrightness: 1.0, onHexFocusChange: onHexFocusChange, onUpdate: onSelect).padding(14)
                 }
@@ -193,7 +235,9 @@ struct InlineBackdropCustomColorButton: View {
             .frame(width: 18, height: 18)
             .overlay(Circle().stroke(isSelected ? Color.accentColor : Color.secondary.opacity(0.35), lineWidth: isSelected ? 2.2 : 1))
         }
-        .buttonStyle(.plain).help("自选配色（自动防丑优化）")
+        .buttonStyle(.plain)
+        .help("自选配色（自动防丑优化）")
+        .accessibilityLabel("自选配色")
         .popover(isPresented: $showPopover, arrowEdge: .bottom) {
             CompactColorWheelView(selectedColor: $selectedColor, minBrightness: 0.08, maxBrightness: 0.98, onHexFocusChange: onHexFocusChange, onUpdate: onSelect).padding(14)
         }

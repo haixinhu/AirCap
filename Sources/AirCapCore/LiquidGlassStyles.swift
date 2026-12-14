@@ -1,14 +1,6 @@
 import OutputAndCloudKit
 import SwiftUI
 
-typealias LiquidGlassIconButton = GlassIconButton
-
-struct LiquidGlassDivider: View {
-    var body: some View {
-        Rectangle().fill(Color.primary.opacity(0.14)).frame(width: 1, height: 20).padding(.horizontal, 3)
-    }
-}
-
 struct LiquidGlassOptionPreset {
     enum LabelStyle { case dot(CGFloat) }
     let value: Double
@@ -27,39 +19,30 @@ struct LiquidGlassOptionStrip: View {
             ForEach(presets.indices, id: \.self) { index in
                 let item = presets[index]
                 let selected = abs(selection - item.value) < tolerance
-                LiquidGlassOptionDotButton(item: item, selected: selected) {
+                Button {
                     selection = item.value
                     onSelect()
+                } label: {
+                    switch item.style {
+                    case .dot(let diameter):
+                        Circle()
+                            .fill(selected ? Color.accentColor : Color.primary.opacity(0.75))
+                            .frame(width: diameter, height: diameter)
+                            .frame(width: 26, height: 26)
+                            .background {
+                                if selected {
+                                    Circle().fill(Color.accentColor.opacity(0.18))
+                                }
+                            }
+                            .contentShape(Circle())
+                    }
                 }
+                .buttonStyle(.plain)
+                .help(item.help)
+                .accessibilityLabel(item.help)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-    }
-}
-
-private struct LiquidGlassOptionDotButton: View {
-    let item: LiquidGlassOptionPreset
-    let selected: Bool
-    let action: () -> Void
-    @State private var isHovering = false
-
-    var body: some View {
-        Button(action: action) {
-            switch item.style {
-            case .dot(let diameter):
-                ZStack {
-                    Circle()
-                        .fill(selected ? Color.accentColor.opacity(0.18) : (isHovering ? Color.primary.opacity(0.08) : .clear))
-                    Circle()
-                        .fill(selected ? Color.accentColor : Color.primary.opacity(0.75))
-                        .frame(width: diameter, height: diameter)
-                }
-                .frame(width: 26, height: 26)
-                .contentShape(Circle())
-            }
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
-        .help(item.help)
     }
 }
 
@@ -76,7 +59,9 @@ struct LiquidGlassCompactSlider: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: symbol).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
             Slider(
                 value: Binding(
                     get: { value },
@@ -88,7 +73,9 @@ struct LiquidGlassCompactSlider: View {
                 in: range
             ) { editing in
                 isDraggingSlider = editing
-                if !editing { onUpdate(false) }
+                if !editing {
+                    onUpdate(false)
+                }
             }
             .controlSize(.small)
             .frame(width: sliderWidth)
@@ -108,14 +95,28 @@ struct LiquidGlassCounterStepper: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            GlassIconButton(symbol: "minus", help: "减小编号", isDisabled: value <= range.lowerBound, size: 22, height: 22, iconSize: 10) {
+            FloatingToolbarButton(
+                symbol: "minus",
+                help: "减小编号",
+                isDisabled: value <= range.lowerBound,
+                width: 22,
+                height: 22,
+                iconSize: 10
+            ) {
                 onChange(max(range.lowerBound, value - 1))
             }
             Text("\(value)")
                 .font(.system(size: 12, weight: .semibold).monospacedDigit())
                 .foregroundStyle(.primary)
                 .frame(minWidth: 20, alignment: .center)
-            GlassIconButton(symbol: "plus", help: "增大编号", isDisabled: value >= range.upperBound, size: 22, height: 22, iconSize: 10) {
+            FloatingToolbarButton(
+                symbol: "plus",
+                help: "增大编号",
+                isDisabled: value >= range.upperBound,
+                width: 22,
+                height: 22,
+                iconSize: 10
+            ) {
                 onChange(min(range.upperBound, value + 1))
             }
         }
@@ -127,8 +128,7 @@ struct LiquidGlassCounterStepper: View {
 }
 
 struct StudioWorkbenchBackground: View {
-    @Environment(\.colorScheme) private var colorScheme
     var body: some View {
-        colorScheme == .dark ? Color(red: 0.110, green: 0.110, blue: 0.118) : Color(red: 0.961, green: 0.961, blue: 0.969)
+        Color(nsColor: .windowBackgroundColor)
     }
 }
