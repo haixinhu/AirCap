@@ -152,7 +152,7 @@ public enum AnnotationResizeGeometry {
 
         if annotation.kind == .text {
             updated.textSize = min(144, max(8, annotation.textSize * rect.height / max(orig.height, 1)))
-        } else if annotation.kind == .freehand {
+        } else if annotation.kind == .freehand || annotation.kind == .highlighter {
             let xs = rect.width / max(orig.width, 1), ys = rect.height / max(orig.height, 1)
             let map: (CGPoint) -> CGPoint = { CGPoint(x: rect.minX + ($0.x - orig.minX) * xs, y: rect.minY + ($0.y - orig.minY) * ys) }
             updated.points = annotation.points.map(map)

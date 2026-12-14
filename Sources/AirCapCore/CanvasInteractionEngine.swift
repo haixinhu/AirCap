@@ -31,7 +31,7 @@ final class CanvasInteractionEngine {
     private var dwellAnchorViewPoint: NSPoint?
     private var smartShapeSnapped = false
     private var preSnapDocument: AnnotationDocument?
-    private var lastFreehandStroke: (id: UUID, timestamp: ContinuousClock.Instant)?
+    private var rawHighlighterPoints: [CGPoint] = []
 
     init(
         supportsCropAndEffects: Bool,
@@ -48,8 +48,9 @@ final class CanvasInteractionEngine {
     func reset(clearFreehandMemory: Bool = false) {
         dwellTask?.cancel(); dwellTask = nil
         dwellAnchorViewPoint = nil; smartShapeSnapped = false; preSnapDocument = nil
-        if clearFreehandMemory { lastFreehandStroke = nil }
+        if clearFreehandMemory { rawHighlighterPoints = [] }
         dragStart = nil; dragLast = nil; draggingID = nil; activeResizeHandle = nil
+        rawHighlighterPoints = []
         resizeOriginAnnotation = nil; dragOriginAnnotation = nil; draggingArrowHandle = nil
         arrowWasSnappedStraight = false
         creating = false; changed = false; dragRect = nil
@@ -129,6 +130,37 @@ final class CanvasInteractionEngine {
             dwellAnchorViewPoint = docToView(point)
             smartShapeSnapped = false
             preSnapDocument = nil
+        case .highlighter:
+            if let hit = store.document.hitTestForegroundAnnotation(at: point) {
+                selectOrOptionClone(hit, optionClone: optionClone, in: store)
+                return
+            }
+            rawHighlighterPoints = [point]
+            let resolved = HighlighterTextSnapper.resolveStroke(
+                start: point,
+                current: point,
+                rawPoints: rawHighlighterPoints,
+                textLineRects: store.detectedTextLineRects,
+                fallbackLineWidth: store.lineWidth,
+                lockStraight: false
+            )
+            let ann = Annotation(
+                kind: .highlighter,
+                start: resolved.start,
+                end: resolved.end,
+                color: store.rgbaColor(),
+                lineWidth: resolved.lineWidth,
+                points: resolved.points,
+                freehandStyle: resolved.style
+            )
+            store.document.annotations.append(ann)
+            store.selectedID = ann.id
+            draggingID = ann.id
+            creating = true
+            dwellTask?.cancel()
+            dwellTask = nil
+            smartShapeSnapped = false
+            preSnapDocument = nil
         case .arrow, .rectangle, .ellipse:
             if let hit = store.document.hitTestForegroundAnnotation(at: point) {
                 selectOrOptionClone(hit, optionClone: optionClone, in: store)
@@ -197,6 +229,30 @@ final class CanvasInteractionEngine {
                 store.document.annotations[i].end = CGPoint(x: dragStart.x + r, y: dragStart.y + r)
                 store.counterDiameter = max(24.0, min(64.0, r * 2.0))
             }
+            return
+        }
+        if creating, store.tool == .highlighter, let dragStart {
+            if let prev = rawHighlighterPoints.last {
+                if hypot(point.x - prev.x, point.y - prev.y) >= 2.0 {
+                    rawHighlighterPoints.append(point)
+                }
+            } else {
+                rawHighlighterPoints = [dragStart, point]
+            }
+            let resolved = HighlighterTextSnapper.resolveStroke(
+                start: dragStart,
+                current: point,
+                rawPoints: rawHighlighterPoints,
+                textLineRects: store.detectedTextLineRects,
+                fallbackLineWidth: store.lineWidth,
+                lockStraight: square
+            )
+            store.document.annotations[i].points = resolved.points
+            store.document.annotations[i].start = resolved.start
+            store.document.annotations[i].end = resolved.end
+            store.document.annotations[i].lineWidth = resolved.lineWidth
+            store.document.annotations[i].freehandStyle = resolved.style
+            changed = true
             return
         }
         if creating, store.tool == .freehand {
@@ -277,26 +333,16 @@ final class CanvasInteractionEngine {
             if tooSmall {
                 store.document.annotations.removeAll { $0.id == draggingID }
                 store.deselectAfterCancelledDraft()
-                lastFreehandStroke = nil
             } else if ann.kind == .counter {
                 changed = false
-                lastFreehandStroke = nil
             } else {
                 changed = true
-                let isTwoStrokeCandidate = ann.kind == .freehand
-                    && ann.extraStrokes.isEmpty
-                    && ann.points.count >= 2
-                    && (!smartShapeSnapped || (ann.freehandStyle == .crispPolyline && ann.points.count == 2))
-                if isTwoStrokeCandidate {
-                    lastFreehandStroke = (id: ann.id, timestamp: .now)
+                if (ann.kind == .freehand || ann.kind == .highlighter) && !smartShapeSnapped {
                     store.selectedID = nil
-                } else {
-                    lastFreehandStroke = nil
                 }
             }
-        } else {
-            lastFreehandStroke = nil
         }
+        rawHighlighterPoints = []
         store.endGesture(changed: changed, intermediateUndoSnapshot: preSnapDocument)
         reset()
     }
@@ -330,20 +376,7 @@ final class CanvasInteractionEngine {
         let current = store.document.annotations[idx]
         guard current.kind == .freehand else { return }
 
-        var previousStrokePoints: [CGPoint]?
-        var previousStrokeID: UUID?
-        if let prev = lastFreehandStroke,
-           prev.id != annotationID,
-           prev.timestamp.duration(to: .now) <= .milliseconds(1800),
-           let prevAnn = store.document.annotations.first(where: { $0.id == prev.id }),
-           prevAnn.kind == .freehand,
-           prevAnn.extraStrokes.isEmpty,
-           prevAnn.color == current.color {
-            previousStrokePoints = prevAnn.points
-            previousStrokeID = prevAnn.id
-        }
-
-        guard let result = FreehandShapeRecognizer.recognize(points: current.points, previousStroke: previousStrokePoints) else {
+        guard let result = FreehandShapeRecognizer.recognize(points: current.points) else {
             return
         }
 
@@ -357,40 +390,9 @@ final class CanvasInteractionEngine {
             snapped.end = e
             snapped.points = [s, e]
             snapped.extraStrokes = []
-        case .rectangle(let rect):
-            snapped.kind = .rectangle
-            snapped.start = rect.origin
-            snapped.end = CGPoint(x: rect.maxX, y: rect.maxY)
-            snapped.points = []
-            snapped.extraStrokes = []
-            snapped.isFilled = false
-        case .circle(let rect), .ellipse(let rect):
-            snapped.kind = .ellipse
-            snapped.start = rect.origin
-            snapped.end = CGPoint(x: rect.maxX, y: rect.maxY)
-            snapped.points = []
-            snapped.extraStrokes = []
-            snapped.isFilled = false
-        case .checkmark(let pts):
-            snapped.kind = .freehand
-            snapped.freehandStyle = .crispPolyline
-            snapped.points = pts
-            snapped.extraStrokes = []
-            snapped.start = pts.first ?? current.start
-            snapped.end = pts.last ?? current.end
-        case .cross(let firstStroke, let secondStroke):
-            snapped.kind = .freehand
-            snapped.freehandStyle = .sculptedCross
-            snapped.points = firstStroke
-            snapped.extraStrokes = [secondStroke]
-            snapped.start = firstStroke.first ?? current.start
-            snapped.end = secondStroke.last ?? current.end
         }
 
         store.document.annotations[idx] = snapped
-        if result.mergedPreviousStroke, let previousStrokeID {
-            store.document.annotations.removeAll { $0.id == previousStrokeID }
-        }
         smartShapeSnapped = true
         changed = true
         HapticFeedback.alignment()
@@ -438,9 +440,27 @@ final class CanvasInteractionEngine {
             return
         }
         for pt in handleLocations(for: sel).values {
-            let p = NSBezierPath(rect: NSRect(x: pt.x - 4, y: pt.y - 4, width: 8, height: 8))
-            p.fill(); NSColor.white.setStroke(); p.lineWidth = 1; p.stroke()
+            let p = NSBezierPath(ovalIn: NSRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9))
+            NSGraphicsContext.saveGraphicsState()
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.22)
+            shadow.shadowBlurRadius = 2.5
+            shadow.shadowOffset = NSSize(width: 0, height: -1)
+            shadow.set()
+            NSColor.white.setFill()
+            p.fill()
+            NSGraphicsContext.restoreGraphicsState()
+            NSColor.controlAccentColor.setStroke()
+            p.lineWidth = 1.75
+            p.stroke()
         }
+    }
+
+    func hasSelectedHandle(at viewPoint: NSPoint, for annotation: Annotation) -> Bool {
+        if annotation.kind == .arrow {
+            return arrowHandle(at: viewPoint, for: annotation) != nil
+        }
+        return resizeHandle(at: viewPoint, for: annotation) != nil
     }
 
     func handleLocations(for annotation: Annotation) -> [ResizeHandle: NSPoint] {

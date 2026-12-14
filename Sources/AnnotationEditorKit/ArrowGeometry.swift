@@ -163,13 +163,13 @@ public enum ArrowGeometry {
         guard totalLength >= 1.0 else { return nil }
 
         let w = max(1.0, lineWidth)
-        let headLength = min(totalLength * 0.42, max(12.0, w * 3.8 + 4.0))
-        let headHalfWidth = headLength * 0.44
-        let neckHalfWidth = min(headHalfWidth * 0.55, max(1.5, w * 0.58))
-        let tailHalfWidth = min(neckHalfWidth * 0.50, max(0.55, w * 0.18))
+        let headLength = min(totalLength * 0.40, max(14.0, w * 3.4 + 6.0))
+        let headHalfWidth = headLength * 0.50
+        let neckHalfWidth = min(headHalfWidth * 0.44, max(2.2, w * 0.66))
+        let tailHalfWidth = min(neckHalfWidth * 0.62, max(1.1, w * 0.34))
 
         let baseS = max(0.0, totalLength - headLength)
-        let neckS = max(0.0, totalLength - headLength * 0.78)
+        let neckS = max(0.0, totalLength - headLength * 0.72)
         let baseT = parameter(atArcLength: baseS, tValues: tValues, cumLengths: cumLengths)
         let neckT = parameter(atArcLength: neckS, tValues: tValues, cumLengths: cumLengths)
 

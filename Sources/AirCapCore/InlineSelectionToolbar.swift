@@ -34,132 +34,139 @@ struct InlineSelectionToolbar: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                FloatingToolbar(spacing: 4, horizontalPadding: 10, verticalPadding: 5) {
-                    ForEach(Self.inlineTools) { tool in
-                        FloatingToolbarButton(
-                            symbol: tool.symbolName,
-                            help: tool.title,
-                            isSelected: !editor.isIntelligenceActive && editor.tool == tool,
-                            width: 34,
-                            height: 32,
-                            iconSize: 15.5
-                        ) {
-                            withAnimation(motionAnimation) {
-                                editor.selectTool(editor.tool == tool ? .select : tool)
+        GlassEffectContainer(spacing: 10) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    FloatingToolbar(spacing: 4, horizontalPadding: 10, verticalPadding: 5, shape: .capsule) {
+                        ForEach(Self.inlineTools) { tool in
+                            FloatingToolbarButton(
+                                symbol: tool.symbolName,
+                                help: tool.title,
+                                isSelected: !editor.isTranslationActive && editor.tool == tool,
+                                width: 34,
+                                height: 32,
+                                iconSize: 15.5
+                            ) {
+                                withAnimation(motionAnimation) {
+                                    editor.selectTool(editor.tool == tool ? .select : tool)
+                                }
                             }
                         }
-                    }
-                    FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-                    FloatingToolbarButton(
-                        symbol: "arrow.uturn.backward",
-                        help: "撤销 (⌘Z)",
-                        isDisabled: !editor.canUndo && !editor.isEditingInlineText,
-                        width: 32,
-                        height: 32,
-                        iconSize: 14.5
-                    ) {
-                        editor.undo()
-                    }
-                    FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-                    FloatingToolbarButton(
-                        symbol: "text.viewfinder",
-                        help: "实况选字与原图翻译",
-                        isSelected: editor.isIntelligenceActive,
-                        width: 32,
-                        height: 32,
-                        iconSize: 14.5
-                    ) {
-                        withAnimation(motionAnimation) {
-                            editor.setIntelligenceActive(!editor.isIntelligenceActive)
-                        }
-                    }
-                    if let onStartScrolling {
+                        FloatingToolbarDivider(height: 20, horizontalPadding: 3)
                         FloatingToolbarButton(
-                            symbol: "arrow.up.and.down.text.horizontal",
-                            help: "滚动长截图",
+                            symbol: "arrow.uturn.backward",
+                            help: "撤销 (⌘Z)",
+                            isDisabled: !editor.canUndo && !editor.isEditingInlineText,
+                            width: 32,
+                            height: 32,
+                            iconSize: 14.5
+                        ) {
+                            editor.undo()
+                        }
+                        FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                        FloatingToolbarButton(
+                            symbol: "translate",
+                            help: editor.isTranslationActive ? "退出翻译" : "原图翻译",
+                            isSelected: editor.isTranslationActive,
+                            width: 32,
+                            height: 32,
+                            iconSize: 14.5
+                        ) {
+                            withAnimation(motionAnimation) {
+                                editor.setTranslationActive(!editor.isTranslationActive)
+                            }
+                        }
+                        if let onStartScrolling {
+                            FloatingToolbarButton(
+                                symbol: "arrow.up.and.down.text.horizontal",
+                                help: "滚动长截图",
+                                width: 32,
+                                height: 32,
+                                iconSize: 14.5,
+                                action: onStartScrolling
+                            )
+                        }
+                        FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                        FloatingToolbarButton(
+                            symbol: "pin",
+                            help: "置顶贴图",
                             width: 32,
                             height: 32,
                             iconSize: 14.5,
-                            action: onStartScrolling
+                            action: onPin
+                        )
+                        FloatingToolbarButton(
+                            symbol: "square.and.arrow.down",
+                            help: saveHelp,
+                            width: 32,
+                            height: 32,
+                            iconSize: 14.5,
+                            action: onSave
+                        )
+                        FloatingToolbarButton(
+                            symbol: "slider.horizontal.3",
+                            help: "进入深度编辑器（智能高亮、背景美化、放大镜、聚光灯、裁剪旋转）",
+                            width: 32,
+                            height: 32,
+                            iconSize: 14.5,
+                            action: onOpenDeepEditor
+                        )
+                        FloatingToolbarButton(
+                            symbol: "xmark",
+                            help: "取消 (Esc)",
+                            width: 32,
+                            height: 32,
+                            iconSize: 14.5,
+                            action: onCancel
                         )
                     }
-                    FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+
                     FloatingToolbarButton(
-                        symbol: "pin",
-                        help: "置顶贴图",
-                        width: 32,
-                        height: 32,
-                        iconSize: 14.5,
-                        action: onPin
-                    )
-                    FloatingToolbarButton(
-                        symbol: "square.and.arrow.down",
-                        help: saveHelp,
-                        width: 32,
-                        height: 32,
-                        iconSize: 14.5,
-                        action: onSave
-                    )
-                    FloatingToolbarButton(
-                        symbol: "slider.horizontal.3",
-                        help: "进入深度编辑器（背景美化、放大镜、聚光灯、裁剪旋转）",
-                        width: 32,
-                        height: 32,
-                        iconSize: 14.5,
-                        action: onOpenDeepEditor
-                    )
-                    FloatingToolbarButton(
-                        symbol: "xmark",
-                        help: "取消 (Esc)",
-                        width: 32,
-                        height: 32,
-                        iconSize: 14.5,
-                        action: onCancel
+                        symbol: "checkmark",
+                        help: "复制并完成 (Enter / 双击)",
+                        isProminent: true,
+                        width: 44,
+                        height: 42,
+                        iconSize: 15,
+                        iconWeight: .bold,
+                        action: onCopyAndClose
                     )
                 }
 
-                FloatingToolbarButton(
-                    symbol: "checkmark",
-                    help: "复制并完成 (Enter / 双击)",
-                    isProminent: true,
-                    width: 44,
-                    height: 42,
-                    iconSize: 15,
-                    iconWeight: .bold,
-                    action: onCopyAndClose
-                )
-            }
-
-            if editor.isIntelligenceActive {
-                FloatingToolbar(spacing: 4, horizontalPadding: 12, verticalPadding: 6) {
-                    ImageIntelligenceActionBar(
-                        store: editor.translationStore,
-                        isTranslationMode: editor.isTranslationActive,
-                        isAnalyzingLiveText: model.isAnalyzingLiveText,
-                        onToggleTranslation: {
-                            withAnimation(motionAnimation) {
-                                editor.toggleTranslationInIntelligenceMode()
+                if editor.isTranslationActive {
+                    FloatingToolbar(spacing: 4, horizontalPadding: 12, verticalPadding: 6, shape: .capsule) {
+                        ImageIntelligenceActionBar(
+                            store: editor.translationStore,
+                            isTranslationMode: true,
+                            isAnalyzingLiveText: model.isAnalyzingLiveText,
+                            onToggleTranslation: {
+                                withAnimation(motionAnimation) {
+                                    editor.setTranslationActive(false)
+                                }
+                            },
+                            onCopyFullText: {
+                                Task { await editor.translationStore.copyFullSourceText(from: editor.document.image) }
+                            },
+                            onSelectDirection: { dir in
+                                Task { await editor.translationStore.setDirection(dir, image: editor.document.image) }
+                            },
+                            onDownloadLanguagePack: {
+                                Task { await editor.translationStore.prepareTranslationDownload(image: editor.document.image) }
+                            },
+                            onClose: {
+                                withAnimation(motionAnimation) {
+                                    editor.setTranslationActive(false)
+                                }
                             }
-                        },
-                        onCopyFullText: {
-                            Task { await editor.translationStore.copyFullSourceText(from: editor.document.image) }
-                        },
-                        onSelectDirection: { dir in
-                            Task { await editor.translationStore.setDirection(dir, image: editor.document.image) }
-                        },
-                        onDownloadLanguagePack: {
-                            Task { await editor.translationStore.prepareTranslationDownload(image: editor.document.image) }
-                        }
-                    )
+                        )
+                    }
+                    .transition(panelTransition)
+                } else if let kind = AnnotationContextKind.resolve(for: editor) {
+                    FloatingToolbar(spacing: 4, horizontalPadding: 14, verticalPadding: 6, shape: .capsule) {
+                        AnnotationAttributesBar(store: editor, kind: kind, compact: true)
+                    }
+                    .transition(panelTransition)
                 }
-                .transition(panelTransition)
-            } else if let kind = AnnotationContextKind.resolve(for: editor) {
-                FloatingToolbar(spacing: 4, horizontalPadding: 14, verticalPadding: 6) {
-                    AnnotationAttributesBar(store: editor, kind: kind, compact: true)
-                }
-                .transition(panelTransition)
             }
         }
         .padding(8)

@@ -6,31 +6,45 @@ import TranslationKit
 import VisionIntelKit
 import VisionKit
 
+public enum FloatingToolbarShape: Sendable, Equatable {
+    case capsule
+    case roundedCard(CGFloat)
+}
+
 public struct FloatingToolbar<Content: View>: View {
     private let spacing: CGFloat
     private let horizontalPadding: CGFloat
     private let verticalPadding: CGFloat
+    private let shape: FloatingToolbarShape
     private let content: Content
 
     public init(
         spacing: CGFloat = 4,
-        horizontalPadding: CGFloat = 8,
-        verticalPadding: CGFloat = 4,
+        horizontalPadding: CGFloat = 10,
+        verticalPadding: CGFloat = 5,
+        shape: FloatingToolbarShape = .capsule,
         @ViewBuilder content: () -> Content
     ) {
         self.spacing = spacing
         self.horizontalPadding = horizontalPadding
         self.verticalPadding = verticalPadding
+        self.shape = shape
         self.content = content()
     }
 
     public var body: some View {
-        HStack(spacing: spacing) {
+        let base = HStack(spacing: spacing) {
             content
         }
         .padding(.horizontal, horizontalPadding)
         .padding(.vertical, verticalPadding)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+
+        switch shape {
+        case .capsule:
+            base.glassEffect(.regular, in: .capsule)
+        case .roundedCard(let radius):
+            base.glassEffect(.regular, in: .rect(cornerRadius: radius))
+        }
     }
 }
 
@@ -85,28 +99,28 @@ public struct FloatingToolbarButton: View {
     }
 
     public var body: some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                if let symbol {
-                    Image(systemName: symbol)
-                        .font(.system(size: iconSize, weight: resolvedWeight))
-                }
-                if let title {
-                    Text(title)
-                        .font(.system(size: fontSize, weight: (isSelected || isProminent) ? .semibold : .medium))
-                }
+        let labelView = HStack(spacing: 4) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: iconSize, weight: resolvedWeight))
             }
-            .foregroundStyle(foregroundStyle)
-            .padding(.horizontal, width == nil ? horizontalPadding : 0)
-            .frame(width: width, height: height)
-            .background {
-                if isProminent && !isDisabled {
-                    Capsule().fill(tint ?? Color.accentColor)
-                } else if isSelected {
-                    Capsule().fill((tint ?? Color.accentColor).opacity(0.16))
-                }
+            if let title {
+                Text(title)
+                    .font(.system(size: fontSize, weight: (isSelected || isProminent) ? .semibold : .medium))
             }
-            .contentShape(Capsule())
+        }
+        .foregroundStyle(foregroundStyle)
+        .padding(.horizontal, width == nil ? horizontalPadding : 0)
+        .frame(width: width, height: height)
+        .background {
+            if isSelected && !isProminent {
+                Capsule().fill((tint ?? Color.accentColor).opacity(0.90))
+            }
+        }
+        .contentShape(Capsule())
+
+        let baseButton = Button(action: action) {
+            labelView
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
@@ -117,6 +131,12 @@ public struct FloatingToolbarButton: View {
             reduceMotion ? .easeInOut(duration: 0.2) : .easeInOut(duration: 0.16),
             value: isSelected || isProminent
         )
+
+        if isProminent {
+            baseButton.glassEffect(.regular.tint(tint ?? .accentColor).interactive(), in: .capsule)
+        } else {
+            baseButton
+        }
     }
 
     private var resolvedWeight: Font.Weight {
@@ -130,11 +150,11 @@ public struct FloatingToolbarButton: View {
         if isDisabled {
             return AnyShapeStyle(.primary.opacity(0.28))
         }
-        if isProminent {
+        if isProminent || isSelected {
             return AnyShapeStyle(.white)
         }
-        if isSelected || tint != nil {
-            return AnyShapeStyle(tint ?? Color.accentColor)
+        if let tint {
+            return AnyShapeStyle(tint)
         }
         return AnyShapeStyle(.primary)
     }
@@ -226,16 +246,6 @@ public struct ImageIntelligenceActionBar: View {
 
     public var body: some View {
         HStack(spacing: 6) {
-            FloatingToolbarButton(
-                symbol: "translate",
-                title: "翻译",
-                help: isTranslationMode ? "切换回原文（实况选字）" : "将图中文字就地翻译（再点切换回原文）",
-                isSelected: isTranslationMode,
-                iconSize: 12,
-                action: onToggleTranslation
-            )
-            FloatingToolbarDivider(height: 16, horizontalPadding: 0)
-
             if isTranslationMode {
                 if store.isRunning {
                     HStack(spacing: 5) {
@@ -279,11 +289,30 @@ public struct ImageIntelligenceActionBar: View {
                     ) {
                         store.copyFullTranslatedText()
                     }
+                    FloatingToolbarDivider(height: 16, horizontalPadding: 0)
+                    FloatingToolbarButton(
+                        symbol: "eye",
+                        title: "原文",
+                        help: store.showingOriginal ? "切回译文视图" : "按住/点按对照原文",
+                        isSelected: store.showingOriginal,
+                        iconSize: 12
+                    ) {
+                        store.showingOriginal.toggle()
+                    }
                 }
             } else {
                 if isAnalyzingLiveText {
                     ProgressView().controlSize(.mini).help("正在识别图中文字…")
                 }
+                FloatingToolbarButton(
+                    symbol: "translate",
+                    title: "翻译",
+                    help: "将图中文字就地翻译",
+                    isSelected: false,
+                    iconSize: 12,
+                    action: onToggleTranslation
+                )
+                FloatingToolbarDivider(height: 16, horizontalPadding: 0)
                 let copied = store.lastCopiedKind == .fullSource
                 FloatingToolbarButton(
                     symbol: copied ? "checkmark" : "doc.on.doc",
@@ -340,6 +369,84 @@ public struct ImageIntelligenceActionBar: View {
                 Text(title)
             }
         }
+    }
+}
+
+@MainActor
+public enum QuickFeedbackToastPanel {
+    private static var panel: NSPanel?
+    private static var hideTask: Task<Void, Never>?
+
+    public static func show(
+        message: String,
+        symbol: String = "checkmark.circle.fill",
+        isError: Bool = false,
+        duration: Duration = .seconds(1.4)
+    ) {
+        hideTask?.cancel()
+        let content = QuickToastView(message: message, symbol: symbol, isError: isError)
+        let hosting = NSHostingView(rootView: content)
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.layoutSubtreeIfNeeded()
+        let size = hosting.fittingSize
+
+        let win: NSPanel
+        if let existing = panel {
+            win = existing
+        } else {
+            let created = NSPanel(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            created.level = .screenSaver
+            created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            created.isOpaque = false
+            created.backgroundColor = .clear
+            created.hasShadow = true
+            created.ignoresMouseEvents = true
+            panel = created
+            win = created
+        }
+
+        win.contentView = hosting
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main
+        let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let origin = NSPoint(x: vf.midX - size.width / 2, y: vf.maxY - size.height - 28)
+        win.setFrame(NSRect(origin: origin, size: size), display: true)
+        win.alphaValue = 1
+        win.orderFrontRegardless()
+
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled else { return }
+            win.orderOut(nil)
+        }
+    }
+}
+
+private struct QuickToastView: View {
+    let message: String
+    let symbol: String
+    let isError: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(isError ? Color.orange : Color.green)
+            Text(message)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.primary)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .glassEffect(.regular, in: .capsule)
+        .padding(6)
+        .fixedSize()
     }
 }
 

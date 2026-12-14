@@ -87,6 +87,7 @@ final class CaptureSessionController {
             view.onWindowSelect = { [weak self] in if let win = self?.hoveredWindow { self?.finishWindow(win) } }
             view.onCancel = { [weak self] in self?.cancel() }
             let panel = CapturePanel(screen: scr, contentView: view)
+            panel.onCancel = { [weak self] in self?.cancel() }
             panels.append(panel); panel.orderFrontRegardless()
             return view
         }
@@ -96,13 +97,15 @@ final class CaptureSessionController {
             else { resumeQuick(.failure(CaptureError.noDisplay)) }
             return
         }
+        let mouse = NSEvent.mouseLocation
         if case .delayedArea(let seconds) = mode {
-            let mouse = NSEvent.mouseLocation
             let targetView = areaViews.first(where: { $0.window?.frame.contains(mouse) == true }) ?? areaViews.first
             targetView?.showDelayedModeHint(seconds: seconds)
         }
         NSApp.presentationOptions = [.disableScreenCornerInteractions]
-        panels.first?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let activePanel = panels.first(where: { $0.frame.contains(mouse) }) ?? panels.first
+        activePanel?.makeKeyAndOrderFront(nil)
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             if event.keyCode == 53 {
@@ -225,6 +228,7 @@ final class CaptureSessionController {
 }
 
 private final class CapturePanel: NSPanel {
+    var onCancel: (() -> Void)?
     init(screen: NSScreen, contentView: NSView) {
         super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         self.contentView = contentView; level = .screenSaver
@@ -232,6 +236,7 @@ private final class CapturePanel: NSPanel {
         isOpaque = false; backgroundColor = .clear; acceptsMouseMovedEvents = true
     }
     override var canBecomeKey: Bool { true }
+    override func cancelOperation(_ sender: Any?) { onCancel?() }
 }
 
 @MainActor
@@ -592,9 +597,14 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect { CGRect(x: 0, y: 0, width: 1, height: 1) }
 
     func exitIntelligenceModeIfActive() -> Bool {
-        guard let editor, editor.isIntelligenceActive else { return false }
+        guard let editor, editor.isIntelligenceActive || editor.isTranslationActive else { return false }
         translationInspector.hide()
-        editor.setIntelligenceActive(false); syncLiveTextOverlay(); window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay(); return true
+        editor.setTranslationActive(false)
+        editor.setIntelligenceActive(false)
+        syncLiveTextOverlay()
+        window?.invalidateCursorRects(for: self)
+        invalidateAnnotationOverlay()
+        return true
     }
 
     private func syncLiveTextOverlay() {

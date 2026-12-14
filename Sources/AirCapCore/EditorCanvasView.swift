@@ -220,6 +220,15 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         }
     }
 
+    private var shouldEnablePassiveLiveText: Bool {
+        guard let store else { return false }
+        return store.tool == .select
+            && !store.isTranslationActive
+            && !store.isBackdropPanelActive
+            && !store.isTallImage
+            && !textSession.isActive
+    }
+
     func syncLiveTextOverlay() {
         guard let store else { return }
         if store.document.image.height > AnnotationRenderer.metalTextureSafeLimit {
@@ -227,10 +236,30 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
             liveTextController.sync(in: self, active: false, image: store.document.image, delegate: self) { _ in }
             return
         }
-        if !store.isLiveTextActive && !store.liveTextSelectedText.isEmpty { store.liveTextSelectedText = "" }
-        liveTextController.sync(in: self, active: store.isLiveTextActive, image: store.document.image, delegate: self) { [weak self] analyzing in
+        let active = store.isLiveTextActive || shouldEnablePassiveLiveText
+        if !active && !store.liveTextSelectedText.isEmpty { store.liveTextSelectedText = "" }
+        liveTextController.sync(in: self, active: active, image: store.document.image, delegate: self) { [weak self] analyzing in
             if self?.store?.isLiveTextAnalyzing != analyzing { self?.store?.isLiveTextAnalyzing = analyzing }
         }
+    }
+
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let store, !store.isLiveTextActive, shouldEnablePassiveLiveText else {
+            return super.hitTest(point)
+        }
+        let local = convert(point, from: superview)
+        if let sel = store.selectedAnnotation, interactionEngine.hasSelectedHandle(at: local, for: sel) {
+            return self
+        }
+        let s = store.document.canvasSize
+        let docPt = CGPoint(
+            x: max(0, min(s.width, local.x / store.zoom)),
+            y: max(0, min(s.height, (bounds.height - local.y) / store.zoom))
+        )
+        if store.document.hitTestAnnotation(at: docPt) != nil {
+            return self
+        }
+        return super.hitTest(point)
     }
 
     public override func draw(_ dirtyRect: NSRect) {
@@ -404,8 +433,30 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         if let sel = store.document.annotations.first(where: { $0.id == store.selectedID }), sel.kind == .spotlight, let ch = event.charactersIgnoringModifiers, ch.count == 1, let key = Int(ch) {
             store.applySpotlightOpacity(key); return
         }
-        if event.keyCode == 51 || event.keyCode == 117 { store.deleteSelected() }
-        else if event.keyCode == 53 { store.pendingCrop = nil; interactionEngine.dragRect = nil; needsDisplay = true }
+        if event.keyCode == 51 || event.keyCode == 117 {
+            store.deleteSelected()
+        } else if event.keyCode == 53 {
+            cancelOperation(nil)
+        }
+    }
+
+    public override func cancelOperation(_ sender: Any?) {
+        if textSession.isActive {
+            textSession.cancel()
+            return
+        }
+        if store.isTranslationActive || store.isLiveTextActive {
+            clearHoveredTranslationBlock()
+            store.setTranslationActive(false)
+            store.setLiveTextActive(false)
+            syncLiveTextOverlay()
+            window?.invalidateCursorRects(for: self)
+            invalidateCanvas()
+            return
+        }
+        store.pendingCrop = nil
+        interactionEngine.dragRect = nil
+        needsDisplay = true
     }
 
     private func documentPoint(_ event: NSEvent) -> CGPoint {
@@ -420,7 +471,13 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         let c = store.document.canvasSize, base = store.document.baseCanvasSize
         return CGRect(x: b.padding / max(1, c.width), y: b.padding / max(1, c.height), width: base.width / max(1, c.width), height: base.height / max(1, c.height))
     }
-    public func textSelectionDidChange(_ overlayView: ImageAnalysisOverlayView) { store?.liveTextSelectedText = overlayView.selectedText }
+    public func textSelectionDidChange(_ overlayView: ImageAnalysisOverlayView) {
+        let selected = overlayView.selectedText
+        store?.liveTextSelectedText = selected
+        if !selected.isEmpty, store?.selectedID != nil {
+            store?.selectAnnotation(id: nil)
+        }
+    }
 }
 
 private final class ViewportCanvasView: NSView {

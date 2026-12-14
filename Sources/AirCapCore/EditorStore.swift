@@ -1,25 +1,47 @@
 import AnnotationEditorKit
 import Combine
+import CoreFoundationKit
 import CoreGraphics
 import ImageProcessingKit
 import OutputAndCloudKit
 import SwiftUI
 
+import VisionIntelKit
+
 @MainActor
 public enum EditorTool: String, CaseIterable, Identifiable {
-    case select, rectangle, ellipse, arrow, counter, text, freehand, blur, magnifier, spotlight, crop
+    case select, rectangle, ellipse, arrow, counter, text, freehand, highlighter, blur, magnifier, spotlight, crop
     public var id: String { rawValue }
     var title: String {
         switch self {
-        case .select: "选择"; case .rectangle: "矩形"; case .ellipse: "椭圆"; case .arrow: "箭头"; case .counter: "编号"
-        case .text: "文字"; case .freehand: "画笔"; case .blur: "模糊"; case .magnifier: "放大镜"; case .spotlight: "聚光灯"; case .crop: "裁剪"
+        case .select: "选择"
+        case .rectangle: "矩形"
+        case .ellipse: "椭圆"
+        case .arrow: "箭头"
+        case .counter: "编号"
+        case .text: "文字"
+        case .freehand: "画笔"
+        case .highlighter: "高亮"
+        case .blur: "模糊"
+        case .magnifier: "放大镜"
+        case .spotlight: "聚光灯"
+        case .crop: "裁剪"
         }
     }
     var symbolName: String {
         switch self {
-        case .select: "cursorarrow"; case .rectangle: "rectangle"; case .ellipse: "circle"; case .arrow: "arrow.up.right"
-        case .counter: "1.circle"; case .text: "character.textbox"; case .freehand: "scribble.variable"; case .blur: "drop.halffull"
-        case .magnifier: "plus.magnifyingglass"; case .spotlight: "sun.max.circle"; case .crop: "crop"
+        case .select: "cursorarrow"
+        case .rectangle: "rectangle"
+        case .ellipse: "circle"
+        case .arrow: "arrow.up.right"
+        case .counter: "1.circle"
+        case .text: "character.textbox"
+        case .freehand: "scribble.variable"
+        case .highlighter: "highlighter"
+        case .blur: "drop.halffull"
+        case .magnifier: "plus.magnifyingglass"
+        case .spotlight: "sun.max.circle"
+        case .crop: "crop"
         }
     }
 }
@@ -31,7 +53,7 @@ public final class EditorStore: ObservableObject {
     @Published public var document: AnnotationDocument
     @Published public var selectedID: UUID?
     @Published public var tool: EditorTool = .select
-    @Published public var color = Color(.sRGB, red: 1.0, green: 0.231, blue: 0.188, opacity: 1)
+    @Published public var color = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
     @Published public var lineWidth = 4.0
     @Published public var text = "文本标注"
     @Published public var textSize = 24.0
@@ -63,13 +85,25 @@ public final class EditorStore: ObservableObject {
     private var translationObservation: AnyCancellable?
     var onCommitInlineText, onCancelInlineText: (() -> Void)?
     public var isEditingTextInput: Bool { isEditingInlineText || isEditingHexField }
-    var shouldYieldCopyShortcut: Bool { isEditingTextInput || (isLiveTextActive && !liveTextSelectedText.isEmpty) }
+    var shouldYieldCopyShortcut: Bool { isEditingTextInput || !liveTextSelectedText.isEmpty }
 
     private var history = AnnotationHistory()
     private var pendingNextCounterValue = 1
     private var pendingMagnifierShape: EffectShape = .oval
     private var pendingSpotlightShape: EffectShape = .roundedRect
     private var pendingShapeFillEnabled = false
+    private var standardToolColor = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
+    private var standardToolLineWidth = 4.0
+    private var highlighterToolColor = Color(.sRGB, red: 1.0, green: 0.902, blue: 0.0, opacity: 1)
+    private var highlighterToolLineWidth = 22.0
+    private var cachedTextLineFingerprint: CGImageContentFingerprint?
+    private var cachedRawTextLineRects: [CGRect] = []
+    private var textLineLoadTask: Task<Void, Never>?
+    var detectedTextLineRects: [CGRect] {
+        let pad = document.backdrop?.padding ?? 0
+        guard pad != 0 else { return cachedRawTextLineRects }
+        return cachedRawTextLineRects.map { $0.offsetBy(dx: pad, dy: pad) }
+    }
     private var gestureStart, styleEditStart, backdropEditStart, draftTextStart: AnnotationDocument?
     private var draftTextID: UUID?
     private var isSyncingSelection = false
@@ -189,6 +223,13 @@ public final class EditorStore: ObservableObject {
         magnifierShape = pendingMagnifierShape
         spotlightShape = pendingSpotlightShape
         shapeFillEnabled = pendingShapeFillEnabled
+        if tool == .highlighter {
+            color = highlighterToolColor
+            lineWidth = highlighterToolLineWidth
+        } else {
+            color = standardToolColor
+            lineWidth = standardToolLineWidth
+        }
     }
 
     func deselectAfterCancelledDraft() {
@@ -199,13 +240,60 @@ public final class EditorStore: ObservableObject {
 
     public func selectTool(_ newTool: EditorTool) {
         if isEditingInlineText && newTool != .text { commitPendingInlineTextIfNeeded() }
-        deactivateModes(); tool = newTool
+        let oldTool = tool
+        if selectedID == nil {
+            if oldTool == .highlighter {
+                highlighterToolColor = color
+                highlighterToolLineWidth = lineWidth
+            } else if oldTool != .select && oldTool != .crop {
+                standardToolColor = color
+                standardToolLineWidth = lineWidth
+            }
+        }
+        deactivateModes()
+        tool = newTool
         if newTool != .select, !(newTool == .text && isEditingInlineText), selectedID != nil {
             selectedID = nil
+        }
+        if selectedID == nil && ((oldTool == .highlighter) != (newTool == .highlighter)) {
+            isSyncingSelection = true
             restoreToolPresets()
+            isSyncingSelection = false
+        }
+        if newTool == .highlighter {
+            preloadTextLineRectsIfNeeded()
         }
         if newTool != .crop { pendingCrop = nil }
         bumpRevision()
+    }
+
+    private func preloadTextLineRectsIfNeeded() {
+        let image = document.image
+        let fp = CGImageContentFingerprint.forSession(image)
+        if cachedTextLineFingerprint == fp {
+            return
+        }
+        let logicalSize = document.baseCanvasSize
+        textLineLoadTask?.cancel()
+        textLineLoadTask = Task { @MainActor [weak self] in
+            guard let result = try? await OCRService.recognize(image: image),
+                  !Task.isCancelled,
+                  let self,
+                  CGImageContentFingerprint.forSession(self.document.image) == fp else {
+                return
+            }
+            self.cachedTextLineFingerprint = fp
+            self.cachedRawTextLineRects = result.observations.compactMap { obs in
+                let r = obs.normalizedRect
+                guard r.width > 0.002, r.height > 0.002 else { return nil }
+                return CGRect(
+                    x: r.minX * logicalSize.width,
+                    y: r.minY * logicalSize.height,
+                    width: r.width * logicalSize.width,
+                    height: r.height * logicalSize.height
+                )
+            }
+        }
     }
 
     public func toggleBackdropPanel() {
@@ -250,6 +338,9 @@ public final class EditorStore: ObservableObject {
     public func replaceBaseImage(_ image: CGImage, scale: Double) {
         history.clear(); styleEditStart = nil; backdropEditStart = nil; draftTextStart = nil; draftTextID = nil; gestureStart = nil
         document = AnnotationDocument(image: image, scale: scale)
+        textLineLoadTask?.cancel()
+        cachedTextLineFingerprint = nil
+        cachedRawTextLineRects = []
         selectedID = nil; pendingCrop = nil; nextCounterValue = 1; pendingNextCounterValue = 1
         pendingMagnifierShape = magnifierShape; pendingSpotlightShape = spotlightShape; pendingShapeFillEnabled = shapeFillEnabled
         deactivateModes(); translationStore.reset(); bumpRevision()
@@ -375,12 +466,33 @@ public final class EditorStore: ObservableObject {
 
     public func applyLiveColor(isEditing: Bool = false) {
         let rgba = rgbaColor()
+        if selectedID == nil {
+            if tool == .highlighter {
+                highlighterToolColor = color
+            } else {
+                standardToolColor = color
+            }
+        }
         mutateSelectedStyle(allowDraft: true, isEditing: isEditing) {
             guard $0.color != rgba else { return false }
             $0.color = rgba; if $0.kind == .text, $0.textBackground != nil { $0.textBackground = rgba }; return true
         }
     }
-    func applyLiveLineWidth(isEditing: Bool) { let v = lineWidth; mutateSelectedStyle(isEditing: isEditing) { guard $0.lineWidth != v else { return false }; $0.lineWidth = v; return true } }
+    func applyLiveLineWidth(isEditing: Bool) {
+        let v = lineWidth
+        if selectedID == nil {
+            if tool == .highlighter {
+                highlighterToolLineWidth = v
+            } else {
+                standardToolLineWidth = v
+            }
+        }
+        mutateSelectedStyle(isEditing: isEditing) {
+            guard $0.lineWidth != v else { return false }
+            $0.lineWidth = v
+            return true
+        }
+    }
     public func applyLiveShapeFill() {
         let filled = shapeFillEnabled
         guard selectedAnnotation?.kind.supportsFill == true else {

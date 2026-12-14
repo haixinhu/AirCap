@@ -3,7 +3,7 @@ import OutputAndCloudKit
 import SwiftUI
 
 enum AnnotationContextKind: Equatable {
-    case shape, counter, text, blur, magnifier, spotlight
+    case shape, highlighter, counter, text, blur, magnifier, spotlight
 
     static func resolve(for store: EditorStore) -> AnnotationContextKind? {
         if let sel = store.selectedAnnotation {
@@ -16,6 +16,7 @@ enum AnnotationContextKind: Equatable {
         case .blur: return .blur
         case .magnifier: return .magnifier
         case .spotlight: return .spotlight
+        case .highlighter: return .highlighter
         case .rectangle, .ellipse, .arrow, .freehand: return .shape
         }
     }
@@ -27,6 +28,7 @@ enum AnnotationContextKind: Equatable {
         case .blur: .blur
         case .magnifier: .magnifier
         case .spotlight: .spotlight
+        case .highlighter: .highlighter
         case .rectangle, .ellipse, .arrow, .freehand: .shape
         }
     }
@@ -48,11 +50,23 @@ struct AnnotationAttributesBar: View {
         .init(value: 5.0, style: .dot(10), help: "中线"),
         .init(value: 9.0, style: .dot(15), help: "粗线")
     ]
+    private static let highlighterSizes: [LiquidGlassOptionPreset] = [
+        .init(value: 14.0, style: .dot(8), help: "窄高亮 (14pt)"),
+        .init(value: 22.0, style: .dot(12), help: "标准高亮 (22pt)"),
+        .init(value: 32.0, style: .dot(16), help: "宽高亮 (32pt)")
+    ]
 
     var body: some View {
         HStack(spacing: 10) {
-            if kind == .shape || kind == .counter || kind == .text {
-                InlineAnnotationColorPicker(selectedColor: $store.color, usePopover: true, onHexFocusChange: { store.isEditingHexField = $0 }) {
+            if kind == .shape || kind == .counter || kind == .text || kind == .highlighter {
+                InlineAnnotationColorPicker(
+                    selectedColor: $store.color,
+                    presets: kind == .highlighter
+                        ? InlineAnnotationColorPicker.highlighterPresets
+                        : InlineAnnotationColorPicker.defaultPresets,
+                    usePopover: true,
+                    onHexFocusChange: { store.isEditingHexField = $0 }
+                ) {
                     store.applyLiveColor(isEditing: $0)
                 }
             }
@@ -132,6 +146,16 @@ struct AnnotationAttributesBar: View {
                     store.spotlightShape = store.spotlightShape == .oval ? .roundedRect : .oval
                     store.applyLiveSpotlightShape()
                 }
+
+            case .highlighter:
+                FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                LiquidGlassOptionStrip(selection: $store.lineWidth, presets: Self.highlighterSizes, tolerance: 5.0) {
+                    store.applyLiveLineWidth(isEditing: false)
+                }
+                FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                Text("划过文字自动贴合行高")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
 
             case .shape:
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)

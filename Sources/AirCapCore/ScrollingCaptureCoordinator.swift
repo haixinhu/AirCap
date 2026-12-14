@@ -157,7 +157,8 @@ private struct ScrollingCaptureHUDView: View {
     let onFinish: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        GlassEffectContainer(spacing: 10) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.up.and.down.text.horizontal")
                         .font(.system(size: 13, weight: .semibold))
@@ -305,7 +306,8 @@ private struct ScrollingCaptureHUDView: View {
         .padding(12)
         .frame(width: 214)
         .animation(reduceMotion ? .easeInOut(duration: 0.2) : .easeOut(duration: 0.22), value: model.hasExtendedContent)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .glassEffect(.regular, in: .rect(cornerRadius: 16))
+        }
         .padding(8)
     }
 }

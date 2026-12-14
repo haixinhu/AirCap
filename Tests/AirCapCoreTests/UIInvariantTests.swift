@@ -624,7 +624,7 @@ struct UIInvariantTests {
 
         let prefs = AppPreferences(defaults: defaults, manageSystemServices: false)
         #expect(HotKeyAction.configurableActions.count == 5)
-        #expect(HotKeyAction.quickOCR.displayTitle == "截图识字 / 翻译")
+        #expect(HotKeyAction.quickOCR.displayTitle == "截图识字")
         #expect(prefs.hotKeys[.captureArea]?.displayString == "⌃⌥⌘P")
         #expect(prefs.hotKeys[.quickOCR]?.displayString == "⌃⌥⌘O")
         #expect(prefs.hotKeys[.captureScrolling]?.displayString == "⌃⌥⌘L")
@@ -759,7 +759,7 @@ struct UIInvariantTests {
     }
 
     @Test
-    func freehandDwellSnapsSmartShapeWithTwoStepUndoAndCrossMerge() async throws {
+    func freehandDwellSnapsStraightLineOnlyWithTwoStepUndo() async throws {
         let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 400, height: 300), scale: 1))
         store.selectTool(.freehand)
         let engine = CanvasInteractionEngine(
@@ -770,7 +770,31 @@ struct UIInvariantTests {
         )
         engine.dwellDelay = .milliseconds(25)
 
-        // 1. Circle stroke dwell -> snaps to .ellipse with equal width/height -> 1st undo reverts to raw .freehand -> 2nd undo removes
+        // 1. Near-horizontal straight line dwell -> snaps to crisp 2-point horizontal line -> 1st undo reverts to raw points -> 2nd undo removes
+        engine.begin(at: CGPoint(x: 40, y: 100), in: store) { _ in }
+        for step in 1...12 {
+            let t = Double(step) / 12.0
+            engine.update(to: CGPoint(x: 40 + 180 * t, y: 100 + 3 * t), square: false, in: store)
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        engine.finish(in: store, isInlineTextActive: false)
+
+        #expect(store.document.annotations.count == 1)
+        let snappedLine = try #require(store.document.annotations.first)
+        #expect(snappedLine.kind == .freehand)
+        #expect(snappedLine.freehandStyle == .crispPolyline)
+        #expect(snappedLine.points.count == 2)
+        #expect(abs(snappedLine.points[0].y - snappedLine.points[1].y) < 1e-6)
+
+        store.undo()
+        #expect(store.document.annotations.count == 1)
+        #expect(store.document.annotations[0].freehandStyle == .smooth)
+        #expect(store.document.annotations[0].points.count > 2)
+
+        store.undo()
+        #expect(store.document.annotations.isEmpty)
+
+        // 2. Circle stroke no longer hijacks freehand into .ellipse
         let circlePts = (0...40).map { idx -> CGPoint in
             let theta = (Double(idx) / 40.0) * 2.0 * Double.pi
             return CGPoint(x: 150 + cos(theta) * 45, y: 150 + sin(theta) * 44)
@@ -781,46 +805,9 @@ struct UIInvariantTests {
         }
         try await Task.sleep(for: .milliseconds(80))
         engine.finish(in: store, isInlineTextActive: false)
-
-        #expect(store.document.annotations.count == 1)
-        let snappedCircle = try #require(store.document.annotations.first)
-        #expect(snappedCircle.kind == .ellipse)
-        #expect(abs(snappedCircle.bounds.width - snappedCircle.bounds.height) < 1e-6)
-
-        store.undo()
         #expect(store.document.annotations.count == 1)
         #expect(store.document.annotations[0].kind == .freehand)
-
-        store.undo()
-        #expect(store.document.annotations.isEmpty)
-
-        // 2. Two-stroke Cross (✕) merges previous stroke; 1st undo restores both raw strokes
-        let s1Start = CGPoint(x: 60, y: 60), s1End = CGPoint(x: 140, y: 140)
-        engine.begin(at: s1Start, in: store) { _ in }
-        for step in 1...10 {
-            let t = Double(step) / 10.0
-            engine.update(to: CGPoint(x: s1Start.x + (s1End.x - s1Start.x) * t, y: s1Start.y + (s1End.y - s1Start.y) * t), square: false, in: store)
-        }
-        engine.finish(in: store, isInlineTextActive: false)
-        #expect(store.document.annotations.count == 1)
-
-        let s2Start = CGPoint(x: 140, y: 60), s2End = CGPoint(x: 60, y: 140)
-        engine.begin(at: s2Start, in: store) { _ in }
-        for step in 1...10 {
-            let t = Double(step) / 10.0
-            engine.update(to: CGPoint(x: s2Start.x + (s2End.x - s2Start.x) * t, y: s2Start.y + (s2End.y - s2Start.y) * t), square: false, in: store)
-        }
-        try await Task.sleep(for: .milliseconds(80))
-        engine.finish(in: store, isInlineTextActive: false)
-
-        #expect(store.document.annotations.count == 1)
-        #expect(store.document.annotations[0].kind == .freehand)
-        #expect(store.document.annotations[0].extraStrokes.count == 1)
-        #expect(store.document.annotations[0].freehandStyle == .sculptedCross)
-        #expect(store.selectedID == store.document.annotations[0].id)
-
-        store.undo()
-        #expect(store.document.annotations.count == 2)
+        #expect(store.document.annotations[0].freehandStyle == .smooth)
     }
 
     @Test
@@ -857,24 +844,25 @@ struct UIInvariantTests {
         engine.finish(in: store, isInlineTextActive: false)
         #expect(store.document.annotations[0].bounds.width > curBounds.width + 30)
 
-        // 4. Draw a rectangle with dwell while in .freehand tool -> snaps to .rectangle and stays immediately selected
-        let rectPts: [CGPoint] = [
-            CGPoint(x: 200, y: 40), CGPoint(x: 320, y: 40),
-            CGPoint(x: 320, y: 120), CGPoint(x: 200, y: 120), CGPoint(x: 200, y: 40)
-        ]
-        engine.begin(at: rectPts[0], in: store) { _ in }
-        for idx in 0..<(rectPts.count - 1) {
-            let a = rectPts[idx], b = rectPts[idx + 1]
-            for step in 1...6 {
-                let t = Double(step) / 6.0
-                engine.update(to: CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t), square: false, in: store)
-            }
+        // 4. Draw a straight line with dwell while in .freehand tool -> snaps to crisp line and stays immediately selected
+        engine.begin(at: CGPoint(x: 200, y: 40), in: store) { _ in }
+        for step in 1...10 {
+            let t = Double(step) / 10.0
+            engine.update(to: CGPoint(x: 200 + 120 * t, y: 40), square: false, in: store)
         }
         try await Task.sleep(for: .milliseconds(80))
         engine.finish(in: store, isInlineTextActive: false)
         #expect(store.document.annotations.count == 2)
-        #expect(store.document.annotations[1].kind == .rectangle)
+        #expect(store.document.annotations[1].kind == .freehand)
+        #expect(store.document.annotations[1].freehandStyle == .crispPolyline)
         #expect(store.selectedID == store.document.annotations[1].id)
+
+        // 5. Highlighter tool isolates its own default width (22pt) and color from freehand (4pt)
+        let freehandWidth = store.lineWidth
+        store.selectTool(.highlighter)
+        #expect(abs(store.lineWidth - 22.0) < 1e-6)
+        store.selectTool(.freehand)
+        #expect(abs(store.lineWidth - freehandWidth) < 1e-6)
     }
 
     @Test

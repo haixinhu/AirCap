@@ -122,22 +122,22 @@ public enum AnnotationRenderer {
     }
 
     public static func contrastHaloStyle(for color: RGBAColor, zoom: Double, textSize: Double? = nil) -> ContrastHaloStyle {
-        let isVeryLightInk = relativeLuminance(of: color) > 0.78
+        let isUltraLightInk = relativeLuminance(of: color) > 0.85
         let strokeWidth: Double
-        if let textSize {
-            strokeWidth = max(0.75, min(1.25, textSize * 0.045)) * zoom
+        if isUltraLightInk {
+            strokeWidth = textSize != nil ? max(0.55, min(0.85, (textSize ?? 24) * 0.03)) * zoom : max(0.6, 0.7 * zoom)
         } else {
-            strokeWidth = max(0.85, 1.0 * zoom)
+            strokeWidth = 0.0
         }
-        let strokeColor = isVeryLightInk
-            ? RGBAColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.24)
-            : RGBAColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.86)
+        let strokeColor = isUltraLightInk
+            ? RGBAColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.18)
+            : RGBAColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0)
         return ContrastHaloStyle(
             strokeWidth: strokeWidth,
             strokeColor: strokeColor,
-            shadowBlur: max(2.0, 4.0 * zoom),
-            shadowOffsetY: -max(0.75, 1.25 * zoom),
-            shadowOpacity: isVeryLightInk ? 0.30 : 0.24
+            shadowBlur: max(6.0, 10.0 * zoom),
+            shadowOffsetY: -max(2.0, 3.0 * zoom),
+            shadowOpacity: isUltraLightInk ? 0.22 : 0.14
         )
     }
 
@@ -249,12 +249,17 @@ public enum AnnotationRenderer {
             drawSpotlightVeil(plan.spotlights, canvasRect: rect, visibleRect: visibleRect, zoom: zoom)
         }
 
-        // Z = 2: Base highlights & shapes (rectangle, ellipse, magnifier, smooth freehand)
+        // Z = 2a: Text highlighters (multiply blend, beneath shapes and text)
+        for highlighter in plan.highlighters {
+            drawHighlighter(highlighter, canvasRect: rect, zoom: zoom)
+        }
+
+        // Z = 2b: Base shapes & magnifier (rectangle, ellipse, magnifier, smooth freehand)
         for annotation in plan.baseAnnotations {
             draw(annotation, document: document, activeBlurs: plan.activeBlurs, imageFingerprint: imageFingerprint, canvasRect: rect, zoom: zoom)
         }
 
-        // Z = 3: Action & callouts (arrow, crisp recognized lines/checkmarks/crosses)
+        // Z = 3: Action & callouts (arrow, crisp recognized lines)
         for annotation in plan.callouts {
             draw(annotation, document: document, activeBlurs: plan.activeBlurs, imageFingerprint: imageFingerprint, canvasRect: rect, zoom: zoom)
         }
@@ -269,10 +274,10 @@ public enum AnnotationRenderer {
             let selRect = appRect(selected.visualBounds, canvasRect: rect, zoom: zoom)
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(rect: visibleRect ?? rect).addClip()
-            NSColor.controlAccentColor.setStroke()
-            let path = NSBezierPath(rect: selRect)
-            path.lineWidth = 1.5
-            path.setLineDash([5, 4], count: 2, phase: 0)
+            NSColor.controlAccentColor.withAlphaComponent(0.75).setStroke()
+            let path = NSBezierPath(roundedRect: selRect, xRadius: 4, yRadius: 4)
+            path.lineWidth = 1.0
+            path.setLineDash([4, 3], count: 2, phase: 0)
             path.stroke()
             NSGraphicsContext.restoreGraphicsState()
         }
@@ -341,14 +346,32 @@ public enum AnnotationRenderer {
             path.close()
             drawFilledWithContrastHalo(path, color: annotation.color, zoom: zoom, lineJoin: .round)
 
-        case .rectangle, .ellipse:
+        case .rectangle:
             let r = appRect(annotation.bounds, canvasRect: canvasRect, zoom: zoom)
-            let path = annotation.kind == .rectangle ? NSBezierPath(rect: r) : NSBezierPath(ovalIn: r)
-            let join: NSBezierPath.LineJoinStyle = annotation.kind == .rectangle ? .miter : .round
+            let cr = min(max(4.0, annotation.lineWidth * 1.4) * zoom, min(r.width, r.height) * 0.25)
+            let path = NSBezierPath(roundedRect: r, xRadius: cr, yRadius: cr)
             if annotation.isFilled {
-                drawFilledWithContrastHalo(path, color: annotation.color, zoom: zoom, lineJoin: join)
+                drawFilledWithContrastHalo(path, color: annotation.color, zoom: zoom, lineJoin: .round)
+                let borderInset = max(0.5, 0.5 * zoom)
+                let innerRect = r.insetBy(dx: borderInset, dy: borderInset)
+                if innerRect.width > 4, innerRect.height > 4 {
+                    let isLightFill = prefersDarkForeground(on: annotation.color)
+                    let innerPath = NSBezierPath(roundedRect: innerRect, xRadius: max(0, cr - borderInset), yRadius: max(0, cr - borderInset))
+                    (isLightFill ? NSColor.black.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.22)).setStroke()
+                    innerPath.lineWidth = max(0.75, 0.75 * zoom)
+                    innerPath.stroke()
+                }
             } else {
-                drawStrokedWithContrastHalo(path, lineWidth: annotation.lineWidth * zoom, color: annotation.color, zoom: zoom, lineCap: .butt, lineJoin: join)
+                drawStrokedWithContrastHalo(path, lineWidth: annotation.lineWidth * zoom, color: annotation.color, zoom: zoom, lineCap: .round, lineJoin: .round)
+            }
+
+        case .ellipse:
+            let r = appRect(annotation.bounds, canvasRect: canvasRect, zoom: zoom)
+            let path = NSBezierPath(ovalIn: r)
+            if annotation.isFilled {
+                drawFilledWithContrastHalo(path, color: annotation.color, zoom: zoom, lineJoin: .round)
+            } else {
+                drawStrokedWithContrastHalo(path, lineWidth: annotation.lineWidth * zoom, color: annotation.color, zoom: zoom, lineCap: .round, lineJoin: .round)
             }
 
         case .text:
@@ -358,10 +381,10 @@ public enum AnnotationRenderer {
             if annotation.textBackground != nil {
                 let pad = annotation.textPillPadding
                 let pillRect = rect.insetBy(dx: -pad.width * zoom, dy: -pad.height * zoom)
-                let radius = min(10.0 * zoom, pillRect.height * 0.38)
+                let radius = min(11.0 * zoom, pillRect.height * 0.40)
                 let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: radius, yRadius: radius)
-                withShadow(blur: max(3.0, 6.0 * zoom), offsetY: -2.0 * zoom, opacity: 0.22) {
-                    nsColor(from: annotation.color).withAlphaComponent(0.94).setFill()
+                withDualShadow(zoom: zoom) {
+                    nsColor(from: annotation.color).withAlphaComponent(0.96).setFill()
                     pillPath.fill()
                 }
                 let isLightPill = prefersDarkForeground(on: annotation.color)
@@ -369,8 +392,8 @@ public enum AnnotationRenderer {
                 let innerRect = pillRect.insetBy(dx: borderInset, dy: borderInset)
                 if innerRect.width > 2, innerRect.height > 2 {
                     let innerPath = NSBezierPath(roundedRect: innerRect, xRadius: max(0, radius - borderInset), yRadius: max(0, radius - borderInset))
-                    (isLightPill ? NSColor.black.withAlphaComponent(0.10) : NSColor.white.withAlphaComponent(0.28)).setStroke()
-                    innerPath.lineWidth = max(1.0, zoom)
+                    (isLightPill ? NSColor.black.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.22)).setStroke()
+                    innerPath.lineWidth = max(0.75, 0.75 * zoom)
                     innerPath.stroke()
                 }
                 let attrs: [NSAttributedString.Key: Any] = [
@@ -382,77 +405,39 @@ public enum AnnotationRenderer {
                 nsString.draw(in: centered, withAttributes: attrs)
             } else {
                 let halo = contrastHaloStyle(for: annotation.color, zoom: zoom, textSize: annotation.textSize)
-                let strokeWidthPercent = (halo.strokeWidth * 2.0) / max(1.0, font.pointSize) * 100.0
-                withShadow(blur: halo.shadowBlur, offsetY: halo.shadowOffsetY, opacity: halo.shadowOpacity) {
-                    if let cg = NSGraphicsContext.current?.cgContext {
-                        cg.setLineJoin(.round)
-                        cg.setLineCap(.round)
+                if halo.strokeWidth > 0 {
+                    let strokeWidthPercent = (halo.strokeWidth * 2.0) / max(1.0, font.pointSize) * 100.0
+                    withShadow(blur: halo.shadowBlur, offsetY: halo.shadowOffsetY, opacity: halo.shadowOpacity) {
+                        if let cg = NSGraphicsContext.current?.cgContext {
+                            cg.setLineJoin(.round)
+                            cg.setLineCap(.round)
+                        }
+                        nsString.draw(in: rect, withAttributes: [
+                            .font: font,
+                            .strokeColor: nsColor(from: halo.strokeColor),
+                            .strokeWidth: strokeWidthPercent
+                        ])
                     }
-                    nsString.draw(in: rect, withAttributes: [
-                        .font: font,
-                        .strokeColor: nsColor(from: halo.strokeColor),
-                        .strokeWidth: strokeWidthPercent
-                    ])
+                    nsString.draw(in: rect, withAttributes: [.font: font, .foregroundColor: color])
+                } else {
+                    withDualShadow(zoom: zoom) {
+                        nsString.draw(in: rect, withAttributes: [.font: font, .foregroundColor: color])
+                    }
                 }
-                nsString.draw(in: rect, withAttributes: [.font: font, .foregroundColor: color])
             }
 
         case .counter:
             drawCounter(annotation, canvasRect: canvasRect, zoom: zoom)
         case .blur:
             drawBlur(annotation, document: document, imageFingerprint: imageFingerprint, canvasRect: canvasRect, zoom: zoom)
+        case .highlighter:
+            drawHighlighter(annotation, canvasRect: canvasRect, zoom: zoom)
         case .freehand:
             let allStrokes = ([annotation.points] + annotation.extraStrokes).filter { !$0.isEmpty }
             guard !allStrokes.isEmpty else { return }
+            let path = NSBezierPath()
             switch annotation.freehandStyle {
-            case .sculptedCross:
-                var armPaths: [NSBezierPath] = []
-                for (armIndex, stroke) in allStrokes.enumerated() where stroke.count >= 2 {
-                    let a = appPoint(stroke[0], canvasRect: canvasRect, zoom: zoom)
-                    let b = appPoint(stroke[stroke.count - 1], canvasRect: canvasRect, zoom: zoom)
-                    let length = hypot(b.x - a.x, b.y - a.y)
-                    guard length >= 1.0 else { continue }
-                    let nx = -(b.y - a.y) / length
-                    let ny = (b.x - a.x) / length
-                    let sign = armIndex % 2 == 0 ? 1.0 : -1.0
-                    let mid = CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
-                    let ctrl = CGPoint(x: mid.x + nx * length * 0.018 * sign, y: mid.y + ny * length * 0.018 * sign)
-                    let centerHalf = min(length * 0.085, max(1.3, annotation.lineWidth * zoom * 0.56))
-                    let endHalf = centerHalf * 0.52
-                    if let contour = ArrowGeometry.taperedBrushContour(
-                        start: a,
-                        controlPoint: ctrl,
-                        end: b,
-                        centerHalfWidth: centerHalf,
-                        endHalfWidth: endHalf,
-                        samples: 20
-                    ), let first = contour.first {
-                        let p = NSBezierPath()
-                        p.move(to: first)
-                        for pt in contour.dropFirst() { p.line(to: pt) }
-                        p.close()
-                        armPaths.append(p)
-                    }
-                }
-                guard !armPaths.isEmpty else { return }
-                let halo = contrastHaloStyle(for: annotation.color, zoom: zoom)
-                withShadow(blur: halo.shadowBlur, offsetY: halo.shadowOffsetY, opacity: halo.shadowOpacity) {
-                    nsColor(from: halo.strokeColor).setStroke()
-                    for arm in armPaths {
-                        if let haloArm = arm.copy() as? NSBezierPath {
-                            haloArm.lineWidth = halo.strokeWidth * 2.0
-                            haloArm.lineJoinStyle = .round
-                            haloArm.lineCapStyle = .round
-                            haloArm.stroke()
-                        }
-                    }
-                }
-                color.setFill()
-                for arm in armPaths {
-                    arm.fill()
-                }
             case .crispPolyline:
-                let path = NSBezierPath()
                 for stroke in allStrokes {
                     let p0 = appPoint(stroke[0], canvasRect: canvasRect, zoom: zoom)
                     path.move(to: p0)
@@ -464,15 +449,13 @@ public enum AnnotationRenderer {
                         }
                     }
                 }
-                drawStrokedWithContrastHalo(path, lineWidth: annotation.lineWidth * zoom, color: annotation.color, zoom: zoom, lineCap: .round, lineJoin: .round)
             case .smooth:
-                let path = NSBezierPath()
                 for stroke in allStrokes {
                     let viewPts = stroke.map { appPoint($0, canvasRect: canvasRect, zoom: zoom) }
                     appendSmoothQuadraticBezier(viewPts, to: path)
                 }
-                drawStrokedWithContrastHalo(path, lineWidth: annotation.lineWidth * zoom, color: annotation.color, zoom: zoom, lineCap: .round, lineJoin: .round)
             }
+            drawStrokedWithContrastHalo(path, lineWidth: annotation.lineWidth * zoom, color: annotation.color, zoom: zoom, lineCap: .round, lineJoin: .round)
         case .magnifier:
             drawMagnifier(annotation, document: document, activeBlurs: activeBlurs, imageFingerprint: imageFingerprint, canvasRect: canvasRect, zoom: zoom)
         case .spotlight:
@@ -519,20 +502,30 @@ public enum AnnotationRenderer {
         let circle = NSBezierPath(ovalIn: circleRect)
         let halo = contrastHaloStyle(for: annotation.color, zoom: zoom)
         let isLight = prefersDarkForeground(on: annotation.color)
-        let rimWidth = max(1.25, 1.5 * zoom)
 
-        withShadow(blur: max(2.5, 4.5 * zoom), offsetY: -max(0.85, 1.35 * zoom), opacity: isLight ? 0.30 : 0.26) {
-            let haloCircle = NSBezierPath(ovalIn: circleRect)
-            haloCircle.lineWidth = rimWidth * 2.0
-            nsColor(from: halo.strokeColor).setStroke()
-            haloCircle.stroke()
+        if halo.strokeWidth > 0 {
+            withShadow(blur: halo.shadowBlur, offsetY: halo.shadowOffsetY, opacity: halo.shadowOpacity) {
+                let haloCircle = NSBezierPath(ovalIn: circleRect)
+                haloCircle.lineWidth = halo.strokeWidth * 2.0
+                nsColor(from: halo.strokeColor).setStroke()
+                haloCircle.stroke()
+            }
+            nsColor(from: annotation.color).setFill()
+            circle.fill()
+        } else {
+            withDualShadow(zoom: zoom) {
+                nsColor(from: annotation.color).setFill()
+                circle.fill()
+            }
         }
-        nsColor(from: annotation.color).setFill()
-        circle.fill()
-        if isLight && relativeLuminance(of: annotation.color) <= 0.78 {
-            NSColor.black.withAlphaComponent(0.12).setStroke()
-            circle.lineWidth = max(0.75, 0.9 * zoom)
-            circle.stroke()
+
+        let inset = max(0.5, 0.5 * zoom)
+        let innerRect = circleRect.insetBy(dx: inset, dy: inset)
+        if innerRect.width > 4, innerRect.height > 4 {
+            let innerCircle = NSBezierPath(ovalIn: innerRect)
+            (isLight ? NSColor.black.withAlphaComponent(0.10) : NSColor.white.withAlphaComponent(0.24)).setStroke()
+            innerCircle.lineWidth = max(0.75, 0.75 * zoom)
+            innerCircle.stroke()
         }
 
         let label = "\(annotation.counterNumber)" as NSString
@@ -545,6 +538,46 @@ public enum AnnotationRenderer {
         ]
         let textSize = label.size(withAttributes: attrs)
         label.draw(in: NSRect(x: circleRect.minX, y: circleRect.midY - textSize.height / 2, width: circleRect.width, height: textSize.height), withAttributes: attrs)
+    }
+
+    private static func drawHighlighter(_ annotation: Annotation, canvasRect: NSRect, zoom: Double) {
+        let allStrokes = ([annotation.points] + annotation.extraStrokes).filter { !$0.isEmpty }
+        guard !allStrokes.isEmpty, let cg = NSGraphicsContext.current?.cgContext else { return }
+
+        let path = NSBezierPath()
+        switch annotation.freehandStyle {
+        case .crispPolyline:
+            for stroke in allStrokes {
+                let p0 = appPoint(stroke[0], canvasRect: canvasRect, zoom: zoom)
+                path.move(to: p0)
+                if stroke.count == 1 {
+                    path.line(to: p0)
+                } else {
+                    for pt in stroke.dropFirst() {
+                        path.line(to: appPoint(pt, canvasRect: canvasRect, zoom: zoom))
+                    }
+                }
+            }
+            path.lineCapStyle = .butt
+            path.lineJoinStyle = .miter
+        case .smooth:
+            for stroke in allStrokes {
+                let viewPts = stroke.map { appPoint($0, canvasRect: canvasRect, zoom: zoom) }
+                appendSmoothQuadraticBezier(viewPts, to: path)
+            }
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+        }
+        path.lineWidth = annotation.lineWidth * zoom
+
+        cg.saveGState()
+        cg.setBlendMode(.multiply)
+        cg.setAlpha(0.46)
+        cg.beginTransparencyLayer(auxiliaryInfo: nil)
+        nsColor(from: annotation.color).withAlphaComponent(1.0).setStroke()
+        path.stroke()
+        cg.endTransparencyLayer()
+        cg.restoreGState()
     }
 
     private static func blurPixelRectAndImage(
@@ -824,18 +857,25 @@ public enum AnnotationRenderer {
         lineJoin: NSBezierPath.LineJoinStyle = .round
     ) {
         let halo = contrastHaloStyle(for: color, zoom: zoom)
-        withShadow(blur: halo.shadowBlur, offsetY: halo.shadowOffsetY, opacity: halo.shadowOpacity) {
-            if let haloPath = path.copy() as? NSBezierPath {
-                haloPath.lineWidth = halo.strokeWidth * 2.0
-                haloPath.lineJoinStyle = lineJoin
-                haloPath.lineCapStyle = .round
-                haloPath.miterLimit = 2.5
-                nsColor(from: halo.strokeColor).setStroke()
-                haloPath.stroke()
+        if halo.strokeWidth > 0 {
+            withShadow(blur: halo.shadowBlur, offsetY: halo.shadowOffsetY, opacity: halo.shadowOpacity) {
+                if let haloPath = path.copy() as? NSBezierPath {
+                    haloPath.lineWidth = halo.strokeWidth * 2.0
+                    haloPath.lineJoinStyle = lineJoin
+                    haloPath.lineCapStyle = .round
+                    haloPath.miterLimit = 2.5
+                    nsColor(from: halo.strokeColor).setStroke()
+                    haloPath.stroke()
+                }
+            }
+            nsColor(from: color).setFill()
+            path.fill()
+        } else {
+            withDualShadow(zoom: zoom) {
+                nsColor(from: color).setFill()
+                path.fill()
             }
         }
-        nsColor(from: color).setFill()
-        path.fill()
     }
 
     private static func drawStrokedWithContrastHalo(
@@ -847,21 +887,34 @@ public enum AnnotationRenderer {
         lineJoin: NSBezierPath.LineJoinStyle = .round
     ) {
         let halo = contrastHaloStyle(for: color, zoom: zoom)
-        withShadow(blur: halo.shadowBlur, offsetY: halo.shadowOffsetY, opacity: halo.shadowOpacity) {
-            if let haloPath = path.copy() as? NSBezierPath {
-                haloPath.lineWidth = lineWidth + halo.strokeWidth * 2.0
-                haloPath.lineCapStyle = lineCap
-                haloPath.lineJoinStyle = lineJoin
-                haloPath.miterLimit = 4.0
-                nsColor(from: halo.strokeColor).setStroke()
-                haloPath.stroke()
-            }
-        }
         path.lineWidth = lineWidth
         path.lineCapStyle = lineCap
         path.lineJoinStyle = lineJoin
-        nsColor(from: color).setStroke()
-        path.stroke()
+        if halo.strokeWidth > 0 {
+            withShadow(blur: halo.shadowBlur, offsetY: halo.shadowOffsetY, opacity: halo.shadowOpacity) {
+                if let haloPath = path.copy() as? NSBezierPath {
+                    haloPath.lineWidth = lineWidth + halo.strokeWidth * 2.0
+                    haloPath.lineCapStyle = lineCap
+                    haloPath.lineJoinStyle = lineJoin
+                    haloPath.miterLimit = 4.0
+                    nsColor(from: halo.strokeColor).setStroke()
+                    haloPath.stroke()
+                }
+            }
+            nsColor(from: color).setStroke()
+            path.stroke()
+        } else {
+            withDualShadow(zoom: zoom) {
+                nsColor(from: color).setStroke()
+                path.stroke()
+            }
+        }
+    }
+
+    private static func withDualShadow(zoom: Double, _ draw: () -> Void) {
+        withShadow(blur: max(6.0, 10.0 * zoom), offsetY: -max(2.0, 3.0 * zoom), opacity: 0.14) {
+            withShadow(blur: max(2.0, 2.5 * zoom), offsetY: -max(0.75, 1.0 * zoom), opacity: 0.16, draw)
+        }
     }
 
     private static func withShadow(blur: CGFloat, offsetY: CGFloat, opacity: CGFloat, _ draw: () -> Void) {

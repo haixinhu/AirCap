@@ -24,7 +24,7 @@ struct EditorView: View {
     @State private var copyFeedback = false
     @State private var feedbackTask: Task<Void, Never>?
 
-    private static let primaryDrawTools: [EditorTool] = [.select, .rectangle, .ellipse, .arrow, .counter, .text, .freehand]
+    private static let primaryDrawTools: [EditorTool] = [.select, .rectangle, .ellipse, .arrow, .counter, .text, .freehand, .highlighter]
     private static let effectTools: [EditorTool] = [.blur, .magnifier, .spotlight]
     private static let zoomPresets: [Double] = [0.5, 1.0, 1.5, 2.0, 3.0]
 
@@ -69,9 +69,13 @@ struct EditorView: View {
             }
             ToolbarSpacer(.fixed, placement: .principal)
             ToolbarItemGroup(placement: .principal) {
-                Toggle(isOn: Binding(get: { store.isIntelligenceActive }, set: { v in withAnimation(motionAnimation) { store.setIntelligenceActive(v) } })) {
-                    Label("文字与翻译", systemImage: "text.viewfinder")
-                }.help("实况选字与原图翻译（默认进入原文选字）")
+                Toggle(isOn: Binding(
+                    get: { store.isTranslationActive },
+                    set: { v in withAnimation(motionAnimation) { store.setTranslationActive(v) } }
+                )) {
+                    Label("翻译", systemImage: "translate")
+                }
+                .help("在原图上离线翻译（未选标注工具时鼠标可直接拖选原文）")
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button { Task { await captureStore.pinCurrentImage() } } label: { Label("置顶贴图", systemImage: "pin") }.disabled(!captureStore.canPerformOutput).help("置顶贴图")
@@ -104,7 +108,7 @@ struct EditorView: View {
     @ViewBuilder
     private func toolToggle(for tool: EditorTool) -> some View {
         Toggle(isOn: Binding(
-            get: { !store.isBackdropPanelActive && !store.isLiveTextActive && !store.isTranslationActive && store.tool == tool },
+            get: { !store.isBackdropPanelActive && !store.isTranslationActive && store.tool == tool },
             set: { if $0 { withAnimation(motionAnimation) { store.selectTool(tool) } } }
         )) { Label(tool.title, systemImage: tool.symbolName) }.help(tool.title)
     }
@@ -122,7 +126,7 @@ struct EditorView: View {
 
     @ViewBuilder
     private func floatingPill<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        FloatingToolbar(spacing: 10, horizontalPadding: 12, verticalPadding: 6) {
+        FloatingToolbar(spacing: 10, horizontalPadding: 12, verticalPadding: 6, shape: .capsule) {
             content()
         }
         .transition(pillTransition)
@@ -130,35 +134,29 @@ struct EditorView: View {
 
     @ViewBuilder
     private var secondaryTopPills: some View {
-        VStack(spacing: 6) {
-            if copyFeedback {
-                floatingPill {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                    Text("已复制到剪贴板").font(.caption.weight(.medium))
+        GlassEffectContainer(spacing: 8) {
+            VStack(spacing: 6) {
+                if copyFeedback {
+                    floatingPill {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                        Text("已复制到剪贴板").font(.caption.weight(.medium))
+                    }
                 }
-            }
-            if store.pendingCrop != nil {
-                floatingPill {
-                    Image(systemName: "crop").foregroundStyle(Color.accentColor)
-                    Text("已框选裁剪区域").font(.caption.weight(.medium))
-                    FloatingToolbarButton(title: "取消", help: "取消裁剪", horizontalPadding: 8, fontSize: 11.5) {
-                        store.pendingCrop = nil
-                    }
-                    FloatingToolbarButton(title: "应用裁剪", help: "应用裁剪", isProminent: true, horizontalPadding: 10, fontSize: 11.5) {
-                        store.applyCrop()
-                    }
-                    if store.canResetCrop {
-                        FloatingToolbarButton(title: "恢复原图", help: "恢复原图", horizontalPadding: 8, fontSize: 11.5) {
-                            store.resetCrop()
+                if store.pendingCrop != nil {
+                    floatingPill {
+                        Image(systemName: "crop").foregroundStyle(Color.accentColor)
+                        Text("已框选裁剪区域").font(.caption.weight(.medium))
+                        Button("取消") { store.pendingCrop = nil }.buttonStyle(.glass).controlSize(.small)
+                        Button("应用裁剪") { store.applyCrop() }.buttonStyle(.glassProminent).controlSize(.small)
+                        if store.canResetCrop {
+                            Button("恢复原图") { store.resetCrop() }.buttonStyle(.glass).controlSize(.small)
                         }
                     }
-                }
-            } else if store.tool == .crop && store.canResetCrop {
-                floatingPill {
-                    Image(systemName: "crop").foregroundStyle(Color.accentColor)
-                    Text("已裁剪图像").font(.caption.weight(.medium))
-                    FloatingToolbarButton(title: "恢复原图", help: "恢复原图", horizontalPadding: 8, fontSize: 11.5) {
-                        store.resetCrop()
+                } else if store.tool == .crop && store.canResetCrop {
+                    floatingPill {
+                        Image(systemName: "crop").foregroundStyle(Color.accentColor)
+                        Text("已裁剪图像").font(.caption.weight(.medium))
+                        Button("恢复原图") { store.resetCrop() }.buttonStyle(.glass).controlSize(.small)
                     }
                 }
             }
@@ -189,13 +187,16 @@ struct EditorView: View {
                 }.padding(.horizontal, 14)
 
                 Group {
-                    if store.isIntelligenceActive {
+                    if store.isTranslationActive {
                         ImageIntelligenceActionBar(
-                            store: store.translationStore, isTranslationMode: store.isTranslationActive, isAnalyzingLiveText: store.isLiveTextAnalyzing,
-                            onToggleTranslation: { withAnimation(motionAnimation) { store.toggleTranslationInIntelligenceMode() } },
+                            store: store.translationStore,
+                            isTranslationMode: true,
+                            isAnalyzingLiveText: store.isLiveTextAnalyzing,
+                            onToggleTranslation: { withAnimation(motionAnimation) { store.setTranslationActive(false) } },
                             onCopyFullText: { Task { await store.translationStore.copyFullSourceText(from: store.document.image) } },
                             onSelectDirection: { dir in Task { await store.translationStore.setDirection(dir, image: store.document.image) } },
-                            onDownloadLanguagePack: { Task { await store.translationStore.prepareTranslationDownload(image: store.document.image) } }
+                            onDownloadLanguagePack: { Task { await store.translationStore.prepareTranslationDownload(image: store.document.image) } },
+                            onClose: { withAnimation(motionAnimation) { store.setTranslationActive(false) } }
                         )
                     } else if store.isBackdropPanelActive && store.document.backdrop != nil { backdropControls }
                     else if let kind = AnnotationContextKind.resolve(for: store) { AnnotationAttributesBar(store: store, kind: kind, compact: false) }

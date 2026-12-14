@@ -13,7 +13,7 @@ public struct RGBAColor: Sendable, Equatable {
 }
 
 public enum AnnotationKind: String, Sendable, CaseIterable {
-    case arrow, rectangle, ellipse, text, counter, blur, freehand, magnifier, spotlight
+    case arrow, rectangle, ellipse, text, counter, blur, freehand, highlighter, magnifier, spotlight
 
     public var isBackgroundEffect: Bool { self == .blur || self == .spotlight }
     public var supportsFill: Bool { self == .rectangle || self == .ellipse }
@@ -26,7 +26,6 @@ public enum EffectShape: String, Sendable, Equatable {
 public enum FreehandStrokeStyle: String, Sendable, Equatable {
     case smooth
     case crispPolyline
-    case sculptedCross
 }
 
 public enum AnnotationRenderLayer: Int, Sendable, Equatable, Comparable, CaseIterable {
@@ -45,6 +44,7 @@ public struct AnnotationRenderPlan: Sendable {
     public let activeBlurs: [Annotation]
     public let visibleBlurs: [Annotation]
     public let spotlights: [Annotation]
+    public let highlighters: [Annotation]
     public let baseAnnotations: [Annotation]
     public let callouts: [Annotation]
     public let privileged: [Annotation]
@@ -60,6 +60,7 @@ public struct AnnotationRenderPlan: Sendable {
         var activeBlurs: [Annotation] = []
         var visibleBlurs: [Annotation] = []
         var spotlights: [Annotation] = []
+        var highlighters: [Annotation] = []
         var baseAnnotations: [Annotation] = []
         var callouts: [Annotation] = []
         var privileged: [Annotation] = []
@@ -81,7 +82,11 @@ public struct AnnotationRenderPlan: Sendable {
                 spotlights.append(annotation)
             case .baseAnnotations:
                 if isVisible?(annotation) ?? true {
-                    baseAnnotations.append(annotation)
+                    if annotation.kind == .highlighter {
+                        highlighters.append(annotation)
+                    } else {
+                        baseAnnotations.append(annotation)
+                    }
                 }
             case .callouts:
                 if isVisible?(annotation) ?? true {
@@ -97,6 +102,7 @@ public struct AnnotationRenderPlan: Sendable {
         self.activeBlurs = activeBlurs
         self.visibleBlurs = visibleBlurs
         self.spotlights = spotlights
+        self.highlighters = highlighters
         self.baseAnnotations = baseAnnotations
         self.callouts = callouts
         self.privileged = privileged
@@ -104,7 +110,7 @@ public struct AnnotationRenderPlan: Sendable {
     }
 
     public var drawOrder: [Annotation] {
-        visibleBlurs + spotlights + baseAnnotations + callouts + privileged
+        visibleBlurs + spotlights + highlighters + baseAnnotations + callouts + privileged
     }
 
     public func hitTest(
@@ -113,8 +119,8 @@ public struct AnnotationRenderPlan: Sendable {
         excludeBackgroundEffects: Bool = false
     ) -> Annotation? {
         let layers: [[Annotation]] = excludeBackgroundEffects
-            ? [privileged, callouts, baseAnnotations]
-            : [privileged, callouts, baseAnnotations, spotlights, visibleBlurs]
+            ? [privileged, callouts, baseAnnotations, highlighters]
+            : [privileged, callouts, baseAnnotations, highlighters, spotlights, visibleBlurs]
         for layer in layers {
             for annotation in layer.reversed() {
                 if let kind, annotation.kind != kind {
@@ -148,14 +154,14 @@ public struct Annotation: Identifiable, Sendable, Equatable {
     /// Semantic Z-ordering layer (single source of truth for rendering & hit-testing):
     /// - 0 (`.blur`): Pixel redaction
     /// - 1 (`.spotlightVeil`): Merged union spotlight dimming veil
-    /// - 2 (`.baseAnnotations`): Base highlights & shapes (`.rectangle`, `.ellipse`, `.magnifier`, `.freehand(.smooth)`)
-    /// - 3 (`.callouts`): Action & callouts (`.arrow`, `.freehand(.crispPolyline/.sculptedCross)`)
+    /// - 2 (`.baseAnnotations`): Base highlights & shapes (`.highlighter`, `.rectangle`, `.ellipse`, `.magnifier`, `.freehand(.smooth)`)
+    /// - 3 (`.callouts`): Action & callouts (`.arrow`, `.freehand(.crispPolyline)`)
     /// - 4 (`.privileged`): Privileged information core (`.text`, `.counter`) — always on top
     public var renderLayer: AnnotationRenderLayer {
         switch kind {
         case .blur: .blur
         case .spotlight: .spotlightVeil
-        case .rectangle, .ellipse, .magnifier: .baseAnnotations
+        case .highlighter, .rectangle, .ellipse, .magnifier: .baseAnnotations
         case .freehand: freehandStyle == .smooth ? .baseAnnotations : .callouts
         case .arrow: .callouts
         case .text, .counter: .privileged
@@ -204,7 +210,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         var minY = min(start.y, end.y)
         var maxX = max(start.x, end.x)
         var maxY = max(start.y, end.y)
-        if kind == .freehand {
+        if kind == .freehand || kind == .highlighter {
             for pt in points {
                 minX = min(minX, pt.x)
                 minY = min(minY, pt.y)
@@ -225,10 +231,14 @@ public struct Annotation: Identifiable, Sendable, Equatable {
 
     public var textPillPadding: CGSize {
         guard kind == .text, textBackground != nil else { return .zero }
-        return CGSize(width: max(6.0, min(10.0, textSize * 0.25)), height: max(3.0, min(5.0, textSize * 0.12)))
+        return CGSize(width: max(8.0, min(14.0, textSize * 0.34)), height: max(4.0, min(7.0, textSize * 0.18)))
     }
 
     public var visualBounds: CGRect {
+        if kind == .highlighter {
+            let half = max(5.0, lineWidth * 0.5)
+            return bounds.insetBy(dx: -half, dy: -half)
+        }
         let pad = textPillPadding
         return (pad.width > 0 || pad.height > 0) ? bounds.insetBy(dx: -pad.width, dy: -pad.height) : bounds
     }
@@ -257,8 +267,8 @@ public struct Annotation: Identifiable, Sendable, Equatable {
             return outer <= 1.0 && (rx <= tol || ry <= tol || inner >= 1.0)
         case .counter:
             return hypot(point.x - bounds.midX, point.y - bounds.midY) <= max(bounds.width, bounds.height) / 2 + 6
-        case .freehand:
-            let tol = max(8, lineWidth + 4)
+        case .freehand, .highlighter:
+            let tol = kind == .highlighter ? max(8, lineWidth * 0.5 + 4) : max(8, lineWidth + 4)
             let hitStroke: ([CGPoint]) -> Bool = { stroke in
                 guard !stroke.isEmpty else { return false }
                 if stroke.count == 1 { return hypot(point.x - stroke[0].x, point.y - stroke[0].y) <= tol }

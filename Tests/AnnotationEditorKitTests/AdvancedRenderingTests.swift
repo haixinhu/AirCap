@@ -214,55 +214,47 @@ func adaptiveContrastHaloSeparatesSameColorAnnotationsFromBackground() async thr
     let arrowImg = try await AnnotationRenderer.renderOffscreen(document: arrowDoc)
     let arrowBytes = try #require(CFDataGetBytePtr(try #require(arrowImg.dataProvider?.data)))
     let bpr = arrowImg.bytesPerRow
-    // Scan vertically at x = 220px (logical x = 110pt) across y = 100..140px (logical y = 50..70pt)
-    var maxHaloGreen = UInt8(0)
-    var maxHaloBlue = UInt8(0)
-    for py in 100...140 {
+    // Scan vertically at x = 220px (logical x = 110pt) across y = 100..155px -> soft dual shadow separates silhouette without sticker white halo
+    var arrowHasSoftShadow = false
+    for py in 120...155 {
         let off = py * bpr + 220 * 4
-        maxHaloGreen = max(maxHaloGreen, arrowBytes[off + 1])
-        maxHaloBlue = max(maxHaloBlue, arrowBytes[off + 2])
+        if arrowBytes[off] < 235 {
+            arrowHasSoftShadow = true
+            break
+        }
     }
-    #expect(maxHaloGreen > 120)
-    #expect(maxHaloBlue > 120)
+    #expect(arrowHasSoftShadow)
 
-    // 2. Red hollow rectangle & red plain text on identical solid red background
+    // 2. Rounded rectangle + dark plain text on red base: no forced white sticker outline
     let rectAndTextDoc = AnnotationDocument(
         image: redBase,
         scale: 2,
         annotations: [
             Annotation(kind: .rectangle, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 90, y: 70), color: .red, lineWidth: 4),
-            Annotation(kind: .text, start: CGPoint(x: 105, y: 24), end: CGPoint(x: 190, y: 64), color: .red, text: "HELLO", textSize: 22)
+            Annotation(kind: .text, start: CGPoint(x: 105, y: 24), end: CGPoint(x: 190, y: 64), color: RGBAColor(red: 0.1, green: 0.1, blue: 0.1), text: "HELLO", textSize: 22)
         ]
     )
     let rtImg = try await AnnotationRenderer.renderOffscreen(document: rectAndTextDoc)
     let rtBytes = try #require(CFDataGetBytePtr(try #require(rtImg.dataProvider?.data)))
     let rtBpr = rtImg.bytesPerRow
+    #expect(AnnotationRenderer.contrastHaloStyle(for: .red, zoom: 1.0).strokeWidth == 0)
 
-    var rectHasBrightHalo = false
-    for py in 30...50 {
-        let off = py * rtBpr + 110 * 4
-        if rtBytes[off + 1] > 110 && rtBytes[off + 2] > 110 {
-            rectHasBrightHalo = true
-            break
-        }
-    }
-    #expect(rectHasBrightHalo)
-
-    var textHasBrightHalo = false
-    for py in 48...120 {
-        for px in 210...370 {
+    var sawDarkText = false
+    for py in 55...105 {
+        for px in 215...350 {
             let off = py * rtBpr + px * 4
-            if rtBytes[off + 1] > 110 && rtBytes[off + 2] > 110 {
-                textHasBrightHalo = true
+            if rtBytes[off] < 80 && rtBytes[off + 1] < 80 {
+                sawDarkText = true
                 break
             }
         }
-        if textHasBrightHalo { break }
+        if sawDarkText { break }
     }
-    #expect(textHasBrightHalo)
+    #expect(sawDarkText)
 
     // 3. White arrow on pure white background -> adaptive dark hairline + soft drop shadow
     let white = RGBAColor(red: 1, green: 1, blue: 1)
+    #expect(AnnotationRenderer.contrastHaloStyle(for: white, zoom: 1.0).strokeWidth > 0)
     #expect(AnnotationRenderer.contrastHaloStyle(for: white, zoom: 1.0).strokeColor.red < 0.1)
 
     let whiteBase = try solidImage(width: 400, height: 240, color: .white)
@@ -308,7 +300,7 @@ func counterBadgeHaloSmoothBezierAndSculptedCrossRenderCleanly() async throws {
     let redCG = CGColor(srgbRed: RGBAColor.red.red, green: RGBAColor.red.green, blue: RGBAColor.red.blue, alpha: 1.0)
     let redBase = try solidImage(width: 400, height: 240, color: redCG)
 
-    // 1. Red counter badge on solid red background -> bright white halo rim separates badge
+    // 1. Red counter badge on solid red background -> soft dual drop shadow separates badge + crisp white digit inside
     let counterDoc = AnnotationDocument(
         image: redBase,
         scale: 2,
@@ -317,15 +309,32 @@ func counterBadgeHaloSmoothBezierAndSculptedCrossRenderCleanly() async throws {
     let counterImg = try await AnnotationRenderer.renderOffscreen(document: counterDoc)
     let cBytes = try #require(CFDataGetBytePtr(try #require(counterImg.dataProvider?.data)))
     let cBpr = counterImg.bytesPerRow
-    var counterHasHalo = false
-    for py in 72...152 {
+    var counterHasSoftShadow = false
+    var counterHasCrispDigit = false
+    let expectsDarkDigit = AnnotationRenderer.prefersDarkForeground(on: .red)
+    for py in 72...156 {
         let off = py * cBpr + 192 * 4
-        if cBytes[off + 1] > 120 && cBytes[off + 2] > 120 {
-            counterHasHalo = true
-            break
+        if cBytes[off] < 235 {
+            counterHasSoftShadow = true
         }
     }
-    #expect(counterHasHalo)
+    for py in 90...134 {
+        for px in 182...202 {
+            let off = py * cBpr + px * 4
+            if expectsDarkDigit {
+                if cBytes[off] < 40 && cBytes[off + 1] < 40 && cBytes[off + 2] < 40 {
+                    counterHasCrispDigit = true
+                    break
+                }
+            } else if cBytes[off + 1] > 180 && cBytes[off + 2] > 180 {
+                counterHasCrispDigit = true
+                break
+            }
+        }
+        if counterHasCrispDigit { break }
+    }
+    #expect(counterHasSoftShadow)
+    #expect(counterHasCrispDigit)
 
     // 2. White counter badge on pure white background -> adaptive darker perimeter shadow/halo
     let white = RGBAColor(red: 1, green: 1, blue: 1)
@@ -359,35 +368,6 @@ func counterBadgeHaloSmoothBezierAndSculptedCrossRenderCleanly() async throws {
     // At exact corner vertex (100, 20) -> pixel (200, 40), smoothed quadratic Bezier curves below it (stays white)
     let apexOff = 40 * smoothImg.bytesPerRow + 200 * 4
     #expect(sBytes[apexOff + 1] > 200)
-
-    // 4. Sculpted Bezier Cross (✕) on solid red background: center stays pure red (no white seam), outer rim has bright halo
-    let cross = Annotation(
-        kind: .freehand,
-        start: CGPoint(x: 60, y: 30),
-        end: CGPoint(x: 140, y: 110),
-        color: .red,
-        lineWidth: 5,
-        points: [CGPoint(x: 60, y: 30), CGPoint(x: 140, y: 110)],
-        extraStrokes: [[CGPoint(x: 140, y: 30), CGPoint(x: 60, y: 110)]],
-        freehandStyle: .sculptedCross
-    )
-    let crossImg = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(image: redBase, scale: 2, annotations: [cross]))
-    let xBytes = try #require(CFDataGetBytePtr(try #require(crossImg.dataProvider?.data)))
-    let xBpr = crossImg.bytesPerRow
-    // Center at (100, 70) -> pixel (200, 140) must remain pure red (no white seam!)
-    let centerOff = 140 * xBpr + 200 * 4
-    #expect(xBytes[centerOff] > 200 && xBytes[centerOff + 1] < 90)
-
-    // Outer edge of cross arm near (80, 50) -> pixel x=160, scan y=80..120 has bright white halo
-    var crossHasOuterHalo = false
-    for py in 80...120 {
-        let off = py * xBpr + 160 * 4
-        if xBytes[off + 1] > 120 && xBytes[off + 2] > 120 {
-            crossHasOuterHalo = true
-            break
-        }
-    }
-    #expect(crossHasOuterHalo)
 }
 
 @Test
@@ -695,6 +675,7 @@ func fiveLayerSemanticZOrderBoundariesAndForegroundHitTestIsolation() throws {
         .spotlight: .spotlightVeil,
         .rectangle: .baseAnnotations,
         .ellipse: .baseAnnotations,
+        .highlighter: .baseAnnotations,
         .magnifier: .baseAnnotations,
         .freehand: .baseAnnotations,
         .arrow: .callouts,
@@ -710,10 +691,8 @@ func fiveLayerSemanticZOrderBoundariesAndForegroundHitTestIsolation() throws {
 
     let smoothFreehand = Annotation(kind: .freehand, start: .zero, end: CGPoint(x: 40, y: 40), freehandStyle: .smooth)
     let crispFreehand = Annotation(kind: .freehand, start: .zero, end: CGPoint(x: 40, y: 40), freehandStyle: .crispPolyline)
-    let crossFreehand = Annotation(kind: .freehand, start: .zero, end: CGPoint(x: 40, y: 40), freehandStyle: .sculptedCross)
     #expect(smoothFreehand.renderLayer == .baseAnnotations && smoothFreehand.semanticZIndex == 2)
     #expect(crispFreehand.renderLayer == .callouts && crispFreehand.semanticZIndex == 3)
-    #expect(crossFreehand.renderLayer == .callouts && crossFreehand.semanticZIndex == 3)
 
     // 2. Unfilled rectangle & ellipse borders inside spotlight cutout are hit before spotlight
     let base = try solidImage(width: 240, height: 240, color: .white)

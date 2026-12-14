@@ -36,6 +36,10 @@ public final class CaptureStore: ObservableObject {
     typealias PasteboardCopyHandler = @MainActor (CGImage, Double) async throws -> Void
     typealias SaveImageHandler = @MainActor (CGImage, Double) async throws -> Void
     typealias PinImageHandler = @MainActor (CGImage, Double) async throws -> Void
+    typealias QuickRegionHandler = @MainActor () async throws -> CapturedImage
+    typealias QuickOCRHandler = @Sendable (CGImage) async throws -> String
+    typealias PasteboardTextCopyHandler = @MainActor (String) -> Void
+    typealias QuickToastHandler = @MainActor (String, Bool) -> Void
 
     private var captured: CapturedImage?
     private let preferences: AppPreferences
@@ -58,6 +62,19 @@ public final class CaptureStore: ObservableObject {
     }
     var saveImageHandler: SaveImageHandler?
     var pinImageHandler: PinImageHandler?
+    var quickRegionHandler: QuickRegionHandler?
+    var quickOCRHandler: QuickOCRHandler?
+    var pasteboardTextCopyHandler: PasteboardTextCopyHandler = { text in
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+    var quickToastHandler: QuickToastHandler = { message, isError in
+        QuickFeedbackToastPanel.show(
+            message: message,
+            symbol: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+            isError: isError
+        )
+    }
 
     @concurrent
     private static func compositeTranslationOffscreen(
@@ -81,6 +98,19 @@ public final class CaptureStore: ObservableObject {
         }
         saveImageHandler = nil
         pinImageHandler = nil
+        quickRegionHandler = nil
+        quickOCRHandler = nil
+        pasteboardTextCopyHandler = { text in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
+        quickToastHandler = { message, isError in
+            QuickFeedbackToastPanel.show(
+                message: message,
+                symbol: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                isError: isError
+            )
+        }
     }
 
     func resetSessionFlagForTesting() {
@@ -132,7 +162,7 @@ public final class CaptureStore: ObservableObject {
     private func performHotKeyAction(_ action: HotKeyAction) async {
         switch action {
         case .captureArea: await captureArea()
-        case .quickOCR: await captureQuickOCR(autoTranslate: false)
+        case .quickOCR: await captureQuickOCR()
         case .captureFullScreen: await captureFullScreen()
         case .captureWindow: await captureWindow()
         case .captureScrolling: await captureScrolling()
@@ -146,11 +176,54 @@ public final class CaptureStore: ObservableObject {
         }
     }
 
-    func captureQuickOCR(autoTranslate: Bool = false) async {
-        await runCaptureSession(prepareStatus: autoTranslate ? "请框选需要翻译的区域…" : "请框选需要识别文字的区域…", cancelStatus: "已取消截图识字", showMainWindowAfter: false) {
+    func captureQuickOCR() async {
+        if let quickRegionHandler {
+            guard !isCapturing else { return }
+            isCapturing = true
+            status = "请框选需要识别文字的区域…"
+            defer { isCapturing = false }
+            do {
+                let captured = try await quickRegionHandler()
+                await completeSilentQuickOCR(for: captured.image)
+            } catch CaptureError.cancelled {
+                status = "已取消截图识字"
+            } catch {
+                status = error.localizedDescription
+                quickToastHandler("识字失败：\(error.localizedDescription)", true)
+            }
+            return
+        }
+
+        await runCaptureSession(prepareStatus: "请框选需要识别文字的区域…", cancelStatus: "已取消截图识字", showMainWindowAfter: false) {
             let quick = try await session.captureQuickRegion()
-            pinnedManager.present(image: quick.captured.image, scale: quick.captured.scale, anchorRect: quick.screenRect, mode: autoTranslate ? .translation : .liveText)
-            status = autoTranslate ? "正在原图离线翻译选中区域" : "已在原图启用实况选字"
+            await completeSilentQuickOCR(for: quick.captured.image)
+        }
+    }
+
+    private func completeSilentQuickOCR(for image: CGImage) async {
+        status = "正在识别图中文字…"
+        do {
+            let rawText: String
+            if let quickOCRHandler {
+                rawText = try await quickOCRHandler(image)
+            } else {
+                let result = try await OCRService.recognize(image: image)
+                rawText = result.lines.joined(separator: "\n")
+            }
+            let merged = OCRTextFormatter.mergeNewlines(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !merged.isEmpty else {
+                status = "未识别到文字"
+                quickToastHandler("未识别到文字", true)
+                return
+            }
+            pasteboardTextCopyHandler(merged)
+            let count = merged.count
+            status = "已复制 \(count) 字到剪贴板"
+            quickToastHandler("已复制 \(count) 字", false)
+        } catch {
+            let message = "识字失败：\(error.localizedDescription)"
+            status = message
+            quickToastHandler(message, true)
         }
     }
 

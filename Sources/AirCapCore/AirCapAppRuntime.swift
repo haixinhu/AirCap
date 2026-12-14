@@ -141,8 +141,8 @@ public struct AirCapMenuBarContent: View {
             hotKeyMenuButton("区域截图（含取色）", systemImage: "crop", action: .captureArea) {
                 Task { await CaptureStore.shared.captureArea() }
             }
-            hotKeyMenuButton("截图识字 / 翻译", systemImage: "text.viewfinder", action: .quickOCR) {
-                Task { await CaptureStore.shared.captureQuickOCR(autoTranslate: false) }
+            hotKeyMenuButton("截图识字", systemImage: "text.viewfinder", action: .quickOCR) {
+                Task { await CaptureStore.shared.captureQuickOCR() }
             }
 
             Divider()

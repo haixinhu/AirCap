@@ -230,7 +230,7 @@ final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDelegate {
     override func mouseEntered(with event: NSEvent) {
         isPointerInside = true
         needsDisplay = true
-        guard bounds.width >= 96, bounds.height >= 40 else { return }
+        guard (bounds.width >= 96 && bounds.height >= 40) || isLiveTextActive || isTranslationActive else { return }
         NSAnimationContext.runAnimationGroup {
             $0.duration = 0.14
             overlayHUDHost.animator().alphaValue = 1
@@ -386,7 +386,9 @@ final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDelegate {
         }
         let intelActive = liveText || translation
         hudModel.isIntelligenceActive = intelActive
-        if intelActive { overlayHUDHost.alphaValue = (bounds.width >= 96 && bounds.height >= 40) ? 1 : 0 }
+        if intelActive {
+            overlayHUDHost.alphaValue = (bounds.width >= 36 && bounds.height >= 20) ? 1 : 0
+        }
         liveTextController.sync(in: self, below: overlayHUDHost, active: liveText, image: cgImage, delegate: self)
         window?.invalidateCursorRects(for: self)
         needsDisplay = true
@@ -780,10 +782,27 @@ public final class PinnedImagePanel: NSPanel {
         }
     }
 
+    public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.keyCode == 53 {
+            handleEscapeKey()
+            return true
+        }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "w" {
+            close()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    public override func cancelOperation(_ sender: Any?) {
+        handleEscapeKey()
+    }
+
     public override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if event.keyCode == 53 {
-            if initialMode == .standard && (isLiveTextActive || isTranslationActive) { setMode(liveText: false, translation: false) } else { close() }
+            handleEscapeKey()
             return
         }
         guard !flags.contains(.command) else {
@@ -807,6 +826,14 @@ public final class PinnedImagePanel: NSPanel {
             return
         }
         if let chars = event.charactersIgnoringModifiers, chars.count == 1, let key = Int(chars) { applyOpacityKey(key) }
+    }
+
+    private func handleEscapeKey() {
+        if initialMode == .standard && (isLiveTextActive || isTranslationActive) {
+            setMode(liveText: false, translation: false)
+        } else {
+            close()
+        }
     }
 
     private func syncChildBar() {
@@ -857,7 +884,7 @@ public final class PinnedImagePanel: NSPanel {
             repositionChildBar()
             return
         }
-        let hosting = NSHostingView(rootView: AnyView(barView))
+        let hosting = FirstMouseHostingView(rootView: AnyView(barView))
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         let bar = NSPanel(contentRect: NSRect(origin: .zero, size: hosting.fittingSize), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -901,6 +928,9 @@ public final class PinnedWindowManager: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.onCloseAll = { [weak self] in self?.closeAll() }
         panel.onOpenEditor = { [weak self] img, sc in self?.onOpenInEditor?(img, sc) }
+        if mode != .standard {
+            NSApp?.activate(ignoringOtherApps: true)
+        }
         panel.makeKeyAndOrderFront(nil)
         panel.orderFrontRegardless()
         panels.append(panel)
@@ -920,4 +950,8 @@ public final class PinnedWindowManager: NSObject, NSWindowDelegate {
         panels.removeAll { $0 === closing || !$0.isVisible }
         if hadPanels && panels.isEmpty { onAllPanelsClosed?() }
     }
+}
+
+private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
