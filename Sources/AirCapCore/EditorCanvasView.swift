@@ -100,6 +100,8 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     private let liveTextController = LiveTextOverlayController()
     private let translationInspector = TranslationInspectorPanelController()
     private var hoveredTranslationBlockID: UUID?, hoverTrackingArea: NSTrackingArea?
+    private var hoveredHandleCursor = false
+    private var hoveredAnnotationCursor = false
     private var viewportCanvasView: ViewportCanvasView?
     private var boundsObserver: NSObjectProtocol?
     private var frameObserver: NSObjectProtocol?
@@ -266,7 +268,8 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         guard store?.isTallImage != true else { return }
         PerfMetrics.measure("canvas.draw") {
             if store.document.backdrop == nil { NSColor.white.setFill(); bounds.fill() }
-            AnnotationRenderer.draw(document: store.document, in: bounds, zoom: store.zoom, selectedID: store.selectedID, hiddenID: textSession.activeAnnotationID, visibleRect: dirtyRect)
+            let effectiveSelectedID = interactionEngine.creating ? nil : store.selectedID
+            AnnotationRenderer.draw(document: store.document, in: bounds, zoom: store.zoom, selectedID: effectiveSelectedID, hiddenID: textSession.activeAnnotationID, visibleRect: dirtyRect)
             drawVectorOverlaysAfterBase()
         }
     }
@@ -277,11 +280,12 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
             NSColor.white.setFill()
             dirtyRect.fill()
         }
+        let effectiveSelectedID = interactionEngine.creating ? nil : store.selectedID
         AnnotationRenderer.draw(
             document: store.document,
             in: canvasRect,
             zoom: store.zoom,
-            selectedID: store.selectedID,
+            selectedID: effectiveSelectedID,
             hiddenID: textSession.activeAnnotationID,
             visibleRect: dirtyRect
         )
@@ -317,22 +321,67 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     }
 
     public override func mouseMoved(with event: NSEvent) {
-        guard store?.isTranslationActive == true, !store.translationStore.showingOriginal, !store.translationStore.blocks.isEmpty else { clearHoveredTranslationBlock(); return }
-        let hit = TranslationOverlayRenderer.hitTestRendered(at: convert(event.locationInWindow, from: nil), blocks: store.translationStore.blocks, in: baseImageViewRect())
-        if hit?.block.id != hoveredTranslationBlockID { hoveredTranslationBlockID = hit?.block.id; window?.invalidateCursorRects(for: self); needsDisplay = true }
-        if let hit, let window {
-            let blockScreenRect = window.convertToScreen(convert(hit.cardRect, to: nil))
-            translationInspector.update(block: hit.block, anchorScreenRect: blockScreenRect, avoidScreenRect: blockScreenRect, level: .floating)
-        } else {
-            translationInspector.hide()
+        guard let store else { return }
+        if store.isTranslationActive && !store.translationStore.showingOriginal && !store.translationStore.blocks.isEmpty {
+            let hit = TranslationOverlayRenderer.hitTestRendered(at: convert(event.locationInWindow, from: nil), blocks: store.translationStore.blocks, in: baseImageViewRect())
+            if hit?.block.id != hoveredTranslationBlockID {
+                hoveredTranslationBlockID = hit?.block.id
+                window?.invalidateCursorRects(for: self)
+                needsDisplay = true
+            }
+            if let hit, let window {
+                let blockScreenRect = window.convertToScreen(convert(hit.cardRect, to: nil))
+                translationInspector.update(
+                    block: hit.block,
+                    anchorScreenRect: blockScreenRect,
+                    avoidScreenRect: blockScreenRect,
+                    pointerScreenPoint: NSEvent.mouseLocation,
+                    level: .floating
+                )
+            } else {
+                translationInspector.hide()
+            }
+            return
+        }
+        clearHoveredTranslationBlock()
+        guard !store.isLiveTextActive, !store.isBackdropPanelActive, store.tool != .crop, !textSession.isActive else {
+            if hoveredHandleCursor || hoveredAnnotationCursor {
+                hoveredHandleCursor = false
+                hoveredAnnotationCursor = false
+                window?.invalidateCursorRects(for: self)
+            }
+            return
+        }
+        let local = convert(event.locationInWindow, from: nil)
+        let onHandle = store.selectedAnnotation.map { interactionEngine.hasSelectedHandle(at: local, for: $0) } ?? false
+        let onAnnotation = !onHandle && store.document.hitTestAnnotation(at: documentPoint(event)) != nil
+        if onHandle != hoveredHandleCursor || onAnnotation != hoveredAnnotationCursor {
+            hoveredHandleCursor = onHandle
+            hoveredAnnotationCursor = onAnnotation
+            window?.invalidateCursorRects(for: self)
         }
     }
-    public override func mouseExited(with event: NSEvent) { clearHoveredTranslationBlock() }
+    public override func mouseExited(with event: NSEvent) {
+        clearHoveredTranslationBlock()
+        if hoveredHandleCursor || hoveredAnnotationCursor {
+            hoveredHandleCursor = false
+            hoveredAnnotationCursor = false
+            window?.invalidateCursorRects(for: self)
+        }
+    }
     private func clearHoveredTranslationBlock() {
         translationInspector.hide()
         guard hoveredTranslationBlockID != nil else { return }; hoveredTranslationBlockID = nil; window?.invalidateCursorRects(for: self); needsDisplay = true
     }
-    public override func resetCursorRects() { if store?.isTranslationActive == true && hoveredTranslationBlockID != nil { addCursorRect(bounds, cursor: .pointingHand) } }
+    public override func resetCursorRects() {
+        if store?.isTranslationActive == true && hoveredTranslationBlockID != nil {
+            addCursorRect(bounds, cursor: .pointingHand)
+        } else if hoveredHandleCursor {
+            addCursorRect(bounds, cursor: .pointingHand)
+        } else if hoveredAnnotationCursor {
+            addCursorRect(bounds, cursor: .openHand)
+        }
+    }
 
     public override func mouseDown(with event: NSEvent) {
         if store.isLiveTextActive { return }
@@ -380,7 +429,13 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     public override func mouseDragged(with event: NSEvent) {
         guard !store.isLiveTextActive && !store.isTranslationActive else { return }
         let oldSelectionRect = currentInteractionBounds()
-        interactionEngine.update(to: documentPoint(event), square: event.modifierFlags.contains(.shift), bypassSnap: event.modifierFlags.contains(.command), in: store)
+        interactionEngine.update(
+            to: documentPoint(event),
+            square: event.modifierFlags.contains(.shift),
+            fromCenter: event.modifierFlags.contains(.option),
+            bypassSnap: event.modifierFlags.contains(.command),
+            in: store
+        )
         let newSelectionRect = currentInteractionBounds()
         let affected = Self.combinedDirtyRect(oldSelectionRect, newSelectionRect)
         invalidateCanvas(dirtyRect: affected.map { viewRect($0).insetBy(dx: -64, dy: -64) })

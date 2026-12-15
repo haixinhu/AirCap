@@ -85,6 +85,26 @@ if [[ -n "$tmp_matches" ]]; then
     fail=1
 fi
 
+# 9. Liquid Glass HIG guardrails: no .glassEffect/.buttonStyle(.glass) in form/onboarding/read-only cards, no nested glass in countdown/crop pills, no verbose delayed hint or window shadow badge
+ban_pattern "Disallowed .glassEffect or .buttonStyle(.glass in Settings/Onboarding/Inspector" \
+    '\.glassEffect\(|\.buttonStyle\(\.glass' \
+    Sources/AirCapCore/PreferencesView.swift \
+    Sources/AirCapCore/PermissionOnboardingWindowController.swift \
+    Sources/OutputAndCloudKit/TranslationInspectorPanelController.swift
+ban_pattern "Disallowed nested .buttonStyle(.glass inside CountdownHUD" \
+    '\.buttonStyle\(\.glass' \
+    Sources/CaptureKitEngine/DelayedCaptureCoordinator.swift
+ban_pattern "Disallowed legacy verbose delayed hint or window shadow badge" \
+    'DelayedModeHintGlassView|WindowShadowBadgeGlassView' \
+    Sources/AirCapCore/CaptureSessionController.swift
+if grep -nE '\.buttonStyle\(\.glass' Sources/AirCapCore/EditorView.swift | grep -v '96:' | grep -v 'tint(copyFeedback' >/dev/null 2>&1; then
+    # Allow only the standalone top-right confirmationAction button
+    if grep -nE '\.buttonStyle\(\.glass\)' Sources/AirCapCore/EditorView.swift >/dev/null 2>&1; then
+        printf '[LINT FAIL] Disallowed nested .buttonStyle(.glass) in EditorView.swift\n' >&2
+        fail=1
+    fi
+fi
+
 if [[ "$fail" -ne 0 ]]; then
     exit 1
 fi

@@ -513,3 +513,234 @@ func translationCompositeRendersSafelyFromConcurrentBackgroundActor() async thro
         }
     }
 }
+
+@Test
+func wideColumnTranslationDoesNotOverflowIntoAdjacentColumn() {
+    let imageRect = NSRect(x: 0, y: 0, width: 900, height: 600)
+    // Left column block (~460pt wide) with an empty right column (x: 520..880)
+    let wideBlock = TranslatedTextBlock(
+        sourceText: "Keep as much work as possible inside the sandbox and do not elevate a chain.",
+        translatedText: "在可能的情况下尽量将所有工作保留在沙盒内执行，不要因为其中某一步需要权限而提升整个命令链的执行权限。",
+        normalizedRect: CGRect(x: 20.0 / 900.0, y: 200.0 / 600.0, width: 460.0 / 900.0, height: 18.0 / 600.0),
+        lineCount: 1,
+        backgroundRed: 0.96,
+        backgroundGreen: 0.96,
+        backgroundBlue: 0.97,
+        isDarkBackground: false,
+        isComplexBackground: false
+    )
+
+    let laidOut = TranslationOverlayRenderer.layoutBlocks([wideBlock], in: imageRect)
+    #expect(laidOut.count == 1)
+    if let first = laidOut.first {
+        let baseMaxX = 20.0 + 460.0
+        #expect(first.cardRect.maxX <= baseMaxX + 48.0)
+    }
+}
+
+@Test @MainActor
+func translationInspectorAnchorsNearPointerAndAvoidsHoveredBlock() {
+    let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+    let cardSize = NSSize(width: 280, height: 140)
+    let wideBlockScreenRect = NSRect(x: 100, y: 400, width: 520, height: 24)
+    let pointerPoint = NSPoint(x: 480, y: 412)
+
+    let origin = TranslationInspectorPanelController.inspectorOrigin(
+        cardSize: cardSize,
+        anchorScreenRect: wideBlockScreenRect,
+        avoidScreenRect: wideBlockScreenRect,
+        visibleFrame: visible,
+        pointerScreenPoint: pointerPoint
+    )
+    let cardRect = NSRect(origin: origin, size: cardSize)
+    // Centered horizontally near pointer (480 - 140 = 340), not at block midX (360) or outside window
+    #expect(abs(cardRect.midX - pointerPoint.x) <= 2.0)
+    #expect(!cardRect.intersects(wideBlockScreenRect))
+    #expect(visible.contains(cardRect))
+}
+
+@Test
+func columnBoundedTranslationNeverCrossesColumnGutter() {
+    let imageRect = NSRect(x: 0, y: 0, width: 1000, height: 600)
+    let block = TranslatedTextBlock(
+        sourceText: "Column bounded text line",
+        translatedText: "这是一个较长的跨栏测试翻译文本，用于验证即使右侧栏在当前行高度为空白时，译文卡片也绝对不会越过栏间空白沟槽。",
+        normalizedRect: CGRect(x: 0.22, y: 0.50, width: 0.42, height: 0.03),
+        lineCount: 1,
+        backgroundRed: 0.96,
+        backgroundGreen: 0.96,
+        backgroundBlue: 0.97,
+        isDarkBackground: false,
+        isComplexBackground: false,
+        columnNormalizedMinX: 0.20,
+        columnNormalizedMaxX: 0.66
+    )
+
+    let laidOut = TranslationOverlayRenderer.layoutBlocks([block], in: imageRect)
+    #expect(laidOut.count == 1)
+    if let first = laidOut.first {
+        #expect(first.cardRect.maxX <= 668.0)
+    }
+}
+
+@Test
+func batchSurfaceProfileSamplingMatchesColorsAndRunsFast() async throws {
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: 400,
+        height: 300,
+        bitsPerComponent: 8,
+        bytesPerRow: 400 * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    // Top half: light surface; Bottom half: dark navy surface
+    ctx.setFillColor(CGColor(srgbRed: 0.95, green: 0.95, blue: 0.97, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 150, width: 400, height: 150))
+    ctx.setFillColor(CGColor(srgbRed: 0.08, green: 0.12, blue: 0.22, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 150))
+    let image = try #require(ctx.makeImage())
+
+    var rects = [
+        CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.1),
+        CGRect(x: 0.1, y: 0.7, width: 0.4, height: 0.1)
+    ]
+    for i in 0..<38 {
+        let y = 0.05 + Double(i % 10) * 0.08
+        rects.append(CGRect(x: 0.15, y: y, width: 0.3, height: 0.05))
+    }
+
+    let start = ContinuousClock.now
+    let profiles = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: image, rects: rects)
+    let elapsed = start.duration(to: .now)
+    #expect(profiles.count == 40)
+    #expect(!profiles[0].isDark)
+    #expect(profiles[1].isDark)
+    #expect(elapsed < .milliseconds(250))
+}
+
+@Test @MainActor
+func seamlessTranslationDrawsNoShadowOnUniformUIAndRejectsOnePixelDividerNoise() async throws {
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: 300,
+        height: 160,
+        bitsPerComponent: 8,
+        bytesPerRow: 300 * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    // Clean white UI card with a single 1px dark divider line on the left border and blue text inside
+    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 300, height: 160))
+    ctx.setFillColor(CGColor(srgbRed: 0.1, green: 0.1, blue: 0.1, alpha: 1))
+    ctx.fill(CGRect(x: 24, y: 40, width: 2, height: 60))
+    ctx.setFillColor(CGColor(srgbRed: 0.0, green: 0.40, blue: 0.85, alpha: 1))
+    // CG Y-up 74...94 corresponds to top-down 66...86, cleanly inside normRect (56...96)
+    ctx.fill(CGRect(x: 45, y: 74, width: 140, height: 20))
+    let img = try #require(ctx.makeImage())
+
+    let normRect = CGRect(x: 0.10, y: 0.35, width: 0.60, height: 0.25)
+    let profiles = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: img, rects: [normRect])
+    #expect(profiles.count == 1)
+    let p = profiles[0]
+    #expect(!p.isComplex)
+    #expect((p.fgB ?? 0) > (p.fgR ?? 1) + 0.30)
+
+    let block = TranslatedTextBlock(
+        sourceText: "Link text",
+        translatedText: "蓝色链接文字",
+        normalizedRect: normRect,
+        lineCount: 1,
+        backgroundRed: p.startR,
+        backgroundGreen: p.startG,
+        backgroundBlue: p.startB,
+        isDarkBackground: p.isDark,
+        isComplexBackground: p.isComplex,
+        lineRects: [normRect],
+        foregroundRed: p.fgR,
+        foregroundGreen: p.fgG,
+        foregroundBlue: p.fgB,
+        isBoldSource: p.isBoldSource
+    )
+    let laidOut = TranslationOverlayRenderer.layoutBlocks([block], in: NSRect(x: 0, y: 0, width: 300, height: 160))
+    #expect(laidOut.count == 1)
+    let rendered = try TranslationOverlayRenderer.renderCompositeImage(base: img, blocks: [block])
+    let bytes = try #require(CFDataGetBytePtr(try #require(rendered.dataProvider?.data)))
+    // Outside bottom-right corner of block must remain pure white (zero drop shadow / zero rim)
+    let probeY = Int(0.65 * 160)
+    let probeX = Int(0.75 * 300)
+    let off = probeY * rendered.bytesPerRow + probeX * 4
+    #expect(bytes[off] >= 250 && bytes[off + 1] >= 250 && bytes[off + 2] >= 250)
+}
+
+@Test @MainActor
+func headingUsesSemiboldAndLargerFontThanMultiLineBodyAndOrphanLineIsFullyErased() throws {
+    let imageRect = NSRect(x: 0, y: 0, width: 600, height: 400)
+    let heading = TranslatedTextBlock(
+        sourceText: "8. Title",
+        translatedText: "8. Heading Title",
+        normalizedRect: CGRect(x: 0.05, y: 0.08, width: 0.45, height: 0.045), // 18pt
+        lineCount: 1,
+        backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1,
+        isDarkBackground: false,
+        lineRects: [CGRect(x: 0.05, y: 0.08, width: 0.45, height: 0.045)]
+    )
+    let body = TranslatedTextBlock(
+        sourceText: "Three lines of Chinese text ending with orphan tail.",
+        translatedText: "Edge sampling trims outliers so 1px divider lines never trigger frosted cards; core ink preserves original typography without leaving stray tail glyphs.",
+        normalizedRect: CGRect(x: 0.05, y: 0.16, width: 0.65, height: 0.20), // 80pt total with 14pt lines
+        lineCount: 3,
+        backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1,
+        isDarkBackground: false,
+        lineRects: [
+            CGRect(x: 0.05, y: 0.16, width: 0.65, height: 0.035), // 14pt
+            CGRect(x: 0.05, y: 0.24, width: 0.65, height: 0.035),
+            CGRect(x: 0.05, y: 0.325, width: 0.06, height: 0.035) // orphan tail at bottom
+        ]
+    )
+
+    let laidOut = TranslationOverlayRenderer.layoutBlocks([heading, body], in: imageRect)
+    #expect(laidOut.count == 2)
+    let hLayout = laidOut[0]
+    let bLayout = laidOut[1]
+
+    // Heading font size >= body font size, and heading uses semibold while body uses regular
+    #expect(hLayout.font.pointSize >= bLayout.font.pointSize)
+    let hWeight = NSFontManager.shared.weight(of: hLayout.font)
+    let bWeight = NSFontManager.shared.weight(of: bLayout.font)
+    #expect(hWeight > bWeight)
+
+    // Full translated string fits without silent truncation
+    #expect(!bLayout.needsTailTruncation)
+    #expect(TranslationOverlayRenderer.fitsCompletely(
+        body.translatedText,
+        font: bLayout.font,
+        maxWidth: bLayout.textRect.width,
+        maxHeight: bLayout.textRect.height,
+        kern: bLayout.kern,
+        lineSpacingFactor: bLayout.lineSpacingFactor
+    ))
+
+    // Orphan line pixel check: dark mark at orphan tail (x=0.07, y=0.34) is 100% erased to pure white
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let ctx = try #require(CGContext(
+        data: nil, width: 600, height: 400, bitsPerComponent: 8, bytesPerRow: 600 * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 600, height: 400))
+    // Draw dark orphan mark in CG Y-up at y = (1 - 0.36)*400 = 256..270
+    ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
+    ctx.fill(CGRect(x: 34, y: 256, width: 28, height: 14))
+    let base = try #require(ctx.makeImage())
+
+    let out = try TranslationOverlayRenderer.renderCompositeImage(base: base, blocks: [heading, body])
+    let bytes = try #require(CFDataGetBytePtr(try #require(out.dataProvider?.data)))
+    let orphanY = Int(0.34 * 400)
+    let orphanX = Int(0.07 * 600)
+    let orphanOff = orphanY * out.bytesPerRow + orphanX * 4
+    #expect(bytes[orphanOff] >= 250 && bytes[orphanOff + 1] >= 250 && bytes[orphanOff + 2] >= 250)
+}

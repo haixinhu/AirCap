@@ -9,6 +9,7 @@ import ImageIO
 import ImageProcessingKit
 import os
 import OutputAndCloudKit
+import SwiftUI
 import Testing
 @testable import TranslationKit
 @testable import VisionIntelKit
@@ -545,8 +546,9 @@ struct UIInvariantTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let prefs = AppPreferences(defaults: defaults, manageSystemServices: false)
+        #expect(!prefs.showQuickOCRToast)
         prefs.hideDockIcon = true
-        prefs.removeWindowShadow = true
+        prefs.showQuickOCRToast = true
         prefs.exportFormat = .jpeg
         prefs.exportQuality = 0.72
         prefs.autoSaveEnabled = true
@@ -569,7 +571,7 @@ struct UIInvariantTests {
         // Persistence round-trip across fresh instance
         let reloaded = AppPreferences(defaults: defaults, manageSystemServices: false)
         #expect(reloaded.hideDockIcon)
-        #expect(reloaded.removeWindowShadow)
+        #expect(reloaded.showQuickOCRToast)
         #expect(reloaded.exportFormat == .jpeg)
         #expect(abs(reloaded.exportQuality - 0.72) < 1e-6)
         #expect(reloaded.autoSaveEnabled)
@@ -623,10 +625,12 @@ struct UIInvariantTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let prefs = AppPreferences(defaults: defaults, manageSystemServices: false)
-        #expect(HotKeyAction.configurableActions.count == 5)
+        #expect(HotKeyAction.configurableActions.count == 6)
         #expect(HotKeyAction.quickOCR.displayTitle == "截图识字")
+        #expect(HotKeyAction.quickTranslate.displayTitle == "截图翻译")
         #expect(prefs.hotKeys[.captureArea]?.displayString == "⌃⌥⌘P")
         #expect(prefs.hotKeys[.quickOCR]?.displayString == "⌃⌥⌘O")
+        #expect(prefs.hotKeys[.quickTranslate]?.displayString == "⌃⌥⌘T")
         #expect(prefs.hotKeys[.captureScrolling]?.displayString == "⌃⌥⌘L")
         #expect(prefs.filenameTemplate == "截图 {date} {time}")
         #expect(prefs.filenameNamingPreset == .dateTime)
@@ -1303,5 +1307,114 @@ struct UIInvariantTests {
         let fresh = HotKeyManager()
         _ = fresh.register(action: .captureArea, keyCode: 0x12, modifiers: 0x100800) {}
         fresh.unregisterAll()
+    }
+
+    @Test @MainActor
+    func handlePoliciesSuppressSelectionChromeDuringCreationAndSupportOptionCenterDraw() throws {
+        let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 400, height: 300), scale: 1))
+        let engine = CanvasInteractionEngine(
+            supportsCropAndEffects: true,
+            docToView: { NSPoint(x: $0.x, y: 300 - $0.y) },
+            docRectToView: { NSRect(x: $0.minX, y: 300 - $0.maxY, width: $0.width, height: $0.height) },
+            zoomProvider: { 1.0 }
+        )
+
+        // 1. Text exposes only west, east, southEast handles
+        let textAnn = Annotation(kind: .text, start: CGPoint(x: 40, y: 40), end: CGPoint(x: 160, y: 70), text: "Hi")
+        #expect(Set(engine.handleLocations(for: textAnn).keys) == [.west, .east, .southEast])
+
+        // 2. Highlighter has no 8-handle box; freehand exposes only 4 corner handles when explicitly selected
+        let freeAnn = Annotation(kind: .freehand, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 80, y: 50), points: [CGPoint(x: 10, y: 10), CGPoint(x: 80, y: 50)])
+        let hiAnn = Annotation(kind: .highlighter, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 80, y: 30), highlightRects: [CGRect(x: 10, y: 10, width: 70, height: 20)])
+        #expect(Set(engine.handleLocations(for: freeAnn).keys) == [.northWest, .northEast, .southEast, .southWest])
+        #expect(engine.handleLocations(for: hiAnn).isEmpty)
+
+        // 3. Small rectangle (< 44pt) exposes only 4 corner handles; large rectangle exposes all 8
+        let smallRect = Annotation(kind: .rectangle, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 40, y: 35))
+        let largeRect = Annotation(kind: .rectangle, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 120, y: 90))
+        #expect(Set(engine.handleLocations(for: smallRect).keys) == [.northWest, .northEast, .southEast, .southWest])
+        #expect(engine.handleLocations(for: largeRect).count == 8)
+
+        // 4. Creating-time suppresses selection outline, and Option center-outward creates symmetric rect around start
+        store.selectTool(.rectangle)
+        engine.begin(at: CGPoint(x: 200, y: 150), in: store) { _ in }
+        engine.update(to: CGPoint(x: 240, y: 180), square: false, fromCenter: true, in: store)
+        #expect(engine.creating)
+        let planWhileCreating = store.document.renderPlan(selectedID: engine.creating ? nil : store.selectedID)
+        #expect(planWhileCreating.selectedOutlineAnnotation == nil)
+        engine.finish(in: store, isInlineTextActive: false)
+        let created = try #require(store.document.annotations.first)
+        #expect(abs(created.bounds.midX - 200) < 1e-6 && abs(created.bounds.midY - 150) < 1e-6)
+        #expect(abs(created.bounds.width - 80) < 1e-6 && abs(created.bounds.height - 60) < 1e-6)
+    }
+
+    @Test @MainActor
+    func noBlueGhostShadowOnSelectedShapesWithOffsetCanvas() throws {
+        let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 240, height: 180), scale: 1))
+        let rect = Annotation(kind: .rectangle, start: CGPoint(x: 40, y: 40), end: CGPoint(x: 160, y: 120))
+        store.addAnnotation(rect)
+        store.selectAnnotation(id: rect.id)
+
+        let engine = CanvasInteractionEngine(
+            supportsCropAndEffects: true,
+            docToView: { NSPoint(x: 120 + $0.x, y: 300 - $0.y) },
+            docRectToView: { NSRect(x: 120 + $0.minX, y: 300 - $0.maxY, width: $0.width, height: $0.height) },
+            zoomProvider: { 1.0 }
+        )
+
+        let rep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 400,
+            pixelsHigh: 360,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .calibratedRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        let gctx = try #require(NSGraphicsContext(bitmapImageRep: rep))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = gctx
+        engine.drawHandles(for: store)
+        gctx.flushGraphics()
+        NSGraphicsContext.restoreGraphicsState()
+
+        // Displaced origin region (20, 20) in view coordinates must have zero blue ghost pixels
+        let cg = try #require(rep.cgImage)
+        let bytes = try #require(CFDataGetBytePtr(try #require(cg.dataProvider?.data)))
+        let off = (360 - 20) * cg.bytesPerRow + 20 * 4
+        #expect(bytes[off + 3] == 0)
+    }
+
+    @Test @MainActor
+    func selectionRectSnapsToPhysicalPixelsAndSettingsFitsCompactly() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let raw = CGRect(x: 100.3, y: 200.7, width: 311.4, height: 145.6)
+        let snapped = SelectionRectGeometry.snapToPixels(raw, scale: 2.0, in: bounds)
+        #expect(abs((snapped.minX * 2.0).rounded() - snapped.minX * 2.0) < 1e-6)
+        #expect(abs((snapped.minY * 2.0).rounded() - snapped.minY * 2.0) < 1e-6)
+        #expect(abs((snapped.width * 2.0).rounded() - snapped.width * 2.0) < 1e-6)
+        #expect(abs((snapped.height * 2.0).rounded() - snapped.height * 2.0) < 1e-6)
+
+        let crop = try #require(PixelCropper.cropRect(
+            localRect: ScreenRect(x: snapped.minX, y: snapped.minY, width: snapped.width, height: snapped.height),
+            scale: 2.0,
+            imageWidth: 2000,
+            imageHeight: 1600
+        ))
+        #expect(crop.width == Int((snapped.width * 2.0).rounded()))
+        #expect(crop.height == Int((snapped.height * 2.0).rounded()))
+
+        let suiteName = "com.aircap.tests.compactsettings.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = AppPreferences(defaults: defaults, manageSystemServices: false)
+        let host = NSHostingView(rootView: GeneralSettingsView(preferences: prefs))
+        host.layoutSubtreeIfNeeded()
+        let size = host.fittingSize
+        #expect(size.width <= 520)
+        #expect(size.height < 320)
     }
 }

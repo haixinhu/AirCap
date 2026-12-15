@@ -22,16 +22,18 @@ public final class TranslationInspectorPanelController {
         cardSize: NSSize,
         anchorScreenRect: NSRect,
         avoidScreenRect: NSRect = .zero,
-        visibleFrame: NSRect
+        visibleFrame: NSRect,
+        pointerScreenPoint: NSPoint? = nil
     ) -> NSPoint {
         let margin: CGFloat = 8
-        let gap: CGFloat = 2
+        let gap: CGFloat = 6
         let minX = visibleFrame.minX + margin
         let maxX = max(minX, visibleFrame.maxX - cardSize.width - margin)
         let minY = visibleFrame.minY + margin
         let maxY = max(minY, visibleFrame.maxY - cardSize.height - margin)
 
-        let centeredX = max(minX, min(maxX, anchorScreenRect.midX - cardSize.width / 2))
+        let anchorX = pointerScreenPoint?.x ?? anchorScreenRect.midX
+        let centeredX = max(minX, min(maxX, anchorX - cardSize.width / 2))
         let centeredY = max(minY, min(maxY, anchorScreenRect.midY - cardSize.height / 2))
         var candidates: [NSPoint] = []
         let aboveY = anchorScreenRect.maxY + gap
@@ -81,6 +83,7 @@ public final class TranslationInspectorPanelController {
         block: TranslatedTextBlock?,
         anchorScreenRect: NSRect,
         avoidScreenRect: NSRect,
+        pointerScreenPoint: NSPoint? = nil,
         level: NSWindow.Level = .floating
     ) {
         guard let block else {
@@ -114,7 +117,8 @@ public final class TranslationInspectorPanelController {
             cardSize: cardSize,
             anchorScreenRect: anchorScreenRect,
             avoidScreenRect: avoidScreenRect,
-            visibleFrame: visibleFrame
+            visibleFrame: visibleFrame,
+            pointerScreenPoint: pointerScreenPoint
         )
         panel.setFrame(NSRect(origin: origin, size: cardSize), display: true)
         if !panel.isVisible {
@@ -207,7 +211,11 @@ private struct TranslationInspectorCardView: View {
             .padding(.vertical, 10)
             .frame(minWidth: 220, maxWidth: 344, alignment: .leading)
             .frame(maxHeight: model.maxHeight, alignment: .topLeading)
-            .glassEffect(.regular, in: .rect(cornerRadius: 14))
+            .background(Color(nsColor: .windowBackgroundColor).opacity(0.96), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+            )
             .padding(6)
         }
     }

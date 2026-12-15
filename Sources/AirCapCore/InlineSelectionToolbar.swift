@@ -23,7 +23,7 @@ struct InlineSelectionToolbar: View {
     var onCancel: () -> Void
     var onStartScrolling: (() -> Void)? = nil
 
-    private static let inlineTools: [EditorTool] = [.select, .rectangle, .ellipse, .arrow, .counter, .text, .freehand, .blur]
+    private static let inlineTools: [EditorTool] = [.select, .rectangle, .ellipse, .arrow, .counter, .text, .freehand, .highlighter, .blur]
 
     private var motionAnimation: Animation {
         reduceMotion ? .easeInOut(duration: 0.2) : .spring(duration: 0.22, bounce: 0.2)
@@ -105,7 +105,7 @@ struct InlineSelectionToolbar: View {
                         )
                         FloatingToolbarButton(
                             symbol: "slider.horizontal.3",
-                            help: "进入深度编辑器（智能高亮、背景美化、放大镜、聚光灯、裁剪旋转）",
+                            help: "进入深度编辑器（背景美化、放大镜、聚光灯、裁剪旋转）",
                             width: 32,
                             height: 32,
                             iconSize: 14.5,

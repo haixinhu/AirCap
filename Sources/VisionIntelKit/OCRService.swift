@@ -6,11 +6,28 @@ import Foundation
 import os
 import Vision
 
+public struct OCRTextToken: Sendable, Equatable {
+    public let text: String
+    /// Top-left normalized coordinates in image space (0...1)
+    public let normalizedRect: CGRect
+
+    public init(text: String, normalizedRect: CGRect) {
+        self.text = text
+        self.normalizedRect = normalizedRect
+    }
+}
+
 public struct OCRTextObservation: Sendable, Equatable {
     public let text: String
     /// Top-left normalized coordinates in image space (0...1)
     public let normalizedRect: CGRect
-    public init(text: String, normalizedRect: CGRect) { self.text = text; self.normalizedRect = normalizedRect }
+    public let tokens: [OCRTextToken]
+
+    public init(text: String, normalizedRect: CGRect, tokens: [OCRTextToken] = []) {
+        self.text = text
+        self.normalizedRect = normalizedRect
+        self.tokens = tokens
+    }
 }
 
 public struct OCRTextBlock: Identifiable, Sendable, Equatable {
@@ -18,8 +35,26 @@ public struct OCRTextBlock: Identifiable, Sendable, Equatable {
     public let sourceText: String
     public let normalizedRect: CGRect
     public let lineCount: Int
-    public init(id: UUID = UUID(), sourceText: String, normalizedRect: CGRect, lineCount: Int) {
-        self.id = id; self.sourceText = sourceText; self.normalizedRect = normalizedRect; self.lineCount = lineCount
+    public let columnNormalizedMinX: Double
+    public let columnNormalizedMaxX: Double
+    public let lineRects: [CGRect]
+
+    public init(
+        id: UUID = UUID(),
+        sourceText: String,
+        normalizedRect: CGRect,
+        lineCount: Int,
+        columnNormalizedMinX: Double = 0.0,
+        columnNormalizedMaxX: Double = 1.0,
+        lineRects: [CGRect] = []
+    ) {
+        self.id = id
+        self.sourceText = sourceText
+        self.normalizedRect = normalizedRect
+        self.lineCount = lineCount
+        self.columnNormalizedMinX = columnNormalizedMinX
+        self.columnNormalizedMaxX = columnNormalizedMaxX
+        self.lineRects = lineRects
     }
 }
 
@@ -211,63 +246,51 @@ public actor OCRService {
     }
 
     public static func clusterParagraphBlocks(from observations: [OCRTextObservation]) -> [OCRTextBlock] {
-        let valid = observations.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !valid.isEmpty else { return [] }
-
-        let byY = valid.sorted { a, b in
-            if a.normalizedRect.minY != b.normalizedRect.minY { return a.normalizedRect.minY < b.normalizedRect.minY }
-            if a.normalizedRect.minX != b.normalizedRect.minX { return a.normalizedRect.minX < b.normalizedRect.minX }
-            if a.normalizedRect.height != b.normalizedRect.height { return a.normalizedRect.height < b.normalizedRect.height }
-            return a.normalizedRect.width != b.normalizedRect.width ? (a.normalizedRect.width < b.normalizedRect.width) : (a.text < b.text)
-        }
-
-        var sorted: [OCRTextObservation] = []
-        sorted.reserveCapacity(byY.count)
-        var row: [OCRTextObservation] = [byY[0]], anchorMinY = byY[0].normalizedRect.minY, anchorH = byY[0].normalizedRect.height
-        for obs in byY.dropFirst() {
-            if obs.normalizedRect.minY - anchorMinY <= min(obs.normalizedRect.height, anchorH) * 0.5 {
-                row.append(obs)
-            } else {
-                sorted.append(contentsOf: row.sorted { $0.normalizedRect.minX < $1.normalizedRect.minX })
-                row = [obs]; anchorMinY = obs.normalizedRect.minY; anchorH = obs.normalizedRect.height
-            }
-        }
-        sorted.append(contentsOf: row.sorted { $0.normalizedRect.minX < $1.normalizedRect.minX })
-
-        var groups: [(items: [OCRTextObservation], rect: CGRect)] = []
-        for obs in sorted {
-            if let idx = groups.indices.reversed().first(where: { shouldMerge(obs, into: groups[$0].items, groupRect: groups[$0].rect) }) {
-                groups[idx].items.append(obs)
-                groups[idx].rect = groups[idx].rect.union(obs.normalizedRect)
-            } else {
-                groups.append(([obs], obs.normalizedRect))
-            }
-        }
-        return groups.map { OCRTextBlock(sourceText: OCRTextFormatter.mergeNewlines($0.items.map(\.text).joined(separator: "\n")), normalizedRect: $0.rect, lineCount: $0.items.count) }
+        TextLayoutAnalyzer.clusterParagraphBlocks(from: observations)
     }
 
-    private static func shouldMerge(_ c: OCRTextObservation, into group: [OCRTextObservation], groupRect: CGRect) -> Bool {
-        guard let prev = group.last else { return false }
-        let cr = c.normalizedRect, pr = prev.normalizedRect
-        if OCRTextFormatter.isListItemStart(c.text.trimmingCharacters(in: .whitespaces)) { return false }
-        let minH = max(0.0001, min(cr.height, pr.height)), maxH = max(cr.height, pr.height)
-        guard maxH / minH <= 1.28 else { return false }
-        if min(cr.maxY, pr.maxY) - max(cr.minY, pr.minY) > minH * 0.5 {
-            let gap = cr.minX - pr.maxX
-            return gap >= -minH * 0.5 && gap <= maxH * 1.35
+    public static func tokenSubranges(in text: String) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = []
+        text.enumerateSubstrings(in: text.startIndex..<text.endIndex, options: .byWords) { sub, range, _, _ in
+            guard let sub, !sub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let hasHan = sub.unicodeScalars.contains(where: PixelColorSampler.isHanScalar)
+            if hasHan && sub.count > 2 {
+                var idx = range.lowerBound
+                while idx < range.upperBound {
+                    let next = text.index(after: idx)
+                    ranges.append(idx..<next)
+                    idx = next
+                }
+            } else {
+                ranges.append(range)
+            }
         }
-        if group.count == 1 && pr.width < cr.width * 0.72 { return false }
-        if let last = prev.text.trimmingCharacters(in: .whitespaces).last, "。.!?！？".contains(last), pr.width < groupRect.width * 0.72 { return false }
-        let vGap = cr.minY - pr.maxY
-        let alignedX = abs(cr.minX - pr.minX) <= maxH * 0.9 || abs(cr.midX - pr.midX) <= maxH * 0.9 || abs(cr.maxX - pr.maxX) <= maxH * 0.9
-        return vGap >= -minH * 0.48 && vGap <= maxH * 0.78 && min(cr.maxX, groupRect.maxX) > max(cr.minX, groupRect.minX) && alignedX
+        return ranges
     }
 
     private static func mapObservations(_ raw: [RecognizedTextObservation]) -> [OCRTextObservation] {
         raw.compactMap { item in
-            guard let text = item.topCandidates(1).first?.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            guard let candidate = item.topCandidates(1).first,
+                  !candidate.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             let box = item.boundingBox.cgRect
-            return OCRTextObservation(text: text, normalizedRect: CGRect(x: max(0, min(1, box.minX)), y: max(0, min(1, 1.0 - box.maxY)), width: max(0.001, min(1, box.width)), height: max(0.001, min(1, box.height))))
+            let lineRect = CGRect(
+                x: max(0, min(1, box.minX)),
+                y: max(0, min(1, 1.0 - box.maxY)),
+                width: max(0.001, min(1, box.width)),
+                height: max(0.001, min(1, box.height))
+            )
+            let tokens: [OCRTextToken] = tokenSubranges(in: candidate.string).compactMap { range in
+                let tokenText = String(candidate.string[range])
+                guard let tokenRect = candidate.boundingBox(for: range)?.boundingBox.cgRect else { return nil }
+                let normalized = CGRect(
+                    x: max(0, min(1, tokenRect.minX)),
+                    y: max(0, min(1, 1.0 - tokenRect.maxY)),
+                    width: max(0.001, min(1, tokenRect.width)),
+                    height: max(0.001, min(1, tokenRect.height))
+                )
+                return OCRTextToken(text: tokenText, normalizedRect: normalized)
+            }
+            return OCRTextObservation(text: candidate.string, normalizedRect: lineRect, tokens: tokens)
         }
     }
 
@@ -278,11 +301,11 @@ public actor OCRService {
         var req = RecognizeTextRequest()
         req.recognitionLevel = .accurate
         req.recognitionLanguages = [Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "en-US")]
-        if let gpu = req.supportedComputeStageDevices[.main]?.first(where: {
-            if case .gpu = $0 { return true }
+        if let ane = req.supportedComputeStageDevices[.main]?.first(where: {
+            if case .neuralEngine = $0 { return true }
             return false
         }) {
-            req.setComputeDevice(gpu, for: .main)
+            req.setComputeDevice(ane, for: .main)
         }
         let obs = try await req.perform(on: image)
         try Task.checkCancellation()

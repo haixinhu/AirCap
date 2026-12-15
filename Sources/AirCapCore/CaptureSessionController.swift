@@ -3,6 +3,7 @@ import AppKit
 import CaptureKitEngine
 import Combine
 import CoreFoundationKit
+import CoreImage
 import Foundation
 import OutputAndCloudKit
 import QuartzCore
@@ -17,23 +18,42 @@ enum InteractiveCaptureOutcome {
 
 struct QuickRegionResult { let captured: CapturedImage; let screenRect: NSRect }
 
+struct QuickTranslateOverlayResult: Sendable {
+    let blocks: [TranslatedTextBlock]
+    let translatedText: String
+}
+
+enum QuickTranslateOutcome: Sendable {
+    case dismissed
+    case copied(String)
+    case empty
+    case failed(String)
+}
+
 @MainActor
 final class CaptureSessionController {
     private var panels: [NSPanel] = [], areaViews: [AreaSelectionView] = []
     private var snapshots: [DisplaySnapshot] = [], windows: [CaptureWindowDescriptor] = []
     private var hoveredWindow: CaptureWindowDescriptor?, activeAnnotatingView: AreaSelectionView?
-    private var keyMonitor: Any?, flagsMonitor: Any?, useRGBColorFormat = false
-    private var baseWindowIgnoreShadows = false
-    private var optionInvertedShadows = false
-    private var effectiveWindowIgnoreShadows: Bool {
-        optionInvertedShadows ? !baseWindowIgnoreShadows : baseWindowIgnoreShadows
-    }
+    private var keyMonitor: Any?
+    private var useRGBColorFormat = false
+    private var baseWindowIgnoreShadows = true
     private var quickCont: CheckedContinuation<QuickRegionResult, Error>?
+    private var quickTranslateCont: CheckedContinuation<QuickTranslateOutcome, Error>?
     private var scrollingCont: CheckedContinuation<ScrollingCaptureTarget, Error>?
     private var delayedCont: CheckedContinuation<DelayedCaptureTarget, Error>?
     private var interactiveCont: CheckedContinuation<InteractiveCaptureOutcome, Error>?
+    private var quickTranslateHandler: (@MainActor (CGImage) async throws -> QuickTranslateOverlayResult)?
 
-    private func ensureIdle() throws { guard quickCont == nil && scrollingCont == nil && delayedCont == nil && interactiveCont == nil else { throw CaptureError.sessionAlreadyActive } }
+    private func ensureIdle() throws {
+        guard quickCont == nil,
+              quickTranslateCont == nil,
+              scrollingCont == nil,
+              delayedCont == nil,
+              interactiveCont == nil else {
+            throw CaptureError.sessionAlreadyActive
+        }
+    }
 
     func captureInteractiveSession() async throws -> InteractiveCaptureOutcome {
         try ensureIdle()
@@ -47,11 +67,24 @@ final class CaptureSessionController {
         return try await withCheckedThrowingContinuation { quickCont = $0; showPanels(mode: .quickArea) }
     }
 
-    func captureWindowSelection(ignoreShadows: Bool = false) async throws -> CapturedImage {
+    func captureQuickTranslateSession(
+        translator: @escaping @MainActor (CGImage) async throws -> QuickTranslateOverlayResult
+    ) async throws -> QuickTranslateOutcome {
+        try ensureIdle()
+        snapshots = try await CaptureService.captureAllDisplays()
+        windows = []
+        quickTranslateHandler = translator
+        return try await withCheckedThrowingContinuation {
+            quickTranslateCont = $0
+            showPanels(mode: .quickTranslate)
+        }
+    }
+
+    func captureWindowSelection(ignoreShadows: Bool = true) async throws -> CapturedImage {
         try ensureIdle()
         baseWindowIgnoreShadows = ignoreShadows
-        optionInvertedShadows = NSEvent.modifierFlags.contains(.option)
-        async let s = CaptureService.captureAllDisplays(); async let w = CaptureService.availableWindows()
+        async let s = CaptureService.captureAllDisplays()
+        async let w = CaptureService.availableWindows()
         (snapshots, windows) = try await (s, w)
         return try await withCheckedThrowingContinuation { quickCont = $0; showPanels(mode: .window) }.captured
     }
@@ -70,6 +103,7 @@ final class CaptureSessionController {
 
     func cancel() {
         if quickCont != nil { resumeQuick(.failure(CaptureError.cancelled)) }
+        else if quickTranslateCont != nil { resumeQuickTranslate(.success(.dismissed)) }
         else if scrollingCont != nil { resumeScrolling(.failure(CaptureError.cancelled)) }
         else if delayedCont != nil { resumeDelayed(.failure(CaptureError.cancelled)) }
         else if interactiveCont != nil { resumeInteractive(.success(.cancelled)) }
@@ -79,10 +113,16 @@ final class CaptureSessionController {
         areaViews = snapshots.compactMap { snap in
             guard let scr = NSScreen.screens.first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == snap.displayID }) else { return nil }
             let view = AreaSelectionView(snapshot: snap, mode: mode)
-            view.windowShadowRemoved = effectiveWindowIgnoreShadows
             view.onHoverSelecting = { [weak self] in self?.updateHoveredWindow() }
             view.onQuickFinish = { [weak self] in self?.finishQuickRegion(snapshot: snap, screen: scr, viewRect: $0) }
             view.onEnterInlineEdit = { [weak self, weak view] r in guard let self, let view else { return }; self.enterInlineEdit(view: view, snapshot: snap, viewRect: r) }
+            view.onBeginQuickTranslate = { [weak self, weak view] r in
+                guard let self, let view else { return }
+                self.beginQuickTranslate(view: view, snapshot: snap, viewRect: r)
+            }
+            view.onFinishQuickTranslate = { [weak self] outcome in
+                self?.resumeQuickTranslate(.success(outcome))
+            }
             view.onCompleteOutcome = { [weak self] in self?.resumeInteractive(.success($0)) }
             view.onWindowSelect = { [weak self] in if let win = self?.hoveredWindow { self?.finishWindow(win) } }
             view.onCancel = { [weak self] in self?.cancel() }
@@ -93,6 +133,7 @@ final class CaptureSessionController {
         }
         guard !areaViews.isEmpty else {
             if mode == .interactiveArea { resumeInteractive(.failure(CaptureError.noDisplay)) }
+            else if mode == .quickTranslate { resumeQuickTranslate(.failure(CaptureError.noDisplay)) }
             else if case .delayedArea = mode { resumeDelayed(.failure(CaptureError.noDisplay)) }
             else { resumeQuick(.failure(CaptureError.noDisplay)) }
             return
@@ -116,6 +157,11 @@ final class CaptureSessionController {
                 self.cancel(); return nil
             }
             if let a = self.activeAnnotatingView { return a.isEditingHexField ? event : (a.handleKeyboardShortcut(event: event) ? nil : event) }
+            if self.quickTranslateCont != nil,
+               let qView = self.areaViews.first(where: { $0.hasQuickTranslateOverlay }),
+               qView.handleQuickTranslateKeyDown(event: event) {
+                return nil
+            }
             if self.delayedCont != nil, (event.keyCode == 49 || event.keyCode == 36 || event.keyCode == 76) {
                 let mouse = NSEvent.mouseLocation
                 let snap = self.areaViews.first(where: { $0.window?.frame.contains(mouse) == true })?.snapshot ?? self.snapshots.first
@@ -128,20 +174,6 @@ final class CaptureSessionController {
             if event.keyCode == 48 { self.useRGBColorFormat.toggle(); self.areaViews.forEach { $0.useRGBFormat = self.useRGBColorFormat; $0.needsDisplay = true }; return nil }
             let delta: CGPoint? = switch event.keyCode { case 13: CGPoint(x: 0, y: 1); case 1: CGPoint(x: 0, y: -1); case 0: CGPoint(x: -1, y: 0); case 2: CGPoint(x: 1, y: 0); default: nil }
             return delta.map { d in self.areaViews.contains { $0.nudgeSelection(dx: d.x, dy: d.y) } } == true ? nil : event
-        }
-        if mode == .window {
-            flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-                guard let self else { return event }
-                let nextOpt = event.modifierFlags.contains(.option)
-                if nextOpt != self.optionInvertedShadows {
-                    self.optionInvertedShadows = nextOpt
-                    let removed = self.effectiveWindowIgnoreShadows
-                    for view in self.areaViews {
-                        view.windowShadowRemoved = removed
-                    }
-                }
-                return event
-            }
         }
         if mode != .quickArea { updateHoveredWindow() }
     }
@@ -160,8 +192,8 @@ final class CaptureSessionController {
         hoveredWindow = windows.first { CGRect(x: $0.frame.x, y: $0.frame.y, width: $0.frame.width, height: $0.frame.height).contains(pt) }
         for view in areaViews {
             view.hoveredWindowRect = hoveredWindow.map { NSRect(x: $0.frame.x - view.snapshot.cgFrame.x, y: view.snapshot.cgFrame.height - ($0.frame.y - view.snapshot.cgFrame.y) - $0.frame.height, width: $0.frame.width, height: $0.frame.height) }
-            view.windowShadowRemoved = effectiveWindowIgnoreShadows
-            view.useRGBFormat = useRGBColorFormat; view.needsDisplay = true
+            view.useRGBFormat = useRGBColorFormat
+            view.needsDisplay = true
         }
     }
 
@@ -176,6 +208,37 @@ final class CaptureSessionController {
             panels.filter { $0 !== view.window }.forEach { $0.orderOut(nil) }
             view.window?.makeKeyAndOrderFront(nil); view.beginInlineAnnotation(captured: captured, rect: viewRect)
         } catch { resumeInteractive(.failure(error)) }
+    }
+
+    private func beginQuickTranslate(view: AreaSelectionView, snapshot: DisplaySnapshot, viewRect: NSRect) {
+        guard let handler = quickTranslateHandler else {
+            resumeQuickTranslate(.success(.dismissed))
+            return
+        }
+        do {
+            let captured = try CaptureService.crop(snapshot: snapshot, localRect: localCGRect(from: viewRect, in: snapshot))
+            panels.filter { $0 !== view.window }.forEach { $0.orderOut(nil) }
+            view.window?.makeKeyAndOrderFront(nil)
+            view.beginQuickTranslate(rect: viewRect)
+            Task { @MainActor [weak self, weak view] in
+                guard let self, let view, self.quickTranslateCont != nil else { return }
+                do {
+                    let result = try await handler(captured.image)
+                    guard self.quickTranslateCont != nil else { return }
+                    if result.blocks.isEmpty {
+                        self.resumeQuickTranslate(.success(.empty))
+                    } else {
+                        view.applyQuickTranslateResult(result)
+                    }
+                } catch is CancellationError {
+                    self.resumeQuickTranslate(.success(.dismissed))
+                } catch {
+                    self.resumeQuickTranslate(.success(.failed(error.localizedDescription)))
+                }
+            }
+        } catch {
+            resumeQuickTranslate(.success(.failed(error.localizedDescription)))
+        }
     }
 
     private func finishQuickRegion(snapshot: DisplaySnapshot, screen: NSScreen, viewRect: NSRect) {
@@ -194,7 +257,7 @@ final class CaptureSessionController {
     }
 
     private func finishWindow(_ window: CaptureWindowDescriptor) {
-        let ignoreShadows = effectiveWindowIgnoreShadows
+        let ignoreShadows = baseWindowIgnoreShadows
         clearPanels()
         Task { @MainActor in
             do { resumeQuick(.success(QuickRegionResult(captured: try await CaptureService.captureWindow(id: window.id, ignoreShadows: ignoreShadows), screenRect: .zero))) }
@@ -204,6 +267,13 @@ final class CaptureSessionController {
 
     private func resumeQuick(_ result: Result<QuickRegionResult, Error>) {
         guard let c = quickCont else { return }; quickCont = nil; cleanupSession(); c.resume(with: result)
+    }
+    private func resumeQuickTranslate(_ result: Result<QuickTranslateOutcome, Error>) {
+        quickTranslateHandler = nil
+        guard let c = quickTranslateCont else { return }
+        quickTranslateCont = nil
+        cleanupSession()
+        c.resume(with: result)
     }
     private func resumeScrolling(_ result: Result<ScrollingCaptureTarget, Error>) {
         guard let c = scrollingCont else { return }; scrollingCont = nil; cleanupSession(); c.resume(with: result)
@@ -222,7 +292,6 @@ final class CaptureSessionController {
         areaViews.forEach { $0.teardownForDealloc() }
         panels.forEach { $0.contentView = nil; $0.close() }; panels = []; areaViews = []
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
-        if let flagsMonitor { NSEvent.removeMonitor(flagsMonitor); self.flagsMonitor = nil }
         NSApp.presentationOptions = []
     }
 }
@@ -233,6 +302,7 @@ private final class CapturePanel: NSPanel {
         super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         self.contentView = contentView; level = .screenSaver
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        colorSpace = screen.colorSpace
         isOpaque = false; backgroundColor = .clear; acceptsMouseMovedEvents = true
     }
     override var canBecomeKey: Bool { true }
@@ -241,7 +311,7 @@ private final class CapturePanel: NSPanel {
 
 @MainActor
 private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
-    enum Mode: Equatable { case quickArea, interactiveArea, window, delayedArea(seconds: Int) }
+    enum Mode: Equatable { case quickArea, quickTranslate, interactiveArea, window, delayedArea(seconds: Int) }
 
     private var isDelayedMode: Bool {
         if case .delayedArea = mode { return true }
@@ -251,20 +321,15 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     let snapshot: DisplaySnapshot
     private let mode: Mode
     var onQuickFinish: ((NSRect) -> Void)?, onHoverSelecting: (() -> Void)?, onEnterInlineEdit: ((NSRect) -> Void)?
+    var onBeginQuickTranslate: ((NSRect) -> Void)?, onFinishQuickTranslate: ((QuickTranslateOutcome) -> Void)?
     var onCompleteOutcome: ((InteractiveCaptureOutcome) -> Void)?, onWindowSelect: (() -> Void)?, onCancel: (() -> Void)?
-    var hoveredWindowRect: NSRect? {
-        didSet {
-            if oldValue != hoveredWindowRect { updateWindowShadowBadge() }
-        }
-    }
-    var windowShadowRemoved = false {
-        didSet {
-            if oldValue != windowShadowRemoved {
-                updateWindowShadowBadge()
-                syncSelectionLayers()
-            }
-        }
-    }
+    var hoveredWindowRect: NSRect?
+    private var isQuickTranslating = false
+    private var quickTranslateResult: QuickTranslateOverlayResult?
+    private let quickTranslatePillModel = QuickTranslatePillModel()
+    private var quickTranslatePillHost: NSHostingView<QuickTranslateStatusPillView>?
+    private var quickTranslateDismissTask: Task<Void, Never>?
+    var hasQuickTranslateOverlay: Bool { isQuickTranslating }
     var useRGBFormat = false {
         didSet {
             if oldValue != useRGBFormat { updateLoupeOverlay() }
@@ -283,9 +348,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     private var loupeHost: PassthroughLoupeHost?
     private let sizeBadgeModel = SizeBadgeModel()
     private var sizeBadgeHost: PassthroughSizeBadgeHost?
-    private let windowShadowBadgeModel = WindowShadowBadgeModel()
-    private var windowShadowBadgeHost: PassthroughWindowShadowBadgeHost?
-    private var delayedHintHost: PassthroughDelayedHintHost?
+    private var delayedHintHost: PassthroughDelayedBadgeHost?
     private let liveTextController = LiveTextOverlayController()
     private let translationInspector = TranslationInspectorPanelController()
     private var hoveredTranslationBlockID: UUID?
@@ -304,6 +367,15 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     private let dimMaskLayer = CAShapeLayer()
     private let selectionBorderLayer = CAShapeLayer()
     private let handlesLayer = CAShapeLayer()
+    private lazy var blurOverlayView = InlineAnnotationOverlayView { [weak self] in
+        self?.drawInlineBlurAndSpotlight()
+    }
+    private lazy var highlighterMultiplyView = InlineAnnotationOverlayView { [weak self] in
+        self?.drawInlineHighlighters(layers: [.lightHighlighters])
+    }
+    private lazy var highlighterScreenView = InlineAnnotationOverlayView { [weak self] in
+        self?.drawInlineHighlighters(layers: [.darkHighlighters])
+    }
     private lazy var annotationOverlayView = InlineAnnotationOverlayView { [weak self] in
         self?.drawInlineAnnotations()
     }
@@ -330,12 +402,36 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         self.snapshot = snapshot; self.mode = mode
         super.init(frame: .zero)
         wantsLayer = true
+        layerUsesCoreImageFilters = true
 
         snapshotLayerView.wantsLayer = true
         snapshotLayerView.layer?.contents = snapshot.image
+        snapshotLayerView.layer?.contentsScale = CGFloat(max(1.0, snapshot.scale))
         snapshotLayerView.layer?.contentsGravity = .resize
         snapshotLayerView.autoresizingMask = [.width, .height]
         addSubview(snapshotLayerView)
+
+        blurOverlayView.autoresizingMask = [.width, .height]
+        blurOverlayView.isHidden = true
+        addSubview(blurOverlayView)
+
+        highlighterMultiplyView.wantsLayer = true
+        highlighterMultiplyView.layerUsesCoreImageFilters = true
+        highlighterMultiplyView.layer?.compositingFilter = CIFilter(name: "CIMultiplyBlendMode")
+        highlighterMultiplyView.autoresizingMask = [.width, .height]
+        highlighterMultiplyView.isHidden = true
+        addSubview(highlighterMultiplyView)
+
+        highlighterScreenView.wantsLayer = true
+        highlighterScreenView.layerUsesCoreImageFilters = true
+        highlighterScreenView.layer?.compositingFilter = CIFilter(name: "CIScreenBlendMode")
+        highlighterScreenView.autoresizingMask = [.width, .height]
+        highlighterScreenView.isHidden = true
+        addSubview(highlighterScreenView)
+
+        annotationOverlayView.autoresizingMask = [.width, .height]
+        annotationOverlayView.isHidden = true
+        addSubview(annotationOverlayView)
 
         selectionChromeView.wantsLayer = true
         selectionChromeView.autoresizingMask = [.width, .height]
@@ -348,18 +444,17 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         selectionChromeView.layer?.addSublayer(selectionBorderLayer)
         selectionChromeView.layer?.addSublayer(handlesLayer)
         addSubview(selectionChromeView)
-
-        annotationOverlayView.autoresizingMask = [.width, .height]
-        annotationOverlayView.isHidden = true
-        addSubview(annotationOverlayView)
     }
     required init?(coder: NSCoder) { nil }
 
     override func layout() {
         super.layout()
         snapshotLayerView.frame = bounds
-        selectionChromeView.frame = bounds
+        blurOverlayView.frame = bounds
+        highlighterMultiplyView.frame = bounds
+        highlighterScreenView.frame = bounds
         annotationOverlayView.frame = bounds
+        selectionChromeView.frame = bounds
         syncSelectionLayers(redrawAnnotations: false)
     }
 
@@ -398,7 +493,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
                 selectionBorderLayer.strokeColor = NSColor.systemBlue.cgColor
                 selectionBorderLayer.lineWidth = 3
                 selectionBorderLayer.shadowColor = NSColor.black.cgColor
-                selectionBorderLayer.shadowOpacity = windowShadowRemoved ? 0 : 0.45
+                selectionBorderLayer.shadowOpacity = 0
                 selectionBorderLayer.shadowRadius = 12
                 selectionBorderLayer.shadowOffset = CGSize(width: 0, height: -4)
             } else {
@@ -407,6 +502,9 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
                 selectionBorderLayer.shadowOpacity = 0
             }
             handlesLayer.path = nil
+            blurOverlayView.isHidden = true
+            highlighterMultiplyView.isHidden = true
+            highlighterScreenView.isHidden = true
             annotationOverlayView.isHidden = true
             CATransaction.commit()
             return
@@ -418,7 +516,27 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             shade.addRect(active)
         }
         dimMaskLayer.path = shade
-        dimMaskLayer.fillColor = NSColor.black.withAlphaComponent(isAnnotating ? 0.42 : 0.28).cgColor
+        dimMaskLayer.fillColor = NSColor.black.withAlphaComponent(isAnnotating || isQuickTranslating ? 0.42 : 0.28).cgColor
+
+        if isQuickTranslating, let selection {
+            selectionBorderLayer.fillColor = nil
+            selectionBorderLayer.path = CGPath(rect: selection, transform: nil)
+            selectionBorderLayer.strokeColor = (quickTranslateResult == nil
+                ? NSColor.controlAccentColor.withAlphaComponent(0.9)
+                : NSColor.white.withAlphaComponent(0.55)).cgColor
+            selectionBorderLayer.lineWidth = quickTranslateResult == nil ? 2 : 1
+            handlesLayer.path = nil
+            let showOverlay = quickTranslateResult != nil
+            blurOverlayView.isHidden = true
+            highlighterMultiplyView.isHidden = true
+            highlighterScreenView.isHidden = true
+            annotationOverlayView.isHidden = !showOverlay
+            CATransaction.commit()
+            if showOverlay && redrawAnnotations {
+                annotationOverlayView.needsDisplay = true
+            }
+            return
+        }
 
         if isAnnotating, let selection, let editor {
             selectionBorderLayer.fillColor = nil
@@ -436,14 +554,23 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
                 handlesLayer.path = nil
             }
             let showOverlay = isDragNone
+            blurOverlayView.isHidden = !showOverlay
+            highlighterMultiplyView.isHidden = !showOverlay
+            highlighterScreenView.isHidden = !showOverlay
             annotationOverlayView.isHidden = !showOverlay
             CATransaction.commit()
             if showOverlay && redrawAnnotations {
+                blurOverlayView.needsDisplay = true
+                highlighterMultiplyView.needsDisplay = true
+                highlighterScreenView.needsDisplay = true
                 annotationOverlayView.needsDisplay = true
             }
             return
         }
 
+        blurOverlayView.isHidden = true
+        highlighterMultiplyView.isHidden = true
+        highlighterScreenView.isHidden = true
         annotationOverlayView.isHidden = true
         handlesLayer.path = nil
         selectionBorderLayer.fillColor = nil
@@ -461,10 +588,58 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         CATransaction.commit()
     }
 
+    private func drawInlineBlurAndSpotlight() {
+        guard isAnnotating, isDragNone, let selection, let editor else { return }
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(rect: selection).addClip()
+        let effectiveSelectedID = interactionEngine.creating ? nil : editor.selectedID
+        AnnotationRenderer.drawVectorOverlay(
+            document: editor.document,
+            in: selection,
+            zoom: 1.0,
+            selectedID: effectiveSelectedID,
+            hiddenID: textSession.activeAnnotationID,
+            layers: [.blurs, .spotlights]
+        )
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    private func drawInlineHighlighters(layers: RenderLayerMask) {
+        guard isAnnotating, isDragNone, let selection, let editor else { return }
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(rect: selection).addClip()
+        let effectiveSelectedID = interactionEngine.creating ? nil : editor.selectedID
+        AnnotationRenderer.drawVectorOverlay(
+            document: editor.document,
+            in: selection,
+            zoom: 1.0,
+            selectedID: effectiveSelectedID,
+            hiddenID: textSession.activeAnnotationID,
+            layers: layers,
+            rawHighlighterFill: true
+        )
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
     private func drawInlineAnnotations() {
+        if isQuickTranslating, let selection, let result = quickTranslateResult, !result.blocks.isEmpty {
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: selection).addClip()
+            TranslationOverlayRenderer.draw(blocks: result.blocks, in: selection, hoveredID: nil)
+            NSGraphicsContext.restoreGraphicsState()
+            return
+        }
         guard isAnnotating, isDragNone, let selection, let editor else { return }
         NSGraphicsContext.saveGraphicsState(); NSBezierPath(rect: selection).addClip()
-        AnnotationRenderer.draw(document: editor.document, in: selection, zoom: 1.0, selectedID: editor.selectedID, hiddenID: textSession.activeAnnotationID)
+        let effectiveSelectedID = interactionEngine.creating ? nil : editor.selectedID
+        AnnotationRenderer.drawVectorOverlay(
+            document: editor.document,
+            in: selection,
+            zoom: 1.0,
+            selectedID: effectiveSelectedID,
+            hiddenID: textSession.activeAnnotationID,
+            layers: [.foreground]
+        )
         if editor.isTranslationActive && !editor.translationStore.showingOriginal && !editor.translationStore.blocks.isEmpty {
             TranslationOverlayRenderer.draw(blocks: editor.translationStore.blocks, in: selection, hoveredID: hoveredTranslationBlockID)
         } else if !textSession.isActive && !editor.isIntelligenceActive {
@@ -487,8 +662,13 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
                 if hit?.block.id != hoveredTranslationBlockID { hoveredTranslationBlockID = hit?.block.id; window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay() }
                 if let hit, let window {
                     let blockScreenRect = window.convertToScreen(convert(hit.cardRect, to: nil))
-                    let selectionScreenRect = window.convertToScreen(convert(selection, to: nil))
-                    translationInspector.update(block: hit.block, anchorScreenRect: blockScreenRect, avoidScreenRect: selectionScreenRect, level: .screenSaver)
+                    translationInspector.update(
+                        block: hit.block,
+                        anchorScreenRect: blockScreenRect,
+                        avoidScreenRect: blockScreenRect,
+                        pointerScreenPoint: NSEvent.mouseLocation,
+                        level: .screenSaver
+                    )
                 } else {
                     translationInspector.hide()
                 }
@@ -510,34 +690,134 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
 
     override func mouseDown(with event: NSEvent) {
         if mode == .window { onWindowSelect?(); return }
+        if isQuickTranslating {
+            let local = convert(event.locationInWindow, from: nil)
+            if let pillFrame = quickTranslatePillHost?.frame, pillFrame.contains(local) {
+                return
+            }
+            if let selection, !selection.contains(local) {
+                onFinishQuickTranslate?(.dismissed)
+            }
+            return
+        }
         if isAnnotating { handleAnnotatingMouseDown(event); return }
         start = convert(event.locationInWindow, from: nil); cursorPoint = start; selection = nil; updateLoupeOverlay(); syncSelectionLayers()
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard mode != .window else { return }
+        guard mode != .window, !isQuickTranslating else { return }
         if isAnnotating { handleAnnotatingMouseDragged(event); return }
         guard let start else { return }
         let cur = convert(event.locationInWindow, from: nil); cursorPoint = cur
         var w = abs(cur.x - start.x), h = abs(cur.y - start.y)
         if event.modifierFlags.contains(.shift) { w = max(w, h); h = w }
-        selection = NSRect(x: cur.x >= start.x ? start.x : start.x - w, y: cur.y >= start.y ? start.y : start.y - h, width: w, height: h).intersection(bounds)
+        let raw = NSRect(x: cur.x >= start.x ? start.x : start.x - w, y: cur.y >= start.y ? start.y : start.y - h, width: w, height: h).intersection(bounds)
+        selection = SelectionRectGeometry.snapToPixels(raw, scale: CGFloat(snapshot.scale), in: bounds)
         updateLoupeOverlay()
         syncSelectionLayers()
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard mode != .window else { return }
+        guard mode != .window, !isQuickTranslating else { return }
         if isAnnotating { handleAnnotatingMouseUp(); return }
         if let selection, selection.width >= 4, selection.height >= 4 {
-            self.selection = selection; if mode == .interactiveArea { onEnterInlineEdit?(selection) } else { onQuickFinish?(selection) }; return
+            let snapped = SelectionRectGeometry.snapToPixels(selection, scale: CGFloat(snapshot.scale), in: bounds)
+            self.selection = snapped
+            if mode == .interactiveArea {
+                onEnterInlineEdit?(snapped)
+            } else if mode == .quickTranslate {
+                onBeginQuickTranslate?(snapped)
+            } else {
+                onQuickFinish?(snapped)
+            }
+            return
         }
         if (mode == .interactiveArea || isDelayedMode), let h = hoveredWindowRect?.intersection(bounds), h.width >= 8, h.height >= 8 {
-            selection = h
-            if mode == .interactiveArea { onEnterInlineEdit?(h) } else { onQuickFinish?(h) }
+            let snapped = SelectionRectGeometry.snapToPixels(h, scale: CGFloat(snapshot.scale), in: bounds)
+            selection = snapped
+            if mode == .interactiveArea { onEnterInlineEdit?(snapped) } else { onQuickFinish?(snapped) }
             return
         }
         start = nil; selection = nil; syncSelectionLayers()
+    }
+
+    func beginQuickTranslate(rect: NSRect) {
+        isQuickTranslating = true
+        selection = rect
+        loupeHost?.isHidden = true
+        quickTranslatePillModel.phase = .translating
+        layoutQuickTranslatePill(for: rect)
+        syncSelectionLayers(redrawAnnotations: false)
+    }
+
+    func applyQuickTranslateResult(_ result: QuickTranslateOverlayResult) {
+        quickTranslateResult = result
+        quickTranslatePillModel.phase = .ready
+        if let selection {
+            layoutQuickTranslatePill(for: selection)
+        }
+        syncSelectionLayers(redrawAnnotations: true)
+    }
+
+    func handleQuickTranslateKeyDown(event: NSEvent) -> Bool {
+        guard isQuickTranslating else { return false }
+        if event.modifierFlags.contains(.command),
+           let chars = event.charactersIgnoringModifiers?.lowercased(),
+           chars == "c" {
+            triggerQuickTranslateCopy()
+            return true
+        }
+        return false
+    }
+
+    private func triggerQuickTranslateCopy() {
+        guard let text = quickTranslateResult?.translatedText, !text.isEmpty else {
+            onFinishQuickTranslate?(.dismissed)
+            return
+        }
+        quickTranslatePillModel.phase = .copied
+        if let selection {
+            layoutQuickTranslatePill(for: selection)
+        }
+        quickTranslateDismissTask?.cancel()
+        quickTranslateDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            self?.onFinishQuickTranslate?(.copied(text))
+        }
+    }
+
+    private func layoutQuickTranslatePill(for rect: NSRect) {
+        let host: NSHostingView<QuickTranslateStatusPillView>
+        if let existing = quickTranslatePillHost {
+            host = existing
+        } else {
+            let view = QuickTranslateStatusPillView(
+                model: quickTranslatePillModel,
+                onCopy: { [weak self] in self?.triggerQuickTranslateCopy() },
+                onClose: { [weak self] in self?.onFinishQuickTranslate?(.dismissed) }
+            )
+            let created = NSHostingView(rootView: view)
+            created.wantsLayer = true
+            created.layer?.backgroundColor = NSColor.clear.cgColor
+            addSubview(created)
+            quickTranslatePillHost = created
+            host = created
+        }
+        host.layoutSubtreeIfNeeded()
+        let fit = host.fittingSize
+        let w = max(120, fit.width)
+        let h = max(34, fit.height)
+        let x = max(12, min(bounds.width - w - 12, rect.midX - w / 2))
+        var y = rect.minY - h - 10
+        if y < 12 {
+            y = rect.maxY + 10
+            if y + h > bounds.height - 12 {
+                y = max(12, rect.minY + 12)
+            }
+        }
+        host.frame = NSRect(x: x, y: y, width: w, height: h)
+        host.isHidden = false
     }
 
     func nudgeSelection(dx: CGFloat, dy: CGFloat) -> Bool {
@@ -628,11 +908,16 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     }
     func teardownForDealloc() {
         teardownInlineAnnotation()
+        quickTranslateDismissTask?.cancel()
+        quickTranslateDismissTask = nil
+        quickTranslatePillHost?.removeFromSuperview()
+        quickTranslatePillHost = nil
         snapshotLayerView.layer?.contents = nil
         loupeModel.patchImage = nil
-        loupeHost?.removeFromSuperview(); loupeHost = nil
-        windowShadowBadgeHost?.removeFromSuperview(); windowShadowBadgeHost = nil
-        delayedHintHost?.removeFromSuperview(); delayedHintHost = nil
+        loupeHost?.removeFromSuperview()
+        loupeHost = nil
+        delayedHintHost?.removeFromSuperview()
+        delayedHintHost = nil
         editor = nil
         capturedResult = nil
     }
@@ -666,7 +951,11 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
             let delta: CGPoint? = switch event.keyCode { case 123, 0: CGPoint(x: -step, y: 0); case 124, 2: CGPoint(x: step, y: 0); case 125, 1: CGPoint(x: 0, y: -step); case 126, 13: CGPoint(x: 0, y: step); default: nil }
             if let delta {
-                let moved = SelectionRectGeometry.move(selection, delta: delta, in: bounds)
+                let moved = SelectionRectGeometry.snapToPixels(
+                    SelectionRectGeometry.move(selection, delta: delta, in: bounds),
+                    scale: CGFloat(snapshot.scale),
+                    in: bounds
+                )
                 self.selection = moved; applyRecroppedSelection(moved); layoutToolbar(for: moved, recomputeSize: false); invalidateAnnotationOverlay(); return true
             }
         }
@@ -699,8 +988,20 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             return
         }
         if canAdjustSelection {
-            if let h = selectionHandlePoints(for: selection).first(where: { hypot(local.x - $0.1.x, local.y - $0.1.y) <= 8.0 })?.0 { dragMode = .resize(h, local, selection); return }
-            if selection.contains(local) { if event.clickCount == 2 { onCompleteOutcome?(.copy(capturedResult, editor)); return }; dragMode = .move(local, selection); return }
+            if let h = selectionHandlePoints(for: selection).first(where: { hypot(local.x - $0.1.x, local.y - $0.1.y) <= 8.0 })?.0 {
+                dragMode = .resize(h, local, selection)
+                toolbarHost?.isHidden = true
+                return
+            }
+            if selection.contains(local) {
+                if event.clickCount == 2 {
+                    onCompleteOutcome?(.copy(capturedResult, editor))
+                    return
+                }
+                dragMode = .move(local, selection)
+                toolbarHost?.isHidden = true
+                return
+            }
         }
         guard selection.contains(local) else { return }
         let pt = docPoint(local, in: selection, docSize: editor.document.canvasSize)
@@ -718,21 +1019,41 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         let local = convert(event.locationInWindow, from: nil)
         switch dragMode {
         case .move(let sm, let sr):
-            let next = SelectionRectGeometry.move(sr, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds)
-            self.selection = next; layoutToolbar(for: next, recomputeSize: false); updateSizeBadgeOverlay(for: next); syncSelectionLayers(redrawAnnotations: false); return
+            let moved = SelectionRectGeometry.move(sr, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds)
+            let next = SelectionRectGeometry.snapToPixels(moved, scale: CGFloat(snapshot.scale), in: bounds)
+            self.selection = next
+            updateSizeBadgeOverlay(for: next)
+            syncSelectionLayers(redrawAnnotations: false)
+            return
         case .resize(let h, let sm, let sr):
-            let next = SelectionRectGeometry.resize(sr, handle: h, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds)
-            self.selection = next; layoutToolbar(for: next, recomputeSize: false); updateSizeBadgeOverlay(for: next); syncSelectionLayers(redrawAnnotations: false); return
+            let resized = SelectionRectGeometry.resize(sr, handle: h, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds)
+            let next = SelectionRectGeometry.snapToPixels(resized, scale: CGFloat(snapshot.scale), in: bounds)
+            self.selection = next
+            updateSizeBadgeOverlay(for: next)
+            syncSelectionLayers(redrawAnnotations: false)
+            return
         case .none: break
         }
-        interactionEngine.update(to: docPoint(local, in: selection, docSize: editor.document.canvasSize), square: event.modifierFlags.contains(.shift), bypassSnap: event.modifierFlags.contains(.command), in: editor)
+        interactionEngine.update(
+            to: docPoint(local, in: selection, docSize: editor.document.canvasSize),
+            square: event.modifierFlags.contains(.shift),
+            fromCenter: event.modifierFlags.contains(.option),
+            bypassSnap: event.modifierFlags.contains(.command),
+            in: editor
+        )
         invalidateAnnotationOverlay()
     }
 
     private func handleAnnotatingMouseUp() {
         guard let editor, let selection, !editor.isIntelligenceActive else { return }
         if case .none = dragMode { interactionEngine.finish(in: editor, isInlineTextActive: textSession.isActive); layoutToolbar(for: selection, recomputeSize: true); invalidateAnnotationOverlay(); return }
-        dragMode = .none; updateSizeBadgeOverlay(for: nil); applyRecroppedSelection(selection); layoutToolbar(for: selection, recomputeSize: false); window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay()
+        dragMode = .none
+        updateSizeBadgeOverlay(for: nil)
+        applyRecroppedSelection(selection)
+        layoutToolbar(for: selection, recomputeSize: false)
+        toolbarHost?.isHidden = false
+        window?.invalidateCursorRects(for: self)
+        invalidateAnnotationOverlay()
     }
 
     private func applyRecroppedSelection(_ rect: NSRect) {
@@ -828,42 +1149,16 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         CGPoint(x: max(0, min(docSize.width, pt.x - selection.minX)), y: max(0, min(docSize.height, selection.maxY - pt.y)))
     }
 
-    private func updateWindowShadowBadge() {
-        guard mode == .window, let rect = hoveredWindowRect?.intersection(bounds), !rect.isNull else {
-            windowShadowBadgeHost?.isHidden = true
-            return
-        }
-        windowShadowBadgeModel.shadowRemoved = windowShadowRemoved
-        let host: PassthroughWindowShadowBadgeHost
-        if let existing = windowShadowBadgeHost {
-            host = existing
-        } else {
-            let created = PassthroughWindowShadowBadgeHost(rootView: WindowShadowBadgeGlassView(model: windowShadowBadgeModel))
-            created.wantsLayer = true
-            created.layer?.backgroundColor = NSColor.clear.cgColor
-            addSubview(created)
-            windowShadowBadgeHost = created
-            host = created
-        }
-        host.layoutSubtreeIfNeeded()
-        let fit = host.fittingSize
-        let bw = max(140, fit.width), bh = max(28, fit.height)
-        let x = max(8, min(bounds.width - bw - 8, rect.midX - bw / 2))
-        var y = rect.maxY - bh - 14
-        if y < 8 { y = min(bounds.height - bh - 8, rect.minY + 14) }
-        host.frame = NSRect(x: x, y: y, width: bw, height: bh)
-        host.isHidden = false
-    }
-
     func showDelayedModeHint(seconds: Int) {
         delayedHintHost?.removeFromSuperview()
-        let host = PassthroughDelayedHintHost(rootView: DelayedModeHintGlassView(seconds: seconds))
+        let host = PassthroughDelayedBadgeHost(rootView: DelayedModeBadgeView(seconds: seconds))
         host.wantsLayer = true
         host.layer?.backgroundColor = NSColor.clear.cgColor
         addSubview(host)
         host.layoutSubtreeIfNeeded()
         let fit = host.fittingSize
-        let w = max(260, fit.width), h = max(32, fit.height)
+        let w = max(130, fit.width)
+        let h = max(28, fit.height)
         let x = max(12, (bounds.width - w) / 2)
         let y = max(12, bounds.height - h - 48)
         host.frame = NSRect(x: x, y: y, width: w, height: h)
@@ -962,7 +1257,8 @@ private struct LoupeGlassCardView: View {
             }
         }
         .padding(8)
-        .glassEffect(.regular, in: .rect(cornerRadius: 14))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(4)
     }
 }
 
@@ -1001,54 +1297,106 @@ private struct SelectionSizeBadgeGlassView: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
             .glassEffect(.regular, in: .capsule)
+            .padding(4)
     }
 }
 
-@MainActor
-private final class WindowShadowBadgeModel: ObservableObject {
-    @Published var shadowRemoved = false
-}
-
-private final class PassthroughWindowShadowBadgeHost: NSHostingView<WindowShadowBadgeGlassView> {
+private final class PassthroughDelayedBadgeHost: NSHostingView<DelayedModeBadgeView> {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-private struct WindowShadowBadgeGlassView: View {
-    @ObservedObject var model: WindowShadowBadgeModel
+private struct DelayedModeBadgeView: View {
+    let seconds: Int
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: model.shadowRemoved ? "rectangle.dashed" : "square.on.square")
+            Image(systemName: "timer")
                 .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(model.shadowRemoved ? Color.orange : Color.accentColor)
-            Text(model.shadowRemoved ? "无阴影 · 按住 ⌥ 保留" : "含阴影 · 按住 ⌥ 去除")
-                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+            Text("\(seconds)s · 空格全屏")
+                .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(.primary)
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 12)
         .padding(.vertical, 5)
         .glassEffect(.regular, in: .capsule)
     }
 }
 
-private final class PassthroughDelayedHintHost: NSHostingView<DelayedModeHintGlassView> {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+@MainActor
+final class QuickTranslatePillModel: ObservableObject {
+    enum Phase: Equatable {
+        case translating
+        case ready
+        case copied
+    }
+
+    @Published var phase: Phase = .translating
 }
 
-private struct DelayedModeHintGlassView: View {
-    let seconds: Int
+private struct QuickTranslateStatusPillView: View {
+    @ObservedObject var model: QuickTranslatePillModel
+    let onCopy: () -> Void
+    let onClose: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "timer")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
-            Text("框选区域后开始 \(seconds) 秒倒计时 · 按 空格 截取全屏 · Esc 取消")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.primary)
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                switch model.phase {
+                case .translating:
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在翻译…")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+
+                case .ready:
+                    Button(action: onCopy) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("复制译文")
+                                .font(.system(size: 12, weight: .medium))
+                            Text("⌘C")
+                                .font(.system(size: 10, weight: .medium, design: .rounded))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
+                        .foregroundStyle(.primary)
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Divider()
+                        .frame(height: 14)
+
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("关闭 (Esc)")
+
+                case .copied:
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.green)
+                    Text("已复制")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .glassEffect(.regular, in: .capsule)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-        .glassEffect(.regular, in: .capsule)
+        .padding(4)
+        .fixedSize()
+        .animation(.easeInOut(duration: 0.16), value: model.phase)
     }
 }

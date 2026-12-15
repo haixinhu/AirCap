@@ -107,14 +107,14 @@ private struct PermissionOnboardingView: View {
                 Button("稍后再说") {
                     onDismiss()
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
                 .keyboardShortcut(.cancelAction)
 
                 Button("前往系统设置") {
                     _ = CaptureService.requestPermission()
                     CaptureStore.shared.openScreenRecordingSettings()
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
             }
         }

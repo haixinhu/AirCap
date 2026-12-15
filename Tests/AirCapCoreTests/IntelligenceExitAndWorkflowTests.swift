@@ -105,10 +105,13 @@ struct IntelligenceExitAndWorkflowTests {
     }
 
     @Test
-    func captureQuickOCRCopiesMergedTextSilentlyWithoutOpeningPinnedPanel() async throws {
+    func captureQuickOCRCopiesMergedTextSilentlyByDefaultAndToastsWhenEnabledOrFailed() async throws {
         let store = CaptureStore.shared
+        let prefs = AppPreferences.shared
+        let prevToastPref = prefs.showQuickOCRToast
         store.resetOutputHandlersToDefault()
         defer {
+            prefs.showQuickOCRToast = prevToastPref
             store.resetOutputHandlersToDefault()
             store.pinnedManager.closeAll()
         }
@@ -130,13 +133,27 @@ struct IntelligenceExitAndWorkflowTests {
             toastMessages.append((message, isError))
         }
 
+        // Default: silent copy, zero success toast
+        prefs.showQuickOCRToast = false
         await store.captureQuickOCR()
-
         #expect(copiedText == "第一行中文第二行中文\n\nHello world")
         #expect(store.pinnedCount == 0)
         #expect(!store.isCapturing)
+        #expect(toastMessages.isEmpty)
+
+        // When enabled in Settings: toast fires
+        prefs.showQuickOCRToast = true
+        await store.captureQuickOCR()
         #expect(toastMessages.count == 1)
         #expect(toastMessages.first?.1 == false)
+
+        // Empty OCR result always surfaces an error toast even when showQuickOCRToast is false
+        prefs.showQuickOCRToast = false
+        toastMessages.removeAll()
+        store.quickOCRHandler = { _ in "   " }
+        await store.captureQuickOCR()
+        #expect(toastMessages.count == 1)
+        #expect(toastMessages.first?.1 == true)
     }
 
     @Test
@@ -154,5 +171,52 @@ struct IntelligenceExitAndWorkflowTests {
                 }
             }
         }
+    }
+
+    @Test
+    func quickTranslateShortcutHasZeroChromeAndCopiesOrDismissesCleanly() async throws {
+        let binding = try #require(AppPreferences.defaultHotKeys[.quickTranslate])
+        #expect(binding.displayString == "⌃⌥⌘T")
+
+        let pillModel = QuickTranslatePillModel()
+        #expect(pillModel.phase == .translating)
+        pillModel.phase = .ready
+        #expect(pillModel.phase == .ready)
+        pillModel.phase = .copied
+        #expect(pillModel.phase == .copied)
+
+        let store = CaptureStore.shared
+        store.resetOutputHandlersToDefault()
+        defer {
+            store.resetOutputHandlersToDefault()
+            store.pinnedManager.closeAll()
+        }
+
+        var copiedText: String?
+        var toastCount = 0
+        store.pasteboardTextCopyHandler = { copiedText = $0 }
+        store.quickToastHandler = { _, _ in toastCount += 1 }
+
+        // 1. Copy path copies translated text, creates zero pinned panels, opens zero editor windows
+        store.quickTranslateSessionHandler = { _ in
+            .copied("翻译后的纯文本")
+        }
+        await store.captureQuickTranslate()
+        #expect(copiedText == "翻译后的纯文本")
+        #expect(store.pinnedCount == 0)
+        #expect(store.editor == nil)
+        #expect(!store.isCapturing)
+        #expect(toastCount == 0)
+
+        // 2. Dismiss path exits cleanly with zero residue
+        copiedText = nil
+        store.quickTranslateSessionHandler = { _ in
+            .dismissed
+        }
+        await store.captureQuickTranslate()
+        #expect(copiedText == nil)
+        #expect(store.pinnedCount == 0)
+        #expect(store.editor == nil)
+        #expect(!store.isCapturing)
     }
 }

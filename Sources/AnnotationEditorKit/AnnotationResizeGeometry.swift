@@ -157,6 +157,14 @@ public enum AnnotationResizeGeometry {
             let map: (CGPoint) -> CGPoint = { CGPoint(x: rect.minX + ($0.x - orig.minX) * xs, y: rect.minY + ($0.y - orig.minY) * ys) }
             updated.points = annotation.points.map(map)
             updated.extraStrokes = annotation.extraStrokes.map { $0.map(map) }
+            updated.highlightRects = annotation.highlightRects.map { r in
+                CGRect(
+                    x: rect.minX + (r.minX - orig.minX) * xs,
+                    y: rect.minY + (r.minY - orig.minY) * ys,
+                    width: max(2.0, r.width * xs),
+                    height: max(2.0, r.height * ys)
+                )
+            }
         }
         return updated
     }

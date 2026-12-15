@@ -122,3 +122,187 @@ func highlighterRendersWithMultiplyPreservingBlackInkAndSittingUnderShapes() asy
     let rectOff = 60 * bpr + 160 * 4
     #expect(bytes[rectOff + 2] > bytes[rectOff] + 80)
 }
+
+@Test
+func wordTokenAndColumnBoundedMultiLineHighlighterSnapsCleanlyWithoutMergingLineGaps() async throws {
+    let col0Line1Tokens = [
+        CGRect(x: 40, y: 100, width: 48, height: 18),  // "Rowan"
+        CGRect(x: 94, y: 100, width: 42, height: 18),  // "Bhatt"
+        CGRect(x: 142, y: 100, width: 64, height: 18), // "exported"
+        CGRect(x: 212, y: 100, width: 28, height: 18)  // "Q3"
+    ]
+    let lines = [
+        TextLineLayout(rect: CGRect(x: 40, y: 100, width: 200, height: 18), columnIndex: 0, tokens: col0Line1Tokens),
+        TextLineLayout(rect: CGRect(x: 40, y: 128, width: 88, height: 18), columnIndex: 0, tokens: [
+            CGRect(x: 40, y: 128, width: 48, height: 18),
+            CGRect(x: 92, y: 128, width: 36, height: 18)
+        ]),
+        // Right sidebar line at same Y as line 1 & 2, in column 1 -> must never be touched
+        TextLineLayout(rect: CGRect(x: 320, y: 100, width: 140, height: 18), columnIndex: 1, tokens: [])
+    ]
+
+    // 1. Word-token snap on single line: drag mid-"exported" (170, 109) to mid-"Q3" (226, 109)
+    let wordSnap = HighlighterTextSnapper.resolveStroke(
+        start: CGPoint(x: 170, y: 109),
+        current: CGPoint(x: 226, y: 109),
+        rawPoints: [CGPoint(x: 170, y: 109), CGPoint(x: 226, y: 109)],
+        textLines: lines,
+        fallbackLineWidth: 22,
+        lockStraight: false
+    )
+    #expect(wordSnap.isTextSnapped)
+    #expect(wordSnap.highlightRects.count == 1)
+    #expect(wordSnap.highlightRects[0].minX <= 142)
+    #expect(wordSnap.highlightRects[0].maxX >= 240)
+
+    // 2. Column-bounded multi-line forward drag: line 1 -> line 2 in column 0
+    let multi = HighlighterTextSnapper.resolveStroke(
+        start: CGPoint(x: 46, y: 109),
+        current: CGPoint(x: 118, y: 137),
+        rawPoints: [CGPoint(x: 46, y: 109), CGPoint(x: 118, y: 137)],
+        textLines: lines,
+        fallbackLineWidth: 22,
+        lockStraight: false
+    )
+    #expect(multi.isTextSnapped)
+    #expect(multi.highlightRects.count == 2)
+    #expect(multi.highlightRects[0].maxX <= 246) // never bleeds into column 1 (x=320)
+    #expect(multi.highlightRects[1].maxX >= 120 && multi.highlightRects[1].maxX <= 136)
+    #expect(multi.highlightRects[0].maxY < multi.highlightRects[1].minY) // clean gap preserved
+
+    // 3. Reverse drag (line 2 -> line 1) produces same 2 ordered rects
+    let reverse = HighlighterTextSnapper.resolveStroke(
+        start: CGPoint(x: 118, y: 137),
+        current: CGPoint(x: 46, y: 109),
+        rawPoints: [CGPoint(x: 118, y: 137), CGPoint(x: 46, y: 109)],
+        textLines: lines,
+        fallbackLineWidth: 22,
+        lockStraight: false
+    )
+    #expect(reverse.highlightRects.count == 2)
+    #expect(reverse.highlightRects[0].maxY < reverse.highlightRects[1].minY)
+
+    // 4. Pixel render check: both lines yellow-tinted, inter-line gap stays pure white (> 250)
+    let base = try makeWhiteTextImage(width: 300, height: 200)
+    let ann = Annotation(
+        kind: .highlighter,
+        start: CGPoint(x: 40, y: 100),
+        end: CGPoint(x: 240, y: 146),
+        color: RGBAColor(red: 1.0, green: 0.92, blue: 0.22, alpha: 1.0),
+        lineWidth: 20,
+        highlightRects: multi.highlightRects
+    )
+    let doc = AnnotationDocument(image: base, scale: 1, annotations: [ann])
+    let rendered = try await AnnotationRenderer.renderOffscreen(document: doc)
+    let bytes = try #require(CFDataGetBytePtr(try #require(rendered.dataProvider?.data)))
+    let bpr = rendered.bytesPerRow
+
+    let line1Off = 109 * bpr + 160 * 4
+    let gapOff = 123 * bpr + 80 * 4
+    let line2Off = 137 * bpr + 80 * 4
+    #expect(bytes[line1Off] > 235 && bytes[line1Off + 2] < 210)
+    #expect(bytes[line2Off] > 235 && bytes[line2Off + 2] < 210)
+    #expect(bytes[gapOff] > 250 && bytes[gapOff + 1] > 250 && bytes[gapOff + 2] > 250)
+}
+
+@Test
+func highlighterOverBlurDoesNotLeakUnblurredPixelsAndPreservesBlackText() async throws {
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: 240,
+        height: 120,
+        bitsPerComponent: 8,
+        bytesPerRow: 240 * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 240, height: 120))
+    // High-contrast vertical stripes in left region (x = 20..80) that will be blurred
+    for x in stride(from: 20, to: 80, by: 4) {
+        ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
+        ctx.fill(CGRect(x: x, y: 20, width: 2, height: 80))
+    }
+    // Crisp black text bar on right (x = 130..170)
+    ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
+    ctx.fill(CGRect(x: 130, y: 45, width: 40, height: 30))
+    let base = try #require(ctx.makeImage())
+
+    let blur = Annotation(kind: .blur, start: CGPoint(x: 15, y: 15), end: CGPoint(x: 85, y: 105), blurIntensity: 1.6)
+    let highlight = Annotation(
+        kind: .highlighter,
+        start: CGPoint(x: 20, y: 60),
+        end: CGPoint(x: 210, y: 60),
+        color: RGBAColor(red: 1.0, green: 0.94, blue: 0.28, alpha: 1.0),
+        lineWidth: 24,
+        points: [CGPoint(x: 20, y: 60), CGPoint(x: 210, y: 60)]
+    )
+    let doc = AnnotationDocument(image: base, scale: 1, annotations: [blur, highlight])
+    let rendered = try await AnnotationRenderer.renderOffscreen(document: doc)
+    let bytes = try #require(CFDataGetBytePtr(try #require(rendered.dataProvider?.data)))
+    let bpr = rendered.bytesPerRow
+
+    // 1. Black text ink inside highlight stays jet black (< 20)
+    let inkOff = 60 * bpr + 150 * 4
+    #expect(bytes[inkOff] < 20 && bytes[inkOff + 1] < 20 && bytes[inkOff + 2] < 20)
+
+    // 2. White paper inside highlight turns luminous yellow
+    let bgOff = 60 * bpr + 195 * 4
+    #expect(bytes[bgOff] > 240 && bytes[bgOff + 1] > 230 && bytes[bgOff + 2] < 170)
+
+    // 3. Blur+highlighter overlap does NOT leak pure unblurred black/white stripes (no pixel at (20..76) is pure 0,0,0)
+    var hasPureBlackStripe = false
+    for x in stride(from: 22, to: 74, by: 4) {
+        let off = 60 * bpr + x * 4
+        if bytes[off] < 10 && bytes[off + 1] < 10 && bytes[off + 2] < 10 {
+            hasPureBlackStripe = true
+            break
+        }
+    }
+    #expect(!hasPureBlackStripe)
+}
+
+@Test
+func layerMaskedDrawVectorOverlaySeparatesBlursHighlightersAndForegroundForGPUCompositing() throws {
+    let base = try makeWhiteTextImage(width: 240, height: 120)
+    let highlight = Annotation(
+        kind: .highlighter,
+        start: CGPoint(x: 15, y: 60),
+        end: CGPoint(x: 145, y: 60),
+        color: RGBAColor(red: 1.0, green: 0.94, blue: 0.28, alpha: 1.0),
+        lineWidth: 22,
+        points: [CGPoint(x: 15, y: 60), CGPoint(x: 145, y: 60)]
+    )
+    let rect = Annotation(kind: .rectangle, start: CGPoint(x: 160, y: 30), end: CGPoint(x: 210, y: 90), isFilled: true)
+    let doc = AnnotationDocument(image: base, scale: 1, annotations: [highlight, rect])
+
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let canvasRect = CGRect(x: 0, y: 0, width: 240, height: 120)
+
+    let hiCtx = try #require(CGContext(
+        data: nil, width: 240, height: 120, bitsPerComponent: 8, bytesPerRow: 240 * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    AnnotationRenderer.drawVectorOverlay(
+        document: doc, in: canvasRect, cg: hiCtx, zoom: 1.0, selectedID: nil,
+        layers: [.lightHighlighters], rawHighlighterFill: true
+    )
+    let hiImg = try #require(hiCtx.makeImage())
+    let hiBytes = try #require(CFDataGetBytePtr(try #require(hiImg.dataProvider?.data)))
+    #expect(hiBytes[60 * hiImg.bytesPerRow + 60 * 4 + 3] > 100)
+    #expect(hiBytes[60 * hiImg.bytesPerRow + 185 * 4 + 3] == 0)
+
+    let fgCtx = try #require(CGContext(
+        data: nil, width: 240, height: 120, bitsPerComponent: 8, bytesPerRow: 240 * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    AnnotationRenderer.drawVectorOverlay(
+        document: doc, in: canvasRect, cg: fgCtx, zoom: 1.0, selectedID: nil,
+        layers: [.foreground]
+    )
+    let fgImg = try #require(fgCtx.makeImage())
+    let fgBytes = try #require(CFDataGetBytePtr(try #require(fgImg.dataProvider?.data)))
+    #expect(fgBytes[60 * fgImg.bytesPerRow + 60 * 4 + 3] == 0)
+    #expect(fgBytes[60 * fgImg.bytesPerRow + 185 * 4 + 3] > 200)
+}

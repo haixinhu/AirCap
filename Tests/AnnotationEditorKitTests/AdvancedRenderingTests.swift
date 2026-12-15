@@ -311,7 +311,7 @@ func counterBadgeHaloSmoothBezierAndSculptedCrossRenderCleanly() async throws {
     let cBpr = counterImg.bytesPerRow
     var counterHasSoftShadow = false
     var counterHasCrispDigit = false
-    let expectsDarkDigit = AnnotationRenderer.prefersDarkForeground(on: .red)
+    let expectsDarkDigit = AnnotationRenderer.prefersDarkBadgeInk(on: .red)
     for py in 72...156 {
         let off = py * cBpr + 192 * 4
         if cBytes[off] < 235 {
@@ -647,9 +647,10 @@ func hitTestOrderMatchesSemanticDrawOrderAcrossAllLayers() throws {
         ]
     )
 
-    let plan = doc.renderPlan(selectedID: rectBase.id, hiddenID: nil)
+    let plan = doc.renderPlan(selectedID: textNewer.id, hiddenID: nil)
     #expect(doc.annotationsInSemanticDrawOrder == plan.drawOrder)
-    #expect(plan.selectedOutlineAnnotation?.id == rectBase.id)
+    #expect(plan.selectedOutlineAnnotation?.id == textNewer.id)
+    #expect(doc.renderPlan(selectedID: rectBase.id, hiddenID: nil).selectedOutlineAnnotation == nil)
 
     // Hidden annotation is excluded from both draw layers and activeBlurs / selection
     let hiddenBlurPlan = doc.renderPlan(selectedID: blurBottom.id, hiddenID: blurBottom.id)
@@ -730,4 +731,110 @@ func fiveLayerSemanticZOrderBoundariesAndForegroundHitTestIsolation() throws {
     #expect(!paddedDoc.contentBounds.contains(outsidePoint))
     #expect(paddedDoc.hitTestAnnotation(at: outsidePoint) == nil)
     #expect(paddedDoc.hitTestForegroundAnnotation(at: outsidePoint) == nil)
+}
+
+@Test
+func openChevronArrowAndWhiteInkCounterAndCrispShapesRenderCleanly() async throws {
+    #expect(!AnnotationRenderer.prefersDarkBadgeInk(on: .red))
+    #expect(AnnotationRenderer.prefersDarkBadgeInk(on: RGBAColor(red: 1.0, green: 0.92, blue: 0.2)))
+
+    let base = try solidImage(width: 240, height: 180, color: .white)
+    let openArrow = Annotation(
+        kind: .arrow,
+        start: CGPoint(x: 20, y: 40),
+        end: CGPoint(x: 110, y: 40),
+        color: RGBAColor(red: 0.96, green: 0.15, blue: 0.38),
+        lineWidth: 4,
+        controlPoint: CGPoint(x: 65, y: 15),
+        arrowStyle: .openChevron
+    )
+    let taperedArrow = Annotation(
+        kind: .arrow,
+        start: CGPoint(x: 20, y: 100),
+        end: CGPoint(x: 110, y: 100),
+        color: RGBAColor(red: 0.96, green: 0.15, blue: 0.38),
+        lineWidth: 4,
+        arrowStyle: .tapered
+    )
+    let counter = Annotation(
+        kind: .counter,
+        start: CGPoint(x: 140, y: 30),
+        end: CGPoint(x: 172, y: 62),
+        color: RGBAColor(red: 0.96, green: 0.15, blue: 0.38),
+        counterNumber: 1
+    )
+    let roundedRect = Annotation(
+        kind: .rectangle,
+        start: CGPoint(x: 130, y: 90),
+        end: CGPoint(x: 210, y: 145),
+        color: RGBAColor(red: 0.12, green: 0.48, blue: 0.96),
+        lineWidth: 3.5
+    )
+
+    let doc = AnnotationDocument(image: base, scale: 1, annotations: [openArrow, taperedArrow, counter, roundedRect])
+    let img = try await AnnotationRenderer.renderOffscreen(document: doc)
+    let bytes = try #require(CFDataGetBytePtr(try #require(img.dataProvider?.data)))
+    let bpr = img.bytesPerRow
+
+    // Open chevron arrow tip (110, 40) is colored, while hollow interior behind wings (101, 45) stays white
+    let tipOff = 40 * bpr + 110 * 4
+    let behindWingOff = 45 * bpr + 101 * 4
+    #expect(bytes[tipOff] > 180 && bytes[tipOff + 2] < 140)
+    #expect(bytes[behindWingOff] > 235 && bytes[behindWingOff + 1] > 235 && bytes[behindWingOff + 2] > 235)
+
+    // Red counter (center ~ 156, 46) renders white center digit (high R, G, B)
+    var foundWhiteDigit = false
+    for py in 38...54 {
+        for px in 151...161 {
+            let off = py * bpr + px * 4
+            if bytes[off] > 215 && bytes[off + 1] > 215 && bytes[off + 2] > 215 {
+                foundWhiteDigit = true
+                break
+            }
+        }
+        if foundWhiteDigit { break }
+    }
+    #expect(foundWhiteDigit)
+
+    // Rounded rectangle stroke at top border (170, 90) is blue
+    let rectTopOff = 90 * bpr + 170 * 4
+    #expect(bytes[rectTopOff + 2] > bytes[rectTopOff] + 80)
+}
+
+@Test
+func openChevronArrowHasCompactWingsRecessedShaftAndWideAngle() throws {
+    let start = CGPoint(x: 20, y: 100)
+    let end = CGPoint(x: 180, y: 100)
+    let lineWidth = 5.5
+    let geom = try #require(ArrowGeometry.openChevronGeometry(
+        start: start,
+        controlPoint: nil,
+        end: end,
+        lineWidth: lineWidth
+    ))
+    // Shaft stops slightly before tip so round cap never balloons the tip
+    #expect(geom.shaftEnd.x < geom.tip.x)
+    #expect(geom.tip.x - geom.shaftEnd.x <= lineWidth * 0.6)
+    #expect(geom.shaftControlPoint == nil)
+
+    // Compact wing length (<= 2.6x lineWidth) and wide open ~45.8 deg angle
+    let leftLen = hypot(geom.leftWing.x - geom.tip.x, geom.leftWing.y - geom.tip.y)
+    let rightLen = hypot(geom.rightWing.x - geom.tip.x, geom.rightWing.y - geom.tip.y)
+    #expect(leftLen <= lineWidth * 2.6 && rightLen <= lineWidth * 2.6)
+    let wingAngle = atan2(abs(geom.leftWing.y - geom.tip.y), geom.tip.x - geom.leftWing.x)
+    #expect(wingAngle >= 0.76 && wingAngle <= 0.84)
+
+    // Curved arrow uses de Casteljau subcurve so end tangent aligns collinearly with tip tangent
+    let ctrl = CGPoint(x: 100, y: 40)
+    let curved = try #require(ArrowGeometry.openChevronGeometry(
+        start: start,
+        controlPoint: ctrl,
+        end: end,
+        lineWidth: lineWidth
+    ))
+    let shaftCtrl = try #require(curved.shaftControlPoint)
+    let tipTan = ArrowGeometry.tangent(start: start, controlPoint: ctrl, end: end, t: 1.0)
+    let shaftTan = ArrowGeometry.tangent(start: start, controlPoint: shaftCtrl, end: curved.shaftEnd, t: 1.0)
+    let angleDiff = abs(atan2(tipTan.dy, tipTan.dx) - atan2(shaftTan.dy, shaftTan.dx))
+    #expect(angleDiff < 0.08)
 }

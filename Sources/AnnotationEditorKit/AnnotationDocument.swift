@@ -138,6 +138,9 @@ public struct AnnotationDocument: Sendable {
             copy.controlPoint = ann.controlPoint.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) }
             copy.points = ann.points.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) }
             copy.extraStrokes = ann.extraStrokes.map { $0.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) } }
+            copy.highlightRects = ann.highlightRects.map { r in
+                CGRect(x: oldSize.height - r.maxY, y: r.minX, width: r.height, height: r.width)
+            }
             return copy
         }
 
@@ -147,9 +150,26 @@ public struct AnnotationDocument: Sendable {
     }
 
     private static func defaultRotateCGImage(_ source: CGImage) -> CGImage? {
-        let oriented = CIImage(cgImage: source).oriented(forExifOrientation: 6)
-        let normalized = oriented.transformed(by: CGAffineTransform(translationX: -oriented.extent.origin.x, y: -oriented.extent.origin.y))
-        return SharedRenderResources.ciContext.createCGImage(normalized, from: normalized.extent)
+        let srcW = source.width
+        let srcH = source.height
+        guard srcW > 0, srcH > 0 else { return nil }
+        let newW = srcH
+        let newH = srcW
+        let cs = AnnotationRenderer.resolvedOutputColorSpace(for: source)
+        guard let cg = CGContext(
+            data: nil,
+            width: newW,
+            height: newH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        cg.interpolationQuality = .high
+        cg.translateBy(x: 0, y: CGFloat(newH))
+        cg.rotate(by: -.pi / 2)
+        cg.draw(source, in: CGRect(x: 0, y: 0, width: srcW, height: srcH))
+        return cg.makeImage()
     }
 
     public mutating func crop(to rect: CGRect) throws {
@@ -168,6 +188,20 @@ public struct AnnotationDocument: Sendable {
         annotations = annotations.flatMap { ann -> [Annotation] in
             switch ann.kind {
             case .freehand, .highlighter:
+                if ann.kind == .highlighter, !ann.highlightRects.isEmpty {
+                    let survivingRects = ann.highlightRects.compactMap { r -> CGRect? in
+                        let clipped = r.intersection(rect)
+                        guard !clipped.isNull, clipped.width > 1, clipped.height > 1 else { return nil }
+                        return clipped.offsetBy(dx: delta.dx, dy: delta.dy)
+                    }
+                    guard !survivingRects.isEmpty else { return [] }
+                    var c = ann
+                    c.highlightRects = survivingRects
+                    let u = survivingRects.dropFirst().reduce(survivingRects[0]) { $0.union($1) }
+                    c.start = u.origin
+                    c.end = CGPoint(x: u.maxX, y: u.maxY)
+                    return [c]
+                }
                 if ann.extraStrokes.isEmpty {
                     guard !ann.points.isEmpty else { return [] }
                     if ann.points.count == 1 {

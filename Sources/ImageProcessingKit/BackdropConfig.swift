@@ -8,8 +8,13 @@ public struct BackdropColor: Sendable, Equatable, Hashable {
     public init(red: Double, green: Double, blue: Double, alpha: Double = 1) {
         self.red = red; self.green = green; self.blue = blue; self.alpha = alpha
     }
-    var nsColor: NSColor { NSColor(calibratedRed: red, green: green, blue: blue, alpha: alpha) }
-    var cgColor: CGColor { CGColor(red: red, green: green, blue: blue, alpha: alpha) }
+    var nsColor: NSColor {
+        NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha)
+    }
+
+    var cgColor: CGColor {
+        CGColor(srgbRed: red, green: green, blue: blue, alpha: alpha)
+    }
 }
 
 public struct BackdropGlow: Sendable, Equatable, Hashable {
@@ -214,62 +219,135 @@ public enum BackdropRenderer {
     }
 
     public static func draw(image: CGImage, logicalSize: CGSize, config: BackdropConfig, in rect: NSRect, zoom: Double) {
-        if let cg = NSGraphicsContext.current?.cgContext {
-            let dev = cg.convertToDeviceSpace(rect.size)
-            let pw = max(1, Int(abs(dev.width).rounded()))
-            let ph = max(1, Int(abs(dev.height).rounded()))
-            if pw <= 4096 && ph <= 4096,
-               let cached = renderCache.getOrInsert(
-                   RenderCacheKey(
-                       imageFingerprint: CGImageContentFingerprint.forSession(image),
+        guard let cg = NSGraphicsContext.current?.cgContext else { return }
+        draw(image: image, logicalSize: logicalSize, config: config, in: rect, cg: cg, zoom: zoom)
+    }
+
+    public static func draw(
+        image: CGImage,
+        logicalSize: CGSize,
+        config: BackdropConfig,
+        in rect: CGRect,
+        cg: CGContext,
+        zoom: Double
+    ) {
+        let dev = cg.convertToDeviceSpace(rect.size)
+        let pw = max(1, Int(abs(dev.width).rounded()))
+        let ph = max(1, Int(abs(dev.height).rounded()))
+        if pw <= 4096 && ph <= 4096,
+           let cached = renderCache.getOrInsert(
+               RenderCacheKey(
+                   imageFingerprint: CGImageContentFingerprint.forSession(image),
+                   config: config,
+                   pixelWidth: pw,
+                   pixelHeight: ph
+               ),
+               produce: {
+                   renderCompositeOffscreen(
+                       image: image,
+                       logicalSize: logicalSize,
                        config: config,
-                       pixelWidth: pw,
-                       pixelHeight: ph
-                   ),
-                   produce: {
-                       renderCompositeOffscreen(image: image, logicalSize: logicalSize, config: config, pixelW: pw, pixelH: ph, targetSize: rect.size, zoom: zoom)
-                   }
-               ) {
-                cg.saveGState()
-                cg.interpolationQuality = .high
-                cg.draw(cached, in: rect)
-                cg.restoreGState()
-                return
-            }
+                       pixelW: pw,
+                       pixelH: ph,
+                       targetSize: rect.size,
+                       zoom: zoom
+                   )
+               }
+           ) {
+            cg.saveGState()
+            cg.interpolationQuality = .high
+            cg.draw(cached, in: rect)
+            cg.restoreGState()
+            return
         }
-        drawDirect(image: image, logicalSize: logicalSize, config: config, in: rect, zoom: zoom)
+        drawDirect(image: image, logicalSize: logicalSize, config: config, in: rect, cg: cg, zoom: zoom)
     }
 
-    private static func renderCompositeOffscreen(image: CGImage, logicalSize: CGSize, config: BackdropConfig, pixelW: Int, pixelH: Int, targetSize: CGSize, zoom: Double) -> CGImage? {
-        guard targetSize.width > 0, targetSize.height > 0,
-              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixelW, pixelsHigh: pixelH, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-              let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = ctx
-        ctx.imageInterpolation = .high
-        ctx.cgContext.scaleBy(x: CGFloat(pixelW) / targetSize.width, y: CGFloat(pixelH) / targetSize.height)
-        drawDirect(image: image, logicalSize: logicalSize, config: config, in: NSRect(origin: .zero, size: targetSize), zoom: zoom)
-        ctx.flushGraphics()
-        NSGraphicsContext.restoreGraphicsState()
-        return rep.cgImage
+    private static func resolvedColorSpace(for image: CGImage) -> CGColorSpace {
+        let deviceName = CGColorSpaceCreateDeviceRGB().name
+        if let cs = image.colorSpace, cs.model == .rgb, cs.supportsOutput, cs.name != deviceName {
+            return cs
+        }
+        return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     }
 
-    private static func drawDirect(image: CGImage, logicalSize: CGSize, config: BackdropConfig, in rect: NSRect, zoom: Double) {
+    private static func renderCompositeOffscreen(
+        image: CGImage,
+        logicalSize: CGSize,
+        config: BackdropConfig,
+        pixelW: Int,
+        pixelH: Int,
+        targetSize: CGSize,
+        zoom: Double
+    ) -> CGImage? {
+        guard targetSize.width > 0,
+              targetSize.height > 0,
+              let cg = CGContext(
+                  data: nil,
+                  width: pixelW,
+                  height: pixelH,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: resolvedColorSpace(for: image),
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return nil }
+        cg.interpolationQuality = .high
+        cg.scaleBy(x: CGFloat(pixelW) / targetSize.width, y: CGFloat(pixelH) / targetSize.height)
+        drawDirect(
+            image: image,
+            logicalSize: logicalSize,
+            config: config,
+            in: CGRect(origin: .zero, size: targetSize),
+            cg: cg,
+            zoom: zoom
+        )
+        return cg.makeImage()
+    }
+
+    private static func drawDirect(
+        image: CGImage,
+        logicalSize _: CGSize,
+        config: BackdropConfig,
+        in rect: CGRect,
+        cg: CGContext,
+        zoom: Double
+    ) {
+        let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        cg.saveGState()
+        defer { cg.restoreGState() }
+
         let hasOuterCorner = config.outerCornerRadius > 0.5
         if hasOuterCorner {
-            NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(roundedRect: rect, xRadius: min(config.outerCornerRadius * zoom, min(rect.width, rect.height) * 0.45), yRadius: min(config.outerCornerRadius * zoom, min(rect.width, rect.height) * 0.45)).addClip()
+            let outerRadius = min(config.outerCornerRadius * zoom, min(rect.width, rect.height) * 0.45)
+            cg.addPath(CGPath(roundedRect: rect, cornerWidth: outerRadius, cornerHeight: outerRadius, transform: nil))
+            cg.clip()
         }
-        defer { if hasOuterCorner { NSGraphicsContext.restoreGraphicsState() } }
 
-        NSGradient(colors: [config.topColor.nsColor, config.bottomColor.nsColor])?.draw(in: rect, angle: config.gradientAngle)
-        if let cg = NSGraphicsContext.current?.cgContext, !config.glows.isEmpty {
-            cg.saveGState(); cg.clip(to: rect)
-            let maxSide = max(rect.width, rect.height), cs = CGColorSpaceCreateDeviceRGB()
+        if let linear = CGGradient(
+            colorsSpace: srgbSpace,
+            colors: [config.topColor.cgColor, config.bottomColor.cgColor] as CFArray,
+            locations: [0, 1]
+        ) {
+            let radians = config.gradientAngle * .pi / 180.0
+            let dx = cos(radians) * rect.width * 0.5
+            let dy = sin(radians) * rect.height * 0.5
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            cg.drawLinearGradient(
+                linear,
+                start: CGPoint(x: center.x - dx, y: center.y - dy),
+                end: CGPoint(x: center.x + dx, y: center.y + dy),
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+        }
+
+        if !config.glows.isEmpty {
+            cg.saveGState()
+            cg.clip(to: rect)
+            let maxSide = max(rect.width, rect.height)
             for glow in config.glows {
                 let c = CGPoint(x: rect.minX + rect.width * glow.center.x, y: rect.minY + rect.height * glow.center.y)
-                let clear = CGColor(red: glow.color.red, green: glow.color.green, blue: glow.color.blue, alpha: 0)
-                if let g = CGGradient(colorsSpace: cs, colors: [glow.color.cgColor, clear] as CFArray, locations: [0, 1]) {
+                let clear = CGColor(srgbRed: glow.color.red, green: glow.color.green, blue: glow.color.blue, alpha: 0)
+                if let g = CGGradient(colorsSpace: srgbSpace, colors: [glow.color.cgColor, clear] as CFArray, locations: [0, 1]) {
                     cg.drawRadialGradient(g, startCenter: c, startRadius: 0, endCenter: c, endRadius: maxSide * glow.radius, options: [.drawsAfterEndLocation])
                 }
             }
@@ -279,45 +357,80 @@ public enum BackdropRenderer {
         let content = rect.insetBy(dx: config.padding * zoom, dy: config.padding * zoom)
         guard content.width > 0, content.height > 0 else { return }
         let cr = min(config.cornerRadius * zoom, min(content.width, content.height) * 0.45)
-        let roundedPath = NSBezierPath(roundedRect: content, xRadius: cr, yRadius: cr)
+        let roundedPath = CGPath(roundedRect: content, cornerWidth: cr, cornerHeight: cr, transform: nil)
 
-        if let cg = NSGraphicsContext.current?.cgContext {
-            cg.saveGState()
-            cg.setShadow(offset: CGSize(width: 0, height: -config.shadowRadius * zoom * 0.28), blur: config.shadowRadius * zoom * 1.15, color: CGColor(red: 0, green: 0, blue: 0, alpha: config.shadowOpacity))
-            cg.beginTransparencyLayer(auxiliaryInfo: nil)
-            NSGraphicsContext.saveGraphicsState(); roundedPath.addClip(); cg.interpolationQuality = .high
-            if image.height > 16_384 {
-                let totalH = Double(image.height)
-                var y = 0
-                while y < image.height {
-                    let tileH = min(4096, image.height - y)
-                    let fracTop = Double(y) / totalH
-                    let fracHeight = Double(tileH) / totalH
-                    let tileRect = NSRect(x: content.minX, y: content.maxY - (fracTop + fracHeight) * content.height, width: content.width, height: fracHeight * content.height)
-                    if let tile = image.cropping(to: CGRect(x: 0, y: y, width: image.width, height: tileH)) {
-                        cg.draw(tile, in: tileRect)
-                    }
-                    y += tileH
+        cg.saveGState()
+        cg.setShadow(
+            offset: CGSize(width: 0, height: -config.shadowRadius * zoom * 0.28),
+            blur: config.shadowRadius * zoom * 1.15,
+            color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: config.shadowOpacity)
+        )
+        cg.beginTransparencyLayer(auxiliaryInfo: nil)
+        cg.saveGState()
+        cg.addPath(roundedPath)
+        cg.clip()
+        cg.interpolationQuality = .high
+        if image.height > 16_384 {
+            let totalH = Double(image.height)
+            var y = 0
+            while y < image.height {
+                let tileH = min(4096, image.height - y)
+                let fracTop = Double(y) / totalH
+                let fracHeight = Double(tileH) / totalH
+                let tileRect = CGRect(
+                    x: content.minX,
+                    y: content.maxY - (fracTop + fracHeight) * content.height,
+                    width: content.width,
+                    height: fracHeight * content.height
+                )
+                if let tile = image.cropping(to: CGRect(x: 0, y: y, width: image.width, height: tileH)) {
+                    cg.draw(tile, in: tileRect)
                 }
-            } else {
-                cg.draw(image, in: content)
+                y += tileH
             }
-            NSGraphicsContext.restoreGraphicsState()
-            cg.endTransparencyLayer(); cg.restoreGState()
         } else {
-            NSGraphicsContext.saveGraphicsState(); roundedPath.addClip(); NSImage(cgImage: image, size: logicalSize).draw(in: content); NSGraphicsContext.restoreGraphicsState()
+            cg.draw(image, in: content)
         }
+        cg.restoreGState()
+        cg.endTransparencyLayer()
+        cg.restoreGState()
 
         let hw = max(0.75, 1.0 * zoom)
-        if config.outerHairlineOpacity > 0 { strokeRoundedRect(content, radius: cr, color: .black.withAlphaComponent(config.outerHairlineOpacity), lineWidth: hw) }
+        if config.outerHairlineOpacity > 0 {
+            strokeRoundedRect(
+                content,
+                radius: cr,
+                color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: config.outerHairlineOpacity),
+                lineWidth: hw,
+                in: cg
+            )
+        }
         if config.borderOpacity > 0 {
             let inner = content.insetBy(dx: hw, dy: hw)
-            if inner.width > 4, inner.height > 4 { strokeRoundedRect(inner, radius: max(0, cr - hw), color: .white.withAlphaComponent(config.borderOpacity), lineWidth: hw) }
+            if inner.width > 4, inner.height > 4 {
+                strokeRoundedRect(
+                    inner,
+                    radius: max(0, cr - hw),
+                    color: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: config.borderOpacity),
+                    lineWidth: hw,
+                    in: cg
+                )
+            }
         }
     }
 
-    private static func strokeRoundedRect(_ rect: NSRect, radius: CGFloat, color: NSColor, lineWidth: CGFloat) {
-        let p = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-        color.setStroke(); p.lineWidth = lineWidth; p.stroke()
+    private static func strokeRoundedRect(
+        _ rect: CGRect,
+        radius: CGFloat,
+        color: CGColor,
+        lineWidth: CGFloat,
+        in cg: CGContext
+    ) {
+        cg.saveGState()
+        cg.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+        cg.setStrokeColor(color)
+        cg.setLineWidth(lineWidth)
+        cg.strokePath()
+        cg.restoreGState()
     }
 }

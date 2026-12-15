@@ -47,7 +47,7 @@ struct AnnotationAttributesBar: View {
     private static let textSizePresets: [Double] = [12, 14, 16, 20, 24, 32, 40, 48]
     private static let strokeSizes: [LiquidGlassOptionPreset] = [
         .init(value: 2.5, style: .dot(6), help: "细线"),
-        .init(value: 5.0, style: .dot(10), help: "中线"),
+        .init(value: 5.5, style: .dot(10), help: "中线"),
         .init(value: 9.0, style: .dot(15), help: "粗线")
     ]
     private static let highlighterSizes: [LiquidGlassOptionPreset] = [
@@ -152,10 +152,6 @@ struct AnnotationAttributesBar: View {
                 LiquidGlassOptionStrip(selection: $store.lineWidth, presets: Self.highlighterSizes, tolerance: 5.0) {
                     store.applyLiveLineWidth(isEditing: false)
                 }
-                FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-                Text("划过文字自动贴合行高")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
 
             case .shape:
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)

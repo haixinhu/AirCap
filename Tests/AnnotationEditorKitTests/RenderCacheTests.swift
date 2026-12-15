@@ -111,3 +111,103 @@ func tallImageExceeding16384PxSlicesInto4096PxTilesAndRendersVisibleViewport() t
     #expect(bytes[topOff + 2] > bytes[topOff] + 40)
     #expect(bytes[botOff] > bytes[botOff + 2] + 40)
 }
+
+@Test
+func renderPreservesDisplayP3AndFallsBackToSRGBInsteadOfDeviceRGB() throws {
+    let p3 = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+    let p3Ctx = try #require(CGContext(
+        data: nil,
+        width: 120,
+        height: 80,
+        bitsPerComponent: 8,
+        bytesPerRow: 120 * 4,
+        space: p3,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    p3Ctx.setFillColor(CGColor(colorSpace: p3, components: [0.95, 0.25, 0.15, 1.0])!)
+    p3Ctx.fill(CGRect(x: 0, y: 0, width: 120, height: 80))
+    let p3Image = try #require(p3Ctx.makeImage())
+
+    let p3Doc = AnnotationDocument(
+        image: p3Image,
+        scale: 1,
+        annotations: [
+            Annotation(kind: .rectangle, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 60, y: 50)),
+            Annotation(kind: .text, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 100, y: 44), text: "P3")
+        ]
+    )
+    let renderedP3 = try #require(AnnotationRenderer.render(document: p3Doc))
+    #expect(renderedP3.colorSpace?.name == CGColorSpace.displayP3)
+
+    let deviceRGBImage = try makeGradientPatternImage(width: 120, height: 80)
+    let srgbFallbackDoc = AnnotationDocument(image: deviceRGBImage, scale: 1)
+    let renderedSRGB = try #require(AnnotationRenderer.render(document: srgbFallbackDoc))
+    #expect(renderedSRGB.colorSpace?.name == CGColorSpace.sRGB)
+}
+
+@Test
+func concurrentOffscreenRendersAndContextDrawsDoNotDeadlock() async throws {
+    let base = try makeGradientPatternImage(width: 320, height: 220)
+    let doc = AnnotationDocument(
+        image: base,
+        scale: 2,
+        annotations: [
+            Annotation(kind: .blur, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 90, y: 70)),
+            Annotation(kind: .arrow, start: CGPoint(x: 40, y: 40), end: CGPoint(x: 220, y: 160)),
+            Annotation(kind: .counter, start: CGPoint(x: 100, y: 80), end: CGPoint(x: 132, y: 112), counterNumber: 3),
+            Annotation(kind: .text, start: CGPoint(x: 140, y: 120), end: CGPoint(x: 260, y: 150), text: "Concurrent")
+        ]
+    )
+
+    try await withThrowingTaskGroup(of: Bool.self) { group in
+        for _ in 0..<4 {
+            group.addTask {
+                let img = try await AnnotationRenderer.renderOffscreen(document: doc)
+                return img.width == 320 && img.height == 220
+            }
+        }
+        group.addTask {
+            for _ in 0..<6 {
+                let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+                guard let cg = CGContext(
+                    data: nil,
+                    width: 320,
+                    height: 220,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 320 * 4,
+                    space: cs,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { return false }
+                AnnotationRenderer.draw(
+                    document: doc,
+                    in: CGRect(x: 0, y: 0, width: 320, height: 220),
+                    cg: cg,
+                    zoom: 1.0,
+                    selectedID: nil
+                )
+            }
+            return true
+        }
+        for try await ok in group {
+            #expect(ok)
+        }
+    }
+}
+
+@Test
+func renderPassesThroughUnannotatedDisplayP3ImageWithoutResampling() throws {
+    let p3 = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: 80,
+        height: 60,
+        bitsPerComponent: 8,
+        bytesPerRow: 80 * 4,
+        space: p3,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    let p3Image = try #require(ctx.makeImage())
+    let doc = AnnotationDocument(image: p3Image, scale: 2)
+    let out = try #require(AnnotationRenderer.render(document: doc))
+    #expect(out === p3Image)
+}

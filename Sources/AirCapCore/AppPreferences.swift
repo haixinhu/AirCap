@@ -162,7 +162,7 @@ public final class AppPreferences: ObservableObject {
     private enum Keys {
         static let hideDockIcon = "aircap.pref.hideDockIcon"
         static let launchAtLogin = "aircap.pref.launchAtLogin"
-        static let removeWindowShadow = "aircap.pref.removeWindowShadow"
+        static let showQuickOCRToast = "aircap.pref.showQuickOCRToast"
         static let exportFormat = "aircap.pref.exportFormat"
         static let exportQuality = "aircap.pref.exportQuality"
         static let autoSaveEnabled = "aircap.pref.autoSaveEnabled"
@@ -193,10 +193,10 @@ public final class AppPreferences: ObservableObject {
 
     @Published public var launchAtLoginError: String?
 
-    @Published public var removeWindowShadow: Bool {
+    @Published public var showQuickOCRToast: Bool {
         didSet {
             guard !isInitializing else { return }
-            defaults.set(removeWindowShadow, forKey: Keys.removeWindowShadow)
+            defaults.set(showQuickOCRToast, forKey: Keys.showQuickOCRToast)
         }
     }
 
@@ -251,6 +251,7 @@ public final class AppPreferences: ObservableObject {
         return [
             .captureArea: HotKeyBinding(keyCode: UInt32(kVK_ANSI_P), carbonModifiers: mods),
             .quickOCR: HotKeyBinding(keyCode: UInt32(kVK_ANSI_O), carbonModifiers: mods),
+            .quickTranslate: HotKeyBinding(keyCode: UInt32(kVK_ANSI_T), carbonModifiers: mods),
             .captureScrolling: HotKeyBinding(keyCode: UInt32(kVK_ANSI_L), carbonModifiers: mods)
         ]
     }
@@ -268,7 +269,7 @@ public final class AppPreferences: ObservableObject {
         } else {
             self.launchAtLogin = defaults.bool(forKey: Keys.launchAtLogin)
         }
-        self.removeWindowShadow = defaults.bool(forKey: Keys.removeWindowShadow)
+        self.showQuickOCRToast = defaults.bool(forKey: Keys.showQuickOCRToast)
 
         if let rawFmt = defaults.string(forKey: Keys.exportFormat), let fmt = ImageExportFormat(rawValue: rawFmt) {
             self.exportFormat = fmt

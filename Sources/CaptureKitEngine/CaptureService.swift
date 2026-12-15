@@ -77,7 +77,7 @@ public enum CaptureService {
     }
 
     @concurrent
-    public static func captureWindow(id: CGWindowID, ignoreShadows: Bool = false) async throws -> CapturedImage {
+    public static func captureWindow(id: CGWindowID, ignoreShadows: Bool = true) async throws -> CapturedImage {
         try ensurePermission()
         let content = try await sharedContent()
         guard let window = content.windows.first(where: { $0.windowID == id }) else { throw CaptureError.windowNotFound }
@@ -118,6 +118,7 @@ public enum CaptureService {
         config.height = max(1, Int(ceil(filter.contentRect.height * CGFloat(filter.pointPixelScale))))
         config.showsCursor = false
         config.dynamicRange = .sdr
+        config.displayIntent = .local
         if let ignoreShadows { config.ignoreShadows = ignoreShadows }
         let start = ContinuousClock.now
         let output = try await SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: config)

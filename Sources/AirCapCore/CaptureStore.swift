@@ -38,6 +38,7 @@ public final class CaptureStore: ObservableObject {
     typealias PinImageHandler = @MainActor (CGImage, Double) async throws -> Void
     typealias QuickRegionHandler = @MainActor () async throws -> CapturedImage
     typealias QuickOCRHandler = @Sendable (CGImage) async throws -> String
+    typealias QuickTranslateSessionHandler = @MainActor (@escaping @MainActor (CGImage) async throws -> QuickTranslateOverlayResult) async throws -> QuickTranslateOutcome
     typealias PasteboardTextCopyHandler = @MainActor (String) -> Void
     typealias QuickToastHandler = @MainActor (String, Bool) -> Void
 
@@ -64,6 +65,7 @@ public final class CaptureStore: ObservableObject {
     var pinImageHandler: PinImageHandler?
     var quickRegionHandler: QuickRegionHandler?
     var quickOCRHandler: QuickOCRHandler?
+    var quickTranslateSessionHandler: QuickTranslateSessionHandler?
     var pasteboardTextCopyHandler: PasteboardTextCopyHandler = { text in
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
@@ -100,6 +102,7 @@ public final class CaptureStore: ObservableObject {
         pinImageHandler = nil
         quickRegionHandler = nil
         quickOCRHandler = nil
+        quickTranslateSessionHandler = nil
         pasteboardTextCopyHandler = { text in
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
@@ -163,6 +166,7 @@ public final class CaptureStore: ObservableObject {
         switch action {
         case .captureArea: await captureArea()
         case .quickOCR: await captureQuickOCR()
+        case .quickTranslate: await captureQuickTranslate()
         case .captureFullScreen: await captureFullScreen()
         case .captureWindow: await captureWindow()
         case .captureScrolling: await captureScrolling()
@@ -219,12 +223,97 @@ public final class CaptureStore: ObservableObject {
             pasteboardTextCopyHandler(merged)
             let count = merged.count
             status = "已复制 \(count) 字到剪贴板"
-            quickToastHandler("已复制 \(count) 字", false)
+            if preferences.showQuickOCRToast {
+                quickToastHandler("已复制 \(count) 字", false)
+            }
         } catch {
             let message = "识字失败：\(error.localizedDescription)"
             status = message
             quickToastHandler(message, true)
         }
+    }
+
+    func captureQuickTranslate() async {
+        await runCaptureSession(prepareStatus: "请框选需要翻译的区域…", cancelStatus: "已取消截图翻译", showMainWindowAfter: false) {
+            let outcome: QuickTranslateOutcome
+            if let quickTranslateSessionHandler {
+                outcome = try await quickTranslateSessionHandler { image in
+                    try await Self.buildQuickTranslateOverlay(for: image)
+                }
+            } else {
+                outcome = try await session.captureQuickTranslateSession { image in
+                    try await Self.buildQuickTranslateOverlay(for: image)
+                }
+            }
+            switch outcome {
+            case .dismissed:
+                status = "已退出截图翻译"
+            case .copied(let text):
+                pasteboardTextCopyHandler(text)
+                status = "已复制译文到剪贴板"
+            case .empty:
+                status = "图中未检测到可翻译的文字"
+                quickToastHandler("图中未检测到可翻译的文字", true)
+            case .failed(let message):
+                let full = "翻译失败：\(message)"
+                status = full
+                quickToastHandler(full, true)
+            }
+            if !isEditorWindowVisible && pinnedCount == 0 {
+                purgeAllSensitiveCaches()
+            }
+        }
+    }
+
+    private static func buildQuickTranslateOverlay(for image: CGImage) async throws -> QuickTranslateOverlayResult {
+        let ocr = try await OCRService.recognize(image: image)
+        let rawBlocks = ocr.blocks.isEmpty
+            ? ocr.observations.map { OCRTextBlock(sourceText: $0.text, normalizedRect: $0.normalizedRect, lineCount: 1) }
+            : ocr.blocks
+        let filtered = rawBlocks.filter { OCRTextFormatter.containsTranslatableText($0.sourceText) }
+        let ocrBlocks = filtered.isEmpty ? rawBlocks : filtered
+        guard !ocrBlocks.isEmpty else {
+            return QuickTranslateOverlayResult(blocks: [], translatedText: "")
+        }
+        let batch = try await TranslationService.translateBlocks(ocrBlocks.map(\.sourceText), direction: .automatic)
+        if batch.requiresDownload {
+            throw NSError(domain: "AirCap.QuickTranslate", code: 1, userInfo: [NSLocalizedDescriptionKey: batch.status])
+        }
+        let profiles = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(
+            image: image,
+            rects: ocrBlocks.map(\.normalizedRect)
+        )
+        let built: [TranslatedTextBlock] = ocrBlocks.enumerated().map { idx, src in
+            let dst = batch.translatedTexts.indices.contains(idx) ? batch.translatedTexts[idx] : src.sourceText
+            let s = profiles[idx]
+            return TranslatedTextBlock(
+                id: src.id,
+                sourceText: src.sourceText,
+                translatedText: dst,
+                normalizedRect: src.normalizedRect,
+                lineCount: src.lineCount,
+                backgroundRed: s.startR,
+                backgroundGreen: s.startG,
+                backgroundBlue: s.startB,
+                gradientEndRed: s.endR,
+                gradientEndGreen: s.endG,
+                gradientEndBlue: s.endB,
+                gradientIsHorizontal: s.isHorizontal,
+                isDarkBackground: s.isDark,
+                isComplexBackground: s.isComplex,
+                columnNormalizedMinX: src.columnNormalizedMinX,
+                columnNormalizedMaxX: src.columnNormalizedMaxX,
+                lineRects: src.lineRects,
+                foregroundRed: s.fgR,
+                foregroundGreen: s.fgG,
+                foregroundBlue: s.fgB,
+                isBoldSource: s.isBoldSource
+            )
+        }
+        return QuickTranslateOverlayResult(
+            blocks: built,
+            translatedText: built.map(\.translatedText).joined(separator: "\n\n")
+        )
     }
 
     func captureFullScreen() async {
@@ -258,8 +347,7 @@ public final class CaptureStore: ObservableObject {
     }
 
     func captureWindow() async {
-        let ignoreShadows = preferences.removeWindowShadow
-        await performCapture { [session] in try await session.captureWindowSelection(ignoreShadows: ignoreShadows) }
+        await performCapture { [session] in try await session.captureWindowSelection(ignoreShadows: true) }
     }
 
     func captureScrolling() async {

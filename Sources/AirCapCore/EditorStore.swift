@@ -54,7 +54,7 @@ public final class EditorStore: ObservableObject {
     @Published public var selectedID: UUID?
     @Published public var tool: EditorTool = .select
     @Published public var color = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
-    @Published public var lineWidth = 4.0
+    @Published public var lineWidth = 5.5
     @Published public var text = "文本标注"
     @Published public var textSize = 24.0
     @Published public var isEditingInlineText = false
@@ -93,16 +93,22 @@ public final class EditorStore: ObservableObject {
     private var pendingSpotlightShape: EffectShape = .roundedRect
     private var pendingShapeFillEnabled = false
     private var standardToolColor = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
-    private var standardToolLineWidth = 4.0
-    private var highlighterToolColor = Color(.sRGB, red: 1.0, green: 0.902, blue: 0.0, opacity: 1)
+    private var standardToolLineWidth = 5.5
+    private var highlighterToolColor = Color(.sRGB, red: 1.0, green: 0.94, blue: 0.28, opacity: 1)
     private var highlighterToolLineWidth = 22.0
     private var cachedTextLineFingerprint: CGImageContentFingerprint?
-    private var cachedRawTextLineRects: [CGRect] = []
+    private var cachedRawTextLines: [TextLineLayout] = []
     private var textLineLoadTask: Task<Void, Never>?
-    var detectedTextLineRects: [CGRect] {
+    var detectedTextLines: [TextLineLayout] {
         let pad = document.backdrop?.padding ?? 0
-        guard pad != 0 else { return cachedRawTextLineRects }
-        return cachedRawTextLineRects.map { $0.offsetBy(dx: pad, dy: pad) }
+        guard pad != 0 else { return cachedRawTextLines }
+        return cachedRawTextLines.map { line in
+            TextLineLayout(
+                rect: line.rect.offsetBy(dx: pad, dy: pad),
+                columnIndex: line.columnIndex,
+                tokens: line.tokens.map { $0.offsetBy(dx: pad, dy: pad) }
+            )
+        }
     }
     private var gestureStart, styleEditStart, backdropEditStart, draftTextStart: AnnotationDocument?
     private var draftTextID: UUID?
@@ -261,13 +267,13 @@ public final class EditorStore: ObservableObject {
             isSyncingSelection = false
         }
         if newTool == .highlighter {
-            preloadTextLineRectsIfNeeded()
+            preloadTextLayoutIfNeeded()
         }
         if newTool != .crop { pendingCrop = nil }
         bumpRevision()
     }
 
-    private func preloadTextLineRectsIfNeeded() {
+    private func preloadTextLayoutIfNeeded() {
         let image = document.image
         let fp = CGImageContentFingerprint.forSession(image)
         if cachedTextLineFingerprint == fp {
@@ -275,24 +281,40 @@ public final class EditorStore: ObservableObject {
         }
         let logicalSize = document.baseCanvasSize
         textLineLoadTask?.cancel()
-        textLineLoadTask = Task { @MainActor [weak self] in
+        textLineLoadTask = Task(priority: .utility) { @MainActor [weak self] in
             guard let result = try? await OCRService.recognize(image: image),
                   !Task.isCancelled,
                   let self,
                   CGImageContentFingerprint.forSession(self.document.image) == fp else {
                 return
             }
-            self.cachedTextLineFingerprint = fp
-            self.cachedRawTextLineRects = result.observations.compactMap { obs in
-                let r = obs.normalizedRect
-                guard r.width > 0.002, r.height > 0.002 else { return nil }
-                return CGRect(
-                    x: r.minX * logicalSize.width,
-                    y: r.minY * logicalSize.height,
-                    width: r.width * logicalSize.width,
-                    height: r.height * logicalSize.height
-                )
+            let docLayout = TextLayoutAnalyzer.analyze(observations: result.observations)
+            var lines: [TextLineLayout] = []
+            for (colIdx, column) in docLayout.columns.enumerated() {
+                for obs in column.observations {
+                    let nr = obs.normalizedRect
+                    guard nr.width > 0.002, nr.height > 0.002 else { continue }
+                    let lineRect = CGRect(
+                        x: nr.minX * logicalSize.width,
+                        y: nr.minY * logicalSize.height,
+                        width: nr.width * logicalSize.width,
+                        height: nr.height * logicalSize.height
+                    )
+                    let tokenRects = obs.tokens.compactMap { token -> CGRect? in
+                        let tr = token.normalizedRect
+                        guard tr.width > 0.001, tr.height > 0.001 else { return nil }
+                        return CGRect(
+                            x: tr.minX * logicalSize.width,
+                            y: tr.minY * logicalSize.height,
+                            width: tr.width * logicalSize.width,
+                            height: tr.height * logicalSize.height
+                        )
+                    }
+                    lines.append(TextLineLayout(rect: lineRect, columnIndex: colIdx, tokens: tokenRects))
+                }
             }
+            self.cachedTextLineFingerprint = fp
+            self.cachedRawTextLines = lines
         }
     }
 
@@ -340,9 +362,11 @@ public final class EditorStore: ObservableObject {
         document = AnnotationDocument(image: image, scale: scale)
         textLineLoadTask?.cancel()
         cachedTextLineFingerprint = nil
-        cachedRawTextLineRects = []
+        cachedRawTextLines = []
         selectedID = nil; pendingCrop = nil; nextCounterValue = 1; pendingNextCounterValue = 1
-        pendingMagnifierShape = magnifierShape; pendingSpotlightShape = spotlightShape; pendingShapeFillEnabled = shapeFillEnabled
+        pendingMagnifierShape = magnifierShape
+        pendingSpotlightShape = spotlightShape
+        pendingShapeFillEnabled = shapeFillEnabled
         deactivateModes(); translationStore.reset(); bumpRevision()
     }
 
@@ -503,6 +527,7 @@ public final class EditorStore: ObservableObject {
             guard $0.isFilled != filled else { return false }; $0.isFilled = filled; return true
         }
     }
+
     func applyLiveBlurIntensity(isEditing: Bool) {
         let v = blurIntensity
         mutateSelectedStyle(matching: { $0.kind == .blur }, isEditing: isEditing) {

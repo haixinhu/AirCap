@@ -83,6 +83,21 @@ public struct LoupeSampleLayout: Sendable, Equatable {
 }
 
 public enum SelectionRectGeometry {
+    public static func snapToPixels(_ rect: CGRect, scale: CGFloat, in bounds: CGRect) -> CGRect {
+        guard bounds.width > 0, bounds.height > 0 else { return .zero }
+        let safeScale = max(1.0, scale)
+        let step = 1.0 / safeScale
+        let rawMinX = (rect.minX * safeScale).rounded() / safeScale
+        let rawMinY = (rect.minY * safeScale).rounded() / safeScale
+        let rawMaxX = (rect.maxX * safeScale).rounded() / safeScale
+        let rawMaxY = (rect.maxY * safeScale).rounded() / safeScale
+        let minX = max(bounds.minX, min(bounds.maxX - step, rawMinX))
+        let minY = max(bounds.minY, min(bounds.maxY - step, rawMinY))
+        let maxX = min(bounds.maxX, max(minX + step, rawMaxX))
+        let maxY = min(bounds.maxY, max(minY + step, rawMaxY))
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
     public static func move(_ rect: CGRect, delta: CGPoint, in bounds: CGRect) -> CGRect {
         guard bounds.width > 0, bounds.height > 0 else { return .zero }
         let w = min(max(1, rect.width), bounds.width)

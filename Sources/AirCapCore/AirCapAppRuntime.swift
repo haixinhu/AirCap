@@ -144,6 +144,9 @@ public struct AirCapMenuBarContent: View {
             hotKeyMenuButton("截图识字", systemImage: "text.viewfinder", action: .quickOCR) {
                 Task { await CaptureStore.shared.captureQuickOCR() }
             }
+            hotKeyMenuButton("截图翻译", systemImage: "translate", action: .quickTranslate) {
+                Task { await CaptureStore.shared.captureQuickTranslate() }
+            }
 
             Divider()
 

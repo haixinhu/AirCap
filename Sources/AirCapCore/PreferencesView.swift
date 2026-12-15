@@ -54,7 +54,7 @@ public struct AirCapSettingsView: View {
                 .tag(PreferencesTab.captureAndExport)
         }
         .formStyle(.grouped)
-        .frame(minWidth: 450, idealWidth: 450)
+        .frame(minWidth: 450, idealWidth: 468, maxWidth: 500)
     }
 }
 
@@ -101,16 +101,18 @@ public struct GeneralSettingsView: View {
                         Button("查看引导…") {
                             PermissionOnboardingWindowController.shared.show()
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                     }
                     Button("打开系统设置…") {
                         CaptureStore.shared.openScreenRecordingSettings()
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                 }
             }
         }
         .formStyle(.grouped)
+        .scrollDisabled(true)
+        .fixedSize(horizontal: false, vertical: true)
         .onAppear {
             hasScreenPermission = CaptureService.preflight()
         }
@@ -211,12 +213,14 @@ public struct HotKeysSettingsView: View {
                         errorMessage = nil
                         preferences.resetHotKeysToDefaults()
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     .disabled(preferences.hotKeys == AppPreferences.defaultHotKeys)
                 }
             }
         }
         .formStyle(.grouped)
+        .scrollDisabled(true)
+        .fixedSize(horizontal: false, vertical: true)
         .onDisappear {
             recordingAction = nil
         }
@@ -253,9 +257,9 @@ public struct CaptureExportSettingsView: View {
 
     public var body: some View {
         Form {
-            Section("窗口截图") {
-                Toggle("默认去除窗口阴影", isOn: $preferences.removeWindowShadow)
-                Text("窗口截图悬停时按住 ⌥ Option 可临时反转阴影状态")
+            Section("截图识字") {
+                Toggle("截图识字成功后显示轻提示", isOn: $preferences.showQuickOCRToast)
+                Text("默认静默复制到剪贴板；识别失败或未识别到文字时仍会提示")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -287,7 +291,7 @@ public struct CaptureExportSettingsView: View {
                     Button("选择目录…") {
                         chooseSaveDirectory()
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                 }
 
                 Picker("文件命名", selection: namingPresetBinding) {
@@ -316,6 +320,8 @@ public struct CaptureExportSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .scrollDisabled(true)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func chooseSaveDirectory() {
@@ -385,7 +391,14 @@ private struct HotKeyRecorderControl: View {
 
     @ViewBuilder
     private var recorderButton: some View {
-        let baseButton = Button {
+        let borderColor: Color = hasError
+            ? .red.opacity(0.85)
+            : (isRecording ? Color.accentColor : Color.primary.opacity(0.16))
+        let fillColor: Color = hasError
+            ? .red.opacity(0.10)
+            : (isRecording ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor))
+
+        Button {
             if isRecording { onCancelRecording() } else { onStartRecording() }
         } label: {
             Text(isRecording ? "请按下快捷键…" : (binding?.displayString ?? "未设置"))
@@ -394,17 +407,14 @@ private struct HotKeyRecorderControl: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 5)
                 .frame(minWidth: 112)
+                .background(fillColor, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(borderColor, lineWidth: isRecording || hasError ? 1.2 : 0.75)
+                )
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-
-        if hasError {
-            baseButton.glassEffect(.regular.tint(.red).interactive(), in: .capsule)
-        } else if isRecording {
-            baseButton.glassEffect(.regular.tint(.accentColor).interactive(), in: .capsule)
-        } else {
-            baseButton.glassEffect(.regular.interactive(), in: .capsule)
-        }
     }
 
     private func installMonitor() {

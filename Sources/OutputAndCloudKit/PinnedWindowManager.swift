@@ -261,7 +261,13 @@ final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDelegate {
         }
         if let hit, let window {
             let blockScreenRect = window.convertToScreen(convert(hit.cardRect, to: nil))
-            translationInspector.update(block: hit.block, anchorScreenRect: blockScreenRect, avoidScreenRect: window.frame, level: .floating)
+            translationInspector.update(
+                block: hit.block,
+                anchorScreenRect: blockScreenRect,
+                avoidScreenRect: blockScreenRect,
+                pointerScreenPoint: NSEvent.mouseLocation,
+                level: .floating
+            )
         } else {
             translationInspector.hide()
         }

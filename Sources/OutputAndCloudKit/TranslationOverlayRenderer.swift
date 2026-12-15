@@ -16,12 +16,23 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Equatable {
     public let backgroundRed, backgroundGreen, backgroundBlue: Double
     public let gradientEndRed, gradientEndGreen, gradientEndBlue: Double
     public let gradientIsHorizontal, isDarkBackground, isComplexBackground: Bool
+    public let columnNormalizedMinX: Double
+    public let columnNormalizedMaxX: Double
+    public let lineRects: [CGRect]
+    public let foregroundRed: Double?
+    public let foregroundGreen: Double?
+    public let foregroundBlue: Double?
+    public let isBoldSource: Bool
 
     public init(
         id: UUID = UUID(), sourceText: String, translatedText: String, normalizedRect: CGRect, lineCount: Int,
         backgroundRed: Double, backgroundGreen: Double, backgroundBlue: Double,
         gradientEndRed: Double? = nil, gradientEndGreen: Double? = nil, gradientEndBlue: Double? = nil,
-        gradientIsHorizontal: Bool = true, isDarkBackground: Bool, isComplexBackground: Bool = false
+        gradientIsHorizontal: Bool = true, isDarkBackground: Bool, isComplexBackground: Bool = false,
+        columnNormalizedMinX: Double = 0.0, columnNormalizedMaxX: Double = 1.0,
+        lineRects: [CGRect] = [],
+        foregroundRed: Double? = nil, foregroundGreen: Double? = nil, foregroundBlue: Double? = nil,
+        isBoldSource: Bool = false
     ) {
         self.id = id
         self.sourceText = sourceText
@@ -37,17 +48,44 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Equatable {
         self.gradientIsHorizontal = gradientIsHorizontal
         self.isDarkBackground = isDarkBackground
         self.isComplexBackground = isComplexBackground
+        self.columnNormalizedMinX = columnNormalizedMinX
+        self.columnNormalizedMaxX = columnNormalizedMaxX
+        self.lineRects = lineRects
+        self.foregroundRed = foregroundRed
+        self.foregroundGreen = foregroundGreen
+        self.foregroundBlue = foregroundBlue
+        self.isBoldSource = isBoldSource
     }
 }
 
 public struct RenderedTranslationBlock: @unchecked Sendable {
     public let block: TranslatedTextBlock
     public let cardRect, textRect: NSRect
+    public let lineAppRects: [NSRect]
     public let font: NSFont
     public let isExpanded, isHorizontalGradient, isFrosted, isTightlyFitted: Bool
     public let alignment: NSTextAlignment
     public let kern: CGFloat
+    public let lineSpacingFactor: CGFloat
+    public let needsTailTruncation: Bool
     public let startColor, endColor, textColor: NSColor
+}
+
+public struct BlockSurfaceProfile: Sendable {
+    public let startR, startG, startB: Double
+    public let endR, endG, endB: Double
+    public let isHorizontal: Bool
+    public let isDark: Bool
+    public let isComplex: Bool
+    public let fgR, fgG, fgB: Double?
+    public let isBoldSource: Bool
+
+    public static let defaultLight = BlockSurfaceProfile(
+        startR: 0.98, startG: 0.98, startB: 0.98,
+        endR: 0.98, endG: 0.98, endB: 0.98,
+        isHorizontal: true, isDark: false, isComplex: false,
+        fgR: nil, fgG: nil, fgB: nil, isBoldSource: false
+    )
 }
 
 public enum TranslationOverlayRenderer {
@@ -55,9 +93,14 @@ public enum TranslationOverlayRenderer {
     private static let layoutCache = LRUCache<LayoutCacheKey, [RenderedTranslationBlock]>(capacity: 16)
     private static let darkInk = NSColor(srgbRed: 0.02, green: 0.02, blue: 0.025, alpha: 1.0)
     private static let lightInk = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-    private static func makeParagraphStyle(fontSize: CGFloat, alignment: NSTextAlignment = .left) -> CTParagraphStyle {
-        var lineBreakMode = CTLineBreakMode.byWordWrapping
-        var lineSpacing = max(0.5, min(1.8, fontSize * 0.10))
+    private static func makeParagraphStyle(
+        fontSize: CGFloat,
+        alignment: NSTextAlignment = .left,
+        lineSpacingFactor: CGFloat = 0.08,
+        tailTruncate: Bool = false
+    ) -> CTParagraphStyle {
+        var lineBreakMode = tailTruncate ? CTLineBreakMode.byTruncatingTail : CTLineBreakMode.byWordWrapping
+        var lineSpacing = max(0.0, min(1.8, fontSize * lineSpacingFactor))
         var textAlignment: CTTextAlignment = switch alignment {
         case .center: .center
         case .right: .right
@@ -101,12 +144,19 @@ public enum TranslationOverlayRenderer {
         font: NSFont,
         color: NSColor,
         kern: CGFloat,
-        alignment: NSTextAlignment
+        alignment: NSTextAlignment,
+        lineSpacingFactor: CGFloat = 0.08,
+        tailTruncate: Bool = false
     ) -> NSAttributedString {
         var attributes: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(kCTFontAttributeName as String): font as CTFont,
             NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.cgColor,
-            NSAttributedString.Key(kCTParagraphStyleAttributeName as String): makeParagraphStyle(fontSize: font.pointSize, alignment: alignment)
+            NSAttributedString.Key(kCTParagraphStyleAttributeName as String): makeParagraphStyle(
+                fontSize: font.pointSize,
+                alignment: alignment,
+                lineSpacingFactor: lineSpacingFactor,
+                tailTruncate: tailTruncate
+            )
         ]
         if kern != 0 {
             attributes[NSAttributedString.Key(kCTKernAttributeName as String)] = kern
@@ -119,14 +169,18 @@ public enum TranslationOverlayRenderer {
         font: NSFont,
         color: NSColor = .black,
         kern: CGFloat = 0,
-        alignment: NSTextAlignment = .left
+        alignment: NSTextAlignment = .left,
+        lineSpacingFactor: CGFloat = 0.08,
+        tailTruncate: Bool = false
     ) -> CTFramesetter {
         CTFramesetterCreateWithAttributedString(attributedText(
             text,
             font: font,
             color: color,
             kern: kern,
-            alignment: alignment
+            alignment: alignment,
+            lineSpacingFactor: lineSpacingFactor,
+            tailTruncate: tailTruncate
         ))
     }
 
@@ -146,6 +200,149 @@ public enum TranslationOverlayRenderer {
     ) {
         let s = sampleBlockSurfaceProfile(image: image, normalizedRect: normalizedRect)
         return (s.startR, s.startG, s.startB, s.endR, s.endG, s.endB, s.isHorizontal, s.isDark)
+    }
+
+    @concurrent
+    public static func sampleBlockSurfaceProfiles(
+        image: CGImage,
+        rects: [CGRect]
+    ) async -> [BlockSurfaceProfile] {
+        guard !rects.isEmpty, image.width > 0, image.height > 0 else {
+            return Array(repeating: .defaultLight, count: rects.count)
+        }
+        let maxDim = 2048.0
+        let scale = min(1.0, maxDim / Double(max(image.width, image.height)))
+        let bufW = max(1, Int((Double(image.width) * scale).rounded()))
+        let bufH = max(1, Int((Double(image.height) * scale).rounded()))
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        var bytes = [UInt8](repeating: 0, count: bufW * bufH * 4)
+        guard let ctx = CGContext(
+            data: &bytes,
+            width: bufW,
+            height: bufH,
+            bitsPerComponent: 8,
+            bytesPerRow: bufW * 4,
+            space: srgb,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return rects.map { rect in
+                let s = sampleBlockSurfaceProfile(image: image, normalizedRect: rect)
+                return BlockSurfaceProfile(
+                    startR: s.startR, startG: s.startG, startB: s.startB,
+                    endR: s.endR, endG: s.endG, endB: s.endB,
+                    isHorizontal: s.isHorizontal, isDark: s.isDark, isComplex: s.isComplex,
+                    fgR: nil, fgG: nil, fgB: nil, isBoldSource: false
+                )
+            }
+        }
+        ctx.interpolationQuality = .none
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: bufW, height: bufH))
+
+        return rects.map { normalizedRect in
+            sampleSurfaceProfile(inBuffer: bytes, width: bufW, height: bufH, normalizedRect: normalizedRect)
+        }
+    }
+
+    private static func sampleSurfaceProfile(
+        inBuffer bytes: [UInt8],
+        width: Int,
+        height: Int,
+        normalizedRect: CGRect
+    ) -> BlockSurfaceProfile {
+        let w = CGFloat(width)
+        let h = CGFloat(height)
+        let minX = Int((normalizedRect.minX * w).rounded(.down))
+        let maxX = Int((normalizedRect.maxX * w).rounded(.up))
+        let minY = Int((normalizedRect.minY * h).rounded(.down))
+        let maxY = Int((normalizedRect.maxY * h).rounded(.up))
+        let pad = max(2, Int((4.0 * Double(width) / 1024.0).rounded()))
+        let topY = max(0, min(height - 1, minY - pad))
+        let botY = max(0, min(height - 1, maxY + pad))
+        let leftX = max(0, min(width - 1, minX - pad))
+        let rightX = max(0, min(width - 1, maxX + pad))
+        let spanX = max(1, maxX - minX)
+        let spanY = max(1, maxY - minY)
+
+        @inline(__always)
+        func pixel(_ x: Int, _ y: Int) -> (Double, Double, Double) {
+            let cx = max(0, min(width - 1, x))
+            let cy = max(0, min(height - 1, y))
+            let off = (cy &* width &+ cx) &* 4
+            return (Double(bytes[off]) / 255.0, Double(bytes[off + 1]) / 255.0, Double(bytes[off + 2]) / 255.0)
+        }
+        func median(_ samples: [(Double, Double, Double)]) -> (r: Double, g: Double, b: Double)? {
+            guard !samples.isEmpty else { return nil }
+            let m = samples.count / 2
+            return (samples.map(\.0).sorted()[m], samples.map(\.1).sorted()[m], samples.map(\.2).sorted()[m])
+        }
+
+        func modeColor(_ samples: [(Double, Double, Double)]) -> (r: Double, g: Double, b: Double)? {
+            guard !samples.isEmpty else { return nil }
+            var buckets: [Int: [(Double, Double, Double)]] = [:]
+            for s in samples {
+                let qr = min(63, max(0, Int((s.0 * 63.0).rounded())))
+                let qg = min(63, max(0, Int((s.1 * 63.0).rounded())))
+                let qb = min(63, max(0, Int((s.2 * 63.0).rounded())))
+                let key = (qr << 12) | (qg << 6) | qb
+                buckets[key, default: []].append(s)
+            }
+            guard let best = buckets.values.max(by: { $0.count < $1.count }) else { return median(samples) }
+            return median(best)
+        }
+
+        let ys = (0...8).map { max(0, min(height - 1, minY + spanY * $0 / 8)) }
+        let xs = (0...8).map { max(0, min(width - 1, minX + spanX * $0 / 8)) }
+        let lS = ys.map { pixel(leftX, $0) }
+        let rS = ys.map { pixel(rightX, $0) }
+        let tS = xs.map { pixel($0, topY) }
+        let bS = xs.map { pixel($0, botY) }
+        let allSamples = lS + rS + tS + bS
+        let all = modeColor(allSamples) ?? (1.0, 1.0, 1.0)
+        let left = modeColor(lS) ?? all
+        let right = modeColor(rS) ?? all
+        let top = modeColor(tS) ?? all
+        let bot = modeColor(bS) ?? all
+
+        let hDiff = abs(left.r - right.r) + abs(left.g - right.g) + abs(left.b - right.b)
+        let vDiff = abs(top.r - bot.r) + abs(top.g - bot.g) + abs(top.b - bot.b)
+        let (start, end, horiz): ((r: Double, g: Double, b: Double), (r: Double, g: Double, b: Double), Bool) =
+            (hDiff > 0.035 || vDiff > 0.035) ? (hDiff >= vDiff ? (left, right, true) : (top, bot, false)) : (all, all, true)
+        let midBg = ((start.r + end.r) * 0.5, (start.g + end.g) * 0.5, (start.b + end.b) * 0.5)
+        let isDark = !PixelColorSampler.prefersDarkForeground(red: midBg.0, green: midBg.1, blue: midBg.2)
+
+        // Check outlier fraction against mode luminance so 1px UI dividers never falsely trigger frosted cards,
+        // while true multi-tone/photographic splits do.
+        let modeLum = PixelColorSampler.relativeLuminance(red: midBg.0, green: midBg.1, blue: midBg.2)
+        let outlierCount = allSamples.filter {
+            abs(PixelColorSampler.relativeLuminance(red: $0.0, green: $0.1, blue: $0.2) - modeLum) > 0.18
+        }.count
+        let isComplex = Double(outlierCount) / Double(max(1, allSamples.count)) > 0.35
+
+        // Top-25% core-ink foreground extraction (filters out 75% light-gray anti-aliased edge pixels)
+        var fgWithDist: [(color: (Double, Double, Double), dist: Double)] = []
+        for row in 1...7 {
+            let py = max(0, min(height - 1, minY + spanY * row / 8))
+            for col in 1...15 {
+                let px = max(0, min(width - 1, minX + spanX * col / 16))
+                let c = pixel(px, py)
+                let dist = abs(c.0 - midBg.0) + abs(c.1 - midBg.1) + abs(c.2 - midBg.2)
+                if dist > 0.14 {
+                    fgWithDist.append((c, dist))
+                }
+            }
+        }
+        let sortedInk = fgWithDist.sorted { $0.dist > $1.dist }
+        let coreInkCount = max(1, sortedInk.count / 4)
+        let coreInk = sortedInk.isEmpty ? [] : Array(sortedInk.prefix(coreInkCount)).map(\.color)
+        let fgMedian = median(coreInk)
+
+        return BlockSurfaceProfile(
+            startR: start.r, startG: start.g, startB: start.b,
+            endR: end.r, endG: end.g, endB: end.b,
+            isHorizontal: horiz, isDark: isDark, isComplex: isComplex,
+            fgR: fgMedian?.r, fgG: fgMedian?.g, fgB: fgMedian?.b,
+            isBoldSource: false
+        )
     }
 
     public static func sampleBlockSurfaceProfile(image: CGImage, normalizedRect: CGRect) -> (
@@ -186,11 +383,17 @@ public enum TranslationOverlayRenderer {
             (hDiff > 0.03 || vDiff > 0.03) ? (hDiff >= vDiff ? (left, right, true) : (top, bot, false)) : (all, all, true)
         let isDark = !PixelColorSampler.prefersDarkForeground(red: (start.r + end.r) * 0.5, green: (start.g + end.g) * 0.5, blue: (start.b + end.b) * 0.5)
 
-        let lums = allSamples.map { PixelColorSampler.relativeLuminance(red: $0.0, green: $0.1, blue: $0.2) }
+        let sortedByLum = allSamples.sorted {
+            PixelColorSampler.relativeLuminance(red: $0.0, green: $0.1, blue: $0.2)
+                < PixelColorSampler.relativeLuminance(red: $1.0, green: $1.1, blue: $1.2)
+        }
+        let trim = max(1, sortedByLum.count / 5)
+        let coreSamples = sortedByLum.count > trim * 2 ? Array(sortedByLum[trim..<(sortedByLum.count - trim)]) : sortedByLum
+        let lums = coreSamples.map { PixelColorSampler.relativeLuminance(red: $0.0, green: $0.1, blue: $0.2) }
         let lumSpread = (lums.max() ?? 0) - (lums.min() ?? 0)
-        let rgbSpread = ((allSamples.map(\.0).max() ?? 0) - (allSamples.map(\.0).min() ?? 0))
-            + ((allSamples.map(\.1).max() ?? 0) - (allSamples.map(\.1).min() ?? 0))
-            + ((allSamples.map(\.2).max() ?? 0) - (allSamples.map(\.2).min() ?? 0))
+        let rgbSpread = ((coreSamples.map(\.0).max() ?? 0) - (coreSamples.map(\.0).min() ?? 0))
+            + ((coreSamples.map(\.1).max() ?? 0) - (coreSamples.map(\.1).min() ?? 0))
+            + ((coreSamples.map(\.2).max() ?? 0) - (coreSamples.map(\.2).min() ?? 0))
         let isComplex = lumSpread > 0.22 || rgbSpread > 0.38
         return (start.r, start.g, start.b, end.r, end.g, end.b, horiz, isDark, isComplex)
     }
@@ -216,8 +419,21 @@ public enum TranslationOverlayRenderer {
             return NSRect(x: imageRect.minX + nr.minX * imageRect.width, y: imageRect.minY + (1.0 - nr.maxY) * imageRect.height, width: max(20, nr.width * imageRect.width), height: max(14, nr.height * imageRect.height))
         }
 
+        let naturalLineHeights = blocks.indices.map { idx in
+            singleLineHeight(for: blocks[idx], baseRect: baseRects[idx], imageRect: imageRect)
+        }
+        let sortedLineHeights = naturalLineHeights.sorted()
+        let medianBodyLineH = sortedLineHeights[(sortedLineHeights.count - 1) / 2]
+
         var computed = blocks.indices.map { idx in
-            layoutBlock(blocks[idx], index: idx, baseRects: baseRects, in: imageRect)
+            layoutBlock(
+                blocks[idx],
+                index: idx,
+                baseRects: baseRects,
+                naturalLineH: naturalLineHeights[idx],
+                medianBodyLineH: medianBodyLineH,
+                in: imageRect
+            )
         }
 
         // 2D collision resolution: prevent expanded cards from covering neighboring blocks in dense UIs
@@ -262,79 +478,111 @@ public enum TranslationOverlayRenderer {
         return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
     }
 
-    private static func layoutBlock(_ block: TranslatedTextBlock, index: Int, baseRects: [NSRect], in imageRect: NSRect) -> RenderedTranslationBlock {
+    private static func singleLineHeight(for block: TranslatedTextBlock, baseRect: NSRect, imageRect: NSRect) -> CGFloat {
+        if !block.lineRects.isEmpty {
+            let heights = block.lineRects.map { $0.height * imageRect.height }.sorted()
+            return max(8.0, heights[heights.count / 2])
+        }
+        return max(8.0, baseRect.height / max(1, CGFloat(block.lineCount)))
+    }
+
+    private static func layoutBlock(
+        _ block: TranslatedTextBlock,
+        index: Int,
+        baseRects: [NSRect],
+        naturalLineH: CGFloat,
+        medianBodyLineH: CGFloat,
+        in imageRect: NSRect
+    ) -> RenderedTranslationBlock {
         let baseRect = baseRects[index]
         let covered = baseRect.insetBy(dx: -3, dy: -2)
-        let naturalLineH = baseRect.height / max(1, CGFloat(block.lineCount))
-        let startSize = max(9.0, min(30.0, naturalLineH * 0.76))
-        let minSize = max(7.5, min(10.5, naturalLineH * 0.68))
-        let weight: NSFont.Weight = (block.lineCount == 1 && block.translatedText.count <= 24) ? .medium : .regular
+        let startSize = max(9.5, min(32.0, naturalLineH * 0.84))
+        let minSize = max(7.0, min(10.0, naturalLineH * 0.54))
+        let isHeading = block.isBoldSource || (block.lineCount == 1 && naturalLineH >= medianBodyLineH * 1.18)
+        let weight: NSFont.Weight = isHeading ? .semibold : .regular
 
         let rawStart = (block.backgroundRed, block.backgroundGreen, block.backgroundBlue)
         let rawEnd = (block.gradientEndRed, block.gradientEndGreen, block.gradientEndBlue)
         let midRGB = ((rawStart.0 + rawEnd.0) * 0.5, (rawStart.1 + rawEnd.1) * 0.5, (rawStart.2 + rawEnd.2) * 0.5)
         let darkInkChoice = PixelColorSampler.prefersDarkForeground(red: midRGB.0, green: midRGB.1, blue: midRGB.2)
-        let inkRGB: (Double, Double, Double) = darkInkChoice ? (0.02, 0.02, 0.025) : (1.0, 1.0, 1.0)
-        let minContrast = min(wcagContrast(rawStart, inkRGB), wcagContrast(rawEnd, inkRGB))
-        let isFrosted = block.isComplexBackground || minContrast < 5.0
+        let defaultInkRGB: (Double, Double, Double) = darkInkChoice ? (0.04, 0.04, 0.05) : (0.99, 0.99, 0.99)
+        let minContrast = min(wcagContrast(rawStart, defaultInkRGB), wcagContrast(rawEnd, defaultInkRGB))
+        let isFrosted = block.isComplexBackground || minContrast < 4.5
 
         let startC: NSColor
         let endC: NSColor
         let fg: NSColor
         if isFrosted {
             if darkInkChoice {
-                startC = NSColor(srgbRed: 0.94 + rawStart.0 * 0.05, green: 0.94 + rawStart.1 * 0.05, blue: 0.96 + rawStart.2 * 0.04, alpha: 1)
+                startC = NSColor(srgbRed: 0.95 + rawStart.0 * 0.04, green: 0.95 + rawStart.1 * 0.04, blue: 0.96 + rawStart.2 * 0.04, alpha: 1)
                 endC = startC
                 fg = darkInk
             } else {
-                startC = NSColor(srgbRed: 0.08 + rawStart.0 * 0.08, green: 0.09 + rawStart.1 * 0.08, blue: 0.11 + rawStart.2 * 0.09, alpha: 1)
+                startC = NSColor(srgbRed: 0.09 + rawStart.0 * 0.07, green: 0.10 + rawStart.1 * 0.07, blue: 0.12 + rawStart.2 * 0.07, alpha: 1)
                 endC = startC
                 fg = lightInk
             }
         } else {
             startC = NSColor(srgbRed: rawStart.0, green: rawStart.1, blue: rawStart.2, alpha: 1)
             endC = NSColor(srgbRed: rawEnd.0, green: rawEnd.1, blue: rawEnd.2, alpha: 1)
-            fg = darkInkChoice ? darkInk : lightInk
+            if let fr = block.foregroundRed, let fgVal = block.foregroundGreen, let fb = block.foregroundBlue,
+               wcagContrast(midRGB, (fr, fgVal, fb)) >= 4.0 {
+                fg = NSColor(srgbRed: fr, green: fgVal, blue: fb, alpha: 1)
+            } else {
+                fg = darkInkChoice ? darkInk : lightInk
+            }
         }
 
-        // Compute available unobstructed expansion room around baseRect
+        // Compute available unobstructed expansion room around baseRect, clamped to detected column boundary
         var freeRight = imageRect.maxX - 2
+        if block.columnNormalizedMaxX < 0.99 {
+            freeRight = min(freeRight, imageRect.minX + CGFloat(block.columnNormalizedMaxX) * imageRect.width + 6)
+        }
         var freeBottom = imageRect.minY + 2
         for (j, sib) in baseRects.enumerated() where j != index {
-            if sib.minX >= baseRect.maxX - 1 && abs(sib.midY - baseRect.midY) < baseRect.height * 0.85 {
-                freeRight = min(freeRight, sib.minX - 3)
+            if sib.minX >= baseRect.maxX - 1 && abs(sib.midY - baseRect.midY) < max(baseRect.height, sib.height) * 0.85 {
+                freeRight = min(freeRight, sib.minX - 6)
             }
             if sib.maxY <= baseRect.minY + 1 && sib.minX < max(covered.maxX, baseRect.maxX + 40) && sib.maxX > covered.minX {
-                freeBottom = max(freeBottom, sib.maxY + 3)
+                freeBottom = max(freeBottom, sib.maxY + 4)
             }
         }
 
         let maxBaseW = max(12, covered.width - 4)
-        var chosenFont = NSFont.systemFont(ofSize: minSize, weight: weight), fitsInBase = false
+        var chosenFont = NSFont.systemFont(ofSize: minSize, weight: weight)
+        var chosenLineSpacing: CGFloat = 0.08
         var chosenKern: CGFloat = 0
+        var fitsInBase = false
         let startFont = NSFont.systemFont(ofSize: startSize, weight: weight)
-        if measureText(block.translatedText, font: startFont, maxWidth: maxBaseW).height <= covered.height + 1.5 {
+        if fitsCompletely(block.translatedText, font: startFont, maxWidth: maxBaseW, maxHeight: covered.height, kern: 0, lineSpacingFactor: 0.08) {
             chosenFont = startFont
             fitsInBase = true
         } else {
-            var lo = minSize, hi = startSize
-            for _ in 0..<6 where (hi - lo) > 0.25 {
-                let mid = (lo + hi) * 0.5, cand = NSFont.systemFont(ofSize: mid, weight: weight)
-                if measureText(block.translatedText, font: cand, maxWidth: maxBaseW).height <= covered.height + 1.5 {
+            var lo = minSize
+            var hi = startSize
+            for _ in 0..<7 where (hi - lo) > 0.2 {
+                let mid = (lo + hi) * 0.5
+                let cand = NSFont.systemFont(ofSize: mid, weight: weight)
+                if fitsCompletely(block.translatedText, font: cand, maxWidth: maxBaseW, maxHeight: covered.height, kern: 0, lineSpacingFactor: 0.05) {
                     chosenFont = cand
+                    chosenLineSpacing = 0.05
                     fitsInBase = true
                     lo = mid
-                } else { hi = mid }
+                } else {
+                    hi = mid
+                }
             }
             if !fitsInBase {
                 let minCand = NSFont.systemFont(ofSize: minSize, weight: weight)
-                if measureText(block.translatedText, font: minCand, maxWidth: maxBaseW).height <= covered.height + 1.5 {
+                if fitsCompletely(block.translatedText, font: minCand, maxWidth: maxBaseW, maxHeight: covered.height, kern: 0, lineSpacingFactor: 0.02) {
                     chosenFont = minCand
+                    chosenLineSpacing = 0.02
                     fitsInBase = true
                 } else {
-                    let tightKern = -0.02 * minSize
-                    if measureText(block.translatedText, font: minCand, maxWidth: maxBaseW, kern: tightKern).height <= covered.height + 1.5 {
+                    let tightKern = -0.015 * minSize
+                    if fitsCompletely(block.translatedText, font: minCand, maxWidth: maxBaseW, maxHeight: covered.height, kern: tightKern, lineSpacingFactor: 0.02) {
                         chosenFont = minCand
+                        chosenLineSpacing = 0.02
                         chosenKern = tightKern
                         fitsInBase = true
                     }
@@ -345,24 +593,71 @@ public enum TranslationOverlayRenderer {
         var cardRect = covered
         let isExpanded = !fitsInBase
         var isTightlyFitted = chosenKern < 0
+        var needsTailTruncation = false
         if isExpanded {
-            let maxAvailW = max(covered.width, min(freeRight - covered.minX, max(covered.width * 1.45, 160)))
-            chosenFont = NSFont.systemFont(ofSize: max(7.5, min(minSize, 10.5)), weight: weight)
-            let m = measureText(block.translatedText, font: chosenFont, maxWidth: max(12, maxAvailW - 10))
-            let tw = max(covered.width, min(maxAvailW, ceil(m.width) + 14))
-            var th = max(covered.height, ceil(m.height) + 10)
+            let maxExpandW: CGFloat = covered.width < 140
+                ? max(covered.width * 1.25, 132)
+                : covered.width + min(8.0, max(0, freeRight - covered.maxX))
+            let maxAvailW = max(covered.width, min(freeRight - covered.minX, maxExpandW))
             let maxAvailH = max(covered.height, covered.maxY - freeBottom)
-            if th > maxAvailH && chosenFont.pointSize > 7.5 {
-                chosenFont = NSFont.systemFont(ofSize: 7.5, weight: weight)
-                let mSmall = measureText(block.translatedText, font: chosenFont, maxWidth: max(12, tw - 10))
-                th = max(covered.height, min(maxAvailH, ceil(mSmall.height) + 8))
-                isTightlyFitted = true
+
+            var fitFound = false
+            var lo = minSize
+            var hi = startSize
+            let innerW = max(12, maxAvailW - 8)
+            let innerH = max(12, maxAvailH - 6)
+            for _ in 0..<7 where (hi - lo) > 0.2 {
+                let mid = (lo + hi) * 0.5
+                let cand = NSFont.systemFont(ofSize: mid, weight: weight)
+                if fitsCompletely(block.translatedText, font: cand, maxWidth: innerW, maxHeight: innerH, kern: 0, lineSpacingFactor: 0.04) {
+                    chosenFont = cand
+                    chosenLineSpacing = 0.04
+                    chosenKern = 0
+                    fitFound = true
+                    lo = mid
+                } else {
+                    hi = mid
+                }
             }
+            if !fitFound {
+                let minCand = NSFont.systemFont(ofSize: minSize, weight: weight)
+                let tightKern = -0.015 * minSize
+                chosenFont = minCand
+                chosenLineSpacing = 0.02
+                chosenKern = tightKern
+                isTightlyFitted = true
+                needsTailTruncation = !fitsCompletely(
+                    block.translatedText,
+                    font: minCand,
+                    maxWidth: innerW,
+                    maxHeight: innerH,
+                    kern: tightKern,
+                    lineSpacingFactor: 0.02
+                )
+            }
+            let m = measureText(block.translatedText, font: chosenFont, maxWidth: innerW, kern: chosenKern, lineSpacingFactor: chosenLineSpacing)
+            let tw = max(covered.width, min(maxAvailW, ceil(m.width) + 10))
+            let th = max(covered.height, min(maxAvailH, ceil(m.height) + 8))
             cardRect = NSRect(x: covered.minX, y: covered.maxY - th, width: tw, height: th)
         }
         cardRect = clampRect(cardRect, to: imageRect)
         let alignment: NSTextAlignment = (block.lineCount == 1 && block.translatedText.count <= 20 && !isExpanded) ? .center : .left
-        return buildRenderedBlock(block: block, cardRect: cardRect, font: chosenFont, isExpanded: isExpanded, isFrosted: isFrosted, isTightlyFitted: isTightlyFitted, alignment: alignment, kern: chosenKern, startColor: startC, endColor: endC, textColor: fg)
+        return buildRenderedBlock(
+            block: block,
+            imageRect: imageRect,
+            cardRect: cardRect,
+            font: chosenFont,
+            isExpanded: isExpanded,
+            isFrosted: isFrosted,
+            isTightlyFitted: isTightlyFitted,
+            alignment: alignment,
+            kern: chosenKern,
+            lineSpacingFactor: chosenLineSpacing,
+            needsTailTruncation: needsTailTruncation,
+            startColor: startC,
+            endColor: endC,
+            textColor: fg
+        )
     }
 
     private static func refitBlock(_ item: RenderedTranslationBlock, inside rect: NSRect) -> RenderedTranslationBlock {
@@ -370,38 +665,81 @@ public enum TranslationOverlayRenderer {
         let ah = max(8, rect.height - 4)
         var font = item.font
         var tight = item.isTightlyFitted
-        if measureText(item.block.translatedText, font: font, maxWidth: aw, kern: item.kern).height > ah && font.pointSize > 7.5 {
-            var lo: CGFloat = 7.5, hi = font.pointSize
-            for _ in 0..<5 where (hi - lo) > 0.25 {
+        var spacing = item.lineSpacingFactor
+        if !fitsCompletely(item.block.translatedText, font: font, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: spacing) && font.pointSize > 7.0 {
+            var lo: CGFloat = 7.0
+            var hi = font.pointSize
+            for _ in 0..<6 where (hi - lo) > 0.2 {
                 let mid = (lo + hi) * 0.5
                 let cand = NSFont.systemFont(ofSize: mid, weight: .regular)
-                if measureText(item.block.translatedText, font: cand, maxWidth: aw, kern: item.kern).height <= ah {
+                if fitsCompletely(item.block.translatedText, font: cand, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: 0.02) {
                     font = cand
+                    spacing = 0.02
                     lo = mid
-                } else { hi = mid }
+                } else {
+                    hi = mid
+                }
             }
-            if measureText(item.block.translatedText, font: font, maxWidth: aw, kern: item.kern).height > ah {
-                font = NSFont.systemFont(ofSize: 7.5, weight: .regular)
+            if !fitsCompletely(item.block.translatedText, font: font, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: 0.02) {
+                font = NSFont.systemFont(ofSize: 7.0, weight: .regular)
+                spacing = 0.02
             }
             tight = true
         }
-        return buildRenderedBlock(block: item.block, cardRect: rect, font: font, isExpanded: item.isExpanded, isFrosted: item.isFrosted, isTightlyFitted: tight, alignment: item.alignment, kern: item.kern, startColor: item.startColor, endColor: item.endColor, textColor: item.textColor)
+        let trunc = !fitsCompletely(item.block.translatedText, font: font, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: spacing)
+        return buildRenderedBlock(
+            block: item.block,
+            imageRect: nil,
+            existingLineRects: item.lineAppRects,
+            cardRect: rect,
+            font: font,
+            isExpanded: item.isExpanded,
+            isFrosted: item.isFrosted,
+            isTightlyFitted: tight,
+            alignment: item.alignment,
+            kern: item.kern,
+            lineSpacingFactor: spacing,
+            needsTailTruncation: trunc,
+            startColor: item.startColor,
+            endColor: item.endColor,
+            textColor: item.textColor
+        )
     }
 
     private static func buildRenderedBlock(
-        block: TranslatedTextBlock, cardRect: NSRect, font: NSFont, isExpanded: Bool, isFrosted: Bool,
+        block: TranslatedTextBlock, imageRect: NSRect?, existingLineRects: [NSRect]? = nil,
+        cardRect: NSRect, font: NSFont, isExpanded: Bool, isFrosted: Bool,
         isTightlyFitted: Bool, alignment: NSTextAlignment, kern: CGFloat,
+        lineSpacingFactor: CGFloat, needsTailTruncation: Bool,
         startColor: NSColor, endColor: NSColor, textColor: NSColor
     ) -> RenderedTranslationBlock {
-        let ix = min(isExpanded ? 5.0 : 2.0, cardRect.width * 0.2), iy = min(isExpanded ? 3.0 : 1.0, cardRect.height * 0.2)
-        let aw = max(1, cardRect.width - ix * 2), ah = max(1, cardRect.height - iy * 2)
-        let th = min(ah, max(1, ceil(measureText(block.translatedText, font: font, maxWidth: aw, kern: kern, alignment: alignment).height) + 2))
+        let ix = min(isExpanded ? 4.0 : 2.0, cardRect.width * 0.2)
+        let iy = min(isExpanded ? 2.0 : 1.0, cardRect.height * 0.2)
+        let aw = max(1, cardRect.width - ix * 2)
+        let ah = max(1, cardRect.height - iy * 2)
+        let th = min(ah, max(1, ceil(measureText(block.translatedText, font: font, maxWidth: aw, kern: kern, alignment: alignment, lineSpacingFactor: lineSpacingFactor).height) + 2))
         let textRect = NSRect(x: cardRect.minX + ix, y: cardRect.midY - th / 2, width: aw, height: th)
+        let lineAppRects: [NSRect]
+        if let existingLineRects {
+            lineAppRects = existingLineRects
+        } else if let imageRect, !block.lineRects.isEmpty {
+            lineAppRects = block.lineRects.map { nr in
+                NSRect(
+                    x: imageRect.minX + nr.minX * imageRect.width - 3,
+                    y: imageRect.minY + (1.0 - nr.maxY) * imageRect.height - 2,
+                    width: nr.width * imageRect.width + 6,
+                    height: nr.height * imageRect.height + 4
+                )
+            }
+        } else {
+            lineAppRects = []
+        }
         return RenderedTranslationBlock(
-            block: block, cardRect: cardRect, textRect: textRect, font: font,
+            block: block, cardRect: cardRect, textRect: textRect, lineAppRects: lineAppRects, font: font,
             isExpanded: isExpanded, isHorizontalGradient: block.gradientIsHorizontal,
             isFrosted: isFrosted, isTightlyFitted: isTightlyFitted,
             alignment: alignment, kern: kern,
+            lineSpacingFactor: lineSpacingFactor, needsTailTruncation: needsTailTruncation,
             startColor: startColor, endColor: endColor, textColor: textColor
         )
     }
@@ -430,16 +768,16 @@ public enum TranslationOverlayRenderer {
     }
 
     private static func drawSingleBlock(_ item: RenderedTranslationBlock, hovered: Bool, context: CGContext) {
-        let radius = min(item.isExpanded || item.isFrosted ? 7.0 : 5.0, min(item.cardRect.width, item.cardRect.height) * 0.4)
+        let radius = min(item.isFrosted ? 6.0 : 3.0, min(item.cardRect.width, item.cardRect.height) * 0.35)
         let path = CGPath(roundedRect: item.cardRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-        if item.isExpanded || item.isFrosted || hovered {
+        if hovered {
             context.saveGState()
             context.setShadow(
                 offset: CGSize(width: 0, height: -1.5),
-                blur: hovered ? 8 : (item.isFrosted ? 5 : 3),
-                color: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: item.block.isDarkBackground ? 0.34 : 0.14).cgColor
+                blur: 8,
+                color: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: item.block.isDarkBackground ? 0.30 : 0.12).cgColor
             )
-            context.setFillColor(item.startColor.withAlphaComponent(item.isFrosted ? 0.90 : 1.0).cgColor)
+            context.setFillColor(item.startColor.withAlphaComponent(item.isFrosted ? 0.88 : 1.0).cgColor)
             context.addPath(CGPath(
                 roundedRect: item.cardRect.insetBy(dx: 0.5, dy: 0.5),
                 cornerWidth: radius,
@@ -456,6 +794,9 @@ public enum TranslationOverlayRenderer {
             locations: nil
            ) {
             context.saveGState()
+            for lr in item.lineAppRects {
+                context.addPath(CGPath(roundedRect: lr, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil))
+            }
             context.addPath(path)
             context.clip()
             let start = CGPoint(
@@ -468,19 +809,22 @@ public enum TranslationOverlayRenderer {
             )
             context.drawLinearGradient(gradient, start: start, end: end, options: [])
             context.restoreGState()
-        } else {
-            context.setFillColor(item.startColor.withAlphaComponent(item.isFrosted ? 0.90 : 1.0).cgColor)
+        } else if !item.isFrosted {
+            context.setFillColor(item.startColor.cgColor)
+            for lr in item.lineAppRects {
+                context.addPath(CGPath(roundedRect: lr, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil))
+                context.fillPath()
+            }
             context.addPath(path)
             context.fillPath()
-        }
-        if item.isFrosted {
-            let rim = item.block.isDarkBackground
-                ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.18)
-                : NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.08)
-            context.setStrokeColor(rim.cgColor)
-            context.setLineWidth(0.6)
+        } else {
+            context.setFillColor(item.startColor.withAlphaComponent(0.82).cgColor)
+            for lr in item.lineAppRects {
+                context.addPath(CGPath(roundedRect: lr, cornerWidth: 4.0, cornerHeight: 4.0, transform: nil))
+                context.fillPath()
+            }
             context.addPath(path)
-            context.strokePath()
+            context.fillPath()
         }
         if hovered {
             let accent = Thread.isMainThread
@@ -496,12 +840,36 @@ public enum TranslationOverlayRenderer {
             font: item.font,
             color: item.textColor,
             kern: item.kern,
-            alignment: item.alignment
+            alignment: item.alignment,
+            lineSpacingFactor: item.lineSpacingFactor,
+            tailTruncate: item.needsTailTruncation
         )
         let textPath = CGPath(rect: item.textRect, transform: nil)
         let frame = CTFramesetterCreateFrame(setter, CFRange(location: 0, length: 0), textPath, nil)
         context.textMatrix = .identity
         CTFrameDraw(frame, context)
+    }
+
+    public static func fitsCompletely(
+        _ text: String,
+        font: NSFont,
+        maxWidth: CGFloat,
+        maxHeight: CGFloat,
+        kern: CGFloat = 0,
+        lineSpacingFactor: CGFloat = 0.08
+    ) -> Bool {
+        let setter = framesetter(
+            text: text,
+            font: font,
+            kern: kern,
+            alignment: .left,
+            lineSpacingFactor: lineSpacingFactor,
+            tailTruncate: false
+        )
+        let rect = CGRect(x: 0, y: 0, width: max(1, maxWidth), height: max(1, maxHeight))
+        let frame = CTFramesetterCreateFrame(setter, CFRange(location: 0, length: 0), CGPath(rect: rect, transform: nil), nil)
+        let visible = CTFrameGetVisibleStringRange(frame)
+        return visible.location + visible.length >= (text as NSString).length
     }
 
     public static func hitTestRendered(at viewPoint: NSPoint, blocks: [TranslatedTextBlock], in imageRect: NSRect) -> RenderedTranslationBlock? {
@@ -538,8 +906,21 @@ public enum TranslationOverlayRenderer {
         return output
     }
 
-    private static func measureText(_ text: String, font: NSFont, maxWidth: CGFloat, kern: CGFloat = 0, alignment: NSTextAlignment = .left) -> NSSize {
-        let setter = framesetter(text: text, font: font, kern: kern, alignment: alignment)
+    private static func measureText(
+        _ text: String,
+        font: NSFont,
+        maxWidth: CGFloat,
+        kern: CGFloat = 0,
+        alignment: NSTextAlignment = .left,
+        lineSpacingFactor: CGFloat = 0.08
+    ) -> NSSize {
+        let setter = framesetter(
+            text: text,
+            font: font,
+            kern: kern,
+            alignment: alignment,
+            lineSpacingFactor: lineSpacingFactor
+        )
         let size = CTFramesetterSuggestFrameSizeWithConstraints(
             setter,
             CFRange(location: 0, length: 0),
@@ -657,10 +1038,37 @@ public final class ImageIntelligenceStore: ObservableObject {
                     self.status = "需要下载离线语言包"
                     return
                 }
+                let profiles = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(
+                    image: image,
+                    rects: ocrBlocks.map(\.normalizedRect)
+                )
+                guard self.runGeneration == gen, !Task.isCancelled else { return }
                 let built: [TranslatedTextBlock] = ocrBlocks.enumerated().map { idx, src in
                     let dst = batch.translatedTexts.indices.contains(idx) ? batch.translatedTexts[idx] : src.sourceText
-                    let s = TranslationOverlayRenderer.sampleBlockSurfaceProfile(image: image, normalizedRect: src.normalizedRect)
-                    return TranslatedTextBlock(id: src.id, sourceText: src.sourceText, translatedText: dst, normalizedRect: src.normalizedRect, lineCount: src.lineCount, backgroundRed: s.startR, backgroundGreen: s.startG, backgroundBlue: s.startB, gradientEndRed: s.endR, gradientEndGreen: s.endG, gradientEndBlue: s.endB, gradientIsHorizontal: s.isHorizontal, isDarkBackground: s.isDark, isComplexBackground: s.isComplex)
+                    let s = profiles[idx]
+                    return TranslatedTextBlock(
+                        id: src.id,
+                        sourceText: src.sourceText,
+                        translatedText: dst,
+                        normalizedRect: src.normalizedRect,
+                        lineCount: src.lineCount,
+                        backgroundRed: s.startR,
+                        backgroundGreen: s.startG,
+                        backgroundBlue: s.startB,
+                        gradientEndRed: s.endR,
+                        gradientEndGreen: s.endG,
+                        gradientEndBlue: s.endB,
+                        gradientIsHorizontal: s.isHorizontal,
+                        isDarkBackground: s.isDark,
+                        isComplexBackground: s.isComplex,
+                        columnNormalizedMinX: src.columnNormalizedMinX,
+                        columnNormalizedMaxX: src.columnNormalizedMaxX,
+                        lineRects: src.lineRects,
+                        foregroundRed: s.fgR,
+                        foregroundGreen: s.fgG,
+                        foregroundBlue: s.fgB,
+                        isBoldSource: s.isBoldSource
+                    )
                 }
                 self.blocks = built
                 self.translatedText = built.map(\.translatedText).joined(separator: "\n\n")

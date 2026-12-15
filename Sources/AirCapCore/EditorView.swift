@@ -146,17 +146,38 @@ struct EditorView: View {
                     floatingPill {
                         Image(systemName: "crop").foregroundStyle(Color.accentColor)
                         Text("已框选裁剪区域").font(.caption.weight(.medium))
-                        Button("取消") { store.pendingCrop = nil }.buttonStyle(.glass).controlSize(.small)
-                        Button("应用裁剪") { store.applyCrop() }.buttonStyle(.glassProminent).controlSize(.small)
+                        Button("取消") { store.pendingCrop = nil }
+                            .buttonStyle(.plain)
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(Color.primary.opacity(0.09), in: Capsule())
+                        Button("应用裁剪") { store.applyCrop() }
+                            .buttonStyle(.plain)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3.5)
+                            .background(Color.accentColor, in: Capsule())
                         if store.canResetCrop {
-                            Button("恢复原图") { store.resetCrop() }.buttonStyle(.glass).controlSize(.small)
+                            Button("恢复原图") { store.resetCrop() }
+                                .buttonStyle(.plain)
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3.5)
+                                .background(Color.primary.opacity(0.09), in: Capsule())
                         }
                     }
                 } else if store.tool == .crop && store.canResetCrop {
                     floatingPill {
                         Image(systemName: "crop").foregroundStyle(Color.accentColor)
                         Text("已裁剪图像").font(.caption.weight(.medium))
-                        Button("恢复原图") { store.resetCrop() }.buttonStyle(.glass).controlSize(.small)
+                        Button("恢复原图") { store.resetCrop() }
+                            .buttonStyle(.plain)
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(Color.primary.opacity(0.09), in: Capsule())
                     }
                 }
             }

@@ -135,14 +135,26 @@ private struct CountdownHUDView: View {
     let onCancel: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "timer").font(.system(size: 15.5, weight: .semibold)).foregroundStyle(Color.accentColor)
-            Text("\(model.remainingSeconds) 秒后截图")
-                .font(.system(size: 14, weight: .semibold).monospacedDigit())
-            Button("取消", action: onCancel).buttonStyle(.glass).controlSize(.small)
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 12) {
+                Image(systemName: "timer")
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("\(model.remainingSeconds) 秒后截图")
+                    .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                Button("取消", action: onCancel)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.primary.opacity(0.10), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .glassEffect(.regular, in: .capsule)
         }
-        .padding(.horizontal, 16).padding(.vertical, 10)
-        .glassEffect(.regular, in: .capsule)
         .padding(6)
         .fixedSize()
     }
@@ -188,7 +200,10 @@ private final class CountdownPanel: NSPanel {
         hosting.wantsLayer = true; hosting.layer?.backgroundColor = NSColor.clear.cgColor
         super.init(contentRect: NSRect(origin: .zero, size: hosting.fittingSize), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = .floating; collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        isOpaque = false; backgroundColor = .clear; hasShadow = true; contentView = hosting
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        contentView = hosting
         reposition()
     }
 

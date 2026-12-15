@@ -21,5 +21,6 @@ struct AirCapApp: App {
         Settings {
             AirCapSettingsView()
         }
+        .windowResizability(.contentSize)
     }
 }

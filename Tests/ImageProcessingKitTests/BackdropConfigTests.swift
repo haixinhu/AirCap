@@ -283,3 +283,50 @@ func concentricOuterCornerRadiusClipsCornersTransparentlyAndRestrainsSmallImages
     #expect(try cornerAlpha(for: roundedConfig) == 0)
     #expect(try cornerAlpha(for: squareConfig) == 255)
 }
+
+@Test
+func backdropRendererDirectCGContextPreservesDisplayP3AndGlows() throws {
+    let p3 = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+    let srcCtx = try #require(CGContext(
+        data: nil,
+        width: 100,
+        height: 80,
+        bitsPerComponent: 8,
+        bytesPerRow: 100 * 4,
+        space: p3,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    srcCtx.setFillColor(CGColor(colorSpace: p3, components: [0.92, 0.18, 0.22, 1.0])!)
+    srcCtx.fill(CGRect(x: 0, y: 0, width: 100, height: 80))
+    let p3Image = try #require(srcCtx.makeImage())
+
+    let config = BackdropPalette.config(
+        for: .warmSunset,
+        image: p3Image,
+        padding: 20,
+        logicalSize: CGSize(width: 100, height: 80),
+        outerRounded: true
+    )
+    let outCtx = try #require(CGContext(
+        data: nil,
+        width: 140,
+        height: 120,
+        bitsPerComponent: 8,
+        bytesPerRow: 140 * 4,
+        space: p3,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    BackdropRenderer.draw(
+        image: p3Image,
+        logicalSize: CGSize(width: 100, height: 80),
+        config: config,
+        in: CGRect(x: 0, y: 0, width: 140, height: 120),
+        cg: outCtx,
+        zoom: 1.0
+    )
+    let out = try #require(outCtx.makeImage())
+    #expect(out.colorSpace?.name == CGColorSpace.displayP3)
+    let bytes = try #require(CFDataGetBytePtr(try #require(out.dataProvider?.data)))
+    let centerOffset = 60 * out.bytesPerRow + 70 * 4
+    #expect(bytes[centerOffset] > 180)
+}

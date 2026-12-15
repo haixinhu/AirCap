@@ -28,6 +28,11 @@ public enum FreehandStrokeStyle: String, Sendable, Equatable {
     case crispPolyline
 }
 
+public enum ArrowStyle: String, Sendable, Equatable, CaseIterable {
+    case openChevron
+    case tapered
+}
+
 public enum AnnotationRenderLayer: Int, Sendable, Equatable, Comparable, CaseIterable {
     case blur = 0
     case spotlightVeil = 1
@@ -67,7 +72,10 @@ public struct AnnotationRenderPlan: Sendable {
         var selectedOutline: Annotation?
 
         for annotation in annotations where annotation.id != hiddenID {
-            if annotation.id == selectedID, annotation.kind != .arrow {
+            if annotation.id == selectedID,
+               annotation.kind != .arrow,
+               annotation.kind != .rectangle,
+               annotation.kind != .ellipse {
                 if isSelectionVisible?(annotation) ?? true {
                     selectedOutline = annotation
                 }
@@ -150,6 +158,8 @@ public struct Annotation: Identifiable, Sendable, Equatable {
     public var controlPoint: CGPoint?
     public var extraStrokes: [[CGPoint]]
     public var freehandStyle: FreehandStrokeStyle
+    public var arrowStyle: ArrowStyle
+    public var highlightRects: [CGRect]
 
     /// Semantic Z-ordering layer (single source of truth for rendering & hit-testing):
     /// - 0 (`.blur`): Pixel redaction
@@ -179,7 +189,9 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         blurIntensity: Double = 1.0, magnification: Double = 2.0, effectShape: EffectShape? = nil,
         isFilled: Bool = false, textBackground: RGBAColor? = nil,
         controlPoint: CGPoint? = nil, extraStrokes: [[CGPoint]] = [],
-        freehandStyle: FreehandStrokeStyle = .smooth
+        freehandStyle: FreehandStrokeStyle = .smooth,
+        arrowStyle: ArrowStyle = .openChevron,
+        highlightRects: [CGRect] = []
     ) {
         self.id = id
         self.kind = kind
@@ -200,11 +212,16 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         self.controlPoint = controlPoint
         self.extraStrokes = extraStrokes
         self.freehandStyle = freehandStyle
+        self.arrowStyle = arrowStyle
+        self.highlightRects = highlightRects
     }
 
     public var bounds: CGRect {
         if kind == .arrow, controlPoint != nil {
             return ArrowGeometry.bezierBounds(start: start, controlPoint: controlPoint, end: end)
+        }
+        if kind == .highlighter, !highlightRects.isEmpty {
+            return highlightRects.dropFirst().reduce(highlightRects[0]) { $0.union($1) }
         }
         var minX = min(start.x, end.x)
         var minY = min(start.y, end.y)
@@ -236,6 +253,9 @@ public struct Annotation: Identifiable, Sendable, Equatable {
 
     public var visualBounds: CGRect {
         if kind == .highlighter {
+            if !highlightRects.isEmpty {
+                return bounds
+            }
             let half = max(5.0, lineWidth * 0.5)
             return bounds.insetBy(dx: -half, dy: -half)
         }
@@ -268,6 +288,9 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         case .counter:
             return hypot(point.x - bounds.midX, point.y - bounds.midY) <= max(bounds.width, bounds.height) / 2 + 6
         case .freehand, .highlighter:
+            if kind == .highlighter, !highlightRects.isEmpty {
+                return highlightRects.contains { $0.insetBy(dx: -4, dy: -4).contains(point) }
+            }
             let tol = kind == .highlighter ? max(8, lineWidth * 0.5 + 4) : max(8, lineWidth + 4)
             let hitStroke: ([CGPoint]) -> Bool = { stroke in
                 guard !stroke.isEmpty else { return false }
@@ -295,6 +318,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         }
         points = points.map { CGPoint(x: $0.x + delta.dx, y: $0.y + delta.dy) }
         extraStrokes = extraStrokes.map { $0.map { CGPoint(x: $0.x + delta.dx, y: $0.y + delta.dy) } }
+        highlightRects = highlightRects.map { $0.offsetBy(dx: delta.dx, dy: delta.dy) }
     }
 
     public func duplicated(newID: UUID = UUID(), counterNumber overrideCounter: Int? = nil) -> Annotation {
@@ -317,7 +341,9 @@ public struct Annotation: Identifiable, Sendable, Equatable {
             textBackground: textBackground,
             controlPoint: controlPoint,
             extraStrokes: extraStrokes,
-            freehandStyle: freehandStyle
+            freehandStyle: freehandStyle,
+            arrowStyle: arrowStyle,
+            highlightRects: highlightRects
         )
     }
 

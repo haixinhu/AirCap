@@ -95,9 +95,12 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
             targetTextColor = NSColor(srgbRed: ink.red, green: ink.green, blue: ink.blue, alpha: ink.alpha)
             targetAlignment = .center
         } else {
-            targetTextColor = color; targetAlignment = .left
+            targetTextColor = color
+            targetAlignment = .left
             let lum = AnnotationRenderer.relativeLuminance(of: annotation.color)
-            container.layer?.backgroundColor = (lum > 0.35 ? NSColor.black.withAlphaComponent(0.72) : NSColor.white.withAlphaComponent(0.90)).cgColor
+            container.layer?.backgroundColor = (lum > 0.85
+                ? NSColor.black.withAlphaComponent(0.28)
+                : NSColor.white.withAlphaComponent(0.16)).cgColor
         }
         container.layer?.borderWidth = 1.5; container.layer?.borderColor = NSColor.controlAccentColor.cgColor
 

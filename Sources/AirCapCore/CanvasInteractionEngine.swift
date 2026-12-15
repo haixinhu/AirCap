@@ -140,7 +140,7 @@ final class CanvasInteractionEngine {
                 start: point,
                 current: point,
                 rawPoints: rawHighlighterPoints,
-                textLineRects: store.detectedTextLineRects,
+                textLines: store.detectedTextLines,
                 fallbackLineWidth: store.lineWidth,
                 lockStraight: false
             )
@@ -151,7 +151,8 @@ final class CanvasInteractionEngine {
                 color: store.rgbaColor(),
                 lineWidth: resolved.lineWidth,
                 points: resolved.points,
-                freehandStyle: resolved.style
+                freehandStyle: resolved.style,
+                highlightRects: resolved.highlightRects
             )
             store.document.annotations.append(ann)
             store.selectedID = ann.id
@@ -167,10 +168,27 @@ final class CanvasInteractionEngine {
                 return
             }
             let kind: AnnotationKind = switch store.tool {
-            case .arrow: .arrow; case .rectangle: .rectangle; default: .ellipse
+            case .arrow: .arrow
+            case .rectangle: .rectangle
+            default: .ellipse
             }
-            let ann = Annotation(kind: kind, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, dimOpacity: store.spotlightDimOpacity, blurIntensity: store.blurIntensity, magnification: store.magnification, effectShape: nil, isFilled: kind.supportsFill ? store.shapeFillEnabled : false)
-            store.document.annotations.append(ann); store.selectedID = ann.id; draggingID = ann.id; creating = true
+            let ann = Annotation(
+                kind: kind,
+                start: point,
+                end: point,
+                color: store.rgbaColor(),
+                lineWidth: store.lineWidth,
+                dimOpacity: store.spotlightDimOpacity,
+                blurIntensity: store.blurIntensity,
+                magnification: store.magnification,
+                effectShape: nil,
+                isFilled: kind.supportsFill ? store.shapeFillEnabled : false,
+                arrowStyle: .openChevron
+            )
+            store.document.annotations.append(ann)
+            store.selectedID = ann.id
+            draggingID = ann.id
+            creating = true
         case .blur, .magnifier, .spotlight:
             guard supportsCropAndEffects || (store.tool != .magnifier && store.tool != .spotlight) else { break }
             let kind: AnnotationKind = switch store.tool {
@@ -186,7 +204,7 @@ final class CanvasInteractionEngine {
         }
     }
 
-    func update(to point: CGPoint, square: Bool, bypassSnap: Bool = false, in store: EditorStore) {
+    func update(to point: CGPoint, square: Bool, fromCenter: Bool = false, bypassSnap: Bool = false, in store: EditorStore) {
         defer { dragLast = point }
         if supportsCropAndEffects, store.tool == .crop, let dragStart {
             let inset = store.document.backdrop?.padding ?? 0
@@ -243,15 +261,17 @@ final class CanvasInteractionEngine {
                 start: dragStart,
                 current: point,
                 rawPoints: rawHighlighterPoints,
-                textLineRects: store.detectedTextLineRects,
+                textLines: store.detectedTextLines,
                 fallbackLineWidth: store.lineWidth,
-                lockStraight: square
+                lockStraight: square,
+                forceFreehand: fromCenter
             )
             store.document.annotations[i].points = resolved.points
             store.document.annotations[i].start = resolved.start
             store.document.annotations[i].end = resolved.end
             store.document.annotations[i].lineWidth = resolved.lineWidth
             store.document.annotations[i].freehandStyle = resolved.style
+            store.document.annotations[i].highlightRects = resolved.highlightRects
             changed = true
             return
         }
@@ -270,11 +290,16 @@ final class CanvasInteractionEngine {
             return
         }
         if creating, let dragStart {
+            var startPt = dragStart
             var end = point
             if square && store.tool != .arrow {
                 let side = max(abs(point.x - dragStart.x), abs(point.y - dragStart.y))
                 end = CGPoint(x: dragStart.x + (point.x >= dragStart.x ? side : -side), y: dragStart.y + (point.y >= dragStart.y ? side : -side))
             }
+            if fromCenter && (store.tool == .rectangle || store.tool == .ellipse) {
+                startPt = CGPoint(x: dragStart.x - (end.x - dragStart.x), y: dragStart.y - (end.y - dragStart.y))
+            }
+            store.document.annotations[i].start = startPt
             store.document.annotations[i].end = end
         } else if let origin = dragOriginAnnotation, let dragStart {
             var moved = origin
@@ -422,35 +447,45 @@ final class CanvasInteractionEngine {
             }
             NSGraphicsContext.restoreGraphicsState()
         }
+        if creating { return }
         guard let sel = store.document.annotations.first(where: { $0.id == store.selectedID }) else { return }
-        NSColor.controlAccentColor.setFill()
         if sel.kind == .arrow {
-            let s = docToView(sel.start), e = docToView(sel.end)
+            let s = docToView(sel.start)
+            let e = docToView(sel.end)
             if hypot(e.x - s.x, e.y - s.y) >= 24 || sel.controlPoint != nil {
                 let mid = docToView(ArrowGeometry.curveMidpoint(start: sel.start, controlPoint: sel.controlPoint, end: sel.end))
                 let mp = NSBezierPath(ovalIn: NSRect(x: mid.x - 5, y: mid.y - 5, width: 10, height: 10))
-                NSColor.white.setFill(); mp.fill()
-                NSColor.controlAccentColor.setStroke(); mp.lineWidth = 1.75; mp.stroke()
+                NSColor(srgbRed: 0.976, green: 0.145, blue: 0.380, alpha: 1.0).setFill()
+                mp.fill()
+                NSColor.white.setStroke()
+                mp.lineWidth = 1.75
+                mp.stroke()
             }
             NSColor.controlAccentColor.setFill()
             for pt in [s, e] {
                 let p = NSBezierPath(ovalIn: NSRect(x: pt.x - 5, y: pt.y - 5, width: 10, height: 10))
-                p.fill(); NSColor.white.setStroke(); p.lineWidth = 1.5; p.stroke()
+                p.fill()
+                NSColor.white.setStroke()
+                p.lineWidth = 1.75
+                p.stroke()
             }
             return
         }
-        for pt in handleLocations(for: sel).values {
-            let p = NSBezierPath(ovalIn: NSRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9))
+        for (handle, pt) in handleLocations(for: sel) {
+            let isSquareScaleHandle = sel.kind == .text && handle == .southEast
+            let p: NSBezierPath = isSquareScaleHandle
+                ? NSBezierPath(roundedRect: NSRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9), xRadius: 2, yRadius: 2)
+                : NSBezierPath(ovalIn: NSRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9))
             NSGraphicsContext.saveGraphicsState()
             let shadow = NSShadow()
             shadow.shadowColor = NSColor.black.withAlphaComponent(0.22)
             shadow.shadowBlurRadius = 2.5
             shadow.shadowOffset = NSSize(width: 0, height: -1)
             shadow.set()
-            NSColor.white.setFill()
+            NSColor.controlAccentColor.setFill()
             p.fill()
             NSGraphicsContext.restoreGraphicsState()
-            NSColor.controlAccentColor.setStroke()
+            NSColor.white.setStroke()
             p.lineWidth = 1.75
             p.stroke()
         }
@@ -464,7 +499,33 @@ final class CanvasInteractionEngine {
     }
 
     func handleLocations(for annotation: Annotation) -> [ResizeHandle: NSPoint] {
+        if annotation.kind == .highlighter {
+            return [:]
+        }
         let r = docRectToView(annotation.visualBounds)
+        if annotation.kind == .freehand {
+            return [
+                .northWest: .init(x: r.minX, y: r.maxY),
+                .northEast: .init(x: r.maxX, y: r.maxY),
+                .southEast: .init(x: r.maxX, y: r.minY),
+                .southWest: .init(x: r.minX, y: r.minY)
+            ]
+        }
+        if annotation.kind == .text {
+            return [
+                .west: .init(x: r.minX, y: r.midY),
+                .east: .init(x: r.maxX, y: r.midY),
+                .southEast: .init(x: r.maxX, y: r.minY)
+            ]
+        }
+        if (annotation.kind == .rectangle || annotation.kind == .ellipse), (r.width < 44 || r.height < 44) {
+            return [
+                .northWest: .init(x: r.minX, y: r.maxY),
+                .northEast: .init(x: r.maxX, y: r.maxY),
+                .southEast: .init(x: r.maxX, y: r.minY),
+                .southWest: .init(x: r.minX, y: r.minY)
+            ]
+        }
         return [
             .northWest: .init(x: r.minX, y: r.maxY), .north: .init(x: r.midX, y: r.maxY), .northEast: .init(x: r.maxX, y: r.maxY),
             .east: .init(x: r.maxX, y: r.midY), .southEast: .init(x: r.maxX, y: r.minY), .south: .init(x: r.midX, y: r.minY),

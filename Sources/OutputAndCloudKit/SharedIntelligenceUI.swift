@@ -54,6 +54,7 @@ public struct FloatingToolbarButton: View {
     private let help: String
     private let isSelected: Bool
     private let isProminent: Bool
+    private let useGlassBackground: Bool
     private let isDisabled: Bool
     private let tint: Color?
     private let width: CGFloat?
@@ -72,6 +73,7 @@ public struct FloatingToolbarButton: View {
         help: String,
         isSelected: Bool = false,
         isProminent: Bool = false,
+        useGlassBackground: Bool = true,
         isDisabled: Bool = false,
         tint: Color? = nil,
         width: CGFloat? = nil,
@@ -87,6 +89,7 @@ public struct FloatingToolbarButton: View {
         self.help = help
         self.isSelected = isSelected
         self.isProminent = isProminent
+        self.useGlassBackground = useGlassBackground
         self.isDisabled = isDisabled
         self.tint = tint
         self.width = width
@@ -113,7 +116,9 @@ public struct FloatingToolbarButton: View {
         .padding(.horizontal, width == nil ? horizontalPadding : 0)
         .frame(width: width, height: height)
         .background {
-            if isSelected && !isProminent {
+            if isProminent && !useGlassBackground {
+                Capsule().fill(tint ?? Color.accentColor)
+            } else if isSelected && !isProminent {
                 Capsule().fill((tint ?? Color.accentColor).opacity(0.90))
             }
         }
@@ -132,7 +137,7 @@ public struct FloatingToolbarButton: View {
             value: isSelected || isProminent
         )
 
-        if isProminent {
+        if isProminent && useGlassBackground {
             baseButton.glassEffect(.regular.tint(tint ?? .accentColor).interactive(), in: .capsule)
         } else {
             baseButton
@@ -405,7 +410,7 @@ public enum QuickFeedbackToastPanel {
             created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
             created.isOpaque = false
             created.backgroundColor = .clear
-            created.hasShadow = true
+            created.hasShadow = false
             created.ignoresMouseEvents = true
             panel = created
             win = created

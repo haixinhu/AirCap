@@ -17,6 +17,31 @@ public struct TaperedArrowOutline: Sendable, Equatable {
     }
 }
 
+public struct OpenChevronArrowGeometry: Sendable, Equatable {
+    public let shaftPoints: [CGPoint]
+    public let shaftControlPoint: CGPoint?
+    public let shaftEnd: CGPoint
+    public let leftWing: CGPoint
+    public let rightWing: CGPoint
+    public let tip: CGPoint
+
+    public init(
+        shaftPoints: [CGPoint],
+        shaftControlPoint: CGPoint? = nil,
+        shaftEnd: CGPoint? = nil,
+        leftWing: CGPoint,
+        rightWing: CGPoint,
+        tip: CGPoint
+    ) {
+        self.shaftPoints = shaftPoints
+        self.shaftControlPoint = shaftControlPoint
+        self.shaftEnd = shaftEnd ?? shaftPoints.last ?? tip
+        self.leftWing = leftWing
+        self.rightWing = rightWing
+        self.tip = tip
+    }
+}
+
 public enum ArrowGeometry {
     public static func head(
         start: CGPoint,
@@ -133,6 +158,81 @@ public enum ArrowGeometry {
         let q1 = CGPoint(x: controlPoint.x + (end.x - controlPoint.x) * a, y: controlPoint.y + (end.y - controlPoint.y) * a)
         let p1 = CGPoint(x: q0.x + (q1.x - q0.x) * b, y: q0.y + (q1.y - q0.y) * b)
         return (p0, p1, p2)
+    }
+
+    public static func openChevronGeometry(
+        start: CGPoint,
+        controlPoint: CGPoint?,
+        end: CGPoint,
+        lineWidth: Double,
+        samples: Int = 28
+    ) -> OpenChevronArrowGeometry? {
+        let shaft = controlPoint != nil
+            ? sampleCurve(start: start, controlPoint: controlPoint, end: end, steps: samples)
+            : [start, end]
+        var totalLength = 0.0
+        for (a, b) in zip(shaft, shaft.dropFirst()) {
+            totalLength += hypot(b.x - a.x, b.y - a.y)
+        }
+        guard totalLength >= 1.0 else { return nil }
+
+        let w = max(1.0, lineWidth)
+        let wingLength = min(totalLength * 0.36, max(11.0, w * 2.5))
+        let tipTangent = tangent(start: start, controlPoint: controlPoint, end: end, t: 1.0)
+        let tLen = hypot(tipTangent.dx, tipTangent.dy)
+        guard tLen > 1e-6 else { return nil }
+        let theta = atan2(tipTangent.dy, tipTangent.dx)
+        let wingAngle = 0.80 // ~45.8 deg crisp CleanShot X open chevron
+        let recess = min(totalLength * 0.22, w * 0.48)
+
+        let shaftControlPoint: CGPoint?
+        let shaftEnd: CGPoint
+        if let controlPoint {
+            // Split curved shaft via de Casteljau so tangent at shaftEnd stays collinear with the tip wings
+            let denseCount = max(16, samples)
+            var tVals: [Double] = []
+            var cumLens: [Double] = []
+            tVals.reserveCapacity(denseCount + 1)
+            cumLens.reserveCapacity(denseCount + 1)
+            var prevPt = start
+            var arcTotal = 0.0
+            for idx in 0...denseCount {
+                let t = Double(idx) / Double(denseCount)
+                let pt = evaluate(start: start, controlPoint: controlPoint, end: end, t: t)
+                if idx > 0 { arcTotal += hypot(pt.x - prevPt.x, pt.y - prevPt.y) }
+                tVals.append(t)
+                cumLens.append(arcTotal)
+                prevPt = pt
+            }
+            let targetLen = max(0.5, arcTotal - recess)
+            let tEnd = max(0.05, min(0.995, parameter(atArcLength: targetLen, tValues: tVals, cumLengths: cumLens)))
+            let sub = subcurve(start: start, controlPoint: controlPoint, end: end, t0: 0.0, t1: tEnd)
+            shaftControlPoint = sub.controlPoint
+            shaftEnd = sub.end
+        } else {
+            shaftControlPoint = nil
+            shaftEnd = CGPoint(
+                x: end.x - recess * cos(theta),
+                y: end.y - recess * sin(theta)
+            )
+        }
+
+        let leftWing = CGPoint(
+            x: end.x - wingLength * cos(theta - wingAngle),
+            y: end.y - wingLength * sin(theta - wingAngle)
+        )
+        let rightWing = CGPoint(
+            x: end.x - wingLength * cos(theta + wingAngle),
+            y: end.y - wingLength * sin(theta + wingAngle)
+        )
+        return OpenChevronArrowGeometry(
+            shaftPoints: shaft,
+            shaftControlPoint: shaftControlPoint,
+            shaftEnd: shaftEnd,
+            leftWing: leftWing,
+            rightWing: rightWing,
+            tip: end
+        )
     }
 
     public static func taperedOutline(
