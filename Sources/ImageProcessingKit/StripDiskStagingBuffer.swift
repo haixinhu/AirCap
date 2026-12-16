@@ -1171,16 +1171,16 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         ScrollingBaselineProbe.record(.backpressureWait, isStart: true, bytes: residentStripBytes)
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let (shouldWait, resumes) = lock.withLock { state in
+                let (shouldResumeImmediately, resumes) = lock.withLock { state -> (Bool, [CheckedContinuation<Void, Never>]) in
                     let resumes = backpressureWaitersToResumeLocked(&state)
-                    return (state.isUnderBackpressure, resumes)
+                    if state.isUnderBackpressure {
+                        state.backpressureWaiters[id] = continuation
+                        return (false, resumes)
+                    }
+                    return (true, resumes)
                 }
                 resumeBackpressureWaiters(resumes)
-                if shouldWait {
-                    lock.withLock { state in
-                        state.backpressureWaiters[id] = continuation
-                    }
-                } else {
+                if shouldResumeImmediately {
                     continuation.resume()
                 }
             }

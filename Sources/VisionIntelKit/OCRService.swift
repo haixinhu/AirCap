@@ -17,16 +17,24 @@ public struct OCRTextToken: Sendable, Equatable {
     }
 }
 
+public enum OCRTextBlockRole: String, Sendable, Equatable {
+    case heading
+    case body
+    case caption
+}
+
 public struct OCRTextObservation: Sendable, Equatable {
     public let text: String
     /// Top-left normalized coordinates in image space (0...1)
     public let normalizedRect: CGRect
     public let tokens: [OCRTextToken]
+    public let confidence: Float
 
-    public init(text: String, normalizedRect: CGRect, tokens: [OCRTextToken] = []) {
+    public init(text: String, normalizedRect: CGRect, tokens: [OCRTextToken] = [], confidence: Float = 1.0) {
         self.text = text
         self.normalizedRect = normalizedRect
         self.tokens = tokens
+        self.confidence = confidence
     }
 }
 
@@ -38,6 +46,7 @@ public struct OCRTextBlock: Identifiable, Sendable, Equatable {
     public let columnNormalizedMinX: Double
     public let columnNormalizedMaxX: Double
     public let lineRects: [CGRect]
+    public let role: OCRTextBlockRole
 
     public init(
         id: UUID = UUID(),
@@ -46,7 +55,8 @@ public struct OCRTextBlock: Identifiable, Sendable, Equatable {
         lineCount: Int,
         columnNormalizedMinX: Double = 0.0,
         columnNormalizedMaxX: Double = 1.0,
-        lineRects: [CGRect] = []
+        lineRects: [CGRect] = [],
+        role: OCRTextBlockRole = .body
     ) {
         self.id = id
         self.sourceText = sourceText
@@ -55,6 +65,7 @@ public struct OCRTextBlock: Identifiable, Sendable, Equatable {
         self.columnNormalizedMinX = columnNormalizedMinX
         self.columnNormalizedMaxX = columnNormalizedMaxX
         self.lineRects = lineRects
+        self.role = role
     }
 }
 
@@ -100,13 +111,28 @@ public struct OCRPOCResult: Sendable {
     public let lines: [String]
     public let observations: [OCRTextObservation]
     public let blocks: [OCRTextBlock]
+    public let layout: DocumentTextLayout
     public let elapsed: Duration
     public let usedFallback: Bool
     public let accurateTimedOut: Bool
 
-    public init(lines: [String], observations: [OCRTextObservation] = [], blocks: [OCRTextBlock] = [], elapsed: Duration, usedFallback: Bool, accurateTimedOut: Bool) {
-        self.lines = lines; self.observations = observations; self.blocks = blocks
-        self.elapsed = elapsed; self.usedFallback = usedFallback; self.accurateTimedOut = accurateTimedOut
+    public init(
+        lines: [String],
+        observations: [OCRTextObservation] = [],
+        blocks: [OCRTextBlock] = [],
+        layout: DocumentTextLayout? = nil,
+        elapsed: Duration,
+        usedFallback: Bool,
+        accurateTimedOut: Bool
+    ) {
+        let resolvedLayout = layout ?? TextLayoutAnalyzer.analyze(observations: observations)
+        self.lines = lines
+        self.observations = observations
+        self.blocks = blocks.isEmpty ? resolvedLayout.blocks : blocks
+        self.layout = resolvedLayout
+        self.elapsed = elapsed
+        self.usedFallback = usedFallback
+        self.accurateTimedOut = accurateTimedOut
     }
 }
 
@@ -162,7 +188,15 @@ public actor OCRService {
         let key = try await fingerprint(for: image)
         try Task.checkCancellation()
         if let key, let cached = Self.resultCache.value(forKey: key) {
-            let result = OCRPOCResult(lines: cached.lines, observations: cached.observations, blocks: cached.blocks, elapsed: start.duration(to: .now), usedFallback: cached.usedFallback, accurateTimedOut: cached.accurateTimedOut)
+            let result = OCRPOCResult(
+                lines: cached.lines,
+                observations: cached.observations,
+                blocks: cached.blocks,
+                layout: cached.layout,
+                elapsed: start.duration(to: .now),
+                usedFallback: cached.usedFallback,
+                accurateTimedOut: cached.accurateTimedOut
+            )
             PerfMetrics.record("ocr.recognize", elapsed: result.elapsed)
             return result
         }
@@ -181,7 +215,16 @@ public actor OCRService {
                 return first
             }
             if !obs.isEmpty {
-                let res = OCRPOCResult(lines: obs.map(\.text), observations: obs, blocks: Self.clusterParagraphBlocks(from: obs), elapsed: start.duration(to: .now), usedFallback: false, accurateTimedOut: false)
+                let layout = TextLayoutAnalyzer.analyze(observations: obs)
+                let res = OCRPOCResult(
+                    lines: obs.map(\.text),
+                    observations: obs,
+                    blocks: layout.blocks,
+                    layout: layout,
+                    elapsed: start.duration(to: .now),
+                    usedFallback: false,
+                    accurateTimedOut: false
+                )
                 if let key {
                     _ = Self.resultCache.insert(res, forKey: key, ifGeneration: startGen)
                 }
@@ -193,11 +236,20 @@ public actor OCRService {
         var request = RecognizeTextRequest()
         request.recognitionLevel = .fast
         guard langs.allSatisfy({ request.supportedRecognitionLanguages.contains($0) }) else {
-            return OCRPOCResult(lines: [], observations: [], blocks: [], elapsed: start.duration(to: .now), usedFallback: false, accurateTimedOut: timedOut)
+            return OCRPOCResult(lines: [], observations: [], blocks: [], layout: DocumentTextLayout(columns: [], blocks: []), elapsed: start.duration(to: .now), usedFallback: false, accurateTimedOut: timedOut)
         }
         request.recognitionLanguages = langs
         let mapped = Self.mapObservations(try await request.perform(on: image))
-        let res = OCRPOCResult(lines: mapped.map(\.text), observations: mapped, blocks: Self.clusterParagraphBlocks(from: mapped), elapsed: start.duration(to: .now), usedFallback: true, accurateTimedOut: timedOut)
+        let layout = TextLayoutAnalyzer.analyze(observations: mapped)
+        let res = OCRPOCResult(
+            lines: mapped.map(\.text),
+            observations: mapped,
+            blocks: layout.blocks,
+            layout: layout,
+            elapsed: start.duration(to: .now),
+            usedFallback: true,
+            accurateTimedOut: timedOut
+        )
         if let key {
             _ = Self.resultCache.insert(res, forKey: key, ifGeneration: startGen)
         }
@@ -290,7 +342,12 @@ public actor OCRService {
                 )
                 return OCRTextToken(text: tokenText, normalizedRect: normalized)
             }
-            return OCRTextObservation(text: candidate.string, normalizedRect: lineRect, tokens: tokens)
+            return OCRTextObservation(
+                text: candidate.string,
+                normalizedRect: lineRect,
+                tokens: tokens,
+                confidence: candidate.confidence
+            )
         }
     }
 

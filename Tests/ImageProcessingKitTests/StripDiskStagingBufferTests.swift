@@ -864,3 +864,42 @@ func backpressureWaiterWakesOnWriteFailure() async throws {
     #expect(throws: StripStagingError.diskWriteFailed) { _ = try buf.trimBottomRows(1) }
     #expect(!buf.undoLastStrip())
 }
+
+@Test
+func backpressureWaitersNeverHangUnderConcurrentSealAndPurgeRace() async throws {
+    for round in 0..<60 {
+        let buf = StripDiskStagingBuffer(
+            width: 32,
+            spillThresholdPixels: 64,
+            maxInMemoryReferenceStrips: 1,
+            chunkPlaintextSize: 1024,
+            highWatermarkBytes: 4_096,
+            lowWatermarkBytes: 1_024
+        )
+        defer { buf.purge() }
+
+        for i in 0..<4 {
+            _ = try buf.appendStrip(
+                rgbaPixels: makePatternStrip(width: 32, height: 120, seed: UInt8((round + i) & 0xff)),
+                height: 120
+            )
+        }
+
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    await buf.waitUntilMemoryRecovers()
+                }
+            }
+            group.addTask {
+                if round.isMultiple(of: 2) {
+                    try? buf.seal()
+                } else {
+                    buf.purge()
+                }
+            }
+            await group.waitForAll()
+        }
+        #expect(!buf.isUnderBackpressure)
+    }
+}

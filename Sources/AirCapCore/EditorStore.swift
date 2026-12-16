@@ -288,7 +288,7 @@ public final class EditorStore: ObservableObject {
                   CGImageContentFingerprint.forSession(self.document.image) == fp else {
                 return
             }
-            let docLayout = TextLayoutAnalyzer.analyze(observations: result.observations)
+            let docLayout = result.layout
             var lines: [TextLineLayout] = []
             for (colIdx, column) in docLayout.columns.enumerated() {
                 for obs in column.observations {

@@ -744,3 +744,107 @@ func headingUsesSemiboldAndLargerFontThanMultiLineBodyAndOrphanLineIsFullyErased
     let orphanOff = orphanY * out.bytesPerRow + orphanX * 4
     #expect(bytes[orphanOff] >= 250 && bytes[orphanOff + 1] >= 250 && bytes[orphanOff + 2] >= 250)
 }
+
+@Test @MainActor
+func headingExpandsIntoFreeSpaceWithoutShrinkingFont() throws {
+    let imageRect = NSRect(x: 0, y: 0, width: 700, height: 220)
+    let heading = TranslatedTextBlock(
+        sourceText: "标题",
+        translatedText: "Comprehensive Architecture Redesign Overview",
+        normalizedRect: CGRect(x: 0.05, y: 0.10, width: 0.14, height: 0.11), // ~24pt tall
+        lineCount: 1,
+        backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1,
+        isDarkBackground: false,
+        freeLeftNormalized: 0.0,
+        freeRightNormalized: 0.96,
+        freeBottomNormalized: 0.95,
+        lineRects: [CGRect(x: 0.05, y: 0.10, width: 0.14, height: 0.11)],
+        role: .heading,
+        sourceAlignment: .left
+    )
+    let laidOut = TranslationOverlayRenderer.layoutBlocksWithFlow([heading], in: imageRect, allowVerticalGrowth: false)
+    #expect(laidOut.items.count == 1)
+    let item = try #require(laidOut.items.first)
+    #expect(item.cardRect.width > 240)
+    #expect(item.font.pointSize >= 20.0)
+    #expect(!item.needsTailTruncation)
+}
+
+@Test
+func pixelBorderRaycastStopsInsideButtonBounds() async throws {
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let ctx = try #require(CGContext(
+        data: nil, width: 400, height: 120, bitsPerComponent: 8, bytesPerRow: 400 * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 120))
+    // Button box x = 80...220, y = 30...90 with dark 2px border
+    ctx.setStrokeColor(CGColor(srgbRed: 0.1, green: 0.1, blue: 0.1, alpha: 1))
+    ctx.setLineWidth(2)
+    ctx.stroke(CGRect(x: 80, y: 30, width: 140, height: 60))
+    let img = try #require(ctx.makeImage())
+
+    let labelNorm = CGRect(x: 0.28, y: 0.40, width: 0.18, height: 0.20)
+    let profiles = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: img, rects: [labelNorm])
+    let p = try #require(profiles.first)
+    #expect(p.freeLeftNormalized >= 80.0 / 400.0 - 0.01)
+    #expect(p.freeRightNormalized <= 220.0 / 400.0 + 0.01)
+}
+
+@Test @MainActor
+func denseChineseToEnglishFlowGrowsDownwardAtComfortableSizeWithZeroOverlapAndZeroTruncation() throws {
+    let imageRect = NSRect(x: 0, y: 0, width: 420, height: 220)
+    let blocks: [TranslatedTextBlock] = (0..<4).map { idx in
+        TranslatedTextBlock(
+            sourceText: "第\(idx)段密集中文列表项",
+            translatedText: "Paragraph item \(idx) translated from dense Chinese bullet list into detailed natural English prose that wraps cleanly across multiple lines without shrinking.",
+            normalizedRect: CGRect(x: 0.04, y: 0.06 + Double(idx) * 0.22, width: 0.88, height: 0.16),
+            lineCount: 2,
+            backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1,
+            isDarkBackground: false,
+            lineRects: [
+                CGRect(x: 0.04, y: 0.06 + Double(idx) * 0.22, width: 0.88, height: 0.075),
+                CGRect(x: 0.04, y: 0.14 + Double(idx) * 0.22, width: 0.80, height: 0.075)
+            ],
+            role: .body
+        )
+    }
+    let output = TranslationOverlayRenderer.layoutBlocksWithFlow(
+        blocks,
+        in: imageRect,
+        allowVerticalGrowth: true,
+        maxDisplayHeight: 800
+    )
+    #expect(output.requiredDisplayHeight > imageRect.height)
+    #expect(output.items.count == 4)
+    for i in output.items.indices {
+        #expect(output.items[i].font.pointSize >= 11.0)
+        #expect(!output.items[i].needsTailTruncation)
+        for j in (i + 1)..<output.items.count {
+            #expect(!output.items[i].cardRect.intersects(output.items[j].cardRect))
+        }
+    }
+}
+
+@Test
+func hueVarianceGateRejectsMixedBlueLinkInBlackProseWhilePreservingPureBlueLink() async throws {
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let ctx = try #require(CGContext(
+        data: nil, width: 320, height: 120, bitsPerComponent: 8, bytesPerRow: 320 * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 320, height: 120))
+    // Mixed black prose (75%) + blue link (25%) inside block 0
+    ctx.setFillColor(CGColor(srgbRed: 0.05, green: 0.05, blue: 0.05, alpha: 1))
+    ctx.fill(CGRect(x: 20, y: 30, width: 150, height: 20))
+    ctx.setFillColor(CGColor(srgbRed: 0.0, green: 0.42, blue: 0.90, alpha: 1))
+    ctx.fill(CGRect(x: 180, y: 30, width: 70, height: 20))
+    let img = try #require(ctx.makeImage())
+
+    let mixedNorm = CGRect(x: 0.05, y: 0.50, width: 0.80, height: 0.30)
+    let profiles = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: img, rects: [mixedNorm])
+    let p = try #require(profiles.first)
+    #expect(p.fgR == nil && p.fgG == nil && p.fgB == nil)
+}

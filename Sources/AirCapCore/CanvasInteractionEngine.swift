@@ -142,7 +142,8 @@ final class CanvasInteractionEngine {
                 rawPoints: rawHighlighterPoints,
                 textLines: store.detectedTextLines,
                 fallbackLineWidth: store.lineWidth,
-                lockStraight: false
+                lockStraight: false,
+                forceFreehand: optionClone
             )
             let ann = Annotation(
                 kind: .highlighter,

@@ -306,3 +306,73 @@ func layerMaskedDrawVectorOverlaySeparatesBlursHighlightersAndForegroundForGPUCo
     #expect(fgBytes[60 * fgImg.bytesPerRow + 60 * 4 + 3] == 0)
     #expect(fgBytes[60 * fgImg.bytesPerRow + 185 * 4 + 3] > 200)
 }
+
+@Test
+func multiLineDragPastShortLastLineCapturesShortLastLineForwardAndReverse() {
+    let lines = [
+        TextLineLayout(rect: CGRect(x: 40, y: 40, width: 220, height: 18), columnIndex: 0),
+        TextLineLayout(rect: CGRect(x: 42, y: 62, width: 218, height: 18), columnIndex: 0),
+        TextLineLayout(rect: CGRect(x: 39, y: 84, width: 34, height: 18), columnIndex: 0) // short 2-char "答复"
+    ]
+    let forward = HighlighterTextSnapper.resolveStroke(
+        start: CGPoint(x: 42, y: 49),
+        current: CGPoint(x: 245, y: 94), // cursor stops at bottom-right whitespace of bubble
+        rawPoints: [CGPoint(x: 42, y: 49), CGPoint(x: 245, y: 94)],
+        textLines: lines,
+        fallbackLineWidth: 22,
+        lockStraight: false
+    )
+    #expect(forward.isTextSnapped)
+    #expect(forward.highlightRects.count == 3)
+    #expect(forward.highlightRects[2].maxX >= 73.0)
+
+    let reverse = HighlighterTextSnapper.resolveStroke(
+        start: CGPoint(x: 68, y: 93),
+        current: CGPoint(x: 42, y: 49),
+        rawPoints: [CGPoint(x: 68, y: 93), CGPoint(x: 42, y: 49)],
+        textLines: lines,
+        fallbackLineWidth: 22,
+        lockStraight: false
+    )
+    #expect(reverse.isTextSnapped)
+    #expect(reverse.highlightRects.count == 3)
+}
+
+@Test
+func compactParagraphAlignsLeftRailAndFusesIntoSingleSmoothContourWhileWideSpacingKeepsGap() async throws {
+    let compactLines = [
+        TextLineLayout(rect: CGRect(x: 40, y: 40, width: 180, height: 16), columnIndex: 0),
+        TextLineLayout(rect: CGRect(x: 44, y: 60, width: 176, height: 21), columnIndex: 0), // 4px jitter + 5px height variance
+        TextLineLayout(rect: CGRect(x: 41, y: 84, width: 64, height: 16), columnIndex: 0)
+    ]
+    let snapped = HighlighterTextSnapper.resolveStroke(
+        start: CGPoint(x: 42, y: 48),
+        current: CGPoint(x: 190, y: 92),
+        rawPoints: [CGPoint(x: 42, y: 48), CGPoint(x: 190, y: 92)],
+        textLines: compactLines,
+        fallbackLineWidth: 20,
+        lockStraight: false
+    )
+    #expect(snapped.highlightRects.count == 3)
+    // Left rail aligned cleanly
+    #expect(abs(snapped.highlightRects[0].minX - snapped.highlightRects[1].minX) < 0.01)
+    #expect(abs(snapped.highlightRects[1].minX - snapped.highlightRects[2].minX) < 0.01)
+    // Compact lines fuse into 1 continuous SelectionContourBuilder cluster
+    #expect(SelectionContourBuilder.clusterCount(for: snapped.highlightRects) == 1)
+
+    let base = try makeWhiteTextImage(width: 260, height: 140)
+    let ann = Annotation(
+        kind: .highlighter,
+        start: snapped.start,
+        end: snapped.end,
+        color: RGBAColor(red: 1.0, green: 0.92, blue: 0.22, alpha: 1.0),
+        lineWidth: snapped.lineWidth,
+        highlightRects: snapped.highlightRects
+    )
+    let rendered = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(image: base, scale: 1, annotations: [ann]))
+    let bytes = try #require(CFDataGetBytePtr(try #require(rendered.dataProvider?.data)))
+    // Inter-line seam between line 0 and line 1 (y ~ 58) is tinted yellow with zero white crack
+    let seamY = Int(snapped.highlightRects[0].maxY)
+    let off = seamY * rendered.bytesPerRow + 100 * 4
+    #expect(bytes[off] > 235 && bytes[off + 2] < 210)
+}

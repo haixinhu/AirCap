@@ -764,13 +764,9 @@ public enum AnnotationRenderer {
 
         let clipPath: CGPath
         if !annotation.highlightRects.isEmpty {
-            let combined = CGMutablePath()
-            for docRect in annotation.highlightRects {
-                let r = appRect(docRect, canvasRect: canvasRect, zoom: zoom)
-                let cr = min(3.5 * zoom, min(r.width, r.height) * 0.22)
-                combined.addPath(CGPath(roundedRect: r, cornerWidth: cr, cornerHeight: cr, transform: nil))
-            }
-            clipPath = combined
+            let viewRects = annotation.highlightRects.map { appRect($0, canvasRect: canvasRect, zoom: zoom) }
+            let cornerRadius = max(2.5, min(5.0, 4.0 * zoom))
+            clipPath = SelectionContourBuilder.buildPath(rects: viewRects, cornerRadius: cornerRadius)
         } else {
             let allStrokes = ([annotation.points] + annotation.extraStrokes).filter { !$0.isEmpty }
             guard !allStrokes.isEmpty else { return }

@@ -1,3 +1,4 @@
+import CoreFoundationKit
 import CoreGraphics
 import Foundation
 
@@ -19,25 +20,40 @@ public struct DocumentTextLayout: Sendable, Equatable {
         self.columns = columns
         self.blocks = blocks
     }
+
+    public var orderedPlainText: String {
+        blocks
+            .map { $0.sourceText.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+    }
 }
 
-/// Deterministic 2D XY-Cut column & paragraph layout analyzer for OCR observations.
-/// Separates horizontal bands and vertical whitespace gutters in O(N log N) time
-/// so translation cards and multi-line text highlighters never cross column boundaries.
+/// Deterministic 3-pass document layout analyzer shared by Quick OCR, Translation, and Smart Highlighter:
+/// 1. Filters isolated icon-artifact noise and coalesces same-row fragments into physical lines.
+/// 2. Partitions columns with 2D XY-Cut and clusters strictly contiguous lines (zero leapfrog overlap).
+/// 3. Classifies typographic roles (.heading / .body / .caption).
 public enum TextLayoutAnalyzer {
     public static func analyze(observations: [OCRTextObservation]) -> DocumentTextLayout {
-        let valid = observations.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !valid.isEmpty else {
+        let nonEmpty = observations.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !nonEmpty.isEmpty else {
             return DocumentTextLayout(columns: [], blocks: [])
         }
 
-        let sortedHeights = valid.map { $0.normalizedRect.height }.sorted()
+        // Pass 1: Filter isolated icon noise & coalesce same-row fragments into physical lines.
+        let cleaned = filterAndCoalesceRows(nonEmpty)
+        guard !cleaned.isEmpty else {
+            return DocumentTextLayout(columns: [], blocks: [])
+        }
+        let cleanedObs = cleaned.map(\.observation)
+
+        let sortedHeights = cleanedObs.map { $0.normalizedRect.height }.sorted()
         let medianLineHeight = max(0.012, sortedHeights[sortedHeights.count / 2])
         let minGutterWidth = max(0.024, min(0.08, medianLineHeight * 1.4))
         let minBandGap = max(0.032, medianLineHeight * 2.2)
 
         let regions = recursiveXYCut(
-            valid,
+            cleanedObs,
             minGutterWidth: minGutterWidth,
             minBandGap: minBandGap,
             depth: 0
@@ -55,16 +71,206 @@ public enum TextLayoutAnalyzer {
             return a.bounds.minY < b.bounds.minY
         }
 
-        var blocks: [OCRTextBlock] = []
+        let countByRect = Dictionary(
+            cleaned.map { (CoalescedKey($0.observation), $0.mergedCount) },
+            uniquingKeysWith: +
+        )
+
+        var rawBlocks: [OCRTextBlock] = []
         for column in columns {
             let colBlocks = clusterWithinColumn(
                 column.observations,
                 columnMinX: Double(column.bounds.minX),
-                columnMaxX: Double(column.bounds.maxX)
+                columnMaxX: Double(column.bounds.maxX),
+                mergedCounts: countByRect
             )
-            blocks.append(contentsOf: colBlocks)
+            rawBlocks.append(contentsOf: colBlocks)
         }
-        return DocumentTextLayout(columns: columns, blocks: blocks)
+
+        // Pass 3: Classify typographic roles using document-wide median line height.
+        let allLineHeights = rawBlocks
+            .flatMap { $0.lineRects.isEmpty ? [$0.normalizedRect] : $0.lineRects }
+            .map(\.height)
+            .sorted()
+        let globalMedianH = allLineHeights.isEmpty ? medianLineHeight : allLineHeights[allLineHeights.count / 2]
+        let classified = rawBlocks.map { block -> OCRTextBlock in
+            let lineHeights = (block.lineRects.isEmpty ? [block.normalizedRect] : block.lineRects)
+                .map(\.height)
+                .sorted()
+            let blockH = lineHeights.isEmpty ? block.normalizedRect.height : lineHeights[lineHeights.count / 2]
+            let role: OCRTextBlockRole
+            if block.lineCount <= 2 && blockH >= globalMedianH * 1.20 {
+                role = .heading
+            } else if blockH <= globalMedianH * 0.78 {
+                role = .caption
+            } else {
+                role = .body
+            }
+            return OCRTextBlock(
+                id: block.id,
+                sourceText: block.sourceText,
+                normalizedRect: block.normalizedRect,
+                lineCount: block.lineCount,
+                columnNormalizedMinX: block.columnNormalizedMinX,
+                columnNormalizedMaxX: block.columnNormalizedMaxX,
+                lineRects: block.lineRects,
+                role: role
+            )
+        }
+        return DocumentTextLayout(columns: columns, blocks: classified)
+    }
+
+    private struct CoalescedKey: Hashable {
+        let text: String
+        let rx: Int
+        let ry: Int
+        let rw: Int
+        let rh: Int
+
+        init(_ obs: OCRTextObservation) {
+            self.text = obs.text
+            self.rx = Int((obs.normalizedRect.minX * 100_000).rounded())
+            self.ry = Int((obs.normalizedRect.minY * 100_000).rounded())
+            self.rw = Int((obs.normalizedRect.width * 100_000).rounded())
+            self.rh = Int((obs.normalizedRect.height * 100_000).rounded())
+        }
+    }
+
+    private static func filterAndCoalesceRows(_ items: [OCRTextObservation]) -> [(observation: OCRTextObservation, mergedCount: Int)] {
+        let sanitized = items.compactMap { sanitizeLeadingIconArtifact($0) }
+        let sortedByY = sanitized.sorted {
+            if $0.normalizedRect.minY != $1.normalizedRect.minY {
+                return $0.normalizedRect.minY < $1.normalizedRect.minY
+            }
+            return $0.normalizedRect.minX < $1.normalizedRect.minX
+        }
+        var rows: [[OCRTextObservation]] = []
+        for obs in sortedByY {
+            if let rowIdx = rows.indices.reversed().first(where: { idx in
+                let rep = rows[idx][0].normalizedRect
+                let minH = max(0.0001, min(rep.height, obs.normalizedRect.height))
+                let overlapY = min(rep.maxY, obs.normalizedRect.maxY) - max(rep.minY, obs.normalizedRect.minY)
+                return overlapY >= minH * 0.45
+            }) {
+                rows[rowIdx].append(obs)
+            } else {
+                rows.append([obs])
+            }
+        }
+
+        var result: [(observation: OCRTextObservation, mergedCount: Int)] = []
+        result.reserveCapacity(sanitized.count)
+        for row in rows {
+            let ordered = row.sorted { $0.normalizedRect.minX < $1.normalizedRect.minX }
+            let denoised = dropIsolatedRowIconNoise(ordered)
+            guard !denoised.isEmpty else { continue }
+
+            var merged: [(observation: OCRTextObservation, mergedCount: Int)] = [(denoised[0], 1)]
+            for next in denoised.dropFirst() {
+                let prevEntry = merged[merged.count - 1]
+                let prev = prevEntry.observation
+                let minH = max(0.0001, min(prev.normalizedRect.height, next.normalizedRect.height))
+                let gapX = next.normalizedRect.minX - prev.normalizedRect.maxX
+                if gapX >= -minH * 0.35 && gapX <= max(minH * 1.6, 0.02) {
+                    let combinedText = joinRowText(prev.text, next.text)
+                    let combinedRect = prev.normalizedRect.union(next.normalizedRect)
+                    let combinedTokens = (prev.tokens + next.tokens).sorted { $0.normalizedRect.minX < $1.normalizedRect.minX }
+                    let combinedConf = max(prev.confidence, next.confidence)
+                    let combinedObs = OCRTextObservation(
+                        text: combinedText,
+                        normalizedRect: combinedRect,
+                        tokens: combinedTokens,
+                        confidence: combinedConf
+                    )
+                    merged[merged.count - 1] = (combinedObs, prevEntry.mergedCount + 1)
+                } else {
+                    merged.append((next, 1))
+                }
+            }
+            result.append(contentsOf: merged)
+        }
+        return result
+    }
+
+    private static func sanitizeLeadingIconArtifact(_ obs: OCRTextObservation) -> OCRTextObservation? {
+        let trimmed = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("• ") || trimmed.hasPrefix("· ") || trimmed.hasPrefix("- ") {
+            let rest = trimmed.dropFirst(2).trimmingCharacters(in: .whitespaces)
+            let parts = rest.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            if parts.count == 2, parts[0].count == 1, let ch = parts[0].unicodeScalars.first {
+                let isSymbolArtifact = "&§©®™◊◆◇□■▪▫".unicodeScalars.contains(ch)
+                let isLowConfSingleLetter = obs.confidence < 0.55 && CharacterSet.letters.contains(ch) && !["I", "A"].contains(String(parts[0]))
+                if isSymbolArtifact || isLowConfSingleLetter {
+                    let bullet = String(trimmed.prefix(1))
+                    return OCRTextObservation(
+                        text: "\(bullet) \(parts[1])",
+                        normalizedRect: obs.normalizedRect,
+                        tokens: obs.tokens,
+                        confidence: obs.confidence
+                    )
+                }
+            }
+        }
+        return obs
+    }
+
+    private static func dropIsolatedRowIconNoise(_ row: [OCRTextObservation]) -> [OCRTextObservation] {
+        guard row.count > 1 else {
+            if let only = row.first, isIsolatedLowConfidenceGlyph(only) {
+                return []
+            }
+            return row
+        }
+        return row.enumerated().compactMap { idx, obs in
+            let trimmed = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count == 1, let scalar = trimmed.unicodeScalars.first else {
+                return obs
+            }
+            let isCJK = PixelColorSampler.isHanScalar(scalar)
+            let isListBullet = "•·●◦▪-*".unicodeScalars.contains(scalar)
+            let isDigit = CharacterSet.decimalDigits.contains(scalar)
+            if isCJK || isListBullet || isDigit {
+                return obs
+            }
+            if obs.confidence < 0.55 {
+                return nil
+            }
+            if idx + 1 < row.count {
+                let next = row[idx + 1]
+                let gap = next.normalizedRect.minX - obs.normalizedRect.maxX
+                let aspect = obs.normalizedRect.width / max(obs.normalizedRect.height, 0.0001)
+                let nextTrimmed = next.text.trimmingCharacters(in: .whitespaces)
+                let looksLikeFileOrCode = nextTrimmed.contains(".") || nextTrimmed.contains("_")
+                    || nextTrimmed.unicodeScalars.first.map(PixelColorSampler.isHanScalar) == true
+                if aspect <= 1.35 && gap >= -obs.normalizedRect.height * 0.2 && gap <= obs.normalizedRect.height * 1.4 && looksLikeFileOrCode {
+                    if ["I", "A"].contains(trimmed) && !nextTrimmed.contains(".") {
+                        return obs
+                    }
+                    return nil
+                }
+            }
+            return obs
+        }
+    }
+
+    private static func isIsolatedLowConfidenceGlyph(_ obs: OCRTextObservation) -> Bool {
+        let trimmed = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count == 1, let scalar = trimmed.unicodeScalars.first else { return false }
+        if PixelColorSampler.isHanScalar(scalar) || CharacterSet.decimalDigits.contains(scalar) {
+            return false
+        }
+        return obs.confidence < 0.55
+    }
+
+    private static func joinRowText(_ left: String, _ right: String) -> String {
+        let l = left.trimmingCharacters(in: .whitespaces)
+        let r = right.trimmingCharacters(in: .whitespaces)
+        guard !l.isEmpty else { return r }
+        guard !r.isEmpty else { return l }
+        let lastHan = l.unicodeScalars.last.map(PixelColorSampler.isHanScalar) ?? false
+        let firstHan = r.unicodeScalars.first.map(PixelColorSampler.isHanScalar) ?? false
+        return (lastHan && firstHan) ? (l + r) : (l + " " + r)
     }
 
     public static func clusterParagraphBlocks(from observations: [OCRTextObservation]) -> [OCRTextBlock] {
@@ -203,7 +409,8 @@ public enum TextLayoutAnalyzer {
     private static func clusterWithinColumn(
         _ sorted: [OCRTextObservation],
         columnMinX: Double,
-        columnMaxX: Double
+        columnMaxX: Double,
+        mergedCounts: [CoalescedKey: Int]
     ) -> [OCRTextBlock] {
         // Compute intrinsic inter-line vertical gap within this column so 1.2x compact UI
         // and 1.65x prose line-heights both merge cleanly into coherent paragraphs.
@@ -223,22 +430,43 @@ public enum TextLayoutAnalyzer {
         let sortedGaps = candidateGaps.sorted()
         let medianGap: Double? = sortedGaps.isEmpty ? nil : sortedGaps[sortedGaps.count / 2]
 
+        // Strictly contiguous clustering: only test against the immediately preceding group (zero leapfrog merging).
         var groups: [(items: [OCRTextObservation], rect: CGRect)] = []
         for obs in sorted {
-            if let idx = groups.indices.reversed().first(where: {
-                shouldMerge(obs, into: groups[$0].items, groupRect: groups[$0].rect, medianInterLineGap: medianGap)
-            }) {
-                groups[idx].items.append(obs)
-                groups[idx].rect = groups[idx].rect.union(obs.normalizedRect)
-            } else {
-                groups.append(([obs], obs.normalizedRect))
+            if !groups.isEmpty {
+                let lastIdx = groups.count - 1
+                if shouldMerge(obs, into: groups[lastIdx].items, groupRect: groups[lastIdx].rect, medianInterLineGap: medianGap) {
+                    groups[lastIdx].items.append(obs)
+                    groups[lastIdx].rect = groups[lastIdx].rect.union(obs.normalizedRect)
+                    continue
+                }
+            }
+            groups.append(([obs], obs.normalizedRect))
+        }
+
+        // Enforce strict non-overlap invariant across consecutive blocks in the same column.
+        for idx in 1..<groups.count {
+            let prev = groups[idx - 1].rect
+            let cur = groups[idx].rect
+            if prev.intersects(cur) && cur.minY < prev.maxY {
+                let splitY = (prev.maxY + cur.minY) * 0.5
+                if splitY > prev.minY + 0.002 && cur.maxY > splitY + 0.002 {
+                    groups[idx - 1].rect.size.height = splitY - prev.minY
+                    let newCurH = cur.maxY - splitY
+                    groups[idx].rect.origin.y = splitY
+                    groups[idx].rect.size.height = newCurH
+                }
             }
         }
+
         return groups.map {
-            OCRTextBlock(
+            let totalLines = $0.items.reduce(0) { acc, item in
+                acc + (mergedCounts[CoalescedKey(item)] ?? 1)
+            }
+            return OCRTextBlock(
                 sourceText: OCRTextFormatter.mergeNewlines($0.items.map(\.text).joined(separator: "\n")),
                 normalizedRect: $0.rect,
-                lineCount: $0.items.count,
+                lineCount: totalLines,
                 columnNormalizedMinX: columnMinX,
                 columnNormalizedMaxX: columnMaxX,
                 lineRects: $0.items.map(\.normalizedRect)

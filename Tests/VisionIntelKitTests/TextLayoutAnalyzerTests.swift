@@ -85,4 +85,66 @@ struct TextLayoutAnalyzerTests {
         #expect(layout.blocks[1].lineRects.count == 3)
         #expect(layout.blocks[1].sourceText.contains("迹。"))
     }
+
+    @Test
+    func noLeapfrogMergingAndZeroBlockOverlapOnThreeLineOrphanScenario() {
+        let observations = [
+            OCRTextObservation(text: "• AnnotationRenderer.swift 新增 RenderLayerMask", normalizedRect: CGRect(x: 0.08, y: 0.12, width: 0.72, height: 0.028)),
+            OCRTextObservation(text: ".lightHighlighters / .darkHighlighters / .foreground），完全不重绘原图", normalizedRect: CGRect(x: 0.14, y: 0.18, width: 0.76, height: 0.026)),
+            OCRTextObservation(text: "黑字误判。", normalizedRect: CGRect(x: 0.08, y: 0.24, width: 0.16, height: 0.026))
+        ]
+        let layout = TextLayoutAnalyzer.analyze(observations: observations)
+        for i in layout.blocks.indices {
+            for j in (i + 1)..<layout.blocks.count {
+                #expect(!layout.blocks[i].normalizedRect.intersects(layout.blocks[j].normalizedRect))
+            }
+        }
+    }
+
+    @Test
+    func sameRowFragmentsCoalesceWhileDistantSidebarColumnStaysSeparate() {
+        let observations = [
+            OCRTextObservation(text: "•", normalizedRect: CGRect(x: 0.05, y: 0.20, width: 0.015, height: 0.026)),
+            OCRTextObservation(text: "AnnotationRenderer.swift", normalizedRect: CGRect(x: 0.075, y: 0.20, width: 0.24, height: 0.026)),
+            OCRTextObservation(text: "新增功能", normalizedRect: CGRect(x: 0.325, y: 0.20, width: 0.12, height: 0.026)),
+            OCRTextObservation(text: "12d", normalizedRect: CGRect(x: 0.80, y: 0.20, width: 0.05, height: 0.026))
+        ]
+        let layout = TextLayoutAnalyzer.analyze(observations: observations)
+        let leftBlock = layout.blocks.first { $0.sourceText.contains("AnnotationRenderer.swift") }
+        #expect(leftBlock != nil)
+        #expect(leftBlock?.sourceText.contains("新增功能") == true)
+        #expect(leftBlock?.sourceText.contains("12d") == false)
+    }
+
+    @Test
+    func lowConfidenceIconNoiseFilteredWithoutTouchingNormalWords() {
+        let observations = [
+            OCRTextObservation(text: "S", normalizedRect: CGRect(x: 0.06, y: 0.20, width: 0.018, height: 0.024), confidence: 0.35),
+            OCRTextObservation(text: "AnnotationRenderer.swift", normalizedRect: CGRect(x: 0.09, y: 0.20, width: 0.32, height: 0.024), confidence: 0.96),
+            OCRTextObservation(text: "A", normalizedRect: CGRect(x: 0.06, y: 0.26, width: 0.016, height: 0.024), confidence: 0.95),
+            OCRTextObservation(text: "clean summary", normalizedRect: CGRect(x: 0.085, y: 0.26, width: 0.20, height: 0.024), confidence: 0.96)
+        ]
+        let layout = TextLayoutAnalyzer.analyze(observations: observations)
+        #expect(!layout.orderedPlainText.contains("S AnnotationRenderer.swift"))
+        #expect(layout.orderedPlainText.contains("AnnotationRenderer.swift"))
+        #expect(layout.orderedPlainText.contains("A clean summary"))
+    }
+
+    @Test
+    func orderedPlainTextFollowsColumnReadingOrder() {
+        let observations = [
+            OCRTextObservation(text: "Left Top", normalizedRect: CGRect(x: 0.05, y: 0.10, width: 0.25, height: 0.03)),
+            OCRTextObservation(text: "Right Top", normalizedRect: CGRect(x: 0.65, y: 0.10, width: 0.25, height: 0.03)),
+            OCRTextObservation(text: "Left Bottom", normalizedRect: CGRect(x: 0.05, y: 0.22, width: 0.25, height: 0.03)),
+            OCRTextObservation(text: "Right Bottom", normalizedRect: CGRect(x: 0.65, y: 0.22, width: 0.25, height: 0.03))
+        ]
+        let layout = TextLayoutAnalyzer.analyze(observations: observations)
+        let text = layout.orderedPlainText
+        let leftBottomIdx = text.range(of: "Left Bottom")?.lowerBound
+        let rightTopIdx = text.range(of: "Right Top")?.lowerBound
+        #expect(leftBottomIdx != nil && rightTopIdx != nil)
+        if let l = leftBottomIdx, let r = rightTopIdx {
+            #expect(l < r)
+        }
+    }
 }

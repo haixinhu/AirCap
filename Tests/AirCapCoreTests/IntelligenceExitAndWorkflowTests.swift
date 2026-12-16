@@ -5,6 +5,7 @@ import CoreGraphics
 import OutputAndCloudKit
 import SwiftUI
 import Testing
+@testable import VisionIntelKit
 @testable import AirCapCore
 
 private func makeSyntheticImage(width: Int, height: Int) throws -> CGImage {
@@ -218,5 +219,51 @@ struct IntelligenceExitAndWorkflowTests {
         #expect(store.pinnedCount == 0)
         #expect(store.editor == nil)
         #expect(!store.isCapturing)
+    }
+
+    @Test
+    func quickOCRUsesColumnOrderedDenoisedLayout() async throws {
+        let store = CaptureStore.shared
+        let prefs = AppPreferences.shared
+        let prevToastPref = prefs.showQuickOCRToast
+        store.resetOutputHandlersToDefault()
+        OCRService.clearCache()
+        defer {
+            prefs.showQuickOCRToast = prevToastPref
+            store.resetOutputHandlersToDefault()
+            OCRService.clearCache()
+            store.pinnedManager.closeAll()
+        }
+
+        let sample = try makeSyntheticImage(width: 320, height: 180)
+        var copiedText: String?
+        prefs.showQuickOCRToast = false
+        store.quickRegionHandler = {
+            CapturedImage(image: sample, scale: 1, displayID: nil, sourceName: "快速区域", elapsed: nil)
+        }
+        store.pasteboardTextCopyHandler = { copiedText = $0 }
+        store.quickToastHandler = { _, _ in }
+
+        await OCRService.$accurateRecognizeOverride.withValue({ _ in
+            [
+                OCRTextObservation(text: "S", normalizedRect: CGRect(x: 0.05, y: 0.10, width: 0.015, height: 0.025), confidence: 0.30),
+                OCRTextObservation(text: "Left.swift", normalizedRect: CGRect(x: 0.075, y: 0.10, width: 0.22, height: 0.025), confidence: 0.96),
+                OCRTextObservation(text: "Right Top", normalizedRect: CGRect(x: 0.65, y: 0.10, width: 0.22, height: 0.025), confidence: 0.96),
+                OCRTextObservation(text: "Left Bottom", normalizedRect: CGRect(x: 0.05, y: 0.24, width: 0.24, height: 0.025), confidence: 0.96),
+                OCRTextObservation(text: "Right Bottom", normalizedRect: CGRect(x: 0.65, y: 0.24, width: 0.22, height: 0.025), confidence: 0.96)
+            ]
+        }) {
+            await store.captureQuickOCR()
+        }
+
+        let text = try #require(copiedText)
+        #expect(!text.contains("S Left.swift"))
+        #expect(text.contains("Left.swift"))
+        let leftBottomIdx = text.range(of: "Left Bottom")?.lowerBound
+        let rightTopIdx = text.range(of: "Right Top")?.lowerBound
+        #expect(leftBottomIdx != nil && rightTopIdx != nil)
+        if let l = leftBottomIdx, let r = rightTopIdx {
+            #expect(l < r)
+        }
     }
 }

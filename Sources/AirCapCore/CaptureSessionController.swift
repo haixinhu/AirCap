@@ -341,6 +341,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     private var cursorPoint: NSPoint?
     private var selection: NSRect?
     private var isAnnotating = false
+    private var quickTranslateDisplayRect: NSRect?
     private var capturedResult: CapturedImage?, editor: EditorStore?, toolbarModel = InlineSelectionToolbarModel()
     private var toolbarHost: NSHostingView<InlineSelectionToolbar>?
     private var cancellables: Set<AnyCancellable> = []
@@ -465,6 +466,10 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     }
 
     override func resetCursorRects() {
+        if isQuickTranslating {
+            addCursorRect(bounds, cursor: .arrow)
+            return
+        }
         if editor?.isTranslationActive == true && hoveredTranslationBlockID != nil { addCursorRect(bounds, cursor: .pointingHand); return }
         if canAdjustSelection {
             let cur: NSCursor = hoveredHandle.map { ($0 == .left || $0 == .right) ? .resizeLeftRight : (($0 == .top || $0 == .bottom) ? .resizeUpDown : .crosshair) } ?? (isInsideSelection ? .openHand : .arrow)
@@ -512,15 +517,22 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
 
         let shade = CGMutablePath()
         shade.addRect(bounds)
-        if let active = selection ?? (start == nil && (mode == .interactiveArea || isDelayedMode) ? hoveredWindowRect?.intersection(bounds) : nil) {
+        let activeCutout: NSRect?
+        if isQuickTranslating {
+            activeCutout = quickTranslateDisplayRect ?? selection
+        } else {
+            activeCutout = selection ?? (start == nil && (mode == .interactiveArea || isDelayedMode) ? hoveredWindowRect?.intersection(bounds) : nil)
+        }
+        if let active = activeCutout {
             shade.addRect(active)
         }
         dimMaskLayer.path = shade
         dimMaskLayer.fillColor = NSColor.black.withAlphaComponent(isAnnotating || isQuickTranslating ? 0.42 : 0.28).cgColor
 
         if isQuickTranslating, let selection {
+            let displayRect = quickTranslateDisplayRect ?? selection
             selectionBorderLayer.fillColor = nil
-            selectionBorderLayer.path = CGPath(rect: selection, transform: nil)
+            selectionBorderLayer.path = CGPath(rect: displayRect, transform: nil)
             selectionBorderLayer.strokeColor = (quickTranslateResult == nil
                 ? NSColor.controlAccentColor.withAlphaComponent(0.9)
                 : NSColor.white.withAlphaComponent(0.55)).cgColor
@@ -623,9 +635,32 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
 
     private func drawInlineAnnotations() {
         if isQuickTranslating, let selection, let result = quickTranslateResult, !result.blocks.isEmpty {
+            let displayRect = quickTranslateDisplayRect ?? selection
             NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(rect: selection).addClip()
-            TranslationOverlayRenderer.draw(blocks: result.blocks, in: selection, hoveredID: nil)
+            NSBezierPath(rect: displayRect).addClip()
+            if displayRect.height > selection.height + 0.5,
+               let bottomBlock = result.blocks.max(by: { $0.normalizedRect.maxY < $1.normalizedRect.maxY }) {
+                let extRect = NSRect(
+                    x: displayRect.minX,
+                    y: displayRect.minY,
+                    width: displayRect.width,
+                    height: selection.minY - displayRect.minY + 2
+                )
+                NSColor(
+                    srgbRed: bottomBlock.backgroundRed,
+                    green: bottomBlock.backgroundGreen,
+                    blue: bottomBlock.backgroundBlue,
+                    alpha: 1.0
+                ).setFill()
+                extRect.fill()
+            }
+            TranslationOverlayRenderer.draw(
+                blocks: result.blocks,
+                in: selection,
+                allowVerticalGrowth: true,
+                maxDisplayHeight: displayRect.height,
+                hoveredID: nil
+            )
             NSGraphicsContext.restoreGraphicsState()
             return
         }
@@ -649,12 +684,16 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     }
 
     override func mouseExited(with event: NSEvent) {
-        if !isAnnotating { loupeHost?.isHidden = true }
+        if !isAnnotating && !isQuickTranslating { loupeHost?.isHidden = true }
     }
 
     override func mouseMoved(with event: NSEvent) { handleHover(event) }
     override func mouseEntered(with event: NSEvent) { handleHover(event) }
     private func handleHover(_ event: NSEvent) {
+        if isQuickTranslating {
+            loupeHost?.isHidden = true
+            return
+        }
         let local = convert(event.locationInWindow, from: nil)
         if isAnnotating {
             if let editor, let selection, editor.isTranslationActive, !editor.translationStore.showingOriginal, !editor.translationStore.blocks.isEmpty {
@@ -695,7 +734,8 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             if let pillFrame = quickTranslatePillHost?.frame, pillFrame.contains(local) {
                 return
             }
-            if let selection, !selection.contains(local) {
+            let activeRect = quickTranslateDisplayRect ?? selection
+            if let activeRect, !activeRect.contains(local) {
                 onFinishQuickTranslate?(.dismissed)
             }
             return
@@ -744,6 +784,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     func beginQuickTranslate(rect: NSRect) {
         isQuickTranslating = true
         selection = rect
+        quickTranslateDisplayRect = rect
         loupeHost?.isHidden = true
         quickTranslatePillModel.phase = .translating
         layoutQuickTranslatePill(for: rect)
@@ -754,7 +795,22 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         quickTranslateResult = result
         quickTranslatePillModel.phase = .ready
         if let selection {
-            layoutQuickTranslatePill(for: selection)
+            let maxAllowedH = max(selection.height, selection.maxY - 62.0)
+            let layout = TranslationOverlayRenderer.layoutBlocksWithFlow(
+                result.blocks,
+                in: selection,
+                allowVerticalGrowth: true,
+                maxDisplayHeight: maxAllowedH
+            )
+            let displayH = min(maxAllowedH, max(selection.height, layout.requiredDisplayHeight))
+            let displayRect = NSRect(
+                x: selection.minX,
+                y: selection.maxY - displayH,
+                width: selection.width,
+                height: displayH
+            )
+            quickTranslateDisplayRect = displayRect
+            layoutQuickTranslatePill(for: displayRect)
         }
         syncSelectionLayers(redrawAnnotations: true)
     }
@@ -908,6 +964,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     }
     func teardownForDealloc() {
         teardownInlineAnnotation()
+        quickTranslateDisplayRect = nil
         quickTranslateDismissTask?.cancel()
         quickTranslateDismissTask = nil
         quickTranslatePillHost?.removeFromSuperview()
@@ -1102,7 +1159,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     }
 
     private func updateLoupeOverlay() {
-        guard !isAnnotating, mode != .window,
+        guard !isAnnotating, !isQuickTranslating, mode != .window, mode != .quickTranslate,
               let point = cursorPoint,
               window?.frame.contains(NSEvent.mouseLocation) == true else {
             loupeHost?.isHidden = true

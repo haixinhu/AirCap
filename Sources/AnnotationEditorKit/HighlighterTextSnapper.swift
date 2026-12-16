@@ -79,6 +79,7 @@ public enum HighlighterTextSnapper {
                 .sorted { $0.rect.midY < $1.rect.midY }
 
             let endMatch = matchingLine(for: current, in: colLines)
+                ?? matchingEndLineByY(for: current, referenceHeight: startMatch.rect.height, in: colLines)
             if let endMatch, abs(endMatch.rect.midY - startMatch.rect.midY) > max(startMatch.rect.height, endMatch.rect.height) * 0.55 {
                 let rects = buildMultiLineRects(
                     startPoint: start,
@@ -188,30 +189,83 @@ public enum HighlighterTextSnapper {
         let spanned = columnLines.filter { $0.rect.midY >= minY && $0.rect.midY <= maxY }
         guard !spanned.isEmpty else { return [] }
 
-        return spanned.enumerated().map { idx, line in
-            let padX = max(2.0, line.rect.height * 0.14)
-            let padY = verticalPadding(for: line.rect, in: columnLines)
-            let leftX: Double
-            let rightX: Double
+        let sortedH = spanned.map(\.rect.height).sorted()
+        let medianH = max(4.0, sortedH[sortedH.count / 2])
+        let canonH = medianH * 1.22
+        let padX = max(2.5, medianH * 0.16)
+
+        // Paragraph left rail (from lines not mid-line anchored) & interior right rail
+        let railMinX = spanned.map(\.rect.minX).min() ?? spanned[0].rect.minX
+        let interiorLines = spanned.count > 1 ? Array(spanned.dropLast()) : spanned
+        let railMaxX = interiorLines.map(\.rect.maxX).max() ?? spanned[0].rect.maxX
+
+        var normalized = spanned.enumerated().map { idx, line -> CGRect in
+            let rawLeft: Double
+            let rawRight: Double
             if idx == 0 {
-                leftX = snappedEdgeX(for: topAnchorX, in: line, isLeading: true, fallbackPad: padX)
-                rightX = line.rect.maxX + padX
+                if topAnchorX <= line.rect.minX + padX * 1.5 {
+                    rawLeft = abs(line.rect.minX - railMinX) <= canonH * 0.45 ? railMinX - padX : line.rect.minX - padX
+                } else {
+                    rawLeft = snappedEdgeX(for: topAnchorX, in: line, isLeading: true, fallbackPad: padX)
+                }
+                if spanned.count > 1 && railMaxX - line.rect.maxX <= canonH * 0.50 {
+                    rawRight = railMaxX + padX
+                } else {
+                    rawRight = line.rect.maxX + padX
+                }
             } else if idx == spanned.count - 1 {
-                leftX = line.rect.minX - padX
-                rightX = snappedEdgeX(for: botAnchorX, in: line, isLeading: false, fallbackPad: padX)
+                rawLeft = abs(line.rect.minX - railMinX) <= canonH * 0.45 ? railMinX - padX : line.rect.minX - padX
+                if botAnchorX >= line.rect.maxX - 2.0 {
+                    rawRight = line.rect.maxX + padX
+                } else {
+                    rawRight = snappedEdgeX(for: botAnchorX, in: line, isLeading: false, fallbackPad: padX)
+                }
             } else {
-                leftX = line.rect.minX - padX
-                rightX = line.rect.maxX + padX
+                rawLeft = abs(line.rect.minX - railMinX) <= canonH * 0.45 ? railMinX - padX : line.rect.minX - padX
+                rawRight = (railMaxX - line.rect.maxX <= canonH * 0.50) ? (railMaxX + padX) : (line.rect.maxX + padX)
             }
-            let clampedLeft = min(leftX, line.rect.maxX)
-            let clampedRight = max(clampedLeft + 4.0, rightX)
+            let clampedLeft = min(rawLeft, line.rect.maxX)
+            let clampedRight = max(clampedLeft + 4.0, rawRight)
+            let halfH = canonH * 0.5
             return CGRect(
                 x: clampedLeft,
-                y: line.rect.minY - padY,
+                y: line.rect.midY - halfH,
                 width: clampedRight - clampedLeft,
-                height: line.rect.height + padY * 2.0
+                height: canonH
             )
         }
+
+        // Normalize inter-line seams: compact prose fuses flush (0pt gap); wide spacing preserves clean uniform gap.
+        for idx in 0..<(spanned.count - 1) {
+            let rawGap = spanned[idx + 1].rect.minY - spanned[idx].rect.maxY
+            if rawGap <= medianH * 0.48 {
+                let seamY = (spanned[idx].rect.maxY + spanned[idx + 1].rect.minY) * 0.5
+                let curTop = min(normalized[idx].minY, seamY - 4.0)
+                normalized[idx] = CGRect(
+                    x: normalized[idx].minX,
+                    y: curTop,
+                    width: normalized[idx].width,
+                    height: seamY - curTop
+                )
+                let nextBottom = max(normalized[idx + 1].maxY, seamY + 4.0)
+                normalized[idx + 1] = CGRect(
+                    x: normalized[idx + 1].minX,
+                    y: seamY,
+                    width: normalized[idx + 1].width,
+                    height: nextBottom - seamY
+                )
+            } else if normalized[idx].maxY >= normalized[idx + 1].minY {
+                let safeGap = max(1.0, rawGap * 0.35)
+                let midGap = (spanned[idx].rect.maxY + spanned[idx + 1].rect.minY) * 0.5
+                let curMaxY = midGap - safeGap * 0.5
+                let nextMinY = midGap + safeGap * 0.5
+                normalized[idx].size.height = max(4.0, curMaxY - normalized[idx].minY)
+                let nextEnd = normalized[idx + 1].maxY
+                normalized[idx + 1].origin.y = nextMinY
+                normalized[idx + 1].size.height = max(4.0, nextEnd - nextMinY)
+            }
+        }
+        return normalized
     }
 
     private static func snappedHorizontalSpan(
@@ -264,9 +318,15 @@ public enum HighlighterTextSnapper {
         var best: TextLineLayout?
         var bestScore = Double.greatestFiniteMagnitude
         for line in lines where line.rect.width > 1 && line.rect.height > 1 {
-            let yPad = max(line.rect.height * 0.4, 8.0)
-            let xPad = max(line.rect.height * 0.5, 10.0)
-            let expanded = line.rect.insetBy(dx: -xPad, dy: -yPad)
+            let yPad = max(line.rect.height * 0.45, 8.0)
+            let leftPad = max(line.rect.height * 0.9, 16.0)
+            let rightPad = max(line.rect.height * 0.6, 12.0)
+            let expanded = CGRect(
+                x: line.rect.minX - leftPad,
+                y: line.rect.minY - yPad,
+                width: line.rect.width + leftPad + rightPad,
+                height: line.rect.height + yPad * 2.0
+            )
             guard expanded.contains(point) else { continue }
             let distY = abs(point.y - line.rect.midY)
             if distY < bestScore {
@@ -275,6 +335,31 @@ public enum HighlighterTextSnapper {
             }
         }
         return best
+    }
+
+    private static func matchingEndLineByY(
+        for point: CGPoint,
+        referenceHeight: Double,
+        in colLines: [TextLineLayout]
+    ) -> TextLineLayout? {
+        guard let first = colLines.first, let last = colLines.last else { return nil }
+        let colMinX = colLines.map(\.rect.minX).min() ?? first.rect.minX
+        let colMaxX = colLines.map(\.rect.maxX).max() ?? last.rect.maxX
+        let leftAllow = max(referenceHeight * 2.5, 48.0)
+        let rightAllow = max(referenceHeight * 4.5, 110.0)
+        guard point.x >= colMinX - leftAllow && point.x <= colMaxX + rightAllow else { return nil }
+
+        let yEdgeAllow = max(referenceHeight * 2.2, 40.0)
+        guard point.y >= first.rect.minY - yEdgeAllow && point.y <= last.rect.maxY + yEdgeAllow else {
+            return nil
+        }
+        if point.y >= last.rect.minY {
+            return last
+        }
+        if point.y <= first.rect.maxY {
+            return first
+        }
+        return colLines.min { abs($0.rect.midY - point.y) < abs($1.rect.midY - point.y) }
     }
 
     private static func clampX(_ x: Double, to lineRect: CGRect, pad: Double) -> Double {

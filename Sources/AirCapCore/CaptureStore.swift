@@ -207,14 +207,16 @@ public final class CaptureStore: ObservableObject {
     private func completeSilentQuickOCR(for image: CGImage) async {
         status = "正在识别图中文字…"
         do {
-            let rawText: String
+            let merged: String
             if let quickOCRHandler {
-                rawText = try await quickOCRHandler(image)
+                let rawText = try await quickOCRHandler(image)
+                merged = OCRTextFormatter.mergeNewlines(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
                 let result = try await OCRService.recognize(image: image)
-                rawText = result.lines.joined(separator: "\n")
+                let ordered = result.layout.orderedPlainText
+                let rawText = ordered.isEmpty ? OCRTextFormatter.mergeNewlines(result.lines.joined(separator: "\n")) : ordered
+                merged = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            let merged = OCRTextFormatter.mergeNewlines(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !merged.isEmpty else {
                 status = "未识别到文字"
                 quickToastHandler("未识别到文字", true)
@@ -303,11 +305,16 @@ public final class CaptureStore: ObservableObject {
                 isComplexBackground: s.isComplex,
                 columnNormalizedMinX: src.columnNormalizedMinX,
                 columnNormalizedMaxX: src.columnNormalizedMaxX,
+                freeLeftNormalized: s.freeLeftNormalized,
+                freeRightNormalized: s.freeRightNormalized,
+                freeBottomNormalized: s.freeBottomNormalized,
                 lineRects: src.lineRects,
                 foregroundRed: s.fgR,
                 foregroundGreen: s.fgG,
                 foregroundBlue: s.fgB,
-                isBoldSource: s.isBoldSource
+                isBoldSource: s.isBoldSource,
+                role: src.role,
+                sourceAlignment: s.sourceAlignment
             )
         }
         return QuickTranslateOverlayResult(
