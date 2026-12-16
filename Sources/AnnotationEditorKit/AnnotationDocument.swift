@@ -14,6 +14,22 @@ public struct AnnotationDocument: Sendable {
         public let image: CGImage
         public let scale: Double
         public let cropOriginInSource: CGPoint
+        public let preCropAnnotations: [Annotation]
+        public let cropGeneratedSplitIDs: Set<UUID>
+
+        public init(
+            image: CGImage,
+            scale: Double,
+            cropOriginInSource: CGPoint,
+            preCropAnnotations: [Annotation] = [],
+            cropGeneratedSplitIDs: Set<UUID> = []
+        ) {
+            self.image = image
+            self.scale = scale
+            self.cropOriginInSource = cropOriginInSource
+            self.preCropAnnotations = preCropAnnotations
+            self.cropGeneratedSplitIDs = cropGeneratedSplitIDs
+        }
     }
 
     public var image: CGImage
@@ -111,42 +127,55 @@ public struct AnnotationDocument: Sendable {
             guard let rotatedSrc = rotateImage(src.image) else {
                 throw AnnotationDocumentError.renderingFailed
             }
-            let oldUncroppedH = Double(src.image.height) / src.scale
+            let srcBaseSize = CGSize(
+                width: Double(src.image.width) / src.scale,
+                height: Double(src.image.height) / src.scale
+            )
             let rotatedOrigin = CGPoint(
-                x: max(0, oldUncroppedH - (src.cropOriginInSource.y + oldCroppedH)),
+                x: max(0, srcBaseSize.height - (src.cropOriginInSource.y + oldCroppedH)),
                 y: max(0, src.cropOriginInSource.x)
             )
+            let rotatedPreCropAnnotations = src.preCropAnnotations.map {
+                Self.rotatedAnnotation($0, canvasSize: srcBaseSize)
+            }
             rotatedUncroppedSource = UncroppedSourceState(
                 image: rotatedSrc,
                 scale: src.scale,
-                cropOriginInSource: rotatedOrigin
+                cropOriginInSource: rotatedOrigin,
+                preCropAnnotations: rotatedPreCropAnnotations,
+                cropGeneratedSplitIDs: src.cropGeneratedSplitIDs
             )
         } else {
             rotatedUncroppedSource = nil
         }
 
-        let rotatedAnnotations = annotations.map { ann in
-            var copy = ann
-            if ann.kind == .text {
-                let b = ann.bounds, nc = CGPoint(x: oldSize.height - b.midY, y: b.midX)
-                copy.start = CGPoint(x: nc.x - b.width / 2, y: nc.y - b.height / 2)
-                copy.end = CGPoint(x: nc.x + b.width / 2, y: nc.y + b.height / 2)
-            } else {
-                copy.start = CGPoint(x: oldSize.height - ann.start.y, y: ann.start.x)
-                copy.end = CGPoint(x: oldSize.height - ann.end.y, y: ann.end.x)
-            }
-            copy.controlPoint = ann.controlPoint.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) }
-            copy.points = ann.points.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) }
-            copy.extraStrokes = ann.extraStrokes.map { $0.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) } }
-            copy.highlightRects = ann.highlightRects.map { r in
-                CGRect(x: oldSize.height - r.maxY, y: r.minX, width: r.height, height: r.width)
-            }
-            return copy
+        let rotatedAnnotations = annotations.map {
+            Self.rotatedAnnotation($0, canvasSize: oldSize)
         }
 
         self.image = rotated
         self.uncroppedSource = rotatedUncroppedSource
         self.annotations = rotatedAnnotations
+    }
+
+    private static func rotatedAnnotation(_ ann: Annotation, canvasSize oldSize: CGSize) -> Annotation {
+        var copy = ann
+        if ann.kind == .text {
+            let b = ann.bounds
+            let nc = CGPoint(x: oldSize.height - b.midY, y: b.midX)
+            copy.start = CGPoint(x: nc.x - b.width / 2, y: nc.y - b.height / 2)
+            copy.end = CGPoint(x: nc.x + b.width / 2, y: nc.y + b.height / 2)
+        } else {
+            copy.start = CGPoint(x: oldSize.height - ann.start.y, y: ann.start.x)
+            copy.end = CGPoint(x: oldSize.height - ann.end.y, y: ann.end.x)
+        }
+        copy.controlPoint = ann.controlPoint.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) }
+        copy.points = ann.points.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) }
+        copy.extraStrokes = ann.extraStrokes.map { $0.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) } }
+        copy.highlightRects = ann.highlightRects.map { r in
+            CGRect(x: oldSize.height - r.maxY, y: r.minX, width: r.height, height: r.width)
+        }
+        return copy
     }
 
     private static func defaultRotateCGImage(_ source: CGImage) -> CGImage? {
@@ -185,7 +214,37 @@ public struct AnnotationDocument: Sendable {
         let adaptedBackdrop = backdrop?.adapted(for: newBase)
         let delta = CGVector(dx: (adaptedBackdrop?.padding ?? 0) - oldInset - Double(crop.x) / scale, dy: (adaptedBackdrop?.padding ?? 0) - oldInset - Double(crop.y) / scale)
 
-        annotations = annotations.flatMap { ann -> [Annotation] in
+        let nextPreCropAnnotations: [Annotation]
+        let existingSplitIDs: Set<UUID>
+        if let existing = uncroppedSource {
+            let existingPreIDs = Set(existing.preCropAnnotations.map(\.id))
+            let toBaseDelta = CGVector(
+                dx: existing.cropOriginInSource.x - oldInset,
+                dy: existing.cropOriginInSource.y - oldInset
+            )
+            let newlyCaptured = annotations.compactMap { ann -> Annotation? in
+                guard !existingPreIDs.contains(ann.id),
+                      !existing.cropGeneratedSplitIDs.contains(ann.id) else {
+                    return nil
+                }
+                var copy = ann
+                copy.translate(by: toBaseDelta)
+                return copy
+            }
+            nextPreCropAnnotations = existing.preCropAnnotations + newlyCaptured
+            existingSplitIDs = existing.cropGeneratedSplitIDs
+        } else {
+            let toBaseDelta = CGVector(dx: -oldInset, dy: -oldInset)
+            nextPreCropAnnotations = annotations.map { ann in
+                var copy = ann
+                copy.translate(by: toBaseDelta)
+                return copy
+            }
+            existingSplitIDs = []
+        }
+
+        var newlyGeneratedSplitIDs: Set<UUID> = []
+        let croppedAnnotations: [Annotation] = annotations.flatMap { ann -> [Annotation] in
             switch ann.kind {
             case .freehand, .highlighter:
                 if ann.kind == .highlighter, !ann.highlightRects.isEmpty {
@@ -212,8 +271,15 @@ public struct AnnotationDocument: Sendable {
                     }
                     let segments = Self.clipPolyline(ann.points, to: rect, delta: delta)
                     return segments.enumerated().map { idx, t in
-                        Annotation(
-                            id: idx == 0 ? ann.id : UUID(),
+                        let segID: UUID
+                        if idx == 0 {
+                            segID = ann.id
+                        } else {
+                            segID = UUID()
+                            newlyGeneratedSplitIDs.insert(segID)
+                        }
+                        return Annotation(
+                            id: segID,
                             kind: ann.kind,
                             start: t[0],
                             end: t[t.count - 1],
@@ -303,18 +369,17 @@ public struct AnnotationDocument: Sendable {
             }
         }
         let stepOrigin = CGPoint(x: Double(crop.x) / scale, y: Double(crop.y) / scale)
-        if let existing = uncroppedSource {
-            uncroppedSource = UncroppedSourceState(
-                image: existing.image,
-                scale: existing.scale,
-                cropOriginInSource: CGPoint(
-                    x: existing.cropOriginInSource.x + stepOrigin.x,
-                    y: existing.cropOriginInSource.y + stepOrigin.y
-                )
-            )
-        } else {
-            uncroppedSource = UncroppedSourceState(image: image, scale: scale, cropOriginInSource: stepOrigin)
-        }
+        let mergedOrigin = uncroppedSource.map {
+            CGPoint(x: $0.cropOriginInSource.x + stepOrigin.x, y: $0.cropOriginInSource.y + stepOrigin.y)
+        } ?? stepOrigin
+        uncroppedSource = UncroppedSourceState(
+            image: uncroppedSource?.image ?? image,
+            scale: uncroppedSource?.scale ?? scale,
+            cropOriginInSource: mergedOrigin,
+            preCropAnnotations: nextPreCropAnnotations,
+            cropGeneratedSplitIDs: existingSplitIDs.union(newlyGeneratedSplitIDs)
+        )
+        annotations = croppedAnnotations
         image = cropped
         backdrop = adaptedBackdrop
     }
@@ -322,18 +387,29 @@ public struct AnnotationDocument: Sendable {
     public mutating func resetCrop() {
         guard let src = uncroppedSource else { return }
         let oldInset = backdrop?.padding ?? 0
-        let restoredBase = CGSize(width: Double(src.image.width) / scale, height: Double(src.image.height) / scale)
+        let restoredBase = CGSize(width: Double(src.image.width) / src.scale, height: Double(src.image.height) / src.scale)
         let adaptedBackdrop = backdrop?.adapted(for: restoredBase)
         let newInset = adaptedBackdrop?.padding ?? 0
         let delta = CGVector(
             dx: src.cropOriginInSource.x + (newInset - oldInset),
             dy: src.cropOriginInSource.y + (newInset - oldInset)
         )
-        annotations = annotations.map { ann in
+        let translatedPost = annotations.map { ann in
             var c = ann
             c.translate(by: delta)
             return c
         }
+        let preCropIDs = Set(src.preCropAnnotations.map(\.id))
+        let preOffset = CGVector(dx: newInset, dy: newInset)
+        let restoredPre = src.preCropAnnotations.map { ann in
+            var c = ann
+            c.translate(by: preOffset)
+            return c
+        }
+        let survivingPost = translatedPost.filter {
+            !preCropIDs.contains($0.id) && !src.cropGeneratedSplitIDs.contains($0.id)
+        }
+        annotations = restoredPre + survivingPost
         image = src.image
         backdrop = adaptedBackdrop
         uncroppedSource = nil

@@ -22,6 +22,34 @@ public enum CaptureError: LocalizedError {
     }
 }
 
+struct WindowEnumerationCandidate: Sendable {
+    let id: CGWindowID
+    let layer: Int
+    let isOnScreen: Bool
+    let ownerPID: pid_t?
+    let ownerName: String?
+    let title: String?
+    let frame: CGRect
+
+    init(
+        id: CGWindowID,
+        layer: Int,
+        isOnScreen: Bool,
+        ownerPID: pid_t?,
+        ownerName: String?,
+        title: String?,
+        frame: CGRect
+    ) {
+        self.id = id
+        self.layer = layer
+        self.isOnScreen = isOnScreen
+        self.ownerPID = ownerPID
+        self.ownerName = ownerName
+        self.title = title
+        self.frame = frame
+    }
+}
+
 public enum CaptureService {
     public static func preflight() -> Bool { CGPreflightScreenCaptureAccess() }
     public static func requestPermission() -> Bool { CGRequestScreenCaptureAccess() }
@@ -40,22 +68,127 @@ public enum CaptureService {
         }
     }
 
+    static func resolvedCaptureSourceName(isDelayed: Bool, hasLocalRect: Bool) -> String {
+        switch (isDelayed, hasLocalRect) {
+        case (false, false):
+            return "全屏截图"
+        case (false, true):
+            return "区域截图"
+        case (true, false):
+            return "延时全屏截图"
+        case (true, true):
+            return "延时区域截图"
+        }
+    }
+
+    static func onScreenWindowMap(from info: [[String: Any]]) -> [CGWindowID: (order: Int, alpha: Double)] {
+        var result: [CGWindowID: (order: Int, alpha: Double)] = [:]
+        result.reserveCapacity(info.count)
+        for (idx, entry) in info.enumerated() {
+            guard let num = entry[kCGWindowNumber as String] as? NSNumber else { continue }
+            let wid = CGWindowID(num.uint32Value)
+            guard result[wid] == nil else { continue }
+            let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            result[wid] = (order: idx, alpha: alpha)
+        }
+        return result
+    }
+
+    static func filterAndOrderWindows(
+        _ candidates: [WindowEnumerationCandidate],
+        ownPID: pid_t,
+        onScreenInfo: [CGWindowID: (order: Int, alpha: Double)]
+    ) -> [CaptureWindowDescriptor] {
+        var matched: [(order: Int, descriptor: CaptureWindowDescriptor)] = []
+        matched.reserveCapacity(candidates.count)
+
+        for candidate in candidates {
+            guard candidate.layer == 0,
+                  candidate.isOnScreen,
+                  let ownerPID = candidate.ownerPID,
+                  ownerPID != ownPID,
+                  !candidate.frame.isNull,
+                  !candidate.frame.isInfinite,
+                  candidate.frame.origin.x.isFinite,
+                  candidate.frame.origin.y.isFinite,
+                  candidate.frame.size.width.isFinite,
+                  candidate.frame.size.height.isFinite,
+                  candidate.frame.size.width >= 40,
+                  candidate.frame.size.height >= 40,
+                  let onScreen = onScreenInfo[candidate.id],
+                  onScreen.alpha.isFinite,
+                  onScreen.alpha > 0 else {
+                continue
+            }
+
+            let trimmedOwner = (candidate.ownerName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let owner = trimmedOwner.isEmpty ? "未知应用" : (candidate.ownerName ?? trimmedOwner)
+            let trimmedTitle = (candidate.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? owner : trimmedTitle
+
+            let descriptor = CaptureWindowDescriptor(
+                id: candidate.id,
+                frame: ScreenRect(
+                    x: candidate.frame.origin.x,
+                    y: candidate.frame.origin.y,
+                    width: candidate.frame.size.width,
+                    height: candidate.frame.size.height
+                ),
+                title: resolvedTitle,
+                ownerName: owner
+            )
+            matched.append((order: onScreen.order, descriptor: descriptor))
+        }
+
+        matched.sort { $0.order < $1.order }
+        return matched.map(\.descriptor)
+    }
+
     @concurrent
     public static func captureDisplay(id: CGDirectDisplayID) async throws -> CapturedImage {
-        try await captureDisplayRegion(id: id, localRect: nil)
+        try await captureDisplaySnapshot(
+            id: id,
+            localRect: nil,
+            sourceName: resolvedCaptureSourceName(isDelayed: false, hasLocalRect: false)
+        )
     }
 
     @concurrent
     public static func captureDisplayRegion(id: CGDirectDisplayID, localRect: ScreenRect?) async throws -> CapturedImage {
+        try await captureDisplaySnapshot(
+            id: id,
+            localRect: localRect,
+            sourceName: resolvedCaptureSourceName(isDelayed: true, hasLocalRect: localRect != nil)
+        )
+    }
+
+    @concurrent
+    private static func captureDisplaySnapshot(
+        id: CGDirectDisplayID,
+        localRect: ScreenRect?,
+        sourceName: String
+    ) async throws -> CapturedImage {
         try ensurePermission()
         let content = try await sharedContent()
         guard let display = content.displays.first(where: { $0.displayID == id }) else { throw CaptureError.displayNotFound }
         let snap = try await snapshot(display: display, excludingApplications: ownApplications(in: content))
         if let localRect {
             let cropped = try crop(snapshot: snap, localRect: localRect)
-            return CapturedImage(image: cropped.image, scale: cropped.scale, displayID: cropped.displayID, sourceName: "延时区域截图", elapsed: snap.elapsed)
+            return CapturedImage(
+                image: cropped.image,
+                scale: cropped.scale,
+                displayID: cropped.displayID,
+                sourceName: sourceName,
+                elapsed: snap.elapsed
+            )
         }
-        return CapturedImage(image: snap.image, scale: snap.scale, displayID: snap.displayID, sourceName: "延时全屏截图", elapsed: snap.elapsed)
+        return CapturedImage(
+            image: snap.image,
+            scale: snap.scale,
+            displayID: snap.displayID,
+            sourceName: sourceName,
+            elapsed: snap.elapsed
+        )
     }
 
     @concurrent
@@ -64,16 +197,19 @@ public enum CaptureService {
         let content = try await sharedContent()
         let pid = ProcessInfo.processInfo.processIdentifier
         let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        var order: [CGWindowID: Int] = [:]
-        for (idx, entry) in info.enumerated() {
-            if let num = entry[kCGWindowNumber as String] as? NSNumber { order[CGWindowID(num.uint32Value)] = idx }
+        let onScreenInfo = onScreenWindowMap(from: info)
+        let candidates = content.windows.map { win in
+            WindowEnumerationCandidate(
+                id: win.windowID,
+                layer: Int(win.windowLayer),
+                isOnScreen: win.isOnScreen,
+                ownerPID: win.owningApplication?.processID,
+                ownerName: win.owningApplication?.applicationName,
+                title: win.title,
+                frame: win.frame
+            )
         }
-        return content.windows.compactMap { win in
-            guard win.windowLayer == 0, win.owningApplication?.processID != pid, win.frame.width >= 40, win.frame.height >= 40 else { return nil }
-            let owner = win.owningApplication?.applicationName ?? "未知应用"
-            let title = (win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return CaptureWindowDescriptor(id: win.windowID, frame: ScreenRect(x: win.frame.origin.x, y: win.frame.origin.y, width: win.frame.size.width, height: win.frame.size.height), title: title.isEmpty ? owner : title, ownerName: owner)
-        }.sorted { (order[$0.id] ?? .max) < (order[$1.id] ?? .max) }
+        return filterAndOrderWindows(candidates, ownPID: pid, onScreenInfo: onScreenInfo)
     }
 
     @concurrent

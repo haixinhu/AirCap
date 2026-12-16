@@ -3,17 +3,66 @@ import CaptureKitEngine
 import SwiftUI
 
 @MainActor
-public final class PermissionOnboardingWindowController {
+private final class PermissionOnboardingLifecycle: ObservableObject {
+    private(set) var isActive = true
+    private var pollTask: Task<Void, Never>?
+    private var animTask: Task<Void, Never>?
+
+    func registerPollTask(_ task: Task<Void, Never>) {
+        pollTask?.cancel()
+        guard isActive else {
+            task.cancel()
+            pollTask = nil
+            return
+        }
+        pollTask = task
+    }
+
+    func cancelPollTask() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
+    func registerAnimTask(_ task: Task<Void, Never>) {
+        animTask?.cancel()
+        guard isActive else {
+            task.cancel()
+            animTask = nil
+            return
+        }
+        animTask = task
+    }
+
+    func cancelAnimTask() {
+        animTask?.cancel()
+        animTask = nil
+    }
+
+    func cancelAll() {
+        isActive = false
+        cancelPollTask()
+        cancelAnimTask()
+    }
+}
+
+@MainActor
+public final class PermissionOnboardingWindowController: NSObject, NSWindowDelegate {
     public static let shared = PermissionOnboardingWindowController()
 
     private var window: NSWindow?
+    private var lifecycle: PermissionOnboardingLifecycle?
     var captureExemptWindow: NSWindow? { window }
+    var isLifecycleActiveForTesting: Bool { lifecycle?.isActive == true }
 
-    private init() {}
+    override private init() {
+        super.init()
+    }
 
     public func show() {
         if window == nil {
+            let sessionLifecycle = PermissionOnboardingLifecycle()
             let view = PermissionOnboardingView(
+                lifecycle: sessionLifecycle,
                 onDismiss: { [weak self] in self?.close() }
             )
             let host = NSHostingController(rootView: view)
@@ -22,25 +71,43 @@ public final class PermissionOnboardingWindowController {
             win.titlebarAppearsTransparent = true
             win.titleVisibility = .hidden
             win.isReleasedWhenClosed = false
+            win.delegate = self
             win.setContentSize(NSSize(width: 540, height: 356))
             win.center()
             window = win
+            lifecycle = sessionLifecycle
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }
 
     public func close() {
-        window?.close()
+        guard let win = window else {
+            lifecycle?.cancelAll()
+            lifecycle = nil
+            return
+        }
+        win.close()
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        guard let closingWindow = notification.object as? NSWindow,
+              closingWindow === window else {
+            return
+        }
+        lifecycle?.cancelAll()
+        lifecycle = nil
+        closingWindow.delegate = nil
+        closingWindow.contentViewController = nil
         window = nil
     }
 }
 
 private struct PermissionOnboardingView: View {
+    @ObservedObject var lifecycle: PermissionOnboardingLifecycle
     let onDismiss: () -> Void
 
     @State private var hasPermission = CaptureService.preflight()
-    @State private var pollTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -79,7 +146,10 @@ private struct PermissionOnboardingView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                PermissionToggleDemoCard(isAlreadyGranted: hasPermission)
+                PermissionToggleDemoCard(
+                    lifecycle: lifecycle,
+                    isAlreadyGranted: hasPermission
+                )
                     .frame(width: 168)
             }
             .padding(14)
@@ -126,8 +196,7 @@ private struct PermissionOnboardingView: View {
             startPolling()
         }
         .onDisappear {
-            pollTask?.cancel()
-            pollTask = nil
+            lifecycle.cancelPollTask()
         }
     }
 
@@ -154,9 +223,9 @@ private struct PermissionOnboardingView: View {
     }
 
     private func startPolling() {
-        pollTask?.cancel()
+        lifecycle.cancelPollTask()
         hasPermission = CaptureService.preflight()
-        pollTask = Task { @MainActor in
+        let task = Task { @MainActor in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled else { break }
@@ -172,14 +241,15 @@ private struct PermissionOnboardingView: View {
                 }
             }
         }
+        lifecycle.registerPollTask(task)
     }
 }
 
 private struct PermissionToggleDemoCard: View {
+    @ObservedObject var lifecycle: PermissionOnboardingLifecycle
     let isAlreadyGranted: Bool
 
     @State private var isDemoOn = false
-    @State private var animTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var effectiveOn: Bool {
@@ -248,13 +318,11 @@ private struct PermissionToggleDemoCard: View {
             startDemoLoop()
         }
         .onDisappear {
-            animTask?.cancel()
-            animTask = nil
+            lifecycle.cancelAnimTask()
         }
         .onChange(of: reduceMotion) { _, reduce in
             if reduce {
-                animTask?.cancel()
-                animTask = nil
+                lifecycle.cancelAnimTask()
                 isDemoOn = true
             } else {
                 startDemoLoop()
@@ -263,13 +331,13 @@ private struct PermissionToggleDemoCard: View {
     }
 
     private func startDemoLoop() {
-        animTask?.cancel()
+        lifecycle.cancelAnimTask()
         isDemoOn = false
         guard !reduceMotion else {
             isDemoOn = true
             return
         }
-        animTask = Task { @MainActor in
+        let task = Task { @MainActor in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(650))
                 guard !Task.isCancelled else { break }
@@ -287,5 +355,6 @@ private struct PermissionToggleDemoCard: View {
                 }
             }
         }
+        lifecycle.registerAnimTask(task)
     }
 }

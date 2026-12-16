@@ -413,3 +413,129 @@ func property15_magnifierConservationAndRimRendering() throws {
         }
     }
 }
+
+private func rotateRectCW(_ rect: CGRect, canvasSize: CGSize) -> CGRect {
+    CGRect(
+        x: canvasSize.height - rect.maxY,
+        y: rect.minX,
+        width: rect.height,
+        height: rect.width
+    )
+}
+
+// Property 16 (W1-T3-1): Non-destructive crop & resetCrop privacy conservation across rotations, backdrops, and splits
+@Test
+func property16_resetCropRestoresPreCropBlurPrivacyAndPostCropAnnotations() throws {
+    var rng = SplitMix64(seed: 0xA11C_A916)
+
+    for _ in 0..<150 {
+        let scale = rng.pick([1.0, 2.0])
+        let baseW = rng.nextInt(in: 180...340)
+        let baseH = rng.nextInt(in: 140...260)
+        let image = try makeSolidCGImage(width: baseW * Int(scale), height: baseH * Int(scale))
+
+        let withBackdrop = rng.nextBool()
+        let backdrop = withBackdrop
+            ? BackdropPalette.config(
+                for: .oceanTeal,
+                image: image,
+                padding: rng.nextDouble(in: 16...40),
+                logicalSize: CGSize(width: baseW, height: baseH),
+                outerRounded: true
+            )
+            : nil
+        let inset = backdrop?.padding ?? 0
+        let contentW = Double(baseW)
+        let contentH = Double(baseH)
+
+        // Generate 3 blur redactions (outside, partially overlapping, and inside crop) plus a zigzag freehand
+        let outsideBlur = Annotation(
+            kind: .blur,
+            start: CGPoint(x: inset + 4, y: inset + 4),
+            end: CGPoint(x: inset + 32, y: inset + 28)
+        )
+        let partialBlur = Annotation(
+            kind: .blur,
+            start: CGPoint(x: inset + 24, y: inset + contentH * 0.45),
+            end: CGPoint(x: inset + contentW * 0.55, y: inset + contentH * 0.65)
+        )
+        let insideBlur = Annotation(
+            kind: .blur,
+            start: CGPoint(x: inset + contentW * 0.4, y: inset + contentH * 0.3),
+            end: CGPoint(x: inset + contentW * 0.65, y: inset + contentH * 0.5)
+        )
+        let zigzag = Annotation(
+            kind: .freehand,
+            start: CGPoint(x: inset + 10, y: inset + 80),
+            end: CGPoint(x: inset + 10, y: inset + 120),
+            points: [
+                CGPoint(x: inset + 10, y: inset + 80),
+                CGPoint(x: inset + contentW * 0.75, y: inset + 85),
+                CGPoint(x: inset + 10, y: inset + 110),
+                CGPoint(x: inset + contentW * 0.75, y: inset + 115)
+            ]
+        )
+
+        let preBlurs = [outsideBlur, partialBlur, insideBlur]
+        var doc = AnnotationDocument(
+            image: image,
+            scale: scale,
+            annotations: preBlurs + [zigzag],
+            backdrop: backdrop
+        )
+        let origCanvas = doc.canvasSize
+
+        let cropX = inset + contentW * rng.nextDouble(in: 0.25...0.35)
+        let cropY = inset + contentH * rng.nextDouble(in: 0.12...0.22)
+        let cropW = contentW * rng.nextDouble(in: 0.42...0.55)
+        let cropH = contentH * rng.nextDouble(in: 0.45...0.6)
+        try doc.crop(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH))
+
+        let postCropRect = Annotation(
+            kind: .rectangle,
+            start: CGPoint(x: doc.contentBounds.minX + 6, y: doc.contentBounds.minY + 6),
+            end: CGPoint(x: doc.contentBounds.minX + 26, y: doc.contentBounds.minY + 22)
+        )
+        doc.annotations.append(postCropRect)
+
+        let rotations = rng.nextInt(in: 0...3)
+        var expectedBaseSize = CGSize(width: baseW, height: baseH)
+        var expectedBaseBlurBounds = preBlurs.map { ($0.id, $0.bounds.offsetBy(dx: -inset, dy: -inset)) }
+        for _ in 0..<rotations {
+            try doc.rotateClockwise()
+            expectedBaseBlurBounds = expectedBaseBlurBounds.map { id, r in
+                (id, rotateRectCW(r, canvasSize: expectedBaseSize))
+            }
+            expectedBaseSize = CGSize(width: expectedBaseSize.height, height: expectedBaseSize.width)
+        }
+
+        if rng.nextBool() {
+            let innerW = max(12.0, doc.contentBounds.width * 0.6)
+            let innerH = max(12.0, doc.contentBounds.height * 0.6)
+            try doc.crop(to: CGRect(
+                x: doc.contentBounds.minX + 4,
+                y: doc.contentBounds.minY + 4,
+                width: innerW,
+                height: innerH
+            ))
+        }
+
+        doc.resetCrop()
+
+        let finalInset = doc.backdrop?.padding ?? 0
+        #expect(!doc.canResetCrop)
+        #expect(abs(doc.baseCanvasSize.width - expectedBaseSize.width) < 1e-6)
+        #expect(abs(doc.baseCanvasSize.height - expectedBaseSize.height) < 1e-6)
+        #expect(Set(doc.annotations.map(\.id)).count == doc.annotations.count)
+        #expect(doc.annotations.contains(where: { $0.id == postCropRect.id }))
+        #expect(doc.annotations.filter { $0.id == zigzag.id }.count == 1)
+
+        for (blurID, expectedBaseRect) in expectedBaseBlurBounds {
+            let restored = try #require(doc.annotations.first(where: { $0.id == blurID }))
+            let restoredBaseRect = restored.bounds.offsetBy(dx: -finalInset, dy: -finalInset)
+            let intersection = restoredBaseRect.intersection(expectedBaseRect)
+            #expect(abs(intersection.width - expectedBaseRect.width) < 1e-4)
+            #expect(abs(intersection.height - expectedBaseRect.height) < 1e-4)
+        }
+    }
+}

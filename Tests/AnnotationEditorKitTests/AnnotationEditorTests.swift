@@ -216,3 +216,127 @@ func annotationHistoryAccountsForRedoStackAndUncroppedSourceAcrossPushUndoRedo()
     #expect(history.canUndo)
     #expect(history.estimatedUniqueImageBytes <= maxBytes)
 }
+
+private func highContrastStripedImage(width: Int, height: Int) throws -> CGImage {
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    for x in stride(from: 0, to: width, by: 4) {
+        ctx.setFillColor(.black)
+        ctx.fill(CGRect(x: x, y: 0, width: 2, height: height))
+        ctx.setFillColor(.white)
+        ctx.fill(CGRect(x: x + 2, y: 0, width: 2, height: height))
+    }
+    return try #require(ctx.makeImage())
+}
+
+// W1-T3-1: resetCrop must restore outside & clipped pre-crop blur redactions without exposing sensitive pixels
+@Test
+func resetCropRestoresOutsideAndClippedBlurPrivacyRedactionsAndPixels() async throws {
+    let base = try highContrastStripedImage(width: 240, height: 160)
+    let outsideBlur = Annotation(
+        kind: .blur,
+        start: CGPoint(x: 10, y: 10),
+        end: CGPoint(x: 70, y: 50),
+        blurIntensity: 1.0
+    )
+    let partialBlur = Annotation(
+        kind: .blur,
+        start: CGPoint(x: 60, y: 70),
+        end: CGPoint(x: 140, y: 120),
+        blurIntensity: 1.0
+    )
+    var doc = AnnotationDocument(image: base, scale: 1, annotations: [outsideBlur, partialBlur])
+
+    try doc.crop(to: CGRect(x: 80, y: 20, width: 140, height: 120))
+    #expect(doc.annotations.count == 1)
+    #expect(doc.annotations[0].id == partialBlur.id)
+
+    doc.resetCrop()
+    #expect(doc.canvasSize == CGSize(width: 240, height: 160))
+
+    let restoredOutside = try #require(doc.annotations.first(where: { $0.id == outsideBlur.id }))
+    let restoredPartial = try #require(doc.annotations.first(where: { $0.id == partialBlur.id }))
+    #expect(abs(restoredOutside.bounds.minX - 10) < 1e-6)
+    #expect(abs(restoredOutside.bounds.minY - 10) < 1e-6)
+    #expect(abs(restoredOutside.bounds.width - 60) < 1e-6)
+    #expect(abs(restoredOutside.bounds.height - 40) < 1e-6)
+    #expect(abs(restoredPartial.bounds.minX - 60) < 1e-6)
+    #expect(abs(restoredPartial.bounds.minY - 70) < 1e-6)
+    #expect(abs(restoredPartial.bounds.width - 80) < 1e-6)
+    #expect(abs(restoredPartial.bounds.height - 50) < 1e-6)
+
+    AnnotationRenderer.clearRenderCaches()
+    let rendered = try await AnnotationRenderer.renderOffscreen(document: doc)
+    let bytes = try #require(CFDataGetBytePtr(try #require(rendered.dataProvider?.data)))
+    let bpr = rendered.bytesPerRow
+
+    // Both the previously dropped blur and the previously clipped left portion of partialBlur must stay blurred
+    var maxOutsideDiff = 0
+    for x in stride(from: 18, to: 62, by: 2) {
+        let off1 = 30 * bpr + x * 4
+        let off2 = 30 * bpr + (x + 2) * 4
+        maxOutsideDiff = max(maxOutsideDiff, abs(Int(bytes[off1]) - Int(bytes[off2])))
+    }
+    #expect(maxOutsideDiff < 40)
+
+    var maxClippedSliceDiff = 0
+    for x in stride(from: 64, to: 76, by: 2) {
+        let off1 = 95 * bpr + x * 4
+        let off2 = 95 * bpr + (x + 2) * 4
+        maxClippedSliceDiff = max(maxClippedSliceDiff, abs(Int(bytes[off1]) - Int(bytes[off2])))
+    }
+    #expect(maxClippedSliceDiff < 40)
+}
+
+// W1-T3-1: crop -> rotateClockwise -> resetCrop and nested crop1 -> crop2 -> resetCrop preserve blur + post-crop annotations
+@Test
+func resetCropAfterRotationAndNestedCropsPreservesBlurAndPostCropAnnotations() throws {
+    let base = try testImage(width: 300, height: 200)
+    let outsideBlur = Annotation(kind: .blur, start: CGPoint(x: 12, y: 12), end: CGPoint(x: 52, y: 52))
+    let partialBlur = Annotation(kind: .blur, start: CGPoint(x: 70, y: 40), end: CGPoint(x: 130, y: 90))
+    var doc = AnnotationDocument(image: base, scale: 1, annotations: [outsideBlur, partialBlur])
+
+    // 1. crop -> rotateClockwise -> resetCrop
+    try doc.crop(to: CGRect(x: 90, y: 30, width: 150, height: 120))
+    try doc.rotateClockwise()
+    let postRotateRect = Annotation(kind: .rectangle, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 50, y: 50))
+    doc.annotations.append(postRotateRect)
+    doc.resetCrop()
+
+    #expect(doc.baseCanvasSize == CGSize(width: 200, height: 300))
+    #expect(doc.annotations.contains(where: { $0.id == outsideBlur.id }))
+    #expect(doc.annotations.contains(where: { $0.id == partialBlur.id }))
+    #expect(doc.annotations.contains(where: { $0.id == postRotateRect.id }))
+    let rotatedOutside = try #require(doc.annotations.first(where: { $0.id == outsideBlur.id }))
+    // Rotated 90 deg CW on 300x200 -> x = 200 - 52 = 148, y = 12
+    #expect(abs(rotatedOutside.bounds.minX - 148) < 1e-6)
+    #expect(abs(rotatedOutside.bounds.minY - 12) < 1e-6)
+    #expect(abs(rotatedOutside.bounds.width - 40) < 1e-6)
+    #expect(abs(rotatedOutside.bounds.height - 40) < 1e-6)
+
+    // 2. nested crop1 -> crop2 -> resetCrop
+    var nestedDoc = AnnotationDocument(image: base, scale: 1, annotations: [outsideBlur, partialBlur])
+    try nestedDoc.crop(to: CGRect(x: 60, y: 20, width: 200, height: 150))
+    let betweenCropRect = Annotation(kind: .rectangle, start: CGPoint(x: 40, y: 40), end: CGPoint(x: 80, y: 80))
+    nestedDoc.annotations.append(betweenCropRect)
+    try nestedDoc.crop(to: CGRect(x: 30, y: 20, width: 120, height: 100))
+    let postSecondCropRect = Annotation(kind: .rectangle, start: CGPoint(x: 15, y: 15), end: CGPoint(x: 35, y: 35))
+    nestedDoc.annotations.append(postSecondCropRect)
+    nestedDoc.resetCrop()
+
+    #expect(nestedDoc.baseCanvasSize == CGSize(width: 300, height: 200))
+    #expect(Set(nestedDoc.annotations.map(\.id)).count == nestedDoc.annotations.count)
+    let nestedOutside = try #require(nestedDoc.annotations.first(where: { $0.id == outsideBlur.id }))
+    let nestedPartial = try #require(nestedDoc.annotations.first(where: { $0.id == partialBlur.id }))
+    #expect(nestedOutside.bounds == outsideBlur.bounds)
+    #expect(nestedPartial.bounds == partialBlur.bounds)
+    #expect(nestedDoc.annotations.contains(where: { $0.id == betweenCropRect.id }))
+    #expect(nestedDoc.annotations.contains(where: { $0.id == postSecondCropRect.id }))
+}

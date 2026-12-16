@@ -32,12 +32,58 @@ enum QuickTranslateOutcome: Sendable {
 
 @MainActor
 final class CaptureSessionController {
+    struct ColorCopyPanelState: Sendable {
+        let isVisible: Bool
+        let containsMouse: Bool
+        let isAnnotating: Bool
+        let isQuickTranslating: Bool
+        let isWindowMode: Bool
+        let hasSelection: Bool
+    }
+
+    enum TestSessionMode: Sendable {
+        case scrolling
+        case quickArea
+        case quickTranslate
+        case delayedArea
+        case interactiveArea
+    }
+
     nonisolated static func shouldShowLoupe(
         isAnnotating: Bool,
         isQuickTranslating: Bool,
         isWindowMode: Bool
     ) -> Bool {
         !isAnnotating && !isQuickTranslating && !isWindowMode
+    }
+
+    nonisolated static func shouldAllowColorCopyShortcut(
+        isAnnotating: Bool,
+        isQuickTranslating: Bool,
+        isWindowMode: Bool,
+        hasSelection: Bool
+    ) -> Bool {
+        shouldShowLoupe(
+            isAnnotating: isAnnotating,
+            isQuickTranslating: isQuickTranslating,
+            isWindowMode: isWindowMode
+        ) && !hasSelection
+    }
+
+    nonisolated static func activeColorCopyPanelIndex(in panels: [ColorCopyPanelState]) -> Int? {
+        guard !panels.contains(where: { $0.isAnnotating || $0.isQuickTranslating }) else {
+            return nil
+        }
+        return panels.firstIndex { panel in
+            panel.isVisible
+                && panel.containsMouse
+                && shouldAllowColorCopyShortcut(
+                    isAnnotating: panel.isAnnotating,
+                    isQuickTranslating: panel.isQuickTranslating,
+                    isWindowMode: panel.isWindowMode,
+                    hasSelection: panel.hasSelection
+                )
+        }
     }
 
     private var panels: [NSPanel] = [], areaViews: [AreaSelectionView] = []
@@ -52,6 +98,8 @@ final class CaptureSessionController {
     private var delayedCont: CheckedContinuation<DelayedCaptureTarget, Error>?
     private var interactiveCont: CheckedContinuation<InteractiveCaptureOutcome, Error>?
     private var quickTranslateHandler: (@MainActor (CGImage) async throws -> QuickTranslateOverlayResult)?
+    private var quickTranslateTask: Task<Void, Never>?
+    private var quickTranslateTaskToken = 0
 
     private func ensureIdle() throws {
         guard quickCont == nil,
@@ -109,6 +157,54 @@ final class CaptureSessionController {
         return try await withCheckedThrowingContinuation { delayedCont = $0; showPanels(mode: .delayedArea(seconds: seconds)) }
     }
 
+    func runQuickTranslateSessionForTesting(
+        image: CGImage,
+        translator: @escaping @MainActor (CGImage) async throws -> QuickTranslateOverlayResult
+    ) async throws -> QuickTranslateOutcome {
+        try ensureIdle()
+        quickTranslateHandler = translator
+        return try await withCheckedThrowingContinuation {
+            quickTranslateCont = $0
+            launchQuickTranslateTask(image: image, handler: translator, view: nil)
+        }
+    }
+
+    func runEmptyDisplaySessionForTesting(mode: TestSessionMode) async throws {
+        try ensureIdle()
+        snapshots = []
+        windows = []
+        switch mode {
+        case .scrolling:
+            _ = try await withCheckedThrowingContinuation {
+                scrollingCont = $0
+                showPanels(mode: .quickArea)
+            }
+        case .quickArea:
+            _ = try await withCheckedThrowingContinuation {
+                quickCont = $0
+                showPanels(mode: .quickArea)
+            }
+        case .quickTranslate:
+            quickTranslateHandler = { _ in
+                QuickTranslateOverlayResult(blocks: [], translatedText: "")
+            }
+            _ = try await withCheckedThrowingContinuation {
+                quickTranslateCont = $0
+                showPanels(mode: .quickTranslate)
+            }
+        case .delayedArea:
+            _ = try await withCheckedThrowingContinuation {
+                delayedCont = $0
+                showPanels(mode: .delayedArea(seconds: 3))
+            }
+        case .interactiveArea:
+            _ = try await withCheckedThrowingContinuation {
+                interactiveCont = $0
+                showPanels(mode: .interactiveArea)
+            }
+        }
+    }
+
     func cancel() {
         if quickCont != nil { resumeQuick(.failure(CaptureError.cancelled)) }
         else if quickTranslateCont != nil { resumeQuickTranslate(.success(.dismissed)) }
@@ -140,10 +236,7 @@ final class CaptureSessionController {
             return view
         }
         guard !areaViews.isEmpty else {
-            if mode == .interactiveArea { resumeInteractive(.failure(CaptureError.noDisplay)) }
-            else if mode == .quickTranslate { resumeQuickTranslate(.failure(CaptureError.noDisplay)) }
-            else if case .delayedArea = mode { resumeDelayed(.failure(CaptureError.noDisplay)) }
-            else { resumeQuick(.failure(CaptureError.noDisplay)) }
+            resumeActiveContinuation(withError: CaptureError.noDisplay)
             return
         }
         let mouse = NSEvent.mouseLocation
@@ -187,11 +280,23 @@ final class CaptureSessionController {
     }
 
     private func copyHoveredPixelColor() -> Bool {
+        guard !areaViews.contains(where: { $0.isAnnotating || $0.hasQuickTranslateOverlay }) else {
+            return false
+        }
         let mouse = NSEvent.mouseLocation
-        guard let view = areaViews.first(where: { $0.window?.frame.contains(mouse) == true }), let c = view.sampleColorAtCursor() else { return false }
+        guard let view = areaViews.first(where: {
+            $0.window?.isVisible == true
+                && $0.window?.frame.contains(mouse) == true
+                && $0.canSampleColorShortcut
+        }), let c = view.sampleColorAtCursor() else {
+            return false
+        }
         let text = useRGBColorFormat ? c.rgbString : c.hexString
-        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string)
-        if interactiveCont != nil { resumeInteractive(.success(.copiedColor(text))) }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        if interactiveCont != nil {
+            resumeInteractive(.success(.copiedColor(text)))
+        }
         return true
     }
 
@@ -218,6 +323,39 @@ final class CaptureSessionController {
         } catch { resumeInteractive(.failure(error)) }
     }
 
+    private func launchQuickTranslateTask(
+        image: CGImage,
+        handler: @escaping @MainActor (CGImage) async throws -> QuickTranslateOverlayResult,
+        view: AreaSelectionView?
+    ) {
+        quickTranslateTask?.cancel()
+        quickTranslateTaskToken &+= 1
+        let token = quickTranslateTaskToken
+        quickTranslateTask = Task { @MainActor [weak self, weak view] in
+            defer {
+                if self?.quickTranslateTaskToken == token {
+                    self?.quickTranslateTask = nil
+                }
+            }
+            guard let self, !Task.isCancelled, self.quickTranslateCont != nil else { return }
+            do {
+                let result = try await handler(image)
+                guard !Task.isCancelled, self.quickTranslateCont != nil else { return }
+                if result.blocks.isEmpty {
+                    self.resumeQuickTranslate(.success(.empty))
+                } else if let view {
+                    view.applyQuickTranslateResult(result)
+                } else {
+                    self.resumeQuickTranslate(.success(.copied(result.translatedText)))
+                }
+            } catch is CancellationError {
+                self.resumeQuickTranslate(.success(.dismissed))
+            } catch {
+                self.resumeQuickTranslate(.success(.failed(error.localizedDescription)))
+            }
+        }
+    }
+
     private func beginQuickTranslate(view: AreaSelectionView, snapshot: DisplaySnapshot, viewRect: NSRect) {
         guard let handler = quickTranslateHandler else {
             resumeQuickTranslate(.success(.dismissed))
@@ -228,22 +366,7 @@ final class CaptureSessionController {
             panels.filter { $0 !== view.window }.forEach { $0.orderOut(nil) }
             view.window?.makeKeyAndOrderFront(nil)
             view.beginQuickTranslate(rect: viewRect)
-            Task { @MainActor [weak self, weak view] in
-                guard let self, let view, self.quickTranslateCont != nil else { return }
-                do {
-                    let result = try await handler(captured.image)
-                    guard self.quickTranslateCont != nil else { return }
-                    if result.blocks.isEmpty {
-                        self.resumeQuickTranslate(.success(.empty))
-                    } else {
-                        view.applyQuickTranslateResult(result)
-                    }
-                } catch is CancellationError {
-                    self.resumeQuickTranslate(.success(.dismissed))
-                } catch {
-                    self.resumeQuickTranslate(.success(.failed(error.localizedDescription)))
-                }
-            }
+            launchQuickTranslateTask(image: captured.image, handler: handler, view: view)
         } catch {
             resumeQuickTranslate(.success(.failed(error.localizedDescription)))
         }
@@ -273,11 +396,27 @@ final class CaptureSessionController {
         }
     }
 
+    private func resumeActiveContinuation(withError error: Error) {
+        if quickCont != nil {
+            resumeQuick(.failure(error))
+        } else if quickTranslateCont != nil {
+            resumeQuickTranslate(.failure(error))
+        } else if scrollingCont != nil {
+            resumeScrolling(.failure(error))
+        } else if delayedCont != nil {
+            resumeDelayed(.failure(error))
+        } else if interactiveCont != nil {
+            resumeInteractive(.failure(error))
+        }
+    }
+
     private func resumeQuick(_ result: Result<QuickRegionResult, Error>) {
         guard let c = quickCont else { return }; quickCont = nil; cleanupSession(); c.resume(with: result)
     }
     private func resumeQuickTranslate(_ result: Result<QuickTranslateOutcome, Error>) {
         quickTranslateHandler = nil
+        quickTranslateTask?.cancel()
+        quickTranslateTask = nil
         guard let c = quickTranslateCont else { return }
         quickTranslateCont = nil
         cleanupSession()
@@ -293,8 +432,14 @@ final class CaptureSessionController {
         guard let c = interactiveCont else { return }; interactiveCont = nil; cleanupSession(); c.resume(with: result)
     }
     private func cleanupSession() {
-        activeAnnotatingView?.teardownInlineAnnotation(); activeAnnotatingView = nil
-        clearPanels(); snapshots = []; windows = []; hoveredWindow = nil
+        quickTranslateTask?.cancel()
+        quickTranslateTask = nil
+        activeAnnotatingView?.teardownInlineAnnotation()
+        activeAnnotatingView = nil
+        clearPanels()
+        snapshots = []
+        windows = []
+        hoveredWindow = nil
     }
     private func clearPanels() {
         areaViews.forEach { $0.teardownForDealloc() }
@@ -348,7 +493,15 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     private var start: NSPoint?
     private var cursorPoint: NSPoint?
     private var selection: NSRect?
-    private var isAnnotating = false
+    private(set) var isAnnotating = false
+    var canSampleColorShortcut: Bool {
+        CaptureSessionController.shouldAllowColorCopyShortcut(
+            isAnnotating: isAnnotating,
+            isQuickTranslating: isQuickTranslating,
+            isWindowMode: mode == .window,
+            hasSelection: selection != nil
+        )
+    }
     private var quickTranslateDisplayRect: NSRect?
     private var quickTranslateMaxAllowedHeight: CGFloat?
     private var capturedResult: CapturedImage?, editor: EditorStore?, toolbarModel = InlineSelectionToolbarModel()
@@ -971,10 +1124,15 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         cancellables.removeAll()
         liveTextController.tearDown()
         translationInspector.close()
+        editor?.translationStore.reset()
         textSession.close()
         interactionEngine.reset(clearFreehandMemory: true)
-        editor?.onCommitInlineText = nil; editor?.onCancelInlineText = nil; toolbarHost?.removeFromSuperview(); toolbarHost = nil
-        sizeBadgeHost?.removeFromSuperview(); sizeBadgeHost = nil
+        editor?.onCommitInlineText = nil
+        editor?.onCancelInlineText = nil
+        toolbarHost?.removeFromSuperview()
+        toolbarHost = nil
+        sizeBadgeHost?.removeFromSuperview()
+        sizeBadgeHost = nil
     }
     func teardownForDealloc() {
         teardownInlineAnnotation()

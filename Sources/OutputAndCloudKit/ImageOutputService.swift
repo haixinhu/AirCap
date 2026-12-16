@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import CoreFoundationKit
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -220,7 +221,10 @@ public enum ImageOutputService {
         if route.effectiveFormat != .png {
             props[kCGImageDestinationLossyCompressionQuality] = min(1.0, max(0.1, quality))
         }
-        CGImageDestinationAddImage(dest, prepared.image, props as CFDictionary)
+        let outputImage = route.effectiveFormat == .jpeg
+            ? flattenedOpaqueImageIfNeeded(prepared.image)
+            : prepared.image
+        CGImageDestinationAddImage(dest, outputImage, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { throw ImageOutputError.encodingFailed(format: route.effectiveFormat.rawValue.uppercased()) }
         return (data as Data, route.effectiveFormat)
     }
@@ -246,18 +250,88 @@ public enum ImageOutputService {
         )
     }
 
+    private static let fallbackDeviceRGBColorSpaceName = CGColorSpaceCreateDeviceRGB().name as String?
+
+    public static func resolvedRGBColorSpace(for image: CGImage) -> CGColorSpace {
+        if let cs = image.colorSpace,
+           cs.model == .rgb,
+           cs.supportsOutput,
+           (cs.name as String?) != fallbackDeviceRGBColorSpaceName {
+            return cs
+        }
+        return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    }
+
+    private static func make8BitRGBContext(
+        width: Int,
+        height: Int,
+        colorSpace: CGColorSpace,
+        alphaInfo: CGImageAlphaInfo
+    ) -> CGContext? {
+        if let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: alphaInfo.rawValue
+        ) {
+            return ctx
+        }
+        let fallback = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard fallback.name != colorSpace.name else { return nil }
+        return CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: fallback,
+            bitmapInfo: alphaInfo.rawValue
+        )
+    }
+
+    private static func flattenedOpaqueImageIfNeeded(_ image: CGImage) -> CGImage {
+        switch image.alphaInfo {
+        case .none, .noneSkipLast, .noneSkipFirst:
+            return image
+        default:
+            break
+        }
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return image }
+        let colorSpace = resolvedRGBColorSpace(for: image)
+        guard let ctx = make8BitRGBContext(
+            width: width,
+            height: height,
+            colorSpace: colorSpace,
+            alphaInfo: .noneSkipLast
+        ) else {
+            return image
+        }
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        if let ctxSpace = ctx.colorSpace,
+           let white = CGColor(colorSpace: ctxSpace, components: [1, 1, 1, 1]) {
+            ctx.setFillColor(white)
+        } else {
+            ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+        }
+        ctx.fill(rect)
+        ctx.draw(image, in: rect)
+        return ctx.makeImage() ?? image
+    }
+
     public static func downscaleTo1xIfNeeded(image: CGImage, scale: Double) -> (image: CGImage, scale: Double) {
         guard scale > 1.0 else { return (image, scale) }
         let target = downscaledDimensions(width: image.width, height: image.height, scale: scale)
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
+        let colorSpace = resolvedRGBColorSpace(for: image)
+        guard let ctx = make8BitRGBContext(
             width: target.width,
             height: target.height,
-            bitsPerComponent: 8,
-            bytesPerRow: target.width * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            colorSpace: colorSpace,
+            alphaInfo: .premultipliedLast
         ) else {
             return (image, scale)
         }
@@ -343,31 +417,65 @@ public enum ImageOutputService {
         let outputDims = route.shouldDownscaleTo1x
             ? downscaledDimensions(width: image.width, height: image.height, scale: scale)
             : (width: image.width, height: image.height)
+        let encoded = try await encodeAsync(image: image, scale: scale, format: route.effectiveFormat, quality: quality)
         let filename = ImageFilenameFormatter.format(
             template: filenameTemplate,
             width: outputDims.width,
             height: outputDims.height,
-            format: route.effectiveFormat
+            format: encoded.effectiveFormat
         )
-        let targetURL = uniqueFileURL(in: directory, filename: filename)
-        let encoded = try await encodeAsync(image: image, scale: scale, format: route.effectiveFormat, quality: quality)
-        try encoded.data.write(to: targetURL, options: .atomic)
-        return targetURL
+        return try writeDataExclusively(encoded.data, directory: directory, baseFilename: filename)
     }
 
-    private static func uniqueFileURL(in directory: URL, filename: String) -> URL {
-        let candidate = directory.appendingPathComponent(filename)
-        guard FileManager.default.fileExists(atPath: candidate.path) else { return candidate }
-        let ns = filename as NSString
+    private static func writeDataExclusively(
+        _ data: Data,
+        directory: URL,
+        baseFilename: String
+    ) throws -> URL {
+        let tempURL = directory.appendingPathComponent(".\(UUID().uuidString).tmp")
+        try data.write(to: tempURL)
+        defer {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+
+        let ns = baseFilename as NSString
         let ext = ns.pathExtension
         let stem = ns.deletingPathExtension
-        var index = 2
-        while true {
-            let nextName = ext.isEmpty ? "\(stem)-\(index)" : "\(stem)-\(index).\(ext)"
-            let nextURL = directory.appendingPathComponent(nextName)
-            if !FileManager.default.fileExists(atPath: nextURL.path) { return nextURL }
-            index += 1
+        let maxAttempts = 10_000
+
+        for index in 1...maxAttempts {
+            let candidateName: String
+            if index == 1 {
+                candidateName = baseFilename
+            } else if ext.isEmpty {
+                candidateName = "\(stem)-\(index)"
+            } else {
+                candidateName = "\(stem)-\(index).\(ext)"
+            }
+            let candidateURL = directory.appendingPathComponent(candidateName)
+
+            if Darwin.link(tempURL.path, candidateURL.path) == 0 {
+                return candidateURL
+            }
+
+            let err = errno
+            if err == EEXIST {
+                continue
+            }
+            if err == ENOTSUP || err == EPERM || err == EXDEV || err == EACCES {
+                do {
+                    try data.write(to: candidateURL, options: .withoutOverwriting)
+                    return candidateURL
+                } catch let cocoaError as CocoaError where cocoaError.code == .fileWriteFileExists {
+                    continue
+                } catch let nsError as NSError where nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(EEXIST) {
+                    continue
+                }
+            }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
+
+        throw CocoaError(.fileWriteFileExists)
     }
 
     @concurrent

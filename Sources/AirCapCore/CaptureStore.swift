@@ -181,26 +181,27 @@ public final class CaptureStore: ObservableObject {
     }
 
     func captureQuickOCR() async {
-        if let quickRegionHandler {
-            guard !isCapturing else { return }
-            isCapturing = true
-            status = "请框选需要识别文字的区域…"
-            defer { isCapturing = false }
-            do {
-                let captured = try await quickRegionHandler()
-                await completeSilentQuickOCR(for: captured.image)
-            } catch CaptureError.cancelled {
-                status = "已取消截图识字"
-            } catch {
-                status = error.localizedDescription
-                quickToastHandler("识字失败：\(error.localizedDescription)", true)
+        let customRegion = quickRegionHandler
+        await runCaptureSession(
+            prepareStatus: "请框选需要识别文字的区域…",
+            cancelStatus: "已取消截图识字",
+            showMainWindowAfter: false,
+            requiresSystemCapture: customRegion == nil
+        ) {
+            let image: CGImage
+            if let customRegion {
+                do {
+                    image = try await customRegion().image
+                } catch CaptureError.cancelled {
+                    throw CaptureError.cancelled
+                } catch {
+                    quickToastHandler("识字失败：\(error.localizedDescription)", true)
+                    throw error
+                }
+            } else {
+                image = try await session.captureQuickRegion().captured.image
             }
-            return
-        }
-
-        await runCaptureSession(prepareStatus: "请框选需要识别文字的区域…", cancelStatus: "已取消截图识字", showMainWindowAfter: false) {
-            let quick = try await session.captureQuickRegion()
-            await completeSilentQuickOCR(for: quick.captured.image)
+            await completeSilentQuickOCR(for: image)
         }
     }
 
@@ -261,14 +262,12 @@ public final class CaptureStore: ObservableObject {
                 status = full
                 quickToastHandler(full, true)
             }
-            if !isEditorWindowVisible && pinnedCount == 0 {
-                purgeAllSensitiveCaches()
-            }
         }
     }
 
     private static func buildQuickTranslateOverlay(for image: CGImage) async throws -> QuickTranslateOverlayResult {
         let ocr = try await OCRService.recognize(image: image)
+        try Task.checkCancellation()
         let rawBlocks = ocr.blocks.isEmpty
             ? ocr.observations.map { OCRTextBlock(sourceText: $0.text, normalizedRect: $0.normalizedRect, lineCount: 1) }
             : ocr.blocks
@@ -278,6 +277,7 @@ public final class CaptureStore: ObservableObject {
             return QuickTranslateOverlayResult(blocks: [], translatedText: "")
         }
         let batch = try await TranslationService.translateBlocks(ocrBlocks.map(\.sourceText), direction: .automatic)
+        try Task.checkCancellation()
         if batch.requiresDownload {
             throw NSError(domain: "AirCap.QuickTranslate", code: 1, userInfo: [NSLocalizedDescriptionKey: batch.status])
         }
@@ -285,6 +285,7 @@ public final class CaptureStore: ObservableObject {
             image: image,
             rects: ocrBlocks.map(\.normalizedRect)
         )
+        try Task.checkCancellation()
         let built: [TranslatedTextBlock] = ocrBlocks.enumerated().map { idx, src in
             let dst = batch.translatedTexts.indices.contains(idx) ? batch.translatedTexts[idx] : src.sourceText
             let s = profiles[idx]
@@ -372,21 +373,38 @@ public final class CaptureStore: ObservableObject {
         return NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main
     }
 
-    private func runCaptureSession(prepareStatus: String, cancelStatus: String, showMainWindowAfter: Bool, _ body: () async throws -> Void) async {
+    private func runCaptureSession(
+        prepareStatus: String,
+        cancelStatus: String,
+        showMainWindowAfter: Bool,
+        requiresSystemCapture: Bool = true,
+        _ body: () async throws -> Void
+    ) async {
         guard !isCapturing else { return }
         isCapturing = true
         status = prepareStatus
         var succeeded = false
+        defer {
+            isCapturing = false
+            purgeSensitiveCachesIfIdle()
+        }
         do {
-            try ensurePermission()
-            await hideWindowsBeforeCapture()
+            if requiresSystemCapture {
+                try ensurePermission()
+                await hideWindowsBeforeCapture()
+            }
             try await body()
             succeeded = true
+        } catch CaptureError.cancelled {
+            status = cancelStatus
+        } catch {
+            status = error.localizedDescription
         }
-        catch CaptureError.cancelled { status = cancelStatus }
-        catch { status = error.localizedDescription }
         isCapturing = false
-        if showMainWindowAfter && (!succeeded || editor != nil) { showMainWindow() }
+        purgeSensitiveCachesIfIdle()
+        if showMainWindowAfter && (!succeeded || editor != nil) {
+            showMainWindow()
+        }
     }
 
     private func performCapture(_ operation: @MainActor () async throws -> CapturedImage) async {
@@ -406,7 +424,7 @@ public final class CaptureStore: ObservableObject {
         case .save(let result):
             present(result)
             let outcome = await saveImage()
-            handleOutputResult(outcome)
+            handleOutputResult(outcome, preserveOnCancel: false)
         case .edit(let result):
             present(result)
             showMainWindow()
@@ -417,10 +435,10 @@ public final class CaptureStore: ObservableObject {
         switch outcome {
         case .cancelled:
             status = "已取消截图"
-            if !isEditorWindowVisible && pinnedCount == 0 { PixelColorSampler.clearCache() }
+            purgeSensitiveCachesIfIdle()
         case .copiedColor(let text):
             status = "已复制色值 \(text) 到剪贴板"
-            if !isEditorWindowVisible && pinnedCount == 0 { PixelColorSampler.clearCache() }
+            purgeSensitiveCachesIfIdle()
         case .copy(let img, let ed):
             present(img, existingEditor: ed)
             let copied = await copyImage()
@@ -430,7 +448,7 @@ public final class CaptureStore: ObservableObject {
         case .save(let img, let ed):
             present(img, existingEditor: ed)
             let outcome = await saveImage()
-            handleOutputResult(outcome)
+            handleOutputResult(outcome, preserveOnCancel: true)
         case .pin(let img, let ed, let screenRect):
             present(img, existingEditor: ed)
             let result = await pinCurrentImage(anchorRect: screenRect.isEmpty ? nil : screenRect)
@@ -558,13 +576,18 @@ public final class CaptureStore: ObservableObject {
         }
     }
 
-    private func handleOutputResult(_ result: CaptureOutputResult) {
+    private func handleOutputResult(_ result: CaptureOutputResult, preserveOnCancel: Bool = false) {
         switch result {
         case .saved, .pinned, .skipped:
             break
         case .cancelled:
             status = "已取消保存"
-            if !isEditorWindowVisible {
+            if preserveOnCancel {
+                canCopyOrSave = editor != nil || captured != nil
+                if !isEditorWindowVisible {
+                    showMainWindow()
+                }
+            } else if !isEditorWindowVisible {
                 handleEditorSessionEnded()
             }
         case .failed(let message):
@@ -645,6 +668,11 @@ public final class CaptureStore: ObservableObject {
         editor = nil
         captured = nil
         canCopyOrSave = false
+        purgeAllSensitiveCaches()
+    }
+
+    private func purgeSensitiveCachesIfIdle() {
+        guard editor == nil, !isEditorWindowVisible, pinnedCount == 0 else { return }
         purgeAllSensitiveCaches()
     }
 

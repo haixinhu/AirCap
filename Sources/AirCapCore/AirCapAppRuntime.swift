@@ -3,7 +3,6 @@ import CaptureKitEngine
 import Carbon.HIToolbox
 import ImageProcessingKit
 import SwiftUI
-import VisionIntelKit
 
 @MainActor
 public final class AirCapAppBootstrap {
@@ -54,10 +53,6 @@ public final class AirCapAppBootstrap {
                 return
             }
             CaptureStore.shared.registerHotKeys()
-            Task(priority: .utility) {
-                try? await Task.sleep(for: .seconds(1.5))
-                await OCRService.prewarm()
-            }
         }
     }
 }
