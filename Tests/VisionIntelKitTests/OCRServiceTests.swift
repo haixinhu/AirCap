@@ -85,7 +85,8 @@ struct OCRServiceTests {
             let b2 = OCRService.clusterParagraphBlocks(from: rng.shuffled(obs))
             #expect(b1.map(\.sourceText) == b2.map(\.sourceText))
             #expect(b1.map(\.normalizedRect) == b2.map(\.normalizedRect))
-            #expect(b1.reduce(0) { $0 + $1.lineCount } == count)
+            #expect(b1.reduce(0) { $0 + $1.sourceObservationCount } == count)
+            #expect(b1.allSatisfy { $0.lineCount == $0.lineRects.count })
 
             // Formatter conservation + list split
             let merged = OCRTextFormatter.mergeNewlines("标题\n正文行\n1. First\n2. Second\nHello\nWorld")

@@ -32,6 +32,14 @@ enum QuickTranslateOutcome: Sendable {
 
 @MainActor
 final class CaptureSessionController {
+    nonisolated static func shouldShowLoupe(
+        isAnnotating: Bool,
+        isQuickTranslating: Bool,
+        isWindowMode: Bool
+    ) -> Bool {
+        !isAnnotating && !isQuickTranslating && !isWindowMode
+    }
+
     private var panels: [NSPanel] = [], areaViews: [AreaSelectionView] = []
     private var snapshots: [DisplaySnapshot] = [], windows: [CaptureWindowDescriptor] = []
     private var hoveredWindow: CaptureWindowDescriptor?, activeAnnotatingView: AreaSelectionView?
@@ -342,6 +350,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     private var selection: NSRect?
     private var isAnnotating = false
     private var quickTranslateDisplayRect: NSRect?
+    private var quickTranslateMaxAllowedHeight: CGFloat?
     private var capturedResult: CapturedImage?, editor: EditorStore?, toolbarModel = InlineSelectionToolbarModel()
     private var toolbarHost: NSHostingView<InlineSelectionToolbar>?
     private var cancellables: Set<AnyCancellable> = []
@@ -639,7 +648,10 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(rect: displayRect).addClip()
             if displayRect.height > selection.height + 0.5,
-               let bottomBlock = result.blocks.max(by: { $0.normalizedRect.maxY < $1.normalizedRect.maxY }) {
+               let surfaceBlock = result.blocks
+                .filter({ $0.role == .body })
+                .max(by: { $0.normalizedRect.width < $1.normalizedRect.width })
+                ?? result.blocks.max(by: { $0.normalizedRect.width < $1.normalizedRect.width }) {
                 let extRect = NSRect(
                     x: displayRect.minX,
                     y: displayRect.minY,
@@ -647,9 +659,9 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
                     height: selection.minY - displayRect.minY + 2
                 )
                 NSColor(
-                    srgbRed: bottomBlock.backgroundRed,
-                    green: bottomBlock.backgroundGreen,
-                    blue: bottomBlock.backgroundBlue,
+                    srgbRed: surfaceBlock.backgroundRed,
+                    green: surfaceBlock.backgroundGreen,
+                    blue: surfaceBlock.backgroundBlue,
                     alpha: 1.0
                 ).setFill()
                 extRect.fill()
@@ -658,7 +670,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
                 blocks: result.blocks,
                 in: selection,
                 allowVerticalGrowth: true,
-                maxDisplayHeight: displayRect.height,
+                maxDisplayHeight: quickTranslateMaxAllowedHeight ?? displayRect.height,
                 hoveredID: nil
             )
             NSGraphicsContext.restoreGraphicsState()
@@ -785,6 +797,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         isQuickTranslating = true
         selection = rect
         quickTranslateDisplayRect = rect
+        quickTranslateMaxAllowedHeight = rect.height
         loupeHost?.isHidden = true
         quickTranslatePillModel.phase = .translating
         layoutQuickTranslatePill(for: rect)
@@ -796,6 +809,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         quickTranslatePillModel.phase = .ready
         if let selection {
             let maxAllowedH = max(selection.height, selection.maxY - 62.0)
+            quickTranslateMaxAllowedHeight = maxAllowedH
             let layout = TranslationOverlayRenderer.layoutBlocksWithFlow(
                 result.blocks,
                 in: selection,
@@ -965,6 +979,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     func teardownForDealloc() {
         teardownInlineAnnotation()
         quickTranslateDisplayRect = nil
+        quickTranslateMaxAllowedHeight = nil
         quickTranslateDismissTask?.cancel()
         quickTranslateDismissTask = nil
         quickTranslatePillHost?.removeFromSuperview()
@@ -1159,8 +1174,11 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     }
 
     private func updateLoupeOverlay() {
-        guard !isAnnotating, !isQuickTranslating, mode != .window, mode != .quickTranslate,
-              let point = cursorPoint,
+        guard CaptureSessionController.shouldShowLoupe(
+            isAnnotating: isAnnotating,
+            isQuickTranslating: isQuickTranslating,
+            isWindowMode: mode == .window
+        ), let point = cursorPoint,
               window?.frame.contains(NSEvent.mouseLocation) == true else {
             loupeHost?.isHidden = true
             return

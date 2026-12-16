@@ -848,3 +848,115 @@ func hueVarianceGateRejectsMixedBlueLinkInBlackProseWhilePreservingPureBlueLink(
     let p = try #require(profiles.first)
     #expect(p.fgR == nil && p.fgG == nil && p.fgB == nil)
 }
+
+@Test @MainActor
+func reflowedUpperBlockTextIsNeverErasedByLowerBlockSourceErasure() throws {
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let ctx = try #require(CGContext(
+        data: nil, width: 420, height: 220, bitsPerComponent: 8, bytesPerRow: 420 * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 420, height: 220))
+    let whiteBase = try #require(ctx.makeImage())
+
+    let block1 = TranslatedTextBlock(
+        sourceText: "第一段短中文",
+        translatedText: "Upper block translated into a long multi-line English paragraph that flows downward into the Y band previously occupied by block two.",
+        normalizedRect: CGRect(x: 0.05, y: 0.08, width: 0.88, height: 0.14),
+        lineCount: 1,
+        backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1,
+        isDarkBackground: false,
+        lineRects: [CGRect(x: 0.05, y: 0.08, width: 0.88, height: 0.14)],
+        role: .body
+    )
+    let block2 = TranslatedTextBlock(
+        sourceText: "第二段原文",
+        translatedText: "Second block",
+        normalizedRect: CGRect(x: 0.05, y: 0.25, width: 0.88, height: 0.14),
+        lineCount: 1,
+        backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1,
+        isDarkBackground: false,
+        lineRects: [CGRect(x: 0.05, y: 0.25, width: 0.88, height: 0.14)],
+        role: .body
+    )
+
+    let out = try TranslationOverlayRenderer.renderCompositeImage(base: whiteBase, blocks: [block1, block2])
+    let bytes = try #require(CFDataGetBytePtr(try #require(out.dataProvider?.data)))
+    // Verify dark ink pixels exist inside block 2's original Y band (y = 55...86 in top-down px)
+    var darkPixelCount = 0
+    for y in 55..<86 {
+        for x in 24..<380 {
+            let off = y * out.bytesPerRow + x * 4
+            if bytes[off] < 90 && bytes[off + 1] < 90 && bytes[off + 2] < 90 {
+                darkPixelCount += 1
+            }
+        }
+    }
+    #expect(darkPixelCount > 20)
+}
+
+@Test @MainActor
+func fixedCanvasDenseOverflowNeverCreatesOverlapViaClampRect() throws {
+    let imageRect = NSRect(x: 0, y: 0, width: 360, height: 220)
+    let blocks: [TranslatedTextBlock] = (0..<8).map { idx in
+        TranslatedTextBlock(
+            sourceText: "密集第\(idx)段",
+            translatedText: "Dense translated line item \(idx) with enough English words to wrap and overflow a fixed 220pt canvas.",
+            normalizedRect: CGRect(x: 0.04, y: 0.04 + Double(idx) * 0.115, width: 0.90, height: 0.09),
+            lineCount: 1,
+            backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1,
+            isDarkBackground: false,
+            role: .body
+        )
+    }
+    let items = TranslationOverlayRenderer.layoutBlocks(blocks, in: imageRect)
+    #expect(items.count == 8)
+    for i in items.indices {
+        #expect(imageRect.contains(items[i].cardRect))
+        for j in (i + 1)..<items.count {
+            #expect(!items[i].cardRect.intersects(items[j].cardRect))
+        }
+    }
+}
+
+@Test
+func buttonTextNeverSpillsPastPixelBottomBorder() async throws {
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let ctx = try #require(CGContext(
+        data: nil, width: 320, height: 140, bitsPerComponent: 8, bytesPerRow: 320 * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 320, height: 140))
+    // Button in CG Y-up: y = 60...106 (top-down y = 34...80, height = 46px), x = 40...200
+    ctx.setStrokeColor(CGColor(srgbRed: 0.1, green: 0.1, blue: 0.1, alpha: 1))
+    ctx.setLineWidth(2)
+    ctx.stroke(CGRect(x: 40, y: 60, width: 160, height: 46))
+    let img = try #require(ctx.makeImage())
+
+    let labelNorm = CGRect(x: 56.0 / 320.0, y: 44.0 / 140.0, width: 120.0 / 320.0, height: 22.0 / 140.0)
+    let profiles = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: img, rects: [labelNorm])
+    let p = try #require(profiles.first)
+    #expect(p.bottomBlockedByPixelBorder == true)
+
+    let block = TranslatedTextBlock(
+        sourceText: "提交确认",
+        translatedText: "Submit And Confirm Changes Now",
+        normalizedRect: labelNorm,
+        lineCount: 1,
+        backgroundRed: p.startR, backgroundGreen: p.startG, backgroundBlue: p.startB,
+        isDarkBackground: p.isDark,
+        freeLeftNormalized: p.freeLeftNormalized,
+        freeRightNormalized: p.freeRightNormalized,
+        freeBottomNormalized: p.freeBottomNormalized,
+        hasMeasuredFreeSpace: p.hasMeasuredFreeSpace,
+        bottomBlockedByPixelBorder: p.bottomBlockedByPixelBorder,
+        role: .body,
+        sourceAlignment: p.sourceAlignment
+    )
+    let items = TranslationOverlayRenderer.layoutBlocks([block], in: NSRect(x: 0, y: 0, width: 320, height: 140))
+    let item = try #require(items.first)
+    // In AppKit Y-up, button bottom border is at y = 60
+    #expect(item.cardRect.minY >= 59.0)
+}

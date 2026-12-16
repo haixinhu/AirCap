@@ -1,0 +1,718 @@
+import AppKit
+import CoreFoundationKit
+import CoreGraphics
+import CoreText
+import Foundation
+import VisionIntelKit
+
+public enum TranslationTextAlignment: String, Sendable, Equatable {
+    case left
+    case center
+    case right
+
+    public var nsAlignment: NSTextAlignment {
+        switch self {
+        case .left: .left
+        case .center: .center
+        case .right: .right
+        }
+    }
+}
+
+public struct TranslatedTextBlock: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let sourceText, translatedText: String
+    /// Top-left normalized coordinates in base image space (0...1)
+    public let normalizedRect: CGRect
+    public let lineCount: Int
+    public let backgroundRed, backgroundGreen, backgroundBlue: Double
+    public let gradientEndRed, gradientEndGreen, gradientEndBlue: Double
+    public let gradientIsHorizontal, isDarkBackground, isComplexBackground: Bool
+    public let columnNormalizedMinX: Double
+    public let columnNormalizedMaxX: Double
+    public let freeLeftNormalized: Double
+    public let freeRightNormalized: Double
+    public let freeBottomNormalized: Double
+    public let hasMeasuredFreeSpace: Bool
+    public let bottomBlockedByPixelBorder: Bool
+    public let lineRects: [CGRect]
+    public let foregroundRed: Double?
+    public let foregroundGreen: Double?
+    public let foregroundBlue: Double?
+    public let isBoldSource: Bool
+    public let role: OCRTextBlockRole
+    public let sourceAlignment: TranslationTextAlignment
+
+    public init(
+        id: UUID = UUID(), sourceText: String, translatedText: String, normalizedRect: CGRect, lineCount: Int,
+        backgroundRed: Double, backgroundGreen: Double, backgroundBlue: Double,
+        gradientEndRed: Double? = nil, gradientEndGreen: Double? = nil, gradientEndBlue: Double? = nil,
+        gradientIsHorizontal: Bool = true, isDarkBackground: Bool, isComplexBackground: Bool = false,
+        columnNormalizedMinX: Double = 0.0, columnNormalizedMaxX: Double = 1.0,
+        freeLeftNormalized: Double? = nil, freeRightNormalized: Double? = nil, freeBottomNormalized: Double = 1.0,
+        hasMeasuredFreeSpace: Bool? = nil,
+        bottomBlockedByPixelBorder: Bool = false,
+        lineRects: [CGRect] = [],
+        foregroundRed: Double? = nil, foregroundGreen: Double? = nil, foregroundBlue: Double? = nil,
+        isBoldSource: Bool = false,
+        role: OCRTextBlockRole = .body,
+        sourceAlignment: TranslationTextAlignment = .left
+    ) {
+        self.id = id
+        self.sourceText = sourceText
+        self.translatedText = translatedText
+        self.normalizedRect = normalizedRect
+        self.lineCount = lineCount
+        self.backgroundRed = backgroundRed
+        self.backgroundGreen = backgroundGreen
+        self.backgroundBlue = backgroundBlue
+        self.gradientEndRed = gradientEndRed ?? backgroundRed
+        self.gradientEndGreen = gradientEndGreen ?? backgroundGreen
+        self.gradientEndBlue = gradientEndBlue ?? backgroundBlue
+        self.gradientIsHorizontal = gradientIsHorizontal
+        self.isDarkBackground = isDarkBackground
+        self.isComplexBackground = isComplexBackground
+        self.columnNormalizedMinX = columnNormalizedMinX
+        self.columnNormalizedMaxX = columnNormalizedMaxX
+        self.freeLeftNormalized = freeLeftNormalized ?? columnNormalizedMinX
+        self.freeRightNormalized = freeRightNormalized ?? columnNormalizedMaxX
+        self.freeBottomNormalized = freeBottomNormalized
+        self.hasMeasuredFreeSpace = hasMeasuredFreeSpace ?? (freeLeftNormalized != nil || freeRightNormalized != nil)
+        self.bottomBlockedByPixelBorder = bottomBlockedByPixelBorder
+        self.lineRects = lineRects
+        self.foregroundRed = foregroundRed
+        self.foregroundGreen = foregroundGreen
+        self.foregroundBlue = foregroundBlue
+        self.isBoldSource = isBoldSource
+        self.role = role
+        self.sourceAlignment = sourceAlignment
+    }
+}
+
+public struct RenderedTranslationBlock: @unchecked Sendable {
+    public let block: TranslatedTextBlock
+    public let cardRect, textRect: NSRect
+    public let lineAppRects: [NSRect]
+    public let font: NSFont
+    public let isExpanded, isHorizontalGradient, isFrosted, isTightlyFitted: Bool
+    public let alignment: NSTextAlignment
+    public let kern: CGFloat
+    public let lineSpacingFactor: CGFloat
+    public let needsTailTruncation: Bool
+    public let startColor, endColor, textColor: NSColor
+}
+
+public struct TranslationLayoutOutput: @unchecked Sendable {
+    public let items: [RenderedTranslationBlock]
+    public let requiredDisplayHeight: CGFloat
+}
+
+extension TranslationOverlayRenderer {
+    public static func layoutBlocks(_ blocks: [TranslatedTextBlock], in imageRect: NSRect) -> [RenderedTranslationBlock] {
+        layoutBlocksWithFlow(blocks, in: imageRect, allowVerticalGrowth: false, maxDisplayHeight: nil).items
+    }
+
+    public static func layoutBlocksWithFlow(
+        _ blocks: [TranslatedTextBlock],
+        in imageRect: NSRect,
+        allowVerticalGrowth: Bool = false,
+        maxDisplayHeight: CGFloat? = nil
+    ) -> TranslationLayoutOutput {
+        guard imageRect.width > 4, imageRect.height > 4, !blocks.isEmpty else {
+            return TranslationLayoutOutput(items: [], requiredDisplayHeight: imageRect.height)
+        }
+        var h = Hasher()
+        for b in blocks {
+            h.combine(b.id)
+            h.combine(b.translatedText)
+            h.combine(b.lineCount)
+            h.combine(b.isDarkBackground)
+            h.combine(b.isComplexBackground)
+            h.combine(b.hasMeasuredFreeSpace)
+            h.combine(b.bottomBlockedByPixelBorder)
+            h.combine(b.role)
+            h.combine(b.sourceAlignment)
+            for v in [
+                b.normalizedRect.minX, b.normalizedRect.minY, b.normalizedRect.width, b.normalizedRect.height,
+                b.freeLeftNormalized, b.freeRightNormalized, b.freeBottomNormalized
+            ] {
+                h.combine(Int((v * 10_000).rounded()))
+            }
+            for v in [b.backgroundRed, b.backgroundGreen, b.backgroundBlue, b.gradientEndRed] {
+                h.combine(Int((v * 255).rounded()))
+            }
+        }
+        let growthKey = (allowVerticalGrowth ? 1 : 0) ^ Int(((maxDisplayHeight ?? 0) * 2).rounded())
+        let startGen = layoutCache.generation
+        let key = LayoutCacheKey(
+            rx: Int((imageRect.minX * 2).rounded()),
+            ry: Int((imageRect.minY * 2).rounded()),
+            rw: Int((imageRect.width * 2).rounded()),
+            rh: Int((imageRect.height * 2).rounded()),
+            growthKey: growthKey,
+            blocksHash: h.finalize(),
+            count: blocks.count
+        )
+        if let hit = layoutCache.value(forKey: key) { return hit }
+
+        let baseRects = blocks.map { block -> NSRect in
+            let nr = block.normalizedRect
+            return NSRect(
+                x: imageRect.minX + nr.minX * imageRect.width,
+                y: imageRect.minY + (1.0 - nr.maxY) * imageRect.height,
+                width: max(min(20, imageRect.width), nr.width * imageRect.width),
+                height: max(min(14, imageRect.height), nr.height * imageRect.height)
+            )
+        }
+
+        let naturalLineHeights = blocks.indices.map { idx in
+            singleLineHeight(for: blocks[idx], baseRect: baseRects[idx], imageRect: imageRect)
+        }
+        let bodyHeights = blocks.indices
+            .filter { blocks[$0].role == .body }
+            .map { naturalLineHeights[$0] }
+        let sortedLineHeights = (bodyHeights.isEmpty ? naturalLineHeights : bodyHeights).sorted()
+        let medianBodyLineH = sortedLineHeights[(sortedLineHeights.count - 1) / 2]
+
+        var columnGroups: [(minX: Double, maxX: Double, indices: [Int])] = []
+        for idx in blocks.indices {
+            let b = blocks[idx]
+            if let gIdx = columnGroups.firstIndex(where: {
+                abs($0.minX - b.columnNormalizedMinX) < 0.04 && abs($0.maxX - b.columnNormalizedMaxX) < 0.04
+            }) {
+                columnGroups[gIdx].indices.append(idx)
+            } else {
+                columnGroups.append((b.columnNormalizedMinX, b.columnNormalizedMaxX, [idx]))
+            }
+        }
+
+        var resultSlots = [RenderedTranslationBlock?](repeating: nil, count: blocks.count)
+        let allowedFloorY: CGFloat = allowVerticalGrowth
+            ? (imageRect.maxY - max(imageRect.height, maxDisplayHeight ?? imageRect.height * 2.5))
+            : (imageRect.minY + min(2.0, imageRect.height * 0.1))
+
+        for group in columnGroups {
+            let sortedIndices = group.indices.sorted { baseRects[$0].maxY > baseRects[$1].maxY }
+            var laidOutGroup = layoutColumnFlow(
+                indices: sortedIndices,
+                blocks: blocks,
+                baseRects: baseRects,
+                naturalLineHeights: naturalLineHeights,
+                medianBodyLineH: medianBodyLineH,
+                bodyScale: 1.0,
+                imageRect: imageRect,
+                allowVerticalGrowth: allowVerticalGrowth
+            )
+            let minGroupY = laidOutGroup.map(\.cardRect.minY).min() ?? imageRect.minY
+            if minGroupY < allowedFloorY {
+                var lo: CGFloat = allowVerticalGrowth ? 0.72 : 0.48
+                var hi: CGFloat = 1.0
+                for _ in 0..<6 where (hi - lo) > 0.03 {
+                    let mid = (lo + hi) * 0.5
+                    let cand = layoutColumnFlow(
+                        indices: sortedIndices,
+                        blocks: blocks,
+                        baseRects: baseRects,
+                        naturalLineHeights: naturalLineHeights,
+                        medianBodyLineH: medianBodyLineH,
+                        bodyScale: mid,
+                        imageRect: imageRect,
+                        allowVerticalGrowth: allowVerticalGrowth
+                    )
+                    if (cand.map(\.cardRect.minY).min() ?? imageRect.minY) >= allowedFloorY {
+                        laidOutGroup = cand
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                }
+                if (laidOutGroup.map(\.cardRect.minY).min() ?? imageRect.minY) < allowedFloorY {
+                    laidOutGroup = layoutColumnFlow(
+                        indices: sortedIndices,
+                        blocks: blocks,
+                        baseRects: baseRects,
+                        naturalLineHeights: naturalLineHeights,
+                        medianBodyLineH: medianBodyLineH,
+                        bodyScale: lo,
+                        imageRect: imageRect,
+                        allowVerticalGrowth: allowVerticalGrowth
+                    )
+                }
+            }
+
+            if !allowVerticalGrowth {
+                laidOutGroup = packColumnInsideBoundsWithoutOverlap(laidOutGroup, in: imageRect)
+            }
+
+            for (pos, blockIdx) in sortedIndices.enumerated() {
+                resultSlots[blockIdx] = laidOutGroup[pos]
+            }
+        }
+
+        var finalItems = resultSlots.compactMap { $0 }
+        if !allowVerticalGrowth && finalItems.count > 1 {
+            finalItems = resolveCrossBlockCollisions(finalItems, in: imageRect)
+        }
+        let lowestMinY = finalItems.map(\.cardRect.minY).min() ?? imageRect.minY
+        let requiredDisplayHeight = max(imageRect.height, imageRect.maxY - lowestMinY + 6.0)
+        let output = TranslationLayoutOutput(items: finalItems, requiredDisplayHeight: requiredDisplayHeight)
+        _ = layoutCache.insert(output, forKey: key, ifGeneration: startGen)
+        return output
+    }
+
+    private static func packColumnInsideBoundsWithoutOverlap(
+        _ items: [RenderedTranslationBlock],
+        in imageRect: NSRect
+    ) -> [RenderedTranslationBlock] {
+        guard !items.isEmpty else { return [] }
+        let edgePadY = min(2.0, imageRect.height * 0.1)
+        let floorY = imageRect.minY + edgePadY
+        let ceilY = imageRect.maxY - edgePadY
+        var result = items.map { item -> RenderedTranslationBlock in
+            let clamped = clampRect(item.cardRect, to: imageRect)
+            return clamped != item.cardRect ? refitBlock(item, inside: clamped) : item
+        }
+        let minResultY = items.map(\.cardRect.minY).min() ?? floorY
+        if minResultY >= floorY {
+            return result
+        }
+
+        // Fixed-canvas overflow: allocate proportional non-overlapping vertical slices inside [floorY, topY]
+        let topY = min(ceilY, items[0].cardRect.maxY)
+        let count = result.count
+        let gap: CGFloat = count > 1 ? min(2.0, max(0.5, (topY - floorY) / CGFloat(count * 4))) : 0
+        let totalAvail = max(CGFloat(count) * 4.0, topY - floorY - gap * CGFloat(max(0, count - 1)))
+        let totalDesired = max(1.0, items.reduce(CGFloat(0)) { $0 + max(8.0, $1.cardRect.height) })
+
+        var cursorTop = topY
+        for idx in 0..<count {
+            let share = (max(8.0, items[idx].cardRect.height) / totalDesired) * totalAvail
+            let remainingGap = gap * CGFloat(max(0, count - 1 - idx))
+            let minBottom = floorY + remainingGap + CGFloat(max(0, count - 1 - idx)) * 4.0
+            let sliceH = (idx == count - 1)
+                ? max(4.0, cursorTop - floorY)
+                : max(4.0, min(share, cursorTop - minBottom))
+            let sliceRect = clampRect(
+                NSRect(x: result[idx].cardRect.minX, y: cursorTop - sliceH, width: result[idx].cardRect.width, height: sliceH),
+                to: imageRect
+            )
+            if sliceRect != result[idx].cardRect {
+                result[idx] = refitBlock(result[idx], inside: sliceRect)
+            }
+            cursorTop = sliceRect.minY - gap
+        }
+        return result
+    }
+
+    private static func resolveCrossBlockCollisions(
+        _ items: [RenderedTranslationBlock],
+        in imageRect: NSRect
+    ) -> [RenderedTranslationBlock] {
+        var resolved = items
+        let order = resolved.indices.sorted {
+            if abs(resolved[$0].cardRect.maxY - resolved[$1].cardRect.maxY) > 1.0 {
+                return resolved[$0].cardRect.maxY > resolved[$1].cardRect.maxY
+            }
+            return resolved[$0].cardRect.minX < resolved[$1].cardRect.minX
+        }
+        for pos in 0..<order.count {
+            for nextPos in (pos + 1)..<order.count {
+                let i = order[pos]
+                let j = order[nextPos]
+                let r1 = resolved[i].cardRect
+                let r2 = resolved[j].cardRect
+                guard r1.intersects(r2) else { continue }
+                let inter = r1.intersection(r2)
+                if inter.width < inter.height && abs(r1.midY - r2.midY) < max(r1.height, r2.height) * 0.75 {
+                    if r1.minX <= r2.minX {
+                        let maxX = max(r1.minX + 8.0, r2.minX - 2.0)
+                        let trimmed = NSRect(x: r1.minX, y: r1.minY, width: maxX - r1.minX, height: r1.height)
+                        resolved[i] = refitBlock(resolved[i], inside: clampRect(trimmed, to: imageRect))
+                    } else {
+                        let maxX = max(r2.minX + 8.0, r1.minX - 2.0)
+                        let trimmed = NSRect(x: r2.minX, y: r2.minY, width: maxX - r2.minX, height: r2.height)
+                        resolved[j] = refitBlock(resolved[j], inside: clampRect(trimmed, to: imageRect))
+                    }
+                } else {
+                    let splitY = max(imageRect.minY + 4.0, r1.minY)
+                    if r2.maxY > splitY {
+                        let newMaxY = max(r2.minY + 4.0, splitY - 1.0)
+                        let trimmed = NSRect(x: r2.minX, y: r2.minY, width: r2.width, height: newMaxY - r2.minY)
+                        resolved[j] = refitBlock(resolved[j], inside: clampRect(trimmed, to: imageRect))
+                    }
+                }
+            }
+        }
+        return resolved
+    }
+
+    private static func layoutColumnFlow(
+        indices: [Int],
+        blocks: [TranslatedTextBlock],
+        baseRects: [NSRect],
+        naturalLineHeights: [CGFloat],
+        medianBodyLineH: CGFloat,
+        bodyScale: CGFloat,
+        imageRect: NSRect,
+        allowVerticalGrowth: Bool
+    ) -> [RenderedTranslationBlock] {
+        var rendered: [RenderedTranslationBlock] = []
+        rendered.reserveCapacity(indices.count)
+        var prevBottomY = imageRect.maxY + 10_000.0
+        let minFlowGap: CGFloat = 4.0
+
+        for idx in indices {
+            let block = blocks[idx]
+            let baseRect = baseRects[idx]
+            let naturalLineH = naturalLineHeights[idx]
+            let isHeading = block.role == .heading
+                || block.isBoldSource
+                || (block.lineCount == 1 && naturalLineH >= medianBodyLineH * 1.18)
+            let isCaption = !isHeading && block.role == .caption
+
+            let rawStartSize: CGFloat
+            let weight: NSFont.Weight
+            if isHeading {
+                rawStartSize = max(10.5, min(32.0, naturalLineH * 0.86))
+                weight = .semibold
+            } else if isCaption {
+                rawStartSize = max(8.5, min(18.0, naturalLineH * 0.84 * bodyScale))
+                weight = .regular
+            } else {
+                rawStartSize = max(9.0, min(26.0, medianBodyLineH * 0.84 * bodyScale))
+                weight = .regular
+            }
+            let minSize = isHeading ? max(9.5, rawStartSize * 0.72) : max(7.0, min(10.0, naturalLineH * 0.54))
+
+            let surface = resolvedSurfaceColors(for: block)
+            let corridor = horizontalCorridor(for: block, index: idx, baseRects: baseRects, in: imageRect)
+            let covered = baseRect.insetBy(dx: -3, dy: -2)
+            let targetTopY = min(covered.maxY, prevBottomY - minFlowGap)
+
+            let alignment = block.sourceAlignment.nsAlignment
+            let availW = max(12.0, corridor.maxX - corridor.minX)
+            let padX: CGFloat = 4.0
+            let innerW = max(8.0, availW - padX * 2)
+
+            var chosenFont = NSFont.systemFont(ofSize: rawStartSize, weight: weight)
+            var chosenLineSpacing: CGFloat = 0.08
+            var chosenKern: CGFloat = 0
+            var needsTailTruncation = false
+
+            let pixelBottomCapY: CGFloat? = block.bottomBlockedByPixelBorder
+                ? (imageRect.minY + (1.0 - CGFloat(block.freeBottomNormalized)) * imageRect.height)
+                : nil
+
+            let singleCheck = measureAndCheckFit(
+                block.translatedText,
+                font: chosenFont,
+                maxWidth: 10_000,
+                maxHeight: max(12.0, covered.height),
+                kern: 0,
+                alignment: alignment,
+                lineSpacingFactor: chosenLineSpacing
+            )
+            let fitsSingleLineInCorridor = singleCheck.size.width <= innerW && block.lineCount == 1
+
+            let maxSingleBlockH: CGFloat
+            if let pixelBottomCapY {
+                maxSingleBlockH = max(covered.height, targetTopY - pixelBottomCapY)
+            } else if allowVerticalGrowth {
+                maxSingleBlockH = max(covered.height * 3.5, 10_000)
+            } else {
+                maxSingleBlockH = max(covered.height, targetTopY - imageRect.minY - 2.0)
+            }
+
+            if !fitsSingleLineInCorridor {
+                let multiMeasure = measureText(
+                    block.translatedText,
+                    font: chosenFont,
+                    maxWidth: innerW,
+                    kern: 0,
+                    alignment: alignment,
+                    lineSpacingFactor: chosenLineSpacing
+                )
+                let neededH = ceil(multiMeasure.height) + 6.0
+                if neededH > maxSingleBlockH && rawStartSize > minSize {
+                    var lo = minSize
+                    var hi = rawStartSize
+                    var fitFound = false
+                    for _ in 0..<7 where (hi - lo) > 0.25 {
+                        let mid = (lo + hi) * 0.5
+                        let cand = NSFont.systemFont(ofSize: mid, weight: weight)
+                        if fitsCompletely(block.translatedText, font: cand, maxWidth: innerW, maxHeight: max(12.0, maxSingleBlockH - 6.0), kern: 0, lineSpacingFactor: 0.05) {
+                            chosenFont = cand
+                            chosenLineSpacing = 0.05
+                            fitFound = true
+                            lo = mid
+                        } else {
+                            hi = mid
+                        }
+                    }
+                    if !fitFound {
+                        chosenFont = NSFont.systemFont(ofSize: minSize, weight: weight)
+                        chosenLineSpacing = 0.02
+                        chosenKern = -0.015 * minSize
+                        needsTailTruncation = !fitsCompletely(
+                            block.translatedText,
+                            font: chosenFont,
+                            maxWidth: innerW,
+                            maxHeight: max(12.0, maxSingleBlockH - 6.0),
+                            kern: chosenKern,
+                            lineSpacingFactor: 0.02
+                        )
+                    }
+                }
+            }
+
+            let measured = measureText(block.translatedText, font: chosenFont, maxWidth: innerW, kern: chosenKern, alignment: alignment, lineSpacingFactor: chosenLineSpacing)
+            let desiredCardW = max(covered.width, min(availW, ceil(measured.width) + padX * 2 + 2.0))
+            let rawCardH = max(covered.height, ceil(measured.height) + 6.0)
+            let desiredCardH = block.bottomBlockedByPixelBorder ? min(rawCardH, maxSingleBlockH) : rawCardH
+
+            let cardX: CGFloat
+            switch block.sourceAlignment {
+            case .center:
+                let centeredX = baseRect.midX - desiredCardW * 0.5
+                cardX = max(corridor.minX, min(corridor.maxX - desiredCardW, centeredX))
+            case .right:
+                cardX = max(corridor.minX, min(corridor.maxX - desiredCardW, covered.maxX - desiredCardW))
+            case .left:
+                cardX = max(corridor.minX, min(corridor.maxX - desiredCardW, covered.minX))
+            }
+            let cardRect = NSRect(x: cardX, y: targetTopY - desiredCardH, width: desiredCardW, height: desiredCardH)
+            let expandedHoriz = cardRect.width > covered.width + 1.0
+            let effectiveAlignment: NSTextAlignment = (block.lineCount == 1 && block.translatedText.count <= 20 && !expandedHoriz && block.sourceAlignment == .center)
+                ? .center
+                : (block.sourceAlignment == .center && !expandedHoriz ? .center : alignment)
+
+            let item = buildRenderedBlock(
+                block: block,
+                imageRect: imageRect,
+                cardRect: cardRect,
+                font: chosenFont,
+                isExpanded: cardRect.width > covered.width + 0.5 || cardRect.height > covered.height + 0.5,
+                isFrosted: surface.isFrosted,
+                isTightlyFitted: chosenKern < 0,
+                alignment: effectiveAlignment,
+                kern: chosenKern,
+                lineSpacingFactor: chosenLineSpacing,
+                needsTailTruncation: needsTailTruncation,
+                startColor: surface.startColor,
+                endColor: surface.endColor,
+                textColor: surface.textColor
+            )
+            rendered.append(item)
+            prevBottomY = item.cardRect.minY
+        }
+        return rendered
+    }
+
+    private static func horizontalCorridor(
+        for block: TranslatedTextBlock,
+        index: Int,
+        baseRects: [NSRect],
+        in imageRect: NSRect
+    ) -> (minX: CGFloat, maxX: CGFloat) {
+        let baseRect = baseRects[index]
+        let edgePad = min(2.0, imageRect.width * 0.1)
+        var minX = max(imageRect.minX + edgePad, imageRect.minX + CGFloat(max(block.columnNormalizedMinX, block.freeLeftNormalized)) * imageRect.width)
+        var maxX = min(imageRect.maxX - edgePad, imageRect.minX + CGFloat(min(block.columnNormalizedMaxX, block.freeRightNormalized)) * imageRect.width)
+        if block.columnNormalizedMaxX < 0.99 {
+            maxX = min(maxX, imageRect.minX + CGFloat(block.columnNormalizedMaxX) * imageRect.width + 6.0)
+        } else if !block.hasMeasuredFreeSpace && block.role != .heading && baseRect.width >= imageRect.width * 0.42 {
+            maxX = min(maxX, baseRect.maxX + 36.0)
+        }
+        for (j, sib) in baseRects.enumerated() where j != index {
+            if abs(sib.midY - baseRect.midY) < max(baseRect.height, sib.height) * 0.85 {
+                if sib.maxX <= baseRect.minX + 1 {
+                    minX = max(minX, sib.maxX + 6.0)
+                }
+                if sib.minX >= baseRect.maxX - 1 {
+                    maxX = min(maxX, sib.minX - 6.0)
+                }
+            }
+        }
+        minX = min(minX, baseRect.minX)
+        maxX = max(maxX, min(imageRect.maxX - edgePad, baseRect.maxX + 2.0))
+        if maxX <= minX {
+            maxX = min(imageRect.maxX - edgePad, minX + max(16.0, baseRect.width))
+        }
+        return (minX, maxX)
+    }
+
+    private static func resolvedSurfaceColors(for block: TranslatedTextBlock) -> (isFrosted: Bool, startColor: NSColor, endColor: NSColor, textColor: NSColor) {
+        let rawStart = (block.backgroundRed, block.backgroundGreen, block.backgroundBlue)
+        let rawEnd = (block.gradientEndRed, block.gradientEndGreen, block.gradientEndBlue)
+        let midRGB = ((rawStart.0 + rawEnd.0) * 0.5, (rawStart.1 + rawEnd.1) * 0.5, (rawStart.2 + rawEnd.2) * 0.5)
+        let darkInkChoice = PixelColorSampler.prefersDarkForeground(red: midRGB.0, green: midRGB.1, blue: midRGB.2)
+        let defaultInkRGB: (Double, Double, Double) = darkInkChoice ? (0.04, 0.04, 0.05) : (0.99, 0.99, 0.99)
+        let minContrast = min(wcagContrast(rawStart, defaultInkRGB), wcagContrast(rawEnd, defaultInkRGB))
+        let isFrosted = block.isComplexBackground || minContrast < 4.5
+
+        if isFrosted {
+            if darkInkChoice {
+                let c = NSColor(srgbRed: 0.95 + rawStart.0 * 0.04, green: 0.95 + rawStart.1 * 0.04, blue: 0.96 + rawStart.2 * 0.04, alpha: 1)
+                return (true, c, c, darkInk)
+            } else {
+                let c = NSColor(srgbRed: 0.09 + rawStart.0 * 0.07, green: 0.10 + rawStart.1 * 0.07, blue: 0.12 + rawStart.2 * 0.07, alpha: 1)
+                return (true, c, c, lightInk)
+            }
+        }
+        let startC = NSColor(srgbRed: rawStart.0, green: rawStart.1, blue: rawStart.2, alpha: 1)
+        let endC = NSColor(srgbRed: rawEnd.0, green: rawEnd.1, blue: rawEnd.2, alpha: 1)
+        let fg: NSColor
+        if let fr = block.foregroundRed, let fgVal = block.foregroundGreen, let fb = block.foregroundBlue,
+           wcagContrast(midRGB, (fr, fgVal, fb)) >= 4.0 {
+            fg = NSColor(srgbRed: fr, green: fgVal, blue: fb, alpha: 1)
+        } else {
+            fg = darkInkChoice ? darkInk : lightInk
+        }
+        return (false, startC, endC, fg)
+    }
+
+    private static func refitBlock(_ item: RenderedTranslationBlock, inside rect: NSRect) -> RenderedTranslationBlock {
+        let aw = max(8, rect.width - 8)
+        let ah = max(8, rect.height - 4)
+        var font = item.font
+        var tight = item.isTightlyFitted
+        var spacing = item.lineSpacingFactor
+        if !fitsCompletely(item.block.translatedText, font: font, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: spacing) && font.pointSize > 7.0 {
+            var lo: CGFloat = 7.0
+            var hi = font.pointSize
+            for _ in 0..<6 where (hi - lo) > 0.2 {
+                let mid = (lo + hi) * 0.5
+                let cand = NSFont.systemFont(ofSize: mid, weight: .regular)
+                if fitsCompletely(item.block.translatedText, font: cand, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: 0.02) {
+                    font = cand
+                    spacing = 0.02
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            if !fitsCompletely(item.block.translatedText, font: font, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: 0.02) {
+                font = NSFont.systemFont(ofSize: 7.0, weight: .regular)
+                spacing = 0.02
+            }
+            tight = true
+        }
+        let trunc = !fitsCompletely(item.block.translatedText, font: font, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: spacing)
+        return buildRenderedBlock(
+            block: item.block,
+            imageRect: nil,
+            existingLineRects: item.lineAppRects,
+            cardRect: rect,
+            font: font,
+            isExpanded: item.isExpanded,
+            isFrosted: item.isFrosted,
+            isTightlyFitted: tight,
+            alignment: item.alignment,
+            kern: item.kern,
+            lineSpacingFactor: spacing,
+            needsTailTruncation: trunc,
+            startColor: item.startColor,
+            endColor: item.endColor,
+            textColor: item.textColor
+        )
+    }
+
+    private static func buildRenderedBlock(
+        block: TranslatedTextBlock, imageRect: NSRect?, existingLineRects: [NSRect]? = nil,
+        cardRect: NSRect, font: NSFont, isExpanded: Bool, isFrosted: Bool,
+        isTightlyFitted: Bool, alignment: NSTextAlignment, kern: CGFloat,
+        lineSpacingFactor: CGFloat, needsTailTruncation: Bool,
+        startColor: NSColor, endColor: NSColor, textColor: NSColor
+    ) -> RenderedTranslationBlock {
+        let ix = min(isExpanded ? 4.0 : 2.0, cardRect.width * 0.2)
+        let iy = min(isExpanded ? 2.0 : 1.0, cardRect.height * 0.2)
+        let aw = max(1, cardRect.width - ix * 2)
+        let ah = max(1, cardRect.height - iy * 2)
+        var verifiedFont = font
+        var verifiedTrunc = needsTailTruncation
+        var measuredHeight: CGFloat = ah
+        if !verifiedTrunc && aw >= 20 && ah >= 14 {
+            while verifiedFont.pointSize > 7.5 {
+                let check = measureAndCheckFit(
+                    block.translatedText,
+                    font: verifiedFont,
+                    maxWidth: aw,
+                    maxHeight: ah,
+                    kern: kern,
+                    alignment: alignment,
+                    lineSpacingFactor: lineSpacingFactor
+                )
+                measuredHeight = check.size.height
+                if check.fits {
+                    break
+                }
+                verifiedFont = NSFont.systemFont(
+                    ofSize: max(7.0, verifiedFont.pointSize - 0.5),
+                    weight: NSFontManager.shared.weight(of: font) >= 7 ? .semibold : .regular
+                )
+            }
+            let finalCheck = measureAndCheckFit(
+                block.translatedText,
+                font: verifiedFont,
+                maxWidth: aw,
+                maxHeight: ah,
+                kern: kern,
+                alignment: alignment,
+                lineSpacingFactor: lineSpacingFactor
+            )
+            measuredHeight = finalCheck.size.height
+            verifiedTrunc = !finalCheck.fits
+        } else {
+            measuredHeight = measureText(block.translatedText, font: verifiedFont, maxWidth: aw, kern: kern, alignment: alignment, lineSpacingFactor: lineSpacingFactor).height
+        }
+        let th = min(ah, max(1, ceil(measuredHeight) + 3))
+        let textRect = NSRect(x: cardRect.minX + ix, y: cardRect.midY - th / 2, width: aw, height: th)
+        let lineAppRects: [NSRect]
+        if let existingLineRects {
+            lineAppRects = existingLineRects
+        } else if let imageRect, !block.lineRects.isEmpty {
+            lineAppRects = block.lineRects.map { nr in
+                NSRect(
+                    x: imageRect.minX + nr.minX * imageRect.width - 3,
+                    y: imageRect.minY + (1.0 - nr.maxY) * imageRect.height - 2,
+                    width: nr.width * imageRect.width + 6,
+                    height: nr.height * imageRect.height + 4
+                )
+            }
+        } else {
+            lineAppRects = []
+        }
+        return RenderedTranslationBlock(
+            block: block, cardRect: cardRect, textRect: textRect, lineAppRects: lineAppRects, font: verifiedFont,
+            isExpanded: isExpanded, isHorizontalGradient: block.gradientIsHorizontal,
+            isFrosted: isFrosted, isTightlyFitted: isTightlyFitted,
+            alignment: alignment, kern: kern,
+            lineSpacingFactor: lineSpacingFactor, needsTailTruncation: verifiedTrunc,
+            startColor: startColor, endColor: endColor, textColor: textColor
+        )
+    }
+
+    private static func wcagContrast(_ c1: (Double, Double, Double), _ c2: (Double, Double, Double)) -> Double {
+        let l1 = PixelColorSampler.relativeLuminance(red: c1.0, green: c1.1, blue: c1.2)
+        let l2 = PixelColorSampler.relativeLuminance(red: c2.0, green: c2.1, blue: c2.2)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+    }
+
+    private static func singleLineHeight(for block: TranslatedTextBlock, baseRect: NSRect, imageRect: NSRect) -> CGFloat {
+        if !block.lineRects.isEmpty {
+            let heights = block.lineRects.map { $0.height * imageRect.height }.sorted()
+            return max(8.0, heights[heights.count / 2])
+        }
+        return max(8.0, baseRect.height / max(1, CGFloat(block.lineCount)))
+    }
+
+    private static func clampRect(_ rect: NSRect, to bounds: NSRect) -> NSRect {
+        let px = min(2.0, bounds.width * 0.1), py = min(2.0, bounds.height * 0.1)
+        var r = rect
+        r.size.width = max(1, min(r.width, max(1, bounds.width - px * 2)))
+        r.size.height = max(1, min(r.height, max(1, bounds.height - py * 2)))
+        r.origin.x = max(bounds.minX + px, min(bounds.maxX - px - r.width, r.origin.x))
+        r.origin.y = max(bounds.minY + py, min(bounds.maxY - py - r.height, r.origin.y))
+        return r
+    }
+}

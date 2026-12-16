@@ -5,12 +5,12 @@ import Foundation
 /// Adjacent bands that touch (gap <= 1.5pt) are fused into a single rectilinear union polygon with
 /// adaptive convex and concave rounded corners, eliminating ragged per-line gaps and jagged seams.
 public enum SelectionContourBuilder {
-    public static func clusterCount(for rects: [CGRect]) -> Int {
-        partitionTouchingClusters(rects).count
+    public static func clusterCount(for rects: [CGRect], cornerRadius: CGFloat = 4.0) -> Int {
+        partitionTouchingClusters(rects, cornerRadius: cornerRadius).count
     }
 
     public static func buildPath(rects: [CGRect], cornerRadius: CGFloat = 4.0) -> CGPath {
-        let clusters = partitionTouchingClusters(rects)
+        let clusters = partitionTouchingClusters(rects, cornerRadius: cornerRadius)
         let combined = CGMutablePath()
         for cluster in clusters {
             if cluster.count == 1 {
@@ -24,7 +24,7 @@ public enum SelectionContourBuilder {
         return combined
     }
 
-    private static func partitionTouchingClusters(_ rects: [CGRect]) -> [[CGRect]] {
+    private static func partitionTouchingClusters(_ rects: [CGRect], cornerRadius: CGFloat) -> [[CGRect]] {
         let valid = rects
             .filter { $0.width > 0.5 && $0.height > 0.5 }
             .sorted {
@@ -35,13 +35,14 @@ public enum SelectionContourBuilder {
             }
         guard !valid.isEmpty else { return [] }
 
+        let minMergeOverlap = max(cornerRadius * 2.5, 10.0)
         var clusters: [[CGRect]] = [[valid[0]]]
         for rect in valid.dropFirst() {
             let lastIdx = clusters.count - 1
             let prev = clusters[lastIdx][clusters[lastIdx].count - 1]
-            let horizOverlap = min(prev.maxX, rect.maxX) > max(prev.minX, rect.minX) + 1.0
+            let horizOverlap = min(prev.maxX, rect.maxX) - max(prev.minX, rect.minX)
             let vGap = rect.minY - prev.maxY
-            if horizOverlap && vGap <= 1.5 {
+            if horizOverlap >= minMergeOverlap && vGap <= 1.5 {
                 clusters[lastIdx].append(rect)
             } else {
                 clusters.append([rect])

@@ -194,8 +194,8 @@ public enum HighlighterTextSnapper {
         let canonH = medianH * 1.22
         let padX = max(2.5, medianH * 0.16)
 
-        // Paragraph left rail (from lines not mid-line anchored) & interior right rail
-        let railMinX = spanned.map(\.rect.minX).min() ?? spanned[0].rect.minX
+        // Dominant-cluster left rail (resistant to 1-line OCR left outliers) & interior right rail
+        let railMinX = canonicalLeftRail(for: spanned, tolerance: canonH * 0.45)
         let interiorLines = spanned.count > 1 ? Array(spanned.dropLast()) : spanned
         let railMaxX = interiorLines.map(\.rect.maxX).max() ?? spanned[0].rect.maxX
 
@@ -266,6 +266,19 @@ public enum HighlighterTextSnapper {
             }
         }
         return normalized
+    }
+
+    private static func canonicalLeftRail(for lines: [TextLineLayout], tolerance: Double) -> Double {
+        let xs = lines.map { Double($0.rect.minX) }.sorted()
+        guard !xs.isEmpty else { return 0 }
+        var bestCluster: [Double] = [xs[0]]
+        for anchor in xs {
+            let members = xs.filter { abs($0 - anchor) <= tolerance }
+            if members.count > bestCluster.count {
+                bestCluster = members
+            }
+        }
+        return bestCluster[bestCluster.count / 2]
     }
 
     private static func snappedHorizontalSpan(

@@ -376,3 +376,32 @@ func compactParagraphAlignsLeftRailAndFusesIntoSingleSmoothContourWhileWideSpaci
     let off = seamY * rendered.bytesPerRow + 100 * 4
     #expect(bytes[off] > 235 && bytes[off + 2] < 210)
 }
+
+@Test
+func outlierLeftLineDoesNotPullParagraphLeftRailAndGrazingOverlapStaysSeparate() {
+    let lines = [
+        TextLineLayout(rect: CGRect(x: 40, y: 40, width: 180, height: 18), columnIndex: 0),
+        TextLineLayout(rect: CGRect(x: 30, y: 62, width: 190, height: 18), columnIndex: 0), // 10px left outlier
+        TextLineLayout(rect: CGRect(x: 41, y: 84, width: 179, height: 18), columnIndex: 0),
+        TextLineLayout(rect: CGRect(x: 40, y: 106, width: 180, height: 18), columnIndex: 0)
+    ]
+    let snapped = HighlighterTextSnapper.resolveStroke(
+        start: CGPoint(x: 44, y: 49),
+        current: CGPoint(x: 190, y: 115),
+        rawPoints: [CGPoint(x: 44, y: 49), CGPoint(x: 190, y: 115)],
+        textLines: lines,
+        fallbackLineWidth: 22,
+        lockStraight: false
+    )
+    #expect(snapped.highlightRects.count == 4)
+    #expect(snapped.highlightRects[0].minX >= 36.0)
+    #expect(snapped.highlightRects[2].minX >= 36.0)
+    #expect(snapped.highlightRects[3].minX >= 36.0)
+
+    // Grazing 2pt horizontal overlap stays as 2 separate clusters instead of creating a thin-neck spike
+    let grazingRects = [
+        CGRect(x: 160, y: 40, width: 60, height: 20),
+        CGRect(x: 40, y: 60, width: 122, height: 20)
+    ]
+    #expect(SelectionContourBuilder.clusterCount(for: grazingRects) == 2)
+}

@@ -308,6 +308,8 @@ public final class CaptureStore: ObservableObject {
                 freeLeftNormalized: s.freeLeftNormalized,
                 freeRightNormalized: s.freeRightNormalized,
                 freeBottomNormalized: s.freeBottomNormalized,
+                hasMeasuredFreeSpace: s.hasMeasuredFreeSpace,
+                bottomBlockedByPixelBorder: s.bottomBlockedByPixelBorder,
                 lineRects: src.lineRects,
                 foregroundRed: s.fgR,
                 foregroundGreen: s.fgG,

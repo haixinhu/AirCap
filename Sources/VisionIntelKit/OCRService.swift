@@ -43,6 +43,7 @@ public struct OCRTextBlock: Identifiable, Sendable, Equatable {
     public let sourceText: String
     public let normalizedRect: CGRect
     public let lineCount: Int
+    public let sourceObservationCount: Int
     public let columnNormalizedMinX: Double
     public let columnNormalizedMaxX: Double
     public let lineRects: [CGRect]
@@ -53,6 +54,7 @@ public struct OCRTextBlock: Identifiable, Sendable, Equatable {
         sourceText: String,
         normalizedRect: CGRect,
         lineCount: Int,
+        sourceObservationCount: Int? = nil,
         columnNormalizedMinX: Double = 0.0,
         columnNormalizedMaxX: Double = 1.0,
         lineRects: [CGRect] = [],
@@ -62,6 +64,7 @@ public struct OCRTextBlock: Identifiable, Sendable, Equatable {
         self.sourceText = sourceText
         self.normalizedRect = normalizedRect
         self.lineCount = lineCount
+        self.sourceObservationCount = sourceObservationCount ?? lineCount
         self.columnNormalizedMinX = columnNormalizedMinX
         self.columnNormalizedMaxX = columnNormalizedMaxX
         self.lineRects = lineRects

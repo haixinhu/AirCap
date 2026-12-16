@@ -266,4 +266,12 @@ struct IntelligenceExitAndWorkflowTests {
             #expect(l < r)
         }
     }
+
+    @Test
+    func quickTranslateLoupeAllowedDuringFramingAndHiddenDuringTranslation() {
+        #expect(CaptureSessionController.shouldShowLoupe(isAnnotating: false, isQuickTranslating: false, isWindowMode: false))
+        #expect(!CaptureSessionController.shouldShowLoupe(isAnnotating: false, isQuickTranslating: true, isWindowMode: false))
+        #expect(!CaptureSessionController.shouldShowLoupe(isAnnotating: true, isQuickTranslating: false, isWindowMode: false))
+        #expect(!CaptureSessionController.shouldShowLoupe(isAnnotating: false, isQuickTranslating: false, isWindowMode: true))
+    }
 }

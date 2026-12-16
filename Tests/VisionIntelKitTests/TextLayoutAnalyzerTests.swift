@@ -147,4 +147,37 @@ struct TextLayoutAnalyzerTests {
             #expect(l < r)
         }
     }
+
+    @Test
+    func threeFragmentSingleLineHeadingKeepsLineCountOneAndHeadingRole() {
+        let observations = [
+            OCRTextObservation(text: "1.", normalizedRect: CGRect(x: 0.05, y: 0.08, width: 0.03, height: 0.042)),
+            OCRTextObservation(text: "Architecture", normalizedRect: CGRect(x: 0.09, y: 0.08, width: 0.18, height: 0.042)),
+            OCRTextObservation(text: "Overview", normalizedRect: CGRect(x: 0.28, y: 0.08, width: 0.14, height: 0.042)),
+            OCRTextObservation(text: "Regular body line one with standard height.", normalizedRect: CGRect(x: 0.05, y: 0.16, width: 0.60, height: 0.024)),
+            OCRTextObservation(text: "Regular body line two with standard height.", normalizedRect: CGRect(x: 0.05, y: 0.20, width: 0.55, height: 0.024))
+        ]
+        let layout = TextLayoutAnalyzer.analyze(observations: observations)
+        let heading = layout.blocks.first { $0.sourceText.contains("Architecture") }
+        #expect(heading != nil)
+        #expect(heading?.lineCount == 1)
+        #expect(heading?.sourceObservationCount == 3)
+        #expect(heading?.role == .heading)
+    }
+
+    @Test
+    func highConfidenceSingleLettersBeforeChineseArePreserved() {
+        let observations = [
+            OCRTextObservation(text: "X", normalizedRect: CGRect(x: 0.05, y: 0.10, width: 0.02, height: 0.025), confidence: 1.0),
+            OCRTextObservation(text: "坐标与", normalizedRect: CGRect(x: 0.08, y: 0.10, width: 0.08, height: 0.025), confidence: 1.0),
+            OCRTextObservation(text: "Z", normalizedRect: CGRect(x: 0.17, y: 0.10, width: 0.02, height: 0.025), confidence: 1.0),
+            OCRTextObservation(text: "序以及", normalizedRect: CGRect(x: 0.20, y: 0.10, width: 0.08, height: 0.025), confidence: 1.0),
+            OCRTextObservation(text: "C", normalizedRect: CGRect(x: 0.29, y: 0.10, width: 0.02, height: 0.025), confidence: 1.0),
+            OCRTextObservation(text: "语言", normalizedRect: CGRect(x: 0.32, y: 0.10, width: 0.06, height: 0.025), confidence: 1.0)
+        ]
+        let layout = TextLayoutAnalyzer.analyze(observations: observations)
+        #expect(layout.orderedPlainText.contains("X 坐标"))
+        #expect(layout.orderedPlainText.contains("Z 序"))
+        #expect(layout.orderedPlainText.contains("C 语言"))
+    }
 }

@@ -111,6 +111,7 @@ public enum TextLayoutAnalyzer {
                 sourceText: block.sourceText,
                 normalizedRect: block.normalizedRect,
                 lineCount: block.lineCount,
+                sourceObservationCount: block.sourceObservationCount,
                 columnNormalizedMinX: block.columnNormalizedMinX,
                 columnNormalizedMaxX: block.columnNormalizedMaxX,
                 lineRects: block.lineRects,
@@ -203,10 +204,19 @@ public enum TextLayoutAnalyzer {
                 let isLowConfSingleLetter = obs.confidence < 0.55 && CharacterSet.letters.contains(ch) && !["I", "A"].contains(String(parts[0]))
                 if isSymbolArtifact || isLowConfSingleLetter {
                     let bullet = String(trimmed.prefix(1))
+                    let artifactText = String(parts[0])
+                    var removedArtifact = false
+                    let filteredTokens = obs.tokens.filter { token in
+                        if !removedArtifact && token.text == artifactText {
+                            removedArtifact = true
+                            return false
+                        }
+                        return true
+                    }
                     return OCRTextObservation(
                         text: "\(bullet) \(parts[1])",
                         normalizedRect: obs.normalizedRect,
-                        tokens: obs.tokens,
+                        tokens: filteredTokens,
                         confidence: obs.confidence
                     )
                 }
@@ -241,12 +251,13 @@ public enum TextLayoutAnalyzer {
                 let gap = next.normalizedRect.minX - obs.normalizedRect.maxX
                 let aspect = obs.normalizedRect.width / max(obs.normalizedRect.height, 0.0001)
                 let nextTrimmed = next.text.trimmingCharacters(in: .whitespaces)
-                let looksLikeFileOrCode = nextTrimmed.contains(".") || nextTrimmed.contains("_")
-                    || nextTrimmed.unicodeScalars.first.map(PixelColorSampler.isHanScalar) == true
-                if aspect <= 1.35 && gap >= -obs.normalizedRect.height * 0.2 && gap <= obs.normalizedRect.height * 1.4 && looksLikeFileOrCode {
-                    if ["I", "A"].contains(trimmed) && !nextTrimmed.contains(".") {
-                        return obs
-                    }
+                let isSymbolArtifact = "&§©®™◊◆◇□■▪▫".unicodeScalars.contains(scalar)
+                if isSymbolArtifact && gap >= -obs.normalizedRect.height * 0.2 && gap <= obs.normalizedRect.height * 1.4 {
+                    return nil
+                }
+                let fileSuffixes = [".swift", ".md", ".json", ".ts", ".js", ".py", ".sh", ".h", ".m", ".txt", ".yml", ".yaml", ".xml", ".html", ".css"]
+                let hasFileSuffix = fileSuffixes.contains(where: { nextTrimmed.lowercased().contains($0) })
+                if obs.confidence < 0.72 && aspect <= 1.35 && gap >= -obs.normalizedRect.height * 0.2 && gap <= obs.normalizedRect.height * 1.4 && hasFileSuffix {
                     return nil
                 }
             }
@@ -460,13 +471,14 @@ public enum TextLayoutAnalyzer {
         }
 
         return groups.map {
-            let totalLines = $0.items.reduce(0) { acc, item in
+            let totalObs = $0.items.reduce(0) { acc, item in
                 acc + (mergedCounts[CoalescedKey(item)] ?? 1)
             }
             return OCRTextBlock(
                 sourceText: OCRTextFormatter.mergeNewlines($0.items.map(\.text).joined(separator: "\n")),
                 normalizedRect: $0.rect,
-                lineCount: totalLines,
+                lineCount: $0.items.count,
+                sourceObservationCount: totalObs,
                 columnNormalizedMinX: columnMinX,
                 columnNormalizedMaxX: columnMaxX,
                 lineRects: $0.items.map(\.normalizedRect)

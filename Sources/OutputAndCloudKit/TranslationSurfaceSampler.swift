@@ -1,0 +1,453 @@
+import CoreFoundationKit
+import CoreGraphics
+import Foundation
+
+public struct BlockSurfaceProfile: Sendable {
+    public let startR, startG, startB: Double
+    public let endR, endG, endB: Double
+    public let isHorizontal: Bool
+    public let isDark: Bool
+    public let isComplex: Bool
+    public let fgR, fgG, fgB: Double?
+    public let isBoldSource: Bool
+    public let freeLeftNormalized: Double
+    public let freeRightNormalized: Double
+    public let freeBottomNormalized: Double
+    public let hasMeasuredFreeSpace: Bool
+    public let bottomBlockedByPixelBorder: Bool
+    public let sourceAlignment: TranslationTextAlignment
+
+    public static let defaultLight = BlockSurfaceProfile(
+        startR: 0.98, startG: 0.98, startB: 0.98,
+        endR: 0.98, endG: 0.98, endB: 0.98,
+        isHorizontal: true, isDark: false, isComplex: false,
+        fgR: nil, fgG: nil, fgB: nil, isBoldSource: false,
+        freeLeftNormalized: 0.0, freeRightNormalized: 1.0, freeBottomNormalized: 1.0,
+        hasMeasuredFreeSpace: false, bottomBlockedByPixelBorder: false,
+        sourceAlignment: .left
+    )
+}
+
+extension TranslationOverlayRenderer {
+    private struct DirectSurfaceBuffer {
+        let data: CFData
+        let ptr: UnsafePointer<UInt8>
+        let bytesPerRow: Int
+        let isBGRA: Bool
+    }
+
+    public static func sampleBlockBackground(image: CGImage, normalizedRect: CGRect) -> (r: Double, g: Double, b: Double, isDark: Bool) {
+        let s = sampleBlockSurfaceProfile(image: image, normalizedRect: normalizedRect)
+        return (s.startR, s.startG, s.startB, s.isDark)
+    }
+
+    public static func sampleBlockSurface(image: CGImage, normalizedRect: CGRect) -> (
+        startR: Double, startG: Double, startB: Double,
+        endR: Double, endG: Double, endB: Double,
+        isHorizontal: Bool, isDark: Bool
+    ) {
+        let s = sampleBlockSurfaceProfile(image: image, normalizedRect: normalizedRect)
+        return (s.startR, s.startG, s.startB, s.endR, s.endG, s.endB, s.isHorizontal, s.isDark)
+    }
+
+    @concurrent
+    public static func sampleBlockSurfaceProfiles(
+        image: CGImage,
+        rects: [CGRect]
+    ) async -> [BlockSurfaceProfile] {
+        guard !rects.isEmpty, image.width > 0, image.height > 0 else {
+            return Array(repeating: .defaultLight, count: rects.count)
+        }
+        if let zeroCopy = directSurfaceBuffer(for: image) {
+            return rects.indices.map { idx in
+                sampleSurfaceProfile(
+                    inBuffer: zeroCopy.ptr,
+                    bytesPerRow: zeroCopy.bytesPerRow,
+                    isBGRA: zeroCopy.isBGRA,
+                    width: image.width,
+                    height: image.height,
+                    normalizedRect: rects[idx],
+                    allRects: rects,
+                    index: idx
+                )
+            }
+        }
+        let maxDim = 2048.0
+        let scale = min(1.0, maxDim / Double(max(image.width, image.height)))
+        let bufW = max(1, Int((Double(image.width) * scale).rounded()))
+        let bufH = max(1, Int((Double(image.height) * scale).rounded()))
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        var bytes = [UInt8](repeating: 0, count: bufW * bufH * 4)
+        guard let ctx = CGContext(
+            data: &bytes,
+            width: bufW,
+            height: bufH,
+            bitsPerComponent: 8,
+            bytesPerRow: bufW * 4,
+            space: srgb,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return rects.map { rect in
+                let s = sampleBlockSurfaceProfile(image: image, normalizedRect: rect)
+                return BlockSurfaceProfile(
+                    startR: s.startR, startG: s.startG, startB: s.startB,
+                    endR: s.endR, endG: s.endG, endB: s.endB,
+                    isHorizontal: s.isHorizontal, isDark: s.isDark, isComplex: s.isComplex,
+                    fgR: nil, fgG: nil, fgB: nil, isBoldSource: false,
+                    freeLeftNormalized: 0.0, freeRightNormalized: 1.0, freeBottomNormalized: 1.0,
+                    hasMeasuredFreeSpace: false, bottomBlockedByPixelBorder: false,
+                    sourceAlignment: .left
+                )
+            }
+        }
+        ctx.interpolationQuality = .none
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: bufW, height: bufH))
+
+        return bytes.withUnsafeBufferPointer { raw in
+            guard let base = raw.baseAddress else {
+                return Array(repeating: .defaultLight, count: rects.count)
+            }
+            return rects.indices.map { idx in
+                sampleSurfaceProfile(
+                    inBuffer: base,
+                    bytesPerRow: bufW * 4,
+                    isBGRA: false,
+                    width: bufW,
+                    height: bufH,
+                    normalizedRect: rects[idx],
+                    allRects: rects,
+                    index: idx
+                )
+            }
+        }
+    }
+
+    private static func directSurfaceBuffer(for image: CGImage) -> DirectSurfaceBuffer? {
+        guard image.width <= 2048,
+              image.height <= 2048,
+              image.bitsPerComponent == 8,
+              image.bitsPerPixel == 32,
+              image.colorSpace?.name == CGColorSpace.sRGB,
+              let data = image.dataProvider?.data,
+              CFDataGetLength(data) >= image.bytesPerRow * image.height,
+              let ptr = CFDataGetBytePtr(data) else {
+            return nil
+        }
+        let alpha = image.alphaInfo
+        let order = image.bitmapInfo.intersection(.byteOrderMask)
+        let isRGBA = (order == [] || order == .byteOrder32Big)
+            && (alpha == .premultipliedLast || alpha == .last || alpha == .noneSkipLast)
+        let isBGRA = (order == .byteOrder32Little)
+            && (alpha == .premultipliedFirst || alpha == .first || alpha == .noneSkipFirst)
+        guard isRGBA || isBGRA else { return nil }
+        return DirectSurfaceBuffer(data: data, ptr: ptr, bytesPerRow: image.bytesPerRow, isBGRA: isBGRA)
+    }
+
+    private static func sampleSurfaceProfile(
+        inBuffer bytes: UnsafePointer<UInt8>,
+        bytesPerRow: Int,
+        isBGRA: Bool,
+        width: Int,
+        height: Int,
+        normalizedRect: CGRect,
+        allRects: [CGRect],
+        index: Int
+    ) -> BlockSurfaceProfile {
+        let w = CGFloat(width)
+        let h = CGFloat(height)
+        let minX = Int((normalizedRect.minX * w).rounded(.down))
+        let maxX = Int((normalizedRect.maxX * w).rounded(.up))
+        let minY = Int((normalizedRect.minY * h).rounded(.down))
+        let maxY = Int((normalizedRect.maxY * h).rounded(.up))
+        let pad = max(2, Int((4.0 * Double(width) / 1024.0).rounded()))
+        let topY = max(0, min(height - 1, minY - pad))
+        let botY = max(0, min(height - 1, maxY + pad))
+        let leftX = max(0, min(width - 1, minX - pad))
+        let rightX = max(0, min(width - 1, maxX + pad))
+        let spanX = max(1, maxX - minX)
+        let spanY = max(1, maxY - minY)
+
+        @inline(__always)
+        func pixel(_ x: Int, _ y: Int) -> (Double, Double, Double) {
+            let cx = max(0, min(width - 1, x))
+            let cy = max(0, min(height - 1, y))
+            let off = cy &* bytesPerRow &+ cx &* 4
+            if isBGRA {
+                return (Double(bytes[off + 2]) / 255.0, Double(bytes[off + 1]) / 255.0, Double(bytes[off]) / 255.0)
+            }
+            return (Double(bytes[off]) / 255.0, Double(bytes[off + 1]) / 255.0, Double(bytes[off + 2]) / 255.0)
+        }
+        func median(_ samples: [(Double, Double, Double)]) -> (r: Double, g: Double, b: Double)? {
+            guard !samples.isEmpty else { return nil }
+            let m = samples.count / 2
+            return (samples.map(\.0).sorted()[m], samples.map(\.1).sorted()[m], samples.map(\.2).sorted()[m])
+        }
+
+        func modeColor(_ samples: [(Double, Double, Double)]) -> (r: Double, g: Double, b: Double)? {
+            guard !samples.isEmpty else { return nil }
+            var buckets: [Int: [(Double, Double, Double)]] = [:]
+            for s in samples {
+                let qr = min(63, max(0, Int((s.0 * 63.0).rounded())))
+                let qg = min(63, max(0, Int((s.1 * 63.0).rounded())))
+                let qb = min(63, max(0, Int((s.2 * 63.0).rounded())))
+                let key = (qr << 12) | (qg << 6) | qb
+                buckets[key, default: []].append(s)
+            }
+            guard let best = buckets.values.max(by: { $0.count < $1.count }) else { return median(samples) }
+            return median(best)
+        }
+
+        let ys = (0...8).map { max(0, min(height - 1, minY + spanY * $0 / 8)) }
+        let xs = (0...8).map { max(0, min(width - 1, minX + spanX * $0 / 8)) }
+        let lS = ys.map { pixel(leftX, $0) }
+        let rS = ys.map { pixel(rightX, $0) }
+        let tS = xs.map { pixel($0, topY) }
+        let bS = xs.map { pixel($0, botY) }
+        let allSamples = lS + rS + tS + bS
+        let all = modeColor(allSamples) ?? (1.0, 1.0, 1.0)
+        let left = modeColor(lS) ?? all
+        let right = modeColor(rS) ?? all
+        let top = modeColor(tS) ?? all
+        let bot = modeColor(bS) ?? all
+
+        let hDiff = abs(left.r - right.r) + abs(left.g - right.g) + abs(left.b - right.b)
+        let vDiff = abs(top.r - bot.r) + abs(top.g - bot.g) + abs(top.b - bot.b)
+        let (start, end, horiz): ((r: Double, g: Double, b: Double), (r: Double, g: Double, b: Double), Bool) =
+            (hDiff > 0.035 || vDiff > 0.035) ? (hDiff >= vDiff ? (left, right, true) : (top, bot, false)) : (all, all, true)
+        let midBg = ((start.r + end.r) * 0.5, (start.g + end.g) * 0.5, (start.b + end.b) * 0.5)
+        let isDark = !PixelColorSampler.prefersDarkForeground(red: midBg.0, green: midBg.1, blue: midBg.2)
+
+        let modeLum = PixelColorSampler.relativeLuminance(red: midBg.0, green: midBg.1, blue: midBg.2)
+        let outlierCount = allSamples.filter {
+            abs(PixelColorSampler.relativeLuminance(red: $0.0, green: $0.1, blue: $0.2) - modeLum) > 0.18
+        }.count
+        let isComplex = Double(outlierCount) / Double(max(1, allSamples.count)) > 0.35
+
+        let corridor = raycastFreeCorridor(
+            pixel: pixel,
+            width: width,
+            height: height,
+            minX: minX,
+            maxX: maxX,
+            minY: minY,
+            maxY: maxY,
+            bg: midBg,
+            allRects: allRects,
+            index: index
+        )
+        let freeLeftNorm = max(0.0, min(Double(normalizedRect.minX), Double(corridor.leftPx) / Double(width)))
+        let freeRightNorm = min(1.0, max(Double(normalizedRect.maxX), Double(corridor.rightPx) / Double(width)))
+        let freeBottomNorm = min(1.0, max(Double(normalizedRect.maxY), Double(corridor.bottomPx) / Double(height)))
+
+        let leftSpace = Double(normalizedRect.minX) - freeLeftNorm
+        let rightSpace = freeRightNorm - Double(normalizedRect.maxX)
+        let sourceAlignment: TranslationTextAlignment
+        if leftSpace > 0.01 && rightSpace > 0.01
+            && abs(leftSpace - rightSpace) <= max(0.025, min(leftSpace, rightSpace) * 0.45)
+            && (freeRightNorm - freeLeftNorm) < 0.55 {
+            sourceAlignment = .center
+        } else if rightSpace < 0.015 && leftSpace > 0.04 {
+            sourceAlignment = .right
+        } else {
+            sourceAlignment = .left
+        }
+
+        var fgWithDist: [(color: (Double, Double, Double), dist: Double)] = []
+        for row in 1...7 {
+            let py = max(0, min(height - 1, minY + spanY * row / 8))
+            for col in 1...15 {
+                let px = max(0, min(width - 1, minX + spanX * col / 16))
+                let c = pixel(px, py)
+                let dist = abs(c.0 - midBg.0) + abs(c.1 - midBg.1) + abs(c.2 - midBg.2)
+                if dist > 0.14 {
+                    fgWithDist.append((c, dist))
+                }
+            }
+        }
+        let sortedInk = fgWithDist.sorted { $0.dist > $1.dist }
+        let coreInkCount = max(1, sortedInk.count / 4)
+        let coreInk = sortedInk.isEmpty ? [] : Array(sortedInk.prefix(coreInkCount)).map(\.color)
+        let fgMedian = uniformHueInkColor(from: coreInk)
+
+        return BlockSurfaceProfile(
+            startR: start.r, startG: start.g, startB: start.b,
+            endR: end.r, endG: end.g, endB: end.b,
+            isHorizontal: horiz, isDark: isDark, isComplex: isComplex,
+            fgR: fgMedian?.r, fgG: fgMedian?.g, fgB: fgMedian?.b,
+            isBoldSource: false,
+            freeLeftNormalized: freeLeftNorm,
+            freeRightNormalized: freeRightNorm,
+            freeBottomNormalized: freeBottomNorm,
+            hasMeasuredFreeSpace: true,
+            bottomBlockedByPixelBorder: corridor.bottomHitPixelBorder,
+            sourceAlignment: sourceAlignment
+        )
+    }
+
+    private static func raycastFreeCorridor(
+        pixel: (Int, Int) -> (Double, Double, Double),
+        width: Int,
+        height: Int,
+        minX: Int,
+        maxX: Int,
+        minY: Int,
+        maxY: Int,
+        bg: (Double, Double, Double),
+        allRects: [CGRect],
+        index: Int
+    ) -> (leftPx: Int, rightPx: Int, bottomPx: Int, bottomHitPixelBorder: Bool) {
+        let spanY = max(1, maxY - minY)
+        let spanX = max(1, maxX - minX)
+        let probeYs = [15, 32, 50, 68, 85].map { max(0, min(height - 1, minY + spanY * $0 / 100)) }
+        let probeXs = [15, 32, 50, 68, 85].map { max(0, min(width - 1, minX + spanX * $0 / 100)) }
+        @inline(__always)
+        func matchesBg(_ c: (Double, Double, Double)) -> Bool {
+            abs(c.0 - bg.0) + abs(c.1 - bg.1) + abs(c.2 - bg.2) <= 0.08
+        }
+        let step = max(1, width / 1200)
+        let inset = 4
+
+        var leftLimit = 0
+        var rightLimit = width
+        var bottomLimit = height
+        let selfRect = allRects[index]
+        for (j, sib) in allRects.enumerated() where j != index {
+            let vOverlap = min(sib.maxY, selfRect.maxY) - max(sib.minY, selfRect.minY)
+            if vOverlap > min(sib.height, selfRect.height) * 0.25 {
+                if sib.maxX <= selfRect.minX {
+                    leftLimit = max(leftLimit, Int((Double(sib.maxX) * Double(width)).rounded(.up)) + 6)
+                }
+                if sib.minX >= selfRect.maxX {
+                    rightLimit = min(rightLimit, Int((Double(sib.minX) * Double(width)).rounded(.down)) - 6)
+                }
+            }
+            let hOverlap = min(sib.maxX, selfRect.maxX) - max(sib.minX, selfRect.minX)
+            if hOverlap > 0.01 && sib.minY >= selfRect.maxY {
+                bottomLimit = min(bottomLimit, Int((Double(sib.minY) * Double(height)).rounded(.down)) - 4)
+            }
+        }
+
+        var leftPx = max(leftLimit, minX - inset)
+        var x = max(0, minX - inset - step)
+        while x >= leftLimit {
+            if probeYs.contains(where: { !matchesBg(pixel(x, $0)) }) {
+                leftPx = min(minX, x + inset + step)
+                break
+            }
+            leftPx = x
+            x -= step
+        }
+
+        var rightPx = min(rightLimit, maxX + inset)
+        x = min(width - 1, maxX + inset + step)
+        while x < rightLimit {
+            if probeYs.contains(where: { !matchesBg(pixel(x, $0)) }) {
+                rightPx = max(maxX, x - inset - step)
+                break
+            }
+            rightPx = x + 1
+            x += step
+        }
+
+        var bottomPx = min(bottomLimit, maxY + inset)
+        var bottomHitPixelBorder = false
+        var y = min(height - 1, maxY + inset + step)
+        while y < bottomLimit {
+            if probeXs.contains(where: { !matchesBg(pixel($0, y)) }) {
+                bottomPx = max(maxY, y - inset - step)
+                bottomHitPixelBorder = true
+                break
+            }
+            bottomPx = y + 1
+            y += step
+        }
+        return (min(minX, leftPx), max(maxX, rightPx), max(maxY, bottomPx), bottomHitPixelBorder)
+    }
+
+    private static func uniformHueInkColor(from coreInk: [(Double, Double, Double)]) -> (r: Double, g: Double, b: Double)? {
+        guard !coreInk.isEmpty else { return nil }
+        var hues: [Double] = []
+        hues.reserveCapacity(coreInk.count)
+        for c in coreInk {
+            let maxC = max(c.0, max(c.1, c.2))
+            let minC = min(c.0, min(c.1, c.2))
+            let delta = maxC - minC
+            let sat = maxC > 0.001 ? delta / maxC : 0
+            if sat >= 0.25 && maxC >= 0.15 && delta > 0.001 {
+                let hueDeg: Double
+                if maxC == c.0 {
+                    hueDeg = 60.0 * (((c.1 - c.2) / delta).truncatingRemainder(dividingBy: 6.0))
+                } else if maxC == c.1 {
+                    hueDeg = 60.0 * (((c.2 - c.0) / delta) + 2.0)
+                } else {
+                    hueDeg = 60.0 * (((c.0 - c.1) / delta) + 4.0)
+                }
+                let rad = ((hueDeg < 0 ? hueDeg + 360.0 : hueDeg) * .pi) / 180.0
+                hues.append(rad)
+            }
+        }
+        guard Double(hues.count) / Double(coreInk.count) >= 0.75 else {
+            return nil
+        }
+        let meanCos = hues.reduce(0.0) { $0 + cos($1) } / Double(hues.count)
+        let meanSin = hues.reduce(0.0) { $0 + sin($1) } / Double(hues.count)
+        let resultant = hypot(meanCos, meanSin)
+        guard resultant >= 0.88 else { return nil }
+
+        let m = coreInk.count / 2
+        return (coreInk.map(\.0).sorted()[m], coreInk.map(\.1).sorted()[m], coreInk.map(\.2).sorted()[m])
+    }
+
+    public static func sampleBlockSurfaceProfile(image: CGImage, normalizedRect: CGRect) -> (
+        startR: Double, startG: Double, startB: Double,
+        endR: Double, endG: Double, endB: Double,
+        isHorizontal: Bool, isDark: Bool, isComplex: Bool
+    ) {
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        guard w > 0, h > 0 else { return (0.98, 0.98, 0.98, 0.98, 0.98, 0.98, true, false, false) }
+        let minX = Int((normalizedRect.minX * w).rounded(.down)), maxX = Int((normalizedRect.maxX * w).rounded(.up))
+        let minY = Int((normalizedRect.minY * h).rounded(.down)), maxY = Int((normalizedRect.maxY * h).rounded(.up))
+        let topY = max(0, min(image.height - 1, minY - 4)), botY = max(0, min(image.height - 1, maxY + 4))
+        let leftX = max(0, min(image.width - 1, minX - 4)), rightX = max(0, min(image.width - 1, maxX + 4))
+        let spanX = max(1, maxX - minX), spanY = max(1, maxY - minY)
+
+        func sampleEdge(_ pts: [(Int, Int)]) -> [(Double, Double, Double)] {
+            pts.compactMap { px, py in
+                PixelColorSampler.sample(from: image, pixelX: px, pixelY: py).map { (Double($0.red) / 255, Double($0.green) / 255, Double($0.blue) / 255) }
+            }
+        }
+        func median(_ samples: [(Double, Double, Double)]) -> (r: Double, g: Double, b: Double)? {
+            guard !samples.isEmpty else { return nil }
+            let m = samples.count / 2
+            return (samples.map(\.0).sorted()[m], samples.map(\.1).sorted()[m], samples.map(\.2).sorted()[m])
+        }
+
+        let ys = (0...8).map { max(0, min(image.height - 1, minY + spanY * $0 / 8)) }
+        let xs = (0...8).map { max(0, min(image.width - 1, minX + spanX * $0 / 8)) }
+        let lS = sampleEdge(ys.map { (leftX, $0) }), rS = sampleEdge(ys.map { (rightX, $0) })
+        let tS = sampleEdge(xs.map { ($0, topY) }), bS = sampleEdge(xs.map { ($0, botY) })
+        let allSamples = lS + rS + tS + bS
+        let all = median(allSamples) ?? (0.98, 0.98, 0.98)
+        let left = median(lS) ?? all, right = median(rS) ?? all, top = median(tS) ?? all, bot = median(bS) ?? all
+
+        let hDiff = abs(left.r - right.r) + abs(left.g - right.g) + abs(left.b - right.b)
+        let vDiff = abs(top.r - bot.r) + abs(top.g - bot.g) + abs(top.b - bot.b)
+        let (start, end, horiz): ((r: Double, g: Double, b: Double), (r: Double, g: Double, b: Double), Bool) =
+            (hDiff > 0.03 || vDiff > 0.03) ? (hDiff >= vDiff ? (left, right, true) : (top, bot, false)) : (all, all, true)
+        let isDark = !PixelColorSampler.prefersDarkForeground(red: (start.r + end.r) * 0.5, green: (start.g + end.g) * 0.5, blue: (start.b + end.b) * 0.5)
+
+        let sortedByLum = allSamples.sorted {
+            PixelColorSampler.relativeLuminance(red: $0.0, green: $0.1, blue: $0.2)
+                < PixelColorSampler.relativeLuminance(red: $1.0, green: $1.1, blue: $1.2)
+        }
+        let trim = max(1, sortedByLum.count / 5)
+        let coreSamples = sortedByLum.count > trim * 2 ? Array(sortedByLum[trim..<(sortedByLum.count - trim)]) : sortedByLum
+        let lums = coreSamples.map { PixelColorSampler.relativeLuminance(red: $0.0, green: $0.1, blue: $0.2) }
+        let lumSpread = (lums.max() ?? 0) - (lums.min() ?? 0)
+        let rgbSpread = ((coreSamples.map(\.0).max() ?? 0) - (coreSamples.map(\.0).min() ?? 0))
+            + ((coreSamples.map(\.1).max() ?? 0) - (coreSamples.map(\.1).min() ?? 0))
+            + ((coreSamples.map(\.2).max() ?? 0) - (coreSamples.map(\.2).min() ?? 0))
+        let isComplex = lumSpread > 0.22 || rgbSpread > 0.38
+        return (start.r, start.g, start.b, end.r, end.g, end.b, horiz, isDark, isComplex)
+    }
+}
