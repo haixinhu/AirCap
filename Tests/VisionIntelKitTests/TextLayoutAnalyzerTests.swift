@@ -318,4 +318,205 @@ struct TextLayoutAnalyzerTests {
             #expect(rightBlocks.first?.lineCount == proseCount)
         }
     }
+
+    @Test
+    func realSidebarCardStripsIconArtifactsDetachesTrailingBadgesAndSeparatesEveryRow() {
+        let observations: [OCRTextObservation] = [
+            OCRTextObservation(
+                text: "Overview",
+                normalizedRect: CGRect(x: 0.103, y: 0.060, width: 0.157, height: 0.030),
+                tokens: [OCRTextToken(text: "Overview", normalizedRect: CGRect(x: 0.103, y: 0.060, width: 0.157, height: 0.030))],
+                confidence: 1.0
+            ),
+            OCRTextObservation(
+                text: "E Review",
+                normalizedRect: CGRect(x: 0.111, y: 0.127, width: 0.181, height: 0.031),
+                tokens: [
+                    OCRTextToken(text: "E", normalizedRect: CGRect(x: 0.111, y: 0.127, width: 0.025, height: 0.031)),
+                    OCRTextToken(text: "Review", normalizedRect: CGRect(x: 0.145, y: 0.127, width: 0.147, height: 0.031))
+                ],
+                confidence: 0.30
+            ),
+            OCRTextObservation(
+                text: "Files",
+                normalizedRect: CGRect(x: 0.145, y: 0.203, width: 0.103, height: 0.030),
+                tokens: [OCRTextToken(text: "Files", normalizedRect: CGRect(x: 0.145, y: 0.203, width: 0.103, height: 0.030))],
+                confidence: 0.50
+            ),
+            OCRTextObservation(
+                text: "四 Terminal",
+                normalizedRect: CGRect(x: 0.109, y: 0.279, width: 0.212, height: 0.030),
+                tokens: [
+                    OCRTextToken(text: "四", normalizedRect: CGRect(x: 0.109, y: 0.279, width: 0.026, height: 0.030)),
+                    OCRTextToken(text: "Terminal", normalizedRect: CGRect(x: 0.145, y: 0.279, width: 0.176, height: 0.030))
+                ],
+                confidence: 0.30
+            ),
+            OCRTextObservation(
+                text: "④ Browser",
+                normalizedRect: CGRect(x: 0.106, y: 0.353, width: 0.209, height: 0.035),
+                tokens: [
+                    OCRTextToken(text: "④", normalizedRect: CGRect(x: 0.106, y: 0.353, width: 0.028, height: 0.035)),
+                    OCRTextToken(text: "Browser", normalizedRect: CGRect(x: 0.145, y: 0.353, width: 0.170, height: 0.035))
+                ],
+                confidence: 0.30
+            ),
+            OCRTextObservation(
+                text: "★ Plugins",
+                normalizedRect: CGRect(x: 0.105, y: 0.429, width: 0.191, height: 0.039),
+                tokens: [
+                    OCRTextToken(text: "★", normalizedRect: CGRect(x: 0.105, y: 0.429, width: 0.028, height: 0.039)),
+                    OCRTextToken(text: "Plugins", normalizedRect: CGRect(x: 0.145, y: 0.429, width: 0.151, height: 0.039))
+                ],
+                confidence: 0.30
+            ),
+            OCRTextObservation(
+                text: "Subagents 25",
+                normalizedRect: CGRect(x: 0.100, y: 0.516, width: 0.243, height: 0.037),
+                tokens: [
+                    OCRTextToken(text: "Subagents", normalizedRect: CGRect(x: 0.100, y: 0.516, width: 0.165, height: 0.037)),
+                    OCRTextToken(text: "25", normalizedRect: CGRect(x: 0.305, y: 0.516, width: 0.038, height: 0.037))
+                ],
+                confidence: 0.50
+            ),
+            OCRTextObservation(
+                text: "Background Tasks50",
+                normalizedRect: CGRect(x: 0.097, y: 0.591, width: 0.368, height: 0.040),
+                tokens: [
+                    OCRTextToken(text: "Background", normalizedRect: CGRect(x: 0.097, y: 0.591, width: 0.180, height: 0.040)),
+                    OCRTextToken(text: "Tasks", normalizedRect: CGRect(x: 0.285, y: 0.591, width: 0.095, height: 0.040)),
+                    OCRTextToken(text: "50", normalizedRect: CGRect(x: 0.420, y: 0.591, width: 0.045, height: 0.040))
+                ],
+                confidence: 0.50
+            ),
+            OCRTextObservation(
+                text: "Artifacts3",
+                normalizedRect: CGRect(x: 0.103, y: 0.669, width: 0.193, height: 0.032),
+                tokens: [
+                    OCRTextToken(text: "Artifacts", normalizedRect: CGRect(x: 0.103, y: 0.669, width: 0.130, height: 0.032)),
+                    OCRTextToken(text: "3", normalizedRect: CGRect(x: 0.266, y: 0.669, width: 0.030, height: 0.032))
+                ],
+                confidence: 0.50
+            ),
+            OCRTextObservation(
+                text: "口 Walkthrough",
+                normalizedRect: CGRect(x: 0.100, y: 0.731, width: 0.296, height: 0.043),
+                tokens: [
+                    OCRTextToken(text: "口", normalizedRect: CGRect(x: 0.100, y: 0.731, width: 0.030, height: 0.043)),
+                    OCRTextToken(text: "Walkthrough", normalizedRect: CGRect(x: 0.145, y: 0.731, width: 0.251, height: 0.043))
+                ],
+                confidence: 0.50
+            ),
+            OCRTextObservation(
+                text: "目 Implementation Plan",
+                normalizedRect: CGRect(x: 0.109, y: 0.808, width: 0.426, height: 0.039),
+                tokens: [
+                    OCRTextToken(text: "目", normalizedRect: CGRect(x: 0.109, y: 0.808, width: 0.026, height: 0.039)),
+                    OCRTextToken(text: "Implementation", normalizedRect: CGRect(x: 0.145, y: 0.808, width: 0.290, height: 0.039)),
+                    OCRTextToken(text: "Plan", normalizedRect: CGRect(x: 0.445, y: 0.808, width: 0.090, height: 0.039))
+                ],
+                confidence: 0.50
+            ),
+            OCRTextObservation(
+                text: "自 Learning Proposal",
+                normalizedRect: CGRect(x: 0.108, y: 0.883, width: 0.383, height: 0.046),
+                tokens: [
+                    OCRTextToken(text: "自", normalizedRect: CGRect(x: 0.108, y: 0.883, width: 0.027, height: 0.046)),
+                    OCRTextToken(text: "Learning", normalizedRect: CGRect(x: 0.145, y: 0.883, width: 0.175, height: 0.046)),
+                    OCRTextToken(text: "Proposal", normalizedRect: CGRect(x: 0.330, y: 0.883, width: 0.161, height: 0.046))
+                ],
+                confidence: 0.50
+            )
+        ]
+
+        let layout = TextLayoutAnalyzer.analyze(observations: observations)
+        #expect(layout.blocks.count == 12)
+        #expect(layout.blocks.map(\.sourceText) == [
+            "Overview", "Review", "Files", "Terminal", "Browser", "Plugins",
+            "Subagents", "Background Tasks", "Artifacts",
+            "Walkthrough", "Implementation Plan", "Learning Proposal"
+        ])
+
+        for idx in [1, 3, 4, 5, 9, 10, 11] {
+            #expect(layout.blocks[idx].normalizedRect.minX >= 0.14, "Icon region should not be included for \(layout.blocks[idx].sourceText)")
+        }
+        #expect(layout.blocks[6].normalizedRect.maxX <= 0.27)
+        #expect(layout.blocks[7].normalizedRect.maxX <= 0.39)
+        #expect(layout.blocks[8].normalizedRect.maxX <= 0.24)
+
+        let legitimate = [
+            OCRTextObservation(text: "X 坐标", normalizedRect: CGRect(x: 0.1, y: 0.05, width: 0.2, height: 0.025), confidence: 0.98),
+            OCRTextObservation(text: "C 语言", normalizedRect: CGRect(x: 0.1, y: 0.16, width: 0.2, height: 0.025), confidence: 0.98),
+            OCRTextObservation(text: "Z 序", normalizedRect: CGRect(x: 0.1, y: 0.27, width: 0.2, height: 0.025), confidence: 0.98),
+            OCRTextObservation(text: "I am ready", normalizedRect: CGRect(x: 0.1, y: 0.38, width: 0.2, height: 0.025), confidence: 0.98),
+            OCRTextObservation(text: "A guide", normalizedRect: CGRect(x: 0.1, y: 0.49, width: 0.2, height: 0.025), confidence: 0.98),
+            OCRTextObservation(text: "Step 3", normalizedRect: CGRect(x: 0.1, y: 0.60, width: 0.15, height: 0.025),
+                               tokens: [
+                                   OCRTextToken(text: "Step", normalizedRect: CGRect(x: 0.1, y: 0.60, width: 0.08, height: 0.025)),
+                                   OCRTextToken(text: "3", normalizedRect: CGRect(x: 0.185, y: 0.60, width: 0.025, height: 0.025))
+                               ],
+                               confidence: 0.95),
+            OCRTextObservation(text: "PrismShot OCR 真实识别测试 12345", normalizedRect: CGRect(x: 0.1, y: 0.71, width: 0.5, height: 0.025), confidence: 0.98)
+        ]
+        let legitLayout = TextLayoutAnalyzer.analyze(observations: legitimate)
+        #expect(legitLayout.blocks.map(\.sourceText) == [
+            "X 坐标", "C 语言", "Z 序", "I am ready", "A guide", "Step 3", "PrismShot OCR 真实识别测试 12345"
+        ])
+
+        let subranges = OCRService.tokenSubranges(in: "Background Tasks50")
+        #expect(subranges.map { String("Background Tasks50"[$0]) } == ["Background", "Tasks", "50"])
+    }
+
+    @Test
+    func property_layoutClusteringIsInvariantToHorizontalCropPadding() {
+        var rng = LayoutSplitMix64(seed: 0xC409_0010)
+        let menuItems = [
+            "Overview", "Review", "Files", "Terminal", "Browser", "Plugins",
+            "Subagents", "Background Tasks", "Artifacts",
+            "Walkthrough", "Implementation Plan", "Learning Proposal"
+        ]
+        let proseLines = [
+            "Automatic layout analysis aligns every column cleanly without",
+            "splitting wrapped sentences across narrow sidebars while keeping",
+            "adjacent buttons and shortcut badges strictly separated."
+        ]
+
+        for _ in 0..<60 {
+            let scaleX = rng.nextDouble(in: 0.28...1.0)
+            let offsetX = rng.nextDouble(in: 0.0...(1.0 - scaleX) * 0.5)
+            let scaleY = rng.nextDouble(in: 0.35...1.0)
+            let offsetY = rng.nextDouble(in: 0.0...(1.0 - scaleY) * 0.5)
+
+            func project(_ r: CGRect) -> CGRect {
+                CGRect(
+                    x: offsetX + r.minX * scaleX,
+                    y: offsetY + r.minY * scaleY,
+                    width: r.width * scaleX,
+                    height: r.height * scaleY
+                )
+            }
+
+            let menuObs = menuItems.enumerated().map { idx, text in
+                let w = min(0.42, 0.10 + Double(text.count) * 0.016)
+                return OCRTextObservation(
+                    text: text,
+                    normalizedRect: project(CGRect(x: 0.10, y: 0.05 + Double(idx) * 0.075, width: w, height: 0.035))
+                )
+            }
+            let menuLayout = TextLayoutAnalyzer.analyze(observations: menuObs)
+            #expect(menuLayout.blocks.count == menuItems.count)
+            #expect(menuLayout.blocks.allSatisfy { $0.lineCount == 1 })
+
+            let proseObs = proseLines.enumerated().map { idx, text in
+                let w = idx == 2 ? 0.42 : 0.78
+                return OCRTextObservation(
+                    text: text,
+                    normalizedRect: project(CGRect(x: 0.08, y: 0.10 + Double(idx) * 0.052, width: w, height: 0.030))
+                )
+            }
+            let proseLayout = TextLayoutAnalyzer.analyze(observations: proseObs)
+            #expect(proseLayout.blocks.count == 1)
+            #expect(proseLayout.blocks.first?.lineCount == 3)
+        }
+    }
 }

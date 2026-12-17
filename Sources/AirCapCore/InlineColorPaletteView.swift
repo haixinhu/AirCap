@@ -2,56 +2,13 @@ import AppKit
 import CoreFoundationKit
 import SwiftUI
 
-public enum IPhoneColorGridPalette {
-    public static let columnCount = 12
-    public static let rowCount = 10
-
-    public static let rows: [[Color]] = {
-        let grayRow: [Color] = (0..<columnCount).map { col in
-            let v = 1.0 - Double(col) / Double(columnCount - 1)
-            return Color(.sRGB, red: v, green: v, blue: v, opacity: 1.0)
-        }
-
-        let hueColumns: [Double] = [
-            0.55, 0.62, 0.72, 0.80, 0.90, 0.99,
-            0.05, 0.10, 0.15, 0.22, 0.34, 0.47
-        ]
-
-        let shadeRows: [[Color]] = (0..<(rowCount - 1)).map { rowIdx in
-            let t = Double(rowIdx) / Double(rowCount - 2)
-            let saturation: Double
-            let brightness: Double
-            if t < 0.45 {
-                let k = t / 0.45
-                saturation = 0.25 + k * 0.72
-                brightness = 0.98 - k * 0.04
-            } else {
-                let k = (t - 0.45) / 0.55
-                saturation = 0.97 - k * 0.08
-                brightness = 0.94 - k * 0.62
-            }
-            return hueColumns.map { hue in
-                Color(hue: hue, saturation: saturation, brightness: brightness)
-            }
-        }
-
-        return [grayRow] + shadeRows
-    }()
-}
-
 struct IPhoneStyleColorPickerView: View {
-    enum Mode: String, CaseIterable {
-        case grid = "网格"
-        case spectrum = "光谱"
-    }
-
     @Binding var selectedColor: Color
     var minBrightness: Double = 0.0
     var maxBrightness: Double = 1.0
     var onHexFocusChange: ((Bool) -> Void)? = nil
     var onUpdate: (_ isEditing: Bool) -> Void
 
-    @State private var mode: Mode = .grid
     @State private var hue = 0.0
     @State private var saturation = 0.85
     @State private var brightness = 0.92
@@ -65,13 +22,7 @@ struct IPhoneStyleColorPickerView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            modeSwitcher
-
-            if mode == .grid {
-                gridPaletteView
-            } else {
-                spectrumPaletteView
-            }
+            spectrumPaletteView
 
             HStack(spacing: 8) {
                 Circle()
@@ -134,71 +85,6 @@ struct IPhoneStyleColorPickerView: View {
             syncFromSelected()
             hexText = hexString
         }
-    }
-
-    private var modeSwitcher: some View {
-        HStack(spacing: 4) {
-            ForEach(Mode.allCases, id: \.self) { item in
-                let isSelected = (mode == item)
-                Button {
-                    mode = item
-                } label: {
-                    Text(item.rawValue)
-                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? .primary : .secondary)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 24)
-                        .background {
-                            if isSelected {
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color.primary.opacity(0.12))
-                            }
-                        }
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
-            }
-        }
-        .padding(3)
-        .frame(width: panelWidth)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-    }
-
-    private var gridPaletteView: some View {
-        VStack(spacing: 0) {
-            ForEach(0..<IPhoneColorGridPalette.rows.count, id: \.self) { rowIdx in
-                HStack(spacing: 0) {
-                    ForEach(0..<IPhoneColorGridPalette.rows[rowIdx].count, id: \.self) { colIdx in
-                        let swatch = IPhoneColorGridPalette.rows[rowIdx][colIdx]
-                        let isSelected = isColorClose(swatch, selectedColor)
-                        Button {
-                            selectGridColor(swatch)
-                        } label: {
-                            Rectangle()
-                                .fill(swatch)
-                                .frame(width: panelWidth / CGFloat(IPhoneColorGridPalette.columnCount), height: 15)
-                                .overlay {
-                                    if isSelected {
-                                        RoundedRectangle(cornerRadius: 2)
-                                            .strokeBorder(Color.white, lineWidth: 1.8)
-                                            .shadow(color: .black.opacity(0.45), radius: 1)
-                                    }
-                                }
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("网格色块 \(rowIdx + 1) 行 \(colIdx + 1) 列")
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    }
-                }
-            }
-        }
-        .frame(width: panelWidth)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
-        )
     }
 
     private var spectrumPaletteView: some View {
@@ -321,14 +207,6 @@ struct IPhoneStyleColorPickerView: View {
         ).hexString
     }
 
-    private func selectGridColor(_ swatch: Color) {
-        isHexFieldFocused = false
-        syncFromNSColor(NSColor(swatch).usingColorSpace(.sRGB) ?? .red)
-        selectedColor = swatch
-        hexText = hexString
-        onUpdate(false)
-    }
-
     private func sampleColorFromScreen() {
         let sampler = NSColorSampler()
         sampler.show { picked in
@@ -411,14 +289,6 @@ struct IPhoneStyleColorPickerView: View {
         saturation = s.isFinite ? Double(s) : 0.85
         brightness = min(maxBrightness, max(minBrightness, b.isFinite ? Double(b) : 0.92))
     }
-
-    private func isColorClose(_ a: Color, _ b: Color) -> Bool {
-        let ca = NSColor(a).usingColorSpace(.sRGB) ?? .clear
-        let cb = NSColor(b).usingColorSpace(.sRGB) ?? .clear
-        return abs(ca.redComponent - cb.redComponent) < 0.04
-            && abs(ca.greenComponent - cb.greenComponent) < 0.04
-            && abs(ca.blueComponent - cb.blueComponent) < 0.04
-    }
 }
 
 struct InlineAnnotationColorPicker: View {
@@ -444,11 +314,11 @@ struct InlineAnnotationColorPicker: View {
     ]
 
     static let highlighterPresets: [PresetColor] = [
-        PresetColor(name: "荧光黄", color: Color(.sRGB, red: 1.0, green: 0.902, blue: 0.0, opacity: 1)),
-        PresetColor(name: "薄荷绿", color: Color(.sRGB, red: 0.388, green: 0.922, blue: 0.541, opacity: 1)),
-        PresetColor(name: "樱花粉", color: Color(.sRGB, red: 1.0, green: 0.490, blue: 0.710, opacity: 1)),
-        PresetColor(name: "天青蓝", color: Color(.sRGB, red: 0.310, green: 0.808, blue: 1.0, opacity: 1)),
-        PresetColor(name: "蜜桃橙", color: Color(.sRGB, red: 1.0, green: 0.678, blue: 0.251, opacity: 1))
+        PresetColor(name: "柠檬黄", color: Color(.sRGB, red: 1.000, green: 0.945, blue: 0.463, opacity: 1)),
+        PresetColor(name: "青草绿", color: Color(.sRGB, red: 0.698, green: 0.949, blue: 0.733, opacity: 1)),
+        PresetColor(name: "天青蓝", color: Color(.sRGB, red: 0.647, green: 0.847, blue: 1.000, opacity: 1)),
+        PresetColor(name: "蔷薇粉", color: Color(.sRGB, red: 0.988, green: 0.761, blue: 0.843, opacity: 1)),
+        PresetColor(name: "薰衣草紫", color: Color(.sRGB, red: 0.816, green: 0.749, blue: 1.000, opacity: 1))
     ]
 
     var body: some View {

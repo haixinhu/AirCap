@@ -52,23 +52,41 @@ func property10_pinnedImageStateBoundsConservation() {
     }
 }
 
-// Property 18 (Pinned): LiveText & Translation mutual exclusion across random toggles (Counterexample H)
+// Property 18 (Pinned): Minimal sticky-image invariants — always movable, single-Esc close, and dynamic minimal menu
 @Test @MainActor
-func property18_pinnedPanelModeMutualExclusion() throws {
+func property18_pinnedPanelMinimalStickyInvariantsAndDynamicMenu() throws {
     let ctx = try #require(CGContext(data: nil, width: 140, height: 90, bitsPerComponent: 8, bytesPerRow: 560, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
     let img = try #require(ctx.makeImage())
-    let panel = PinnedImagePanel(image: img, scale: 1)
-    var rng = PinnedSplitMix64(seed: 0x91CC_0018)
+    let manager = PinnedWindowManager()
+    manager.onOpenInEditor = { _, _ in }
+    defer { manager.closeAll() }
 
-    for _ in 0..<60 {
-        switch rng.nextInt(in: 0...2) {
-        case 0: panel.toggleLiveText()
-        case 1: panel.toggleTranslation()
+    let panel = manager.present(image: img, scale: 1)
+    #expect(panel.contentView?.mouseDownCanMoveWindow == true)
+
+    let defaultMenu = try #require(panel.contentView?.menu(for: NSEvent()))
+    #expect(!defaultMenu.items.contains(where: { $0.title == "还原 100%" }))
+    #expect(!defaultMenu.items.contains(where: { $0.title == "关闭全部" }))
+    #expect(defaultMenu.items.filter { !$0.isSeparatorItem }.map(\.title) == ["复制图片", "保存图片…", "标注…", "关闭"])
+
+    var rng = PinnedSplitMix64(seed: 0x91CC_0018)
+    for _ in 0..<40 {
+        switch rng.nextInt(in: 0...3) {
+        case 0: panel.applyScrollZoom(delta: rng.nextDouble(in: -4...4))
+        case 1: panel.applyOpacityKey(rng.nextInt(in: 1...9))
+        case 2: panel.resetZoom()
         default: panel.resetOpacity()
         }
-        #expect(!(panel.isLiveTextActive && panel.isTranslationActive))
-        if panel.isLiveTextActive { #expect(panel.contentView?.mouseDownCanMoveWindow == false) }
-        else { #expect(panel.contentView?.mouseDownCanMoveWindow == true) }
+        #expect(panel.contentView?.mouseDownCanMoveWindow == true)
+        let menu = try #require(panel.contentView?.menu(for: NSEvent()))
+        let isModified = abs(panel.state.zoom - 1.0) > 0.01 || panel.state.opacity < 0.99
+        #expect(menu.items.contains(where: { $0.title == "还原 100%" }) == isModified)
     }
-    panel.close()
+
+    let second = manager.present(image: img, scale: 1)
+    let multiMenu = try #require(second.contentView?.menu(for: NSEvent()))
+    #expect(multiMenu.items.contains(where: { $0.title == "关闭全部" }))
+
+    panel.cancelOperation(nil)
+    #expect(!panel.isVisible)
 }

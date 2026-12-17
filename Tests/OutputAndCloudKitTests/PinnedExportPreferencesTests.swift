@@ -66,7 +66,6 @@ struct PinnedExportPreferencesTests {
 
         #expect(panel.lastActionErrorMessage?.contains("保存失败") == true)
         #expect(panel.lastActionErrorMessage?.contains("无法合成图像") == true)
-        #expect(panel.intelligenceStore.errorMessage?.contains("保存失败") == true)
         let content = try #require(panel.contentView as? PinnedImageContentView)
         #expect(content.actionFeedbackTitle == "保存失败")
     }

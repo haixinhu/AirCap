@@ -1,10 +1,13 @@
 import AppKit
 import AnnotationEditorKit
-import CaptureKitEngine
+@testable import CaptureKitEngine
+import CoreFoundationKit
 import CoreGraphics
+import os
 import OutputAndCloudKit
 import SwiftUI
 import Testing
+@testable import TranslationKit
 @testable import VisionIntelKit
 @testable import AirCapCore
 
@@ -33,7 +36,7 @@ private func makeSyntheticImage(width: Int, height: Int) throws -> CGImage {
 @Suite(.serialized)
 struct IntelligenceExitAndWorkflowTests {
     @Test
-    func pinnedPanelExitsTranslationAndLiveTextOnEscapeAndCommandW() throws {
+    func pinnedPanelClosesOnEscapeAndCommandW() throws {
         NSApplication.shared.setActivationPolicy(.accessory)
         let manager = PinnedWindowManager()
         defer { manager.closeAll() }
@@ -52,16 +55,14 @@ struct IntelligenceExitAndWorkflowTests {
             keyCode: 53
         ))
 
-        let livePanel = manager.present(image: image, scale: 1, mode: .liveText)
+        let panel1 = manager.present(image: image, scale: 1)
         #expect(manager.panelCount == 1)
-        #expect(livePanel.isLiveTextActive)
-        #expect(livePanel.performKeyEquivalent(with: escEvent))
+        #expect(panel1.performKeyEquivalent(with: escEvent))
         #expect(manager.panelCount == 0)
 
-        let transPanel = manager.present(image: image, scale: 1, mode: .translation)
+        let panel2 = manager.present(image: image, scale: 1)
         #expect(manager.panelCount == 1)
-        #expect(transPanel.isTranslationActive)
-        transPanel.cancelOperation(nil)
+        panel2.cancelOperation(nil)
         #expect(manager.panelCount == 0)
     }
 
@@ -72,7 +73,7 @@ struct IntelligenceExitAndWorkflowTests {
         defer { manager.closeAll() }
 
         let narrowImage = try makeSyntheticImage(width: 180, height: 24)
-        let panel = manager.present(image: narrowImage, scale: 1, mode: .liveText)
+        let panel = manager.present(image: narrowImage, scale: 1)
         #expect(manager.panelCount == 1)
         panel.cancelOperation(nil)
         #expect(manager.panelCount == 0)
@@ -158,19 +159,36 @@ struct IntelligenceExitAndWorkflowTests {
     }
 
     @Test
-    func iPhoneColorGridPaletteHasComplete10x12ValidSRGBMatrix() {
-        #expect(IPhoneColorGridPalette.rows.count == 10)
-        for row in IPhoneColorGridPalette.rows {
-            #expect(row.count == 12)
-            for swatch in row {
-                let srgb = NSColor(swatch).usingColorSpace(.sRGB)
-                #expect(srgb != nil)
-                if let srgb {
-                    #expect(srgb.redComponent >= 0 && srgb.redComponent <= 1)
-                    #expect(srgb.greenComponent >= 0 && srgb.greenComponent <= 1)
-                    #expect(srgb.blueComponent >= 0 && srgb.blueComponent <= 1)
-                }
+    func highlighterEditorialPresetsAndDefaultColorMaintainWCAGAAAContrast() {
+        let presets = InlineAnnotationColorPicker.highlighterPresets
+        #expect(presets.count == 5)
+
+        let white = (r: 1.0, g: 1.0, b: 1.0)
+        let alpha = 0.78
+        let blackLum = PixelColorSampler.relativeLuminance(red: 0, green: 0, blue: 0)
+        for preset in presets {
+            let srgb = NSColor(preset.color).usingColorSpace(.sRGB)
+            #expect(srgb != nil)
+            if let srgb {
+                let compR = white.r * (1.0 - alpha + alpha * Double(srgb.redComponent))
+                let compG = white.g * (1.0 - alpha + alpha * Double(srgb.greenComponent))
+                let compB = white.b * (1.0 - alpha + alpha * Double(srgb.blueComponent))
+                let bgLum = PixelColorSampler.relativeLuminance(red: compR, green: compG, blue: compB)
+                let contrast = (max(bgLum, blackLum) + 0.05) / (min(bgLum, blackLum) + 0.05)
+                #expect(contrast >= 10.0)
             }
+        }
+
+        let image = try! makeSyntheticImage(width: 120, height: 80)
+        let store = EditorStore(document: AnnotationDocument(image: image, scale: 1))
+        store.selectTool(.highlighter)
+        let selected = NSColor(store.color).usingColorSpace(.sRGB)
+        let firstPreset = NSColor(presets[0].color).usingColorSpace(.sRGB)
+        #expect(selected != nil && firstPreset != nil)
+        if let selected, let firstPreset {
+            #expect(abs(selected.redComponent - firstPreset.redComponent) < 0.01)
+            #expect(abs(selected.greenComponent - firstPreset.greenComponent) < 0.01)
+            #expect(abs(selected.blueComponent - firstPreset.blueComponent) < 0.01)
         }
     }
 
@@ -273,5 +291,81 @@ struct IntelligenceExitAndWorkflowTests {
         #expect(!CaptureSessionController.shouldShowLoupe(isAnnotating: false, isQuickTranslating: true, isWindowMode: false))
         #expect(!CaptureSessionController.shouldShowLoupe(isAnnotating: true, isQuickTranslating: false, isWindowMode: false))
         #expect(!CaptureSessionController.shouldShowLoupe(isAnnotating: false, isQuickTranslating: false, isWindowMode: true))
+    }
+
+    @Test
+    func inlineTranslationPreservesBlocksOnDeliveryAndClearsOnCancel() async throws {
+        let image = try makeSyntheticImage(width: 240, height: 120)
+        let editor = EditorStore(document: AnnotationDocument(image: image, scale: 1))
+        let sampleBlock = TranslatedTextBlock(
+            sourceText: "Overview",
+            translatedText: "概览",
+            normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.3, height: 0.15),
+            lineCount: 1,
+            backgroundRed: 1,
+            backgroundGreen: 1,
+            backgroundBlue: 1,
+            isDarkBackground: false
+        )
+        editor.setTranslationActive(true)
+        editor.translationStore.blocks = [sampleBlock]
+
+        let view = AreaSelectionView(
+            snapshot: DisplaySnapshot(displayID: 1, cgFrame: ScreenRect(x: 0, y: 0, width: 240, height: 120), scale: 1, image: image, elapsed: .zero),
+            mode: .interactiveArea
+        )
+        view.beginInlineAnnotation(captured: CapturedImage(image: image, scale: 1, displayID: nil, sourceName: "区域", elapsed: nil), rect: NSRect(x: 0, y: 0, width: 240, height: 120))
+        view.setEditorForTesting(editor)
+        view.teardownInlineAnnotation(preserveTranslation: true)
+        #expect(editor.translationStore.blocks == [sampleBlock])
+
+        let cancelEditor = EditorStore(document: AnnotationDocument(image: image, scale: 1))
+        cancelEditor.setTranslationActive(true)
+        cancelEditor.translationStore.blocks = [sampleBlock]
+        let cancelView = AreaSelectionView(
+            snapshot: DisplaySnapshot(displayID: 1, cgFrame: ScreenRect(x: 0, y: 0, width: 240, height: 120), scale: 1, image: image, elapsed: .zero),
+            mode: .interactiveArea
+        )
+        cancelView.beginInlineAnnotation(captured: CapturedImage(image: image, scale: 1, displayID: nil, sourceName: "区域", elapsed: nil), rect: NSRect(x: 0, y: 0, width: 240, height: 120))
+        cancelView.setEditorForTesting(cancelEditor)
+        cancelView.teardownInlineAnnotation(preserveTranslation: false)
+        #expect(cancelEditor.translationStore.blocks.isEmpty)
+    }
+
+    @Test
+    func unifiedTranslationPipelineProducesIdenticalBlocksForQuickAndEditorPaths() async throws {
+        let image = try makeSyntheticImage(width: 240, height: 120)
+        TranslationService.clearCache()
+        OCRService.clearCache()
+        defer {
+            TranslationService.clearCache()
+            OCRService.clearCache()
+        }
+
+        let obs = [
+            OCRTextObservation(text: "Overview", normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.25, height: 0.08), confidence: 0.99),
+            OCRTextObservation(text: "Files", normalizedRect: CGRect(x: 0.1, y: 0.25, width: 0.18, height: 0.08), confidence: 0.99)
+        ]
+
+        let pipelineOut = try await OCRService.$accurateRecognizeOverride.withValue({ _ in obs }) {
+            try await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
+                texts.map { "译:\($0)" }
+            }) {
+                try await TranslationOverlayRenderer.translateImageBlocks(image: image, direction: .automatic)
+            }
+        }
+
+        let intelStore = ImageIntelligenceStore()
+        await OCRService.$accurateRecognizeOverride.withValue({ _ in obs }) {
+            await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
+                texts.map { "译:\($0)" }
+            }) {
+                await intelStore.translateImage(image, force: true)
+            }
+        }
+
+        #expect(pipelineOut.blocks.map(\.sourceText) == intelStore.blocks.map(\.sourceText))
+        #expect(pipelineOut.blocks.map(\.translatedText) == intelStore.blocks.map(\.translatedText))
+        #expect(pipelineOut.translatedText == intelStore.translatedText)
     }
 }

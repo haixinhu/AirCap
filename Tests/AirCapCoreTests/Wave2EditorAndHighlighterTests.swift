@@ -490,4 +490,58 @@ extension UIInvariantTests {
             }
         }
     }
+
+    @Test
+    func property_sameColorSnappedHighlightersAutoUnionWithoutDuplicates() throws {
+        let base = try makeWave2Image(width: 480, height: 240, red: 0.95)
+        var rng = Wave2SplitMix64(seed: 0x1D07_0002)
+
+        let engine = CanvasInteractionEngine(
+            supportsCropAndEffects: true,
+            docToView: { NSPoint(x: $0.x, y: 240 - $0.y) },
+            docRectToView: { NSRect(x: $0.minX, y: 240 - $0.maxY, width: $0.width, height: $0.height) },
+            zoomProvider: { 1.0 }
+        )
+
+        for _ in 0..<24 {
+            let store = EditorStore(document: AnnotationDocument(image: base, scale: 1))
+            let y = rng.nextDouble(in: 40...180)
+            let tokens = [
+                CGRect(x: 40, y: y, width: 70, height: 18),
+                CGRect(x: 118, y: y, width: 80, height: 18),
+                CGRect(x: 206, y: y, width: 90, height: 18)
+            ]
+            store.setDetectedTextLinesForTesting([
+                TextLineLayout(rect: CGRect(x: 40, y: y, width: 256, height: 18), columnIndex: 0, tokens: tokens)
+            ])
+            store.selectTool(.highlighter)
+
+            let midY = y + 9
+            engine.begin(at: CGPoint(x: 50, y: midY), in: store) { _ in }
+            engine.update(to: CGPoint(x: 150, y: midY), square: false, in: store)
+            engine.finish(in: store, isInlineTextActive: false)
+            #expect(store.document.annotations.count == 1)
+
+            // Second same-color overlapping stroke extends existing highlight without creating duplicate
+            engine.begin(at: CGPoint(x: 130, y: midY), in: store) { _ in }
+            engine.update(to: CGPoint(x: 270, y: midY), square: false, in: store)
+            engine.finish(in: store, isInlineTextActive: false)
+            #expect(store.document.annotations.count == 1)
+            let mergedRects = store.document.annotations[0].highlightRects
+            #expect(mergedRects.count == 1)
+            #expect(mergedRects[0].minX <= 41 && mergedRects[0].maxX >= 295)
+
+            // Undo restores previous single highlight cleanly
+            store.undo()
+            #expect(store.document.annotations.count == 1)
+            #expect(store.document.annotations[0].highlightRects[0].maxX < 210)
+
+            // Distinct color creates a separate second annotation
+            store.color = Color(.sRGB, red: 0.988, green: 0.761, blue: 0.843, opacity: 1)
+            engine.begin(at: CGPoint(x: 50, y: midY), in: store) { _ in }
+            engine.update(to: CGPoint(x: 150, y: midY), square: false, in: store)
+            engine.finish(in: store, isInlineTextActive: false)
+            #expect(store.document.annotations.count == 2)
+        }
+    }
 }

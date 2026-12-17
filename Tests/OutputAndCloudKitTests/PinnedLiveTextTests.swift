@@ -7,7 +7,7 @@ import VisionIntelKit
 @testable import OutputAndCloudKit
 
 @Test @MainActor
-func pinnedPanelTogglesLiveTextAndWindowDragState() throws {
+func pinnedPanelKeepsWindowDragAndClosesOnEscapeOrDoubleClick() throws {
     let ctx = try #require(CGContext(
         data: nil,
         width: 160,
@@ -20,17 +20,9 @@ func pinnedPanelTogglesLiveTextAndWindowDragState() throws {
     let image = try #require(ctx.makeImage())
 
     let panel = PinnedImagePanel(image: image, scale: 1)
-    #expect(!panel.isLiveTextActive)
     #expect(panel.contentView?.mouseDownCanMoveWindow == true)
-
-    panel.toggleLiveText()
-    #expect(panel.isLiveTextActive)
-    #expect(panel.contentView?.mouseDownCanMoveWindow == false)
-
-    panel.toggleLiveText()
-    #expect(!panel.isLiveTextActive)
-    #expect(panel.contentView?.mouseDownCanMoveWindow == true)
-    panel.close()
+    panel.cancelOperation(nil)
+    #expect(!panel.isVisible)
 }
 
 @Test @MainActor
@@ -53,9 +45,9 @@ func pinnedPanelClosesWhenHandingOffToEditor() async throws {
     #expect(manager.panelCount == 1)
     #expect(panel.isVisible)
 
-    // Invoke menu action "在编辑器中标注" -> opens editor and closes the pinned panel
+    // Invoke menu action "标注…" -> opens editor and closes the pinned panel
     let menu = try #require(panel.contentView?.menu(for: NSEvent()))
-    let editItem = try #require(menu.items.first(where: { $0.title == "在编辑器中标注" }))
+    let editItem = try #require(menu.items.first(where: { $0.title == "标注…" }))
     _ = editItem.target?.perform(editItem.action, with: editItem)
 
     for _ in 0..<100 where !handedOff {
@@ -127,7 +119,7 @@ func pinnedPanelAnchorsInPlaceForNormalSelectionsAndScalesOversized() throws {
     ))
     let smallImg = try #require(smallCtx.makeImage())
     let anchor = NSRect(x: sv.minX + 120, y: sv.minY + 140, width: 200, height: 140)
-    let panel = PinnedImagePanel(image: smallImg, scale: 1, anchorRect: anchor, mode: .standard)
+    let panel = PinnedImagePanel(image: smallImg, scale: 1, anchorRect: anchor)
     #expect(abs(panel.frame.origin.x - anchor.origin.x) < 1.0)
     #expect(abs(panel.frame.origin.y - anchor.origin.y) < 1.0)
     #expect(abs(panel.frame.width - 200) < 1.0)
@@ -139,7 +131,7 @@ func pinnedPanelAnchorsInPlaceForNormalSelectionsAndScalesOversized() throws {
         space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
     ))
     let hugeImg = try #require(hugeCtx.makeImage())
-    let hugePanel = PinnedImagePanel(image: hugeImg, scale: 1, anchorRect: sv, mode: .standard)
+    let hugePanel = PinnedImagePanel(image: hugeImg, scale: 1, anchorRect: sv)
     #expect(hugePanel.frame.width <= sv.width * 0.93)
     #expect(hugePanel.frame.height <= sv.height * 0.91)
     hugePanel.close()
@@ -336,44 +328,6 @@ func translationInspectorPlacesOutsideSmallPinnedWindowWithoutClipping() {
 }
 
 @Test @MainActor
-func pinnedTranslationCopyCompositesOffMainActor() async throws {
-    let context = try #require(CGContext(
-        data: nil,
-        width: 160,
-        height: 100,
-        bitsPerComponent: 8,
-        bytesPerRow: 160 * 4,
-        space: CGColorSpaceCreateDeviceRGB(),
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-    ))
-    let image = try #require(context.makeImage())
-    let panel = PinnedImagePanel(image: image, scale: 1)
-    defer { panel.close() }
-    panel.intelligenceStore.blocks = [
-        TranslatedTextBlock(
-            sourceText: "Hello",
-            translatedText: "你好",
-            normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.5, height: 0.2),
-            lineCount: 1,
-            backgroundRed: 1,
-            backgroundGreen: 1,
-            backgroundBlue: 1,
-            isDarkBackground: false
-        )
-    ]
-    panel.toggleTranslation()
-
-    let completedOffMain = OSAllocatedUnfairLock(initialState: false)
-    panel.compositeHandler = { image, _ in
-        completedOffMain.withLock { $0 = !Thread.isMainThread }
-        return image
-    }
-    panel.copyHandler = { _, _ in }
-    #expect(await panel.copyImageAsync())
-    #expect(completedOffMain.withLock { $0 })
-}
-
-@Test @MainActor
 func pinnedPanelCopyFailureReportsVisibleErrorAndPreservesRetry() async throws {
     let ctx = try #require(CGContext(
         data: nil,
@@ -388,28 +342,12 @@ func pinnedPanelCopyFailureReportsVisibleErrorAndPreservesRetry() async throws {
     let panel = PinnedImagePanel(image: image, scale: 1)
     defer { panel.close() }
 
-    panel.intelligenceStore.blocks = [
-        TranslatedTextBlock(
-            sourceText: "Hello",
-            translatedText: "你好",
-            normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.5, height: 0.2),
-            lineCount: 1,
-            backgroundRed: 1,
-            backgroundGreen: 1,
-            backgroundBlue: 1,
-            isDarkBackground: false
-        )
-    ]
-    panel.toggleTranslation()
-
     panel.copyHandler = { _, _ in
         throw ImageOutputError.pasteboardWriteFailed
     }
     let failed = await panel.copyImageAsync()
     #expect(!failed)
     #expect(panel.lastActionErrorMessage?.contains("复制失败") == true)
-    #expect(panel.intelligenceStore.errorMessage?.contains("复制失败") == true)
-    #expect(panel.intelligenceStore.lastCopiedKind == nil)
     let content = try #require(panel.contentView as? PinnedImageContentView)
     #expect(content.actionFeedbackTitle == "复制失败")
 
@@ -420,7 +358,6 @@ func pinnedPanelCopyFailureReportsVisibleErrorAndPreservesRetry() async throws {
     let succeeded = await panel.copyImageAsync()
     #expect(succeeded)
     #expect(panel.lastActionErrorMessage == nil)
-    #expect(panel.intelligenceStore.lastCopiedKind == .translatedImage)
     #expect(copiedPixels?.0 == 160 && copiedPixels?.1 == 100)
 }
 

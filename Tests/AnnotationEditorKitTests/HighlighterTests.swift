@@ -523,3 +523,53 @@ func property_highlighterPositionLockAndForegroundHitTestExclusion() throws {
         #expect(doc.hitTestForegroundAnnotation(at: probe) == nil)
     }
 }
+
+@Test
+func sameColorOverlappingHighlightersAreIdempotentWhileDistinctColorsBlend() async throws {
+    let base = try makeWhiteTextImage(width: 240, height: 120)
+    let yellow = RGBAColor(red: 1.0, green: 0.945, blue: 0.463, alpha: 1.0)
+    let rose = RGBAColor(red: 0.988, green: 0.761, blue: 0.843, alpha: 1.0)
+    let rectA = CGRect(x: 30, y: 40, width: 120, height: 28)
+    let rectB = CGRect(x: 70, y: 40, width: 120, height: 28)
+
+    let single = Annotation(kind: .highlighter, start: CGPoint(x: 30, y: 54), end: CGPoint(x: 150, y: 54), color: yellow, highlightRects: [rectA])
+    let overlapA = Annotation(kind: .highlighter, start: CGPoint(x: 30, y: 54), end: CGPoint(x: 150, y: 54), color: yellow, highlightRects: [rectA])
+    let overlapB = Annotation(kind: .highlighter, start: CGPoint(x: 70, y: 54), end: CGPoint(x: 190, y: 54), color: yellow, highlightRects: [rectB])
+    let distinctB = Annotation(kind: .highlighter, start: CGPoint(x: 70, y: 54), end: CGPoint(x: 190, y: 54), color: rose, highlightRects: [rectB])
+
+    let singleImg = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(image: base, scale: 1, annotations: [single]))
+    let doubleImg = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(image: base, scale: 1, annotations: [overlapA, overlapB]))
+    let distinctImg = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(image: base, scale: 1, annotations: [overlapA, distinctB]))
+
+    let sBytes = try #require(CFDataGetBytePtr(try #require(singleImg.dataProvider?.data)))
+    let dBytes = try #require(CFDataGetBytePtr(try #require(doubleImg.dataProvider?.data)))
+    let mBytes = try #require(CFDataGetBytePtr(try #require(distinctImg.dataProvider?.data)))
+    let offset = 45 * singleImg.bytesPerRow + 110 * 4
+
+    #expect(abs(Int(sBytes[offset]) - Int(dBytes[offset])) <= 1)
+    #expect(abs(Int(sBytes[offset + 1]) - Int(dBytes[offset + 1])) <= 1)
+    #expect(abs(Int(sBytes[offset + 2]) - Int(dBytes[offset + 2])) <= 1)
+    #expect(abs(Int(sBytes[offset + 1]) - Int(mBytes[offset + 1])) > 12)
+}
+
+@Test
+func sameColorSnappedHighlightersMergeRectsDeterministically() {
+    let merged = HighlighterTextSnapper.mergeHighlightRects([
+        CGRect(x: 80, y: 40, width: 90, height: 20),
+        CGRect(x: 30, y: 40, width: 60, height: 20),
+        CGRect(x: 30, y: 72, width: 110, height: 20)
+    ])
+    #expect(merged.count == 2)
+    #expect(abs(merged[0].minX - 30) < 1e-6)
+    #expect(abs(merged[0].maxX - 170) < 1e-6)
+    #expect(abs(merged[1].minY - 72) < 1e-6)
+
+    #expect(HighlighterTextSnapper.highlightRectsOverlapOrTouch(
+        [CGRect(x: 30, y: 40, width: 60, height: 20)],
+        [CGRect(x: 80, y: 40, width: 90, height: 20)]
+    ))
+    #expect(!HighlighterTextSnapper.highlightRectsOverlapOrTouch(
+        [CGRect(x: 30, y: 40, width: 40, height: 20)],
+        [CGRect(x: 120, y: 40, width: 50, height: 20)]
+    ))
+}

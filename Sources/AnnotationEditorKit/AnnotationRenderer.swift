@@ -367,19 +367,17 @@ public enum AnnotationRenderer {
             drawSpotlightVeil(plan.spotlights, canvasRect: rect, visibleRect: visibleRect, cg: cg, zoom: zoom)
         }
 
-        // Z = 2a: Text highlighters (GPU multiply/screen layer in inline mode, native blend in editor/export)
+        // Z = 2a: Text highlighters (bucketed by surface polarity & color for idempotent same-color compositing)
         if layers.contains(.lightHighlighters) || layers.contains(.darkHighlighters) {
-            for highlighter in plan.highlighters {
-                drawHighlighter(
-                    highlighter,
-                    document: document,
-                    canvasRect: rect,
-                    cg: cg,
-                    zoom: zoom,
-                    layers: layers,
-                    rawHighlighterFill: rawHighlighterFill
-                )
-            }
+            drawHighlighters(
+                plan.highlighters,
+                document: document,
+                canvasRect: rect,
+                cg: cg,
+                zoom: zoom,
+                layers: layers,
+                rawHighlighterFill: rawHighlighterFill
+            )
         }
 
         if layers.contains(.foreground) {
@@ -535,7 +533,7 @@ public enum AnnotationRenderer {
         case .blur:
             drawBlur(annotation, document: document, imageFingerprint: imageFingerprint, canvasRect: canvasRect, cg: cg, zoom: zoom)
         case .highlighter:
-            drawHighlighter(annotation, document: document, canvasRect: canvasRect, cg: cg, zoom: zoom)
+            drawHighlighters([annotation], document: document, canvasRect: canvasRect, cg: cg, zoom: zoom, layers: .all, rawHighlighterFill: false)
         case .freehand:
             let allStrokes = ([annotation.points] + annotation.extraStrokes).filter { !$0.isEmpty }
             guard !allStrokes.isEmpty else { return }
@@ -740,28 +738,84 @@ public enum AnnotationRenderer {
         cg.restoreGState()
     }
 
-    private static func drawHighlighter(
-        _ annotation: Annotation,
+    private struct HighlighterBucketKey: Hashable {
+        let isDarkSurface: Bool
+        let r: Int
+        let g: Int
+        let b: Int
+    }
+
+    private static func drawHighlighters(
+        _ highlighters: [Annotation],
         document: AnnotationDocument,
         canvasRect: CGRect,
         cg: CGContext,
         zoom: Double,
-        layers: RenderLayerMask = .all,
-        rawHighlighterFill: Bool = false
+        layers: RenderLayerMask,
+        rawHighlighterFill: Bool
     ) {
-        let padding = document.backdrop?.padding ?? 0
-        let sampleDocBounds = annotation.visualBounds.offsetBy(dx: -padding, dy: -padding)
-        let baseSize = document.baseCanvasSize
-        let normRect = CGRect(
-            x: max(0, min(1, sampleDocBounds.minX / max(1, baseSize.width))),
-            y: max(0, min(1, sampleDocBounds.minY / max(1, baseSize.height))),
-            width: max(0.005, min(1, sampleDocBounds.width / max(1, baseSize.width))),
-            height: max(0.005, min(1, sampleDocBounds.height / max(1, baseSize.height)))
-        )
-        let isDarkSurface = isHighlighterRegionDark(image: document.image, normalizedRect: normRect)
-        if isDarkSurface && !layers.contains(.darkHighlighters) { return }
-        if !isDarkSurface && !layers.contains(.lightHighlighters) { return }
+        var bucketOrder: [HighlighterBucketKey] = []
+        var bucketPaths: [HighlighterBucketKey: [CGPath]] = [:]
+        var bucketColors: [HighlighterBucketKey: CGColor] = [:]
 
+        let padding = document.backdrop?.padding ?? 0
+        let baseSize = document.baseCanvasSize
+
+        for annotation in highlighters {
+            let sampleDocBounds = annotation.visualBounds.offsetBy(dx: -padding, dy: -padding)
+            let normRect = CGRect(
+                x: max(0, min(1, sampleDocBounds.minX / max(1, baseSize.width))),
+                y: max(0, min(1, sampleDocBounds.minY / max(1, baseSize.height))),
+                width: max(0.005, min(1, sampleDocBounds.width / max(1, baseSize.width))),
+                height: max(0.005, min(1, sampleDocBounds.height / max(1, baseSize.height)))
+            )
+            let isDarkSurface = isHighlighterRegionDark(image: document.image, normalizedRect: normRect)
+            if isDarkSurface && !layers.contains(.darkHighlighters) { continue }
+            if !isDarkSurface && !layers.contains(.lightHighlighters) { continue }
+
+            guard let clipPath = highlighterClipPath(for: annotation, canvasRect: canvasRect, zoom: zoom) else {
+                continue
+            }
+            let key = HighlighterBucketKey(
+                isDarkSurface: isDarkSurface,
+                r: Int((annotation.color.red * 255.0).rounded()),
+                g: Int((annotation.color.green * 255.0).rounded()),
+                b: Int((annotation.color.blue * 255.0).rounded())
+            )
+            if bucketPaths[key] == nil {
+                bucketOrder.append(key)
+                bucketPaths[key] = [clipPath]
+                bucketColors[key] = cgColor(from: annotation.color).copy(alpha: 1.0) ?? cgColor(from: annotation.color)
+            } else {
+                bucketPaths[key]?.append(clipPath)
+            }
+        }
+
+        for key in bucketOrder {
+            guard let paths = bucketPaths[key], let fillColor = bucketColors[key], !paths.isEmpty else {
+                continue
+            }
+            cg.saveGState()
+            if !rawHighlighterFill {
+                cg.setBlendMode(key.isDarkSurface ? .screen : .multiply)
+            }
+            cg.setAlpha(key.isDarkSurface ? 0.32 : 0.78)
+            cg.beginTransparencyLayer(auxiliaryInfo: nil)
+            cg.setFillColor(fillColor)
+            for path in paths {
+                cg.addPath(path)
+            }
+            cg.fillPath()
+            cg.endTransparencyLayer()
+            cg.restoreGState()
+        }
+    }
+
+    private static func highlighterClipPath(
+        for annotation: Annotation,
+        canvasRect: CGRect,
+        zoom: Double
+    ) -> CGPath? {
         let clipPath: CGPath
         if !annotation.highlightRects.isEmpty {
             let viewRects = annotation.highlightRects.map { appRect($0, canvasRect: canvasRect, zoom: zoom) }
@@ -769,7 +823,7 @@ public enum AnnotationRenderer {
             clipPath = SelectionContourBuilder.buildPath(rects: viewRects, cornerRadius: cornerRadius)
         } else {
             let allStrokes = ([annotation.points] + annotation.extraStrokes).filter { !$0.isEmpty }
-            guard !allStrokes.isEmpty else { return }
+            guard !allStrokes.isEmpty else { return nil }
             let stroked = CGMutablePath()
             for stroke in allStrokes {
                 if stroke.count == 1 {
@@ -800,22 +854,9 @@ public enum AnnotationRenderer {
             }
             clipPath = stroked
         }
-
         let highlightBounds = clipPath.boundingBoxOfPath
-        guard highlightBounds.width > 0.5, highlightBounds.height > 0.5 else { return }
-
-        let fillColor = cgColor(from: annotation.color).copy(alpha: 1.0) ?? cgColor(from: annotation.color)
-        cg.saveGState()
-        if !rawHighlighterFill {
-            cg.setBlendMode(isDarkSurface ? .screen : .multiply)
-        }
-        cg.setAlpha(isDarkSurface ? 0.30 : 0.62)
-        cg.beginTransparencyLayer(auxiliaryInfo: nil)
-        cg.addPath(clipPath)
-        cg.setFillColor(fillColor)
-        cg.fillPath()
-        cg.endTransparencyLayer()
-        cg.restoreGState()
+        guard highlightBounds.width > 0.5, highlightBounds.height > 0.5 else { return nil }
+        return clipPath
     }
 
     private static func isHighlighterRegionDark(image: CGImage, normalizedRect: CGRect) -> Bool {

@@ -388,4 +388,53 @@ public enum HighlighterTextSnapper {
         }
         return x
     }
+
+    public static func highlightRectsOverlapOrTouch(_ a: [CGRect], _ b: [CGRect]) -> Bool {
+        for ra in a where !ra.isNull && !ra.isEmpty {
+            for rb in b where !rb.isNull && !rb.isEmpty {
+                let minH = max(1.0, min(ra.height, rb.height))
+                let overlapY = min(ra.maxY, rb.maxY) - max(ra.minY, rb.minY)
+                guard overlapY >= minH * 0.55 else { continue }
+                if rb.minX <= ra.maxX + 4.0 && ra.minX <= rb.maxX + 4.0 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    public static func mergeHighlightRects(_ rects: [CGRect]) -> [CGRect] {
+        let valid = rects.filter { !$0.isNull && !$0.isEmpty }.sorted {
+            if abs($0.minY - $1.minY) > 1.0 {
+                return $0.minY < $1.minY
+            }
+            return $0.minX < $1.minX
+        }
+        var merged: [CGRect] = []
+        for rect in valid {
+            var current = rect
+            var didMerge = true
+            while didMerge {
+                didMerge = false
+                for idx in merged.indices {
+                    let existing = merged[idx]
+                    let minH = max(1.0, min(existing.height, current.height))
+                    let overlapY = min(existing.maxY, current.maxY) - max(existing.minY, current.minY)
+                    if overlapY >= minH * 0.55 && current.minX <= existing.maxX + 4.0 && existing.minX <= current.maxX + 4.0 {
+                        current = existing.union(current)
+                        merged.remove(at: idx)
+                        didMerge = true
+                        break
+                    }
+                }
+            }
+            merged.append(current)
+        }
+        return merged.sorted {
+            if abs($0.minY - $1.minY) > 1.0 {
+                return $0.minY < $1.minY
+            }
+            return $0.minX < $1.minX
+        }
+    }
 }

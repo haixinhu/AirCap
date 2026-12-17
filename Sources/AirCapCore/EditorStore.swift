@@ -101,7 +101,7 @@ public final class EditorStore: ObservableObject {
     private var pendingTextBackgroundEnabled = false
     private var standardToolColor = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
     private var standardToolLineWidth = 5.5
-    private var highlighterToolColor = Color(.sRGB, red: 1.0, green: 0.94, blue: 0.28, opacity: 1)
+    private var highlighterToolColor = Color(.sRGB, red: 1.000, green: 0.945, blue: 0.463, opacity: 1)
     private var highlighterToolLineWidth = 22.0
     private var cachedTextLineFingerprint: CGImageContentFingerprint?
     private var cachedRawTextLines: [TextLineLayout] = []
@@ -308,6 +308,13 @@ public final class EditorStore: ObservableObject {
         if reloadIfHighlighter && tool == .highlighter {
             preloadTextLayoutIfNeeded()
         }
+    }
+
+    internal func setDetectedTextLinesForTesting(_ lines: [TextLineLayout]) {
+        textLineLoadTask?.cancel()
+        textLineLoadTask = nil
+        cachedTextLineFingerprint = CGImageContentFingerprint.forSession(document.image)
+        cachedRawTextLines = lines
     }
 
     private func preloadTextLayoutIfNeeded() {

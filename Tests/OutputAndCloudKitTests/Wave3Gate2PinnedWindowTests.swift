@@ -44,7 +44,7 @@ struct Wave3Gate2PinnedWindowTests {
     }
 
     @Test
-    func commandShortcutsAcceptCapsLockNumericPadAndShiftAndToggleLiveTextClearsSelection() async throws {
+    func commandShortcutsAcceptCapsLockNumericPadAndShiftAndAlwaysCopyOnPinnedPanel() async throws {
         NSApplication.shared.setActivationPolicy(.accessory)
         let img = try makeTestImage(width: 240, height: 160)
         let panel = PinnedImagePanel(image: img, scale: 1.0)
@@ -72,21 +72,6 @@ struct Wave3Gate2PinnedWindowTests {
         #expect(abs(panel.state.zoom - 1.15) < 1e-6)
         #expect(panel.performKeyEquivalent(with: try makeKeyEvent(char: "0", modifiers: [.command, .numericPad], keyCode: 29, windowNumber: panel.windowNumber)))
         #expect(abs(panel.state.zoom - 1.0) < 1e-6)
-
-        // LiveText active with selection yields ⌘C, and toggling LiveText off clears selection so ⌘C copies again
-        panel.toggleLiveText()
-        let content = try #require(panel.contentView as? PinnedImageContentView)
-        content.setLiveTextSelectionForTesting(true)
-        #expect(panel.isLiveTextActive)
-        #expect(content.hasLiveTextSelection)
-        #expect(!panel.performKeyEquivalent(with: try makeKeyEvent(char: "c", modifiers: [.command], keyCode: 8, windowNumber: panel.windowNumber)))
-
-        panel.toggleLiveText()
-        #expect(!panel.isLiveTextActive)
-        #expect(!content.hasLiveTextSelection)
-        #expect(panel.performKeyEquivalent(with: try makeKeyEvent(char: "c", modifiers: [.command], keyCode: 8, windowNumber: panel.windowNumber)))
-        try await Task.sleep(for: .milliseconds(30))
-        #expect(copyCount == 2)
 
         // CapsLock + Command + W closes cleanly
         #expect(panel.performKeyEquivalent(with: try makeKeyEvent(char: "W", modifiers: [.command, .capsLock], keyCode: 13, windowNumber: panel.windowNumber)))
@@ -157,14 +142,14 @@ struct Wave3Gate2PinnedWindowTests {
         let cases: [(w: Int, h: Int, expectCompact: Bool)] = [
             (44, 24, true),
             (60, 28, true),
-            (113, 44, true),
-            (114, 43, true),
-            (114, 44, false)
+            (85, 44, true),
+            (86, 43, true),
+            (86, 44, false)
         ]
 
         for item in cases {
             let img = try makeTestImage(width: item.w, height: item.h)
-            let panel = PinnedImagePanel(image: img, scale: 1.0, anchorRect: nil, mode: .standard)
+            let panel = PinnedImagePanel(image: img, scale: 1.0, anchorRect: nil)
             defer { panel.close() }
             panel.orderFront(nil)
 

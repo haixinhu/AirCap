@@ -125,9 +125,9 @@ struct PinnedWindowWave3Tests {
         ))
     }
 
-    // W3-T2-1: performKeyEquivalent handles ⌘C, ⌘S, ⌘=, ⌘+, ⌘-, ⌘0, ⌘W and yields ⌘C on LiveText selection
+    // W3-T2-1: performKeyEquivalent handles ⌘C, ⌘S, ⌘=, ⌘+, ⌘-, ⌘0, ⌘W
     @Test
-    func pinnedPanelPerformKeyEquivalentSupportsAllShortcutsAndLiveTextCopyYield() async throws {
+    func pinnedPanelPerformKeyEquivalentSupportsAllShortcuts() async throws {
         NSApplication.shared.setActivationPolicy(.accessory)
         let img = try makeTestImage(width: 240, height: 160)
         let panel = PinnedImagePanel(image: img, scale: 1.0)
@@ -164,22 +164,6 @@ struct PinnedWindowWave3Tests {
         #expect(panel.performKeyEquivalent(with: try makeKeyEvent(char: "s", modifiers: [.command], windowNumber: panel.windowNumber)))
         try await Task.sleep(for: .milliseconds(30))
         #expect(saveCount == 1)
-
-        // LiveText active + selection yields ⌘C (returns false)
-        panel.toggleLiveText()
-        #expect(panel.isLiveTextActive)
-        let content = try #require(panel.contentView as? PinnedImageContentView)
-        content.setLiveTextSelectionForTesting(true)
-        #expect(content.hasLiveTextSelection)
-        #expect(!panel.performKeyEquivalent(with: try makeKeyEvent(char: "c", modifiers: [.command], windowNumber: panel.windowNumber)))
-        try await Task.sleep(for: .milliseconds(30))
-        #expect(copyCount == 1)
-
-        // Clearing LiveText selection restores ⌘C copy
-        content.setLiveTextSelectionForTesting(false)
-        #expect(panel.performKeyEquivalent(with: try makeKeyEvent(char: "c", modifiers: [.command], windowNumber: panel.windowNumber)))
-        try await Task.sleep(for: .milliseconds(30))
-        #expect(copyCount == 2)
 
         // Close (⌘W)
         #expect(panel.performKeyEquivalent(with: try makeKeyEvent(char: "w", modifiers: [.command], windowNumber: panel.windowNumber)))
@@ -223,24 +207,16 @@ struct PinnedWindowWave3Tests {
             let p = ensureOpenPanel()
             let keyChar = rng.pick(keyChoices)
             let mods = rng.pick(modChoices)
-            let liveText = rng.nextBool()
-            let hasLiveTextSel = rng.nextBool()
             let initZoom = rng.nextDouble(in: 0.2...4.0)
 
             p.applyPinchZoom(magnification: (initZoom / max(0.2, p.state.zoom)) - 1.0)
-            if p.isLiveTextActive != liveText {
-                p.toggleLiveText()
-            }
-            let content = try #require(p.contentView as? PinnedImageContentView)
-            content.setLiveTextSelectionForTesting(liveText && hasLiveTextSel)
 
             let event = try makeKeyEvent(char: keyChar, modifiers: mods, windowNumber: p.windowNumber)
             let handled = p.performKeyEquivalent(with: event)
 
             let isCommandOnly = mods.contains(.command) && !mods.contains(.control) && !mods.contains(.option)
             let isKnownCommand = ["c", "s", "=", "+", "-", "0", "w"].contains(keyChar)
-            let shouldYieldCopy = keyChar == "c" && liveText && hasLiveTextSel
-            let expectedHandled = isCommandOnly && isKnownCommand && !shouldYieldCopy
+            let expectedHandled = isCommandOnly && isKnownCommand
 
             #expect(handled == expectedHandled)
             #expect(p.state.zoom >= 0.2 && p.state.zoom <= 4.0)
@@ -292,7 +268,7 @@ struct PinnedWindowWave3Tests {
 
         for size in [(60, 28), (44, 24)] {
             let img = try makeTestImage(width: size.0, height: size.1)
-            let panel = PinnedImagePanel(image: img, scale: 1.0, anchorRect: nil, mode: .standard)
+            let panel = PinnedImagePanel(image: img, scale: 1.0, anchorRect: nil)
             defer { panel.close() }
 
             panel.orderFront(nil)

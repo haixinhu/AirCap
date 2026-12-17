@@ -324,11 +324,42 @@ public actor OCRService {
                     ranges.append(idx..<next)
                     idx = next
                 }
+            } else if let split = splitGluedTrailingBadge(in: text, range: range) {
+                ranges.append(split.wordRange)
+                ranges.append(split.digitsRange)
             } else {
                 ranges.append(range)
             }
         }
         return ranges
+    }
+
+    private static func splitGluedTrailingBadge(
+        in text: String,
+        range: Range<String.Index>
+    ) -> (wordRange: Range<String.Index>, digitsRange: Range<String.Index>)? {
+        let slice = text[range]
+        var digitStart = slice.endIndex
+        var digitCount = 0
+        while digitStart > slice.startIndex {
+            let prev = slice.index(before: digitStart)
+            let ch = slice[prev]
+            guard ch.isASCII, ch.isNumber else { break }
+            digitStart = prev
+            digitCount += 1
+        }
+        guard (1...3).contains(digitCount), digitStart > slice.startIndex else {
+            return nil
+        }
+        let prefix = slice[..<digitStart]
+        guard prefix.count >= 2,
+              let lastChar = prefix.last,
+              lastChar.isASCII,
+              ("a"..."z").contains(lastChar),
+              prefix.allSatisfy({ $0.isASCII && $0.isLetter }) else {
+            return nil
+        }
+        return (range.lowerBound..<digitStart, digitStart..<range.upperBound)
     }
 
     private static func mapObservations(_ raw: [RecognizedTextObservation]) -> [OCRTextObservation] {

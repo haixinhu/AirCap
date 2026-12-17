@@ -336,4 +336,36 @@ extension UIInvariantTests {
         preferences.autoSaveEnabled = false
         #expect(editorView.saveHelp == "保存 PNG… (⌘S)")
     }
+
+    @Test
+    func interactiveCopyCompositesActiveTranslationBlocks() async throws {
+        defer { cleanUp() }
+        let image = try makeOutputResultImage()
+        let editor = EditorStore(document: AnnotationDocument(image: image, scale: 2))
+        editor.setTranslationActive(true)
+        editor.translationStore.blocks = [
+            TranslatedTextBlock(
+                sourceText: "Overview",
+                translatedText: "概览",
+                normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.3, height: 0.15),
+                lineCount: 1,
+                backgroundRed: 1,
+                backgroundGreen: 1,
+                backgroundBlue: 1,
+                isDarkBackground: false
+            )
+        ]
+
+        let compositedCount = OSAllocatedUnfairLock(initialState: 0)
+        CaptureStore.shared.resetSessionFlagForTesting()
+        CaptureStore.shared.translationCompositeHandler = { base, blocks, _, _ in
+            compositedCount.withLock { $0 = blocks.count }
+            return base
+        }
+        CaptureStore.shared.pasteboardCopyHandler = { _, _ in }
+
+        let captured = CapturedImage(image: image, scale: 2, displayID: nil, sourceName: "选区截图", elapsed: nil)
+        await CaptureStore.shared.handleInteractiveOutcome(.copy(captured, editor))
+        #expect(compositedCount.withLock { $0 } == 1)
+    }
 }

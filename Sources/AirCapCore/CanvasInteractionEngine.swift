@@ -367,6 +367,48 @@ final class CanvasInteractionEngine {
                 store.deselectAfterCancelledDraft()
             } else if ann.kind == .counter {
                 changed = false
+            } else if ann.kind == .highlighter, !ann.highlightRects.isEmpty {
+                let targetR = Int((ann.color.red * 255.0).rounded())
+                let targetG = Int((ann.color.green * 255.0).rounded())
+                let targetB = Int((ann.color.blue * 255.0).rounded())
+                let matchingIndices = store.document.annotations.indices.filter { idx in
+                    let existing = store.document.annotations[idx]
+                    guard existing.id != ann.id,
+                          existing.kind == .highlighter,
+                          !existing.highlightRects.isEmpty else {
+                        return false
+                    }
+                    let er = Int((existing.color.red * 255.0).rounded())
+                    let eg = Int((existing.color.green * 255.0).rounded())
+                    let eb = Int((existing.color.blue * 255.0).rounded())
+                    return er == targetR && eg == targetG && eb == targetB
+                        && HighlighterTextSnapper.highlightRectsOverlapOrTouch(existing.highlightRects, ann.highlightRects)
+                }
+                if let primaryIdx = matchingIndices.first {
+                    let previousRects = store.document.annotations[primaryIdx].highlightRects
+                    var combinedRects = previousRects + ann.highlightRects
+                    var idsToRemove: Set<UUID> = [ann.id]
+                    for extraIdx in matchingIndices.dropFirst() {
+                        combinedRects.append(contentsOf: store.document.annotations[extraIdx].highlightRects)
+                        idsToRemove.insert(store.document.annotations[extraIdx].id)
+                    }
+                    let mergedRects = HighlighterTextSnapper.mergeHighlightRects(combinedRects)
+                    if let unionRect = mergedRects.dropFirst().reduce(mergedRects.first, { acc, r in acc?.union(r) }) {
+                        store.document.annotations[primaryIdx].highlightRects = mergedRects
+                        store.document.annotations[primaryIdx].start = CGPoint(x: unionRect.minX, y: unionRect.midY)
+                        store.document.annotations[primaryIdx].end = CGPoint(x: unionRect.maxX, y: unionRect.midY)
+                        store.document.annotations[primaryIdx].points = [
+                            CGPoint(x: unionRect.minX, y: unionRect.midY),
+                            CGPoint(x: unionRect.maxX, y: unionRect.midY)
+                        ]
+                    }
+                    store.document.annotations.removeAll { idsToRemove.contains($0.id) }
+                    store.selectedID = nil
+                    changed = mergedRects != previousRects || matchingIndices.count > 1
+                } else {
+                    changed = true
+                    store.selectedID = nil
+                }
             } else {
                 changed = true
                 if (ann.kind == .freehand || ann.kind == .highlighter) && !smartShapeSnapped {

@@ -138,7 +138,10 @@ public enum TextLayoutAnalyzer {
     }
 
     private static func filterAndCoalesceRows(_ items: [OCRTextObservation]) -> [(observation: OCRTextObservation, mergedCount: Int)] {
-        let sanitized = items.compactMap { sanitizeLeadingIconArtifact($0) }
+        let sanitized = items.compactMap { obs -> OCRTextObservation? in
+            guard let iconClean = sanitizeLeadingIconArtifact(obs) else { return nil }
+            return detachTrailingCountBadge(iconClean)
+        }
         let sortedByY = sanitized.sorted {
             if $0.normalizedRect.minY != $1.normalizedRect.minY {
                 return $0.normalizedRect.minY < $1.normalizedRect.minY
@@ -193,16 +196,28 @@ public enum TextLayoutAnalyzer {
         return result
     }
 
+    private static func isIconGlyphScalar(_ ch: Unicode.Scalar) -> Bool {
+        if "&§©®™◊◆◇□■▪▫★☆●○◉◎".unicodeScalars.contains(ch) {
+            return true
+        }
+        switch ch.value {
+        case 0x2190...0x21FF, 0x2460...0x24FF, 0x25A0...0x25FF, 0x2600...0x27BF:
+            return true
+        default:
+            return false
+        }
+    }
+
     private static func sanitizeLeadingIconArtifact(_ obs: OCRTextObservation) -> OCRTextObservation? {
         let trimmed = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+
         if trimmed.hasPrefix("• ") || trimmed.hasPrefix("· ") || trimmed.hasPrefix("- ") {
             let rest = trimmed.dropFirst(2).trimmingCharacters(in: .whitespaces)
             let parts = rest.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
             if parts.count == 2, parts[0].count == 1, let ch = parts[0].unicodeScalars.first {
-                let isSymbolArtifact = "&§©®™◊◆◇□■▪▫".unicodeScalars.contains(ch)
                 let isLowConfSingleLetter = obs.confidence < 0.55 && CharacterSet.letters.contains(ch) && !["I", "A"].contains(String(parts[0]))
-                if isSymbolArtifact || isLowConfSingleLetter {
+                if isIconGlyphScalar(ch) || isLowConfSingleLetter {
                     let bullet = String(trimmed.prefix(1))
                     let artifactText = String(parts[0])
                     var removedArtifact = false
@@ -222,7 +237,129 @@ public enum TextLayoutAnalyzer {
                 }
             }
         }
+
+        let parts = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+        if parts.count == 2, parts[0].count == 1, let ch = parts[0].unicodeScalars.first {
+            let rest = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            let hasAlphabeticRest = rest.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) })
+            guard hasAlphabeticRest else { return obs }
+
+            let restHasHan = PixelColorSampler.containsHan(rest)
+            let restStartsUpperASCII = rest.unicodeScalars.first.map { ("A"..."Z").contains($0) } ?? false
+            let iconLookalikeHan = "口日曰目田四自白回凸凹品国图册书页门户".unicodeScalars.contains(ch)
+            let isHallucinatedHanIcon = PixelColorSampler.isHanScalar(ch)
+                && !restHasHan
+                && (obs.confidence <= 0.65 || (obs.confidence <= 0.80 && iconLookalikeHan && restStartsUpperASCII))
+            let isLowConfSingleLetterIcon = obs.confidence <= 0.55
+                && (("A"..."Z").contains(ch) || ("a"..."z").contains(ch))
+                && !["I", "A", "a"].contains(String(parts[0]))
+                && restStartsUpperASCII
+
+            if isIconGlyphScalar(ch) || isHallucinatedHanIcon || isLowConfSingleLetterIcon {
+                let artifactText = String(parts[0])
+                var removedArtifact = false
+                let filteredTokens = obs.tokens.filter { token in
+                    if !removedArtifact && token.text == artifactText {
+                        removedArtifact = true
+                        return false
+                    }
+                    return true
+                }
+                var updatedRect = obs.normalizedRect
+                if !filteredTokens.isEmpty, let tokenUnion = boundingBox(of: filteredTokens.map {
+                    OCRTextObservation(text: $0.text, normalizedRect: $0.normalizedRect)
+                }) {
+                    let clampedMinX = max(obs.normalizedRect.minX, min(obs.normalizedRect.maxX - 0.002, tokenUnion.minX))
+                    let clampedMaxX = max(clampedMinX + 0.002, min(obs.normalizedRect.maxX, tokenUnion.maxX))
+                    updatedRect = CGRect(
+                        x: clampedMinX,
+                        y: obs.normalizedRect.minY,
+                        width: clampedMaxX - clampedMinX,
+                        height: obs.normalizedRect.height
+                    )
+                }
+                return OCRTextObservation(
+                    text: rest,
+                    normalizedRect: updatedRect,
+                    tokens: filteredTokens,
+                    confidence: obs.confidence
+                )
+            }
+        }
         return obs
+    }
+
+    private static func detachTrailingCountBadge(_ obs: OCRTextObservation) -> OCRTextObservation {
+        let trimmed = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.unicodeScalars.contains(where: { "。.!?！？;；:：".unicodeScalars.contains($0) }) else {
+            return obs
+        }
+
+        var digitStart = trimmed.endIndex
+        var digitCount = 0
+        while digitStart > trimmed.startIndex {
+            let prev = trimmed.index(before: digitStart)
+            let ch = trimmed[prev]
+            guard ch.isASCII, ch.isNumber else { break }
+            digitStart = prev
+            digitCount += 1
+        }
+        guard (1...3).contains(digitCount), digitStart > trimmed.startIndex else {
+            return obs
+        }
+        let badgeDigits = String(trimmed[digitStart...])
+        let beforeDigits = trimmed[..<digitStart]
+        let isGluedLowercase = beforeDigits.last.map { $0.isASCII && ("a"..."z").contains($0) } ?? false
+        let labelPart = String(beforeDigits).trimmingCharacters(in: .whitespaces)
+        guard !labelPart.isEmpty else { return obs }
+
+        let labelHasDigits = labelPart.unicodeScalars.contains(where: { ("0"..."9").contains($0) })
+        guard !labelHasDigits else { return obs }
+
+        let labelCandidateObs = OCRTextObservation(text: labelPart, normalizedRect: obs.normalizedRect, confidence: obs.confidence)
+        let isShortCJKLabel = PixelColorSampler.containsHan(labelPart) && labelPart.count <= 16
+        guard isShortCJKLabel || isStandaloneUILabel(labelCandidateObs) else {
+            return obs
+        }
+
+        let wideTokenGap: Bool
+        if obs.tokens.count >= 2,
+           let lastTok = obs.tokens.last,
+           lastTok.text == badgeDigits {
+            let prevTok = obs.tokens[obs.tokens.count - 2]
+            let gap = lastTok.normalizedRect.minX - prevTok.normalizedRect.maxX
+            wideTokenGap = gap >= obs.normalizedRect.height * 0.45
+        } else {
+            wideTokenGap = false
+        }
+
+        let shouldDetach = (isGluedLowercase && obs.confidence <= 0.65) || wideTokenGap
+        guard shouldDetach else { return obs }
+
+        var remainingTokens = obs.tokens
+        if remainingTokens.last?.text == badgeDigits {
+            remainingTokens.removeLast()
+        }
+        var updatedRect = obs.normalizedRect
+        if !remainingTokens.isEmpty, let tokenUnion = boundingBox(of: remainingTokens.map {
+            OCRTextObservation(text: $0.text, normalizedRect: $0.normalizedRect)
+        }) {
+            let clampedMinX = max(obs.normalizedRect.minX, min(obs.normalizedRect.maxX - 0.002, tokenUnion.minX))
+            let clampedMaxX = max(clampedMinX + 0.002, min(obs.normalizedRect.maxX, tokenUnion.maxX))
+            updatedRect = CGRect(
+                x: clampedMinX,
+                y: obs.normalizedRect.minY,
+                width: clampedMaxX - clampedMinX,
+                height: obs.normalizedRect.height
+            )
+        }
+        return OCRTextObservation(
+            text: labelPart,
+            normalizedRect: updatedRect,
+            tokens: remainingTokens,
+            confidence: obs.confidence
+        )
     }
 
     private static func dropIsolatedRowIconNoise(_ row: [OCRTextObservation]) -> [OCRTextObservation] {
@@ -526,7 +663,8 @@ public enum TextLayoutAnalyzer {
         let cEndsWithSentenceTerminal = cTrimmed.unicodeScalars.last.map {
             "。.!?！？".unicodeScalars.contains($0)
         } ?? false
-        let prevIsWrappingProse = pr.width >= 0.28
+        let prevIsWrappingProse = (pr.width / max(columnWidth, 0.001) >= 0.65)
+            && (pr.width / max(pr.height, 0.001) >= 14.0 || prevTrimmed.count >= 24)
             && !prevEndsWithSentenceTerminal
             && !isStandaloneUIBadge(prev)
             && !isStandaloneUILabel(prev)
@@ -555,7 +693,7 @@ public enum TextLayoutAnalyzer {
         guard alignedX else { return false }
 
         let vGap = cr.minY - pr.maxY
-        let isOrphanTail = (pr.width >= 0.20 || group.count >= 2 || (cEndsWithSentenceTerminal && !prevEndsWithSentenceTerminal && cr.width < pr.width * 0.68))
+        let isOrphanTail = (pr.width / max(columnWidth, 0.001) >= 0.55 || group.count >= 2 || (cEndsWithSentenceTerminal && !prevEndsWithSentenceTerminal && cr.width < pr.width * 0.68))
             && cr.width < pr.width * 0.68
             && cr.width < groupRect.width * 0.68
         if isOrphanTail && vGap >= -minH * 0.48 && vGap <= max(maxH * 1.42, (medianInterLineGap ?? maxH) * 1.45) {
@@ -662,7 +800,7 @@ public enum TextLayoutAnalyzer {
            "。.!?！？".unicodeScalars.contains(last) {
             return false
         }
-        guard Double(obs.normalizedRect.width) < 0.30 else {
+        guard obs.normalizedRect.width / max(obs.normalizedRect.height, 0.001) <= 40.0 else {
             return false
         }
 

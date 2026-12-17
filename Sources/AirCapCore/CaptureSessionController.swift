@@ -490,12 +490,26 @@ final class CaptureSessionController {
         guard let c = delayedCont else { return }; delayedCont = nil; cleanupSession(); c.resume(with: result)
     }
     private func resumeInteractive(_ result: Result<InteractiveCaptureOutcome, Error>) {
-        guard let c = interactiveCont else { return }; interactiveCont = nil; cleanupSession(); c.resume(with: result)
+        let preserveTranslation: Bool
+        if case .success(let outcome) = result {
+            switch outcome {
+            case .copy, .save, .pin, .deepEdit:
+                preserveTranslation = true
+            case .cancelled, .copiedColor, .startScrolling:
+                preserveTranslation = false
+            }
+        } else {
+            preserveTranslation = false
+        }
+        guard let c = interactiveCont else { return }
+        interactiveCont = nil
+        cleanupSession(preserveInlineTranslation: preserveTranslation)
+        c.resume(with: result)
     }
-    private func cleanupSession() {
+    private func cleanupSession(preserveInlineTranslation: Bool = false) {
         quickTranslateTask?.cancel()
         quickTranslateTask = nil
-        activeAnnotatingView?.teardownInlineAnnotation()
+        activeAnnotatingView?.teardownInlineAnnotation(preserveTranslation: preserveInlineTranslation)
         activeAnnotatingView = nil
         clearPanels()
         snapshots = []
@@ -1252,11 +1266,17 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     private func finishInline(_ make: (CapturedImage, EditorStore) -> InteractiveCaptureOutcome) {
         guard let captured = capturedResult, let editor else { return }; textSession.commit(); onCompleteOutcome?(make(captured, editor))
     }
-    func teardownInlineAnnotation() {
+    func setEditorForTesting(_ editor: EditorStore) {
+        self.editor = editor
+    }
+
+    func teardownInlineAnnotation(preserveTranslation: Bool = false) {
         cancellables.removeAll()
         liveTextController.tearDown()
         translationInspector.close()
-        editor?.translationStore.reset()
+        if !preserveTranslation {
+            editor?.translationStore.reset()
+        }
         textSession.close()
         interactionEngine.reset(clearFreehandMemory: true)
         editor?.onCommitInlineText = nil
@@ -1266,9 +1286,11 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         toolbarHost = nil
         sizeBadgeHost?.removeFromSuperview()
         sizeBadgeHost = nil
+        editor = nil
+        capturedResult = nil
     }
     func teardownForDealloc() {
-        teardownInlineAnnotation()
+        teardownInlineAnnotation(preserveTranslation: false)
         quickTranslateDisplayRect = nil
         quickTranslateMaxAllowedHeight = nil
         quickTranslateDismissTask?.cancel()

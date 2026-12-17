@@ -302,64 +302,11 @@ public final class CaptureStore: ObservableObject {
     }
 
     private static func buildQuickTranslateOverlay(for image: CGImage) async throws -> QuickTranslateOverlayResult {
-        let ocr = try await OCRService.recognize(image: image)
-        try Task.checkCancellation()
-        let rawBlocks = ocr.blocks.isEmpty
-            ? ocr.observations.map { OCRTextBlock(sourceText: $0.text, normalizedRect: $0.normalizedRect, lineCount: 1) }
-            : ocr.blocks
-        let filtered = rawBlocks.filter { OCRTextFormatter.containsTranslatableText($0.sourceText) }
-        let ocrBlocks = filtered.isEmpty ? rawBlocks : filtered
-        guard !ocrBlocks.isEmpty else {
-            return QuickTranslateOverlayResult(blocks: [], translatedText: "")
+        let output = try await TranslationOverlayRenderer.translateImageBlocks(image: image, direction: .automatic)
+        if output.requiresDownload {
+            throw NSError(domain: "AirCap.QuickTranslate", code: 1, userInfo: [NSLocalizedDescriptionKey: output.downloadStatus])
         }
-        let batch = try await TranslationService.translateBlocks(ocrBlocks.map(\.sourceText), direction: .automatic)
-        try Task.checkCancellation()
-        if batch.requiresDownload {
-            throw NSError(domain: "AirCap.QuickTranslate", code: 1, userInfo: [NSLocalizedDescriptionKey: batch.status])
-        }
-        let profiles = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(
-            image: image,
-            rects: ocrBlocks.map(\.normalizedRect)
-        )
-        try Task.checkCancellation()
-        let built: [TranslatedTextBlock] = ocrBlocks.enumerated().map { idx, src in
-            let dst = batch.translatedTexts.indices.contains(idx) ? batch.translatedTexts[idx] : src.sourceText
-            let s = profiles[idx]
-            return TranslatedTextBlock(
-                id: src.id,
-                sourceText: src.sourceText,
-                translatedText: dst,
-                normalizedRect: src.normalizedRect,
-                lineCount: src.lineCount,
-                backgroundRed: s.startR,
-                backgroundGreen: s.startG,
-                backgroundBlue: s.startB,
-                gradientEndRed: s.endR,
-                gradientEndGreen: s.endG,
-                gradientEndBlue: s.endB,
-                gradientIsHorizontal: s.isHorizontal,
-                isDarkBackground: s.isDark,
-                isComplexBackground: s.isComplex,
-                columnNormalizedMinX: src.columnNormalizedMinX,
-                columnNormalizedMaxX: src.columnNormalizedMaxX,
-                freeLeftNormalized: s.freeLeftNormalized,
-                freeRightNormalized: s.freeRightNormalized,
-                freeBottomNormalized: s.freeBottomNormalized,
-                hasMeasuredFreeSpace: s.hasMeasuredFreeSpace,
-                bottomBlockedByPixelBorder: s.bottomBlockedByPixelBorder,
-                lineRects: src.lineRects,
-                foregroundRed: s.fgR,
-                foregroundGreen: s.fgG,
-                foregroundBlue: s.fgB,
-                isBoldSource: s.isBoldSource,
-                role: src.role,
-                sourceAlignment: s.sourceAlignment
-            )
-        }
-        return QuickTranslateOverlayResult(
-            blocks: built,
-            translatedText: built.map(\.translatedText).joined(separator: "\n\n")
-        )
+        return QuickTranslateOverlayResult(blocks: output.blocks, translatedText: output.translatedText)
     }
 
     func captureFullScreen() async {
@@ -612,7 +559,7 @@ public final class CaptureStore: ObservableObject {
             if let pinImageHandler {
                 try await pinImageHandler(out.image, out.scale)
             } else {
-                pinnedManager.present(image: out.image, scale: out.scale, anchorRect: anchorRect, mode: .standard)
+                pinnedManager.present(image: out.image, scale: out.scale, anchorRect: anchorRect)
             }
             hasCompletedCurrentSession = true
             hideMainWindow()

@@ -8,7 +8,7 @@ import Foundation
 import ImageIO
 import ImageProcessingKit
 import os
-import OutputAndCloudKit
+@testable import OutputAndCloudKit
 import SwiftUI
 import Testing
 @testable import TranslationKit
@@ -1211,7 +1211,8 @@ struct UIInvariantTests {
         }
 
         let img = try makeTestImage(width: 240, height: 160)
-        let panel = CaptureStore.shared.pinnedManager.present(image: img, scale: 2, mode: .standard)
+        let panel = CaptureStore.shared.pinnedManager.present(image: img, scale: 2)
+        panel.copyHandler = { _, _ in }
         let pinnedBlock = TranslatedTextBlock(
             sourceText: "Pinned",
             translatedText: "置顶保留",
@@ -1222,9 +1223,6 @@ struct UIInvariantTests {
             backgroundBlue: 1,
             isDarkBackground: false
         )
-        panel.intelligenceStore.blocks = [pinnedBlock]
-        #expect(CaptureStore.shared.pinnedCount == 1)
-
         // Populate global caches using task-local overrides
         _ = try await OCRService.$accurateRecognizeOverride.withValue({ _ in
             [OCRTextObservation(text: "SensitiveOCR", normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.5, height: 0.1))]
@@ -1254,10 +1252,10 @@ struct UIInvariantTests {
         #expect(PixelColorSampler.cacheEntryCount == 0)
         #expect(TranslationOverlayRenderer.layoutCacheEntryCount == 0)
 
-        // Active pinned panel still exists with its own instance state intact
+        // Active pinned panel still exists and works cleanly after global caches are purged
         #expect(CaptureStore.shared.pinnedCount == 1)
         #expect(panel.isVisible)
-        #expect(panel.intelligenceStore.blocks == [pinnedBlock])
+        #expect(await panel.copyImageAsync())
     }
 
     @Test

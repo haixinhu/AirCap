@@ -331,6 +331,102 @@ public enum TranslationOverlayRenderer {
         hitTestRendered(at: viewPoint, blocks: blocks, in: imageRect)?.block
     }
 
+    public struct ImageTranslationPipelineOutput: Sendable {
+        public let blocks: [TranslatedTextBlock]
+        public let recognizedText: String
+        public let translatedText: String
+        public let requiresDownload: Bool
+        public let downloadStatus: String
+        public let sourceLanguage: Locale.Language?
+        public let targetLanguage: Locale.Language?
+    }
+
+    public static func translateImageBlocks(
+        image: CGImage,
+        direction: TranslationDirection
+    ) async throws -> ImageTranslationPipelineOutput {
+        let ocr = try await OCRService.recognize(image: image)
+        try Task.checkCancellation()
+        let rawBlocks = ocr.blocks.isEmpty
+            ? ocr.observations.map { OCRTextBlock(sourceText: $0.text, normalizedRect: $0.normalizedRect, lineCount: 1) }
+            : ocr.blocks
+        let filtered = rawBlocks.filter { OCRTextFormatter.containsTranslatableText($0.sourceText) }
+        let ocrBlocks = filtered.isEmpty ? rawBlocks : filtered
+        let recognizedText = ocrBlocks.map(\.sourceText).joined(separator: "\n\n")
+        guard !ocrBlocks.isEmpty else {
+            return ImageTranslationPipelineOutput(
+                blocks: [],
+                recognizedText: recognizedText,
+                translatedText: "",
+                requiresDownload: false,
+                downloadStatus: "",
+                sourceLanguage: nil,
+                targetLanguage: nil
+            )
+        }
+        let batch = try await TranslationService.translateBlocks(ocrBlocks.map(\.sourceText), direction: direction)
+        try Task.checkCancellation()
+        if batch.requiresDownload {
+            return ImageTranslationPipelineOutput(
+                blocks: [],
+                recognizedText: recognizedText,
+                translatedText: "",
+                requiresDownload: true,
+                downloadStatus: batch.status,
+                sourceLanguage: batch.sourceLanguage,
+                targetLanguage: batch.targetLanguage
+            )
+        }
+        let profiles = await sampleBlockSurfaceProfiles(
+            image: image,
+            rects: ocrBlocks.map(\.normalizedRect)
+        )
+        try Task.checkCancellation()
+        let built: [TranslatedTextBlock] = ocrBlocks.enumerated().map { idx, src in
+            let dst = batch.translatedTexts.indices.contains(idx) ? batch.translatedTexts[idx] : src.sourceText
+            let s = profiles[idx]
+            return TranslatedTextBlock(
+                id: src.id,
+                sourceText: src.sourceText,
+                translatedText: dst,
+                normalizedRect: src.normalizedRect,
+                lineCount: src.lineCount,
+                backgroundRed: s.startR,
+                backgroundGreen: s.startG,
+                backgroundBlue: s.startB,
+                gradientEndRed: s.endR,
+                gradientEndGreen: s.endG,
+                gradientEndBlue: s.endB,
+                gradientIsHorizontal: s.isHorizontal,
+                isDarkBackground: s.isDark,
+                isComplexBackground: s.isComplex,
+                columnNormalizedMinX: src.columnNormalizedMinX,
+                columnNormalizedMaxX: src.columnNormalizedMaxX,
+                freeLeftNormalized: s.freeLeftNormalized,
+                freeRightNormalized: s.freeRightNormalized,
+                freeBottomNormalized: s.freeBottomNormalized,
+                hasMeasuredFreeSpace: s.hasMeasuredFreeSpace,
+                bottomBlockedByPixelBorder: s.bottomBlockedByPixelBorder,
+                lineRects: src.lineRects,
+                foregroundRed: s.fgR,
+                foregroundGreen: s.fgG,
+                foregroundBlue: s.fgB,
+                isBoldSource: s.isBoldSource,
+                role: src.role,
+                sourceAlignment: s.sourceAlignment
+            )
+        }
+        return ImageTranslationPipelineOutput(
+            blocks: built,
+            recognizedText: recognizedText,
+            translatedText: built.map(\.translatedText).joined(separator: "\n\n"),
+            requiresDownload: false,
+            downloadStatus: "",
+            sourceLanguage: nil,
+            targetLanguage: nil
+        )
+    }
+
     public static func renderCompositeImage(base: CGImage, blocks: [TranslatedTextBlock], imageInset: CGFloat = 0, scale: Double = 1.0) throws -> CGImage {
         guard base.width > 0, base.height > 0,
               let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
@@ -436,70 +532,26 @@ public final class ImageIntelligenceStore: ObservableObject {
             guard let self else { return }
             defer { if self.runGeneration == gen { self.isRunning = false } }
             do {
-                let ocr = try await OCRService.recognize(image: image)
+                let output = try await TranslationOverlayRenderer.translateImageBlocks(image: image, direction: self.direction)
                 guard self.runGeneration == gen, !Task.isCancelled else { return }
-                let rawBlocks = ocr.blocks.isEmpty ? ocr.observations.map { OCRTextBlock(sourceText: $0.text, normalizedRect: $0.normalizedRect, lineCount: 1) } : ocr.blocks
-                let filtered = rawBlocks.filter { OCRTextFormatter.containsTranslatableText($0.sourceText) }
-                let ocrBlocks = filtered.isEmpty ? rawBlocks : filtered
-                self.recognizedText = ocrBlocks.map(\.sourceText).joined(separator: "\n\n")
-                guard !ocrBlocks.isEmpty else {
+                self.recognizedText = output.recognizedText
+                if output.requiresDownload {
+                    self.downloadSource = output.sourceLanguage
+                    self.downloadTarget = output.targetLanguage
+                    self.errorMessage = output.downloadStatus
+                    self.status = "需要下载离线语言包"
+                    return
+                }
+                guard !output.blocks.isEmpty else {
                     self.blocks = []
                     self.translatedText = ""
                     self.status = "图中未检测到可翻译的文字"
                     self.errorMessage = "图中未检测到可翻译的文字"
                     return
                 }
-                let batch = try await TranslationService.translateBlocks(ocrBlocks.map(\.sourceText), direction: self.direction)
-                guard self.runGeneration == gen, !Task.isCancelled else { return }
-                if batch.requiresDownload {
-                    self.downloadSource = batch.sourceLanguage
-                    self.downloadTarget = batch.targetLanguage
-                    self.errorMessage = batch.status
-                    self.status = "需要下载离线语言包"
-                    return
-                }
-                let profiles = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(
-                    image: image,
-                    rects: ocrBlocks.map(\.normalizedRect)
-                )
-                guard self.runGeneration == gen, !Task.isCancelled else { return }
-                let built: [TranslatedTextBlock] = ocrBlocks.enumerated().map { idx, src in
-                    let dst = batch.translatedTexts.indices.contains(idx) ? batch.translatedTexts[idx] : src.sourceText
-                    let s = profiles[idx]
-                    return TranslatedTextBlock(
-                        id: src.id,
-                        sourceText: src.sourceText,
-                        translatedText: dst,
-                        normalizedRect: src.normalizedRect,
-                        lineCount: src.lineCount,
-                        backgroundRed: s.startR,
-                        backgroundGreen: s.startG,
-                        backgroundBlue: s.startB,
-                        gradientEndRed: s.endR,
-                        gradientEndGreen: s.endG,
-                        gradientEndBlue: s.endB,
-                        gradientIsHorizontal: s.isHorizontal,
-                        isDarkBackground: s.isDark,
-                        isComplexBackground: s.isComplex,
-                        columnNormalizedMinX: src.columnNormalizedMinX,
-                        columnNormalizedMaxX: src.columnNormalizedMaxX,
-                        freeLeftNormalized: s.freeLeftNormalized,
-                        freeRightNormalized: s.freeRightNormalized,
-                        freeBottomNormalized: s.freeBottomNormalized,
-                        hasMeasuredFreeSpace: s.hasMeasuredFreeSpace,
-                        bottomBlockedByPixelBorder: s.bottomBlockedByPixelBorder,
-                        lineRects: src.lineRects,
-                        foregroundRed: s.fgR,
-                        foregroundGreen: s.fgG,
-                        foregroundBlue: s.fgB,
-                        isBoldSource: s.isBoldSource,
-                        role: src.role,
-                        sourceAlignment: s.sourceAlignment
-                    )
-                }
-                self.blocks = built
-                self.translatedText = built.map(\.translatedText).joined(separator: "\n\n")
-                self.status = "已完成原图离线翻译 · 共 \(built.count) 段"
+                self.blocks = output.blocks
+                self.translatedText = output.translatedText
+                self.status = "已完成原图离线翻译 · 共 \(output.blocks.count) 段"
             } catch {
                 guard self.runGeneration == gen, !(error is CancellationError) else { return }
                 if case TranslationServiceError.unavailable(_, let src, let dst) = error {
