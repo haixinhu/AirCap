@@ -258,15 +258,15 @@ extension UIInvariantTests {
         let preferencesA = AppPreferences(defaults: defaultsA, manageSystemServices: false)
         let preferencesB = AppPreferences(defaults: defaultsB, manageSystemServices: false)
         preferencesA.exportFormat = .jpeg
-        preferencesB.exportFormat = .heic
+        preferencesB.exportFormat = .png
         let storeA = CaptureStore(preferences: preferencesA)
         let storeB = CaptureStore(preferences: preferencesB)
 
         #expect(storeA.pinnedManager.exportPreferencesProvider().format == .jpeg)
-        #expect(storeB.pinnedManager.exportPreferencesProvider().format == .heic)
-        preferencesA.exportFormat = .webp
-        #expect(storeA.pinnedManager.exportPreferencesProvider().format == .webp)
-        #expect(storeB.pinnedManager.exportPreferencesProvider().format == .heic)
+        #expect(storeB.pinnedManager.exportPreferencesProvider().format == .png)
+        preferencesA.exportFormat = .png
+        #expect(storeA.pinnedManager.exportPreferencesProvider().format == .png)
+        #expect(storeB.pinnedManager.exportPreferencesProvider().format == .png)
     }
 
     @Test
@@ -287,7 +287,7 @@ extension UIInvariantTests {
             onCancel: {}
         )
 
-        for format in [ImageExportFormat.png, .jpeg, .heic, .webp] {
+        for format in [ImageExportFormat.png, .jpeg] {
             preferences.exportFormat = format
             #expect(editorView.saveFormatLabel == format.rawValue.uppercased())
             #expect(inlineView.saveFormatLabel == format.rawValue.uppercased())
@@ -321,11 +321,12 @@ extension UIInvariantTests {
             onCancel: {}
         )
 
-        preferences.exportFormat = .heic
-        #expect(tallEditor.exportFormatLabel(using: preferences) == "PNG")
-        #expect(editorView.saveFormatLabel == "PNG")
-        #expect(inlineView.saveFormatLabel == "PNG")
+        preferences.exportFormat = .jpeg
+        #expect(tallEditor.exportFormatLabel(using: preferences) == "JPEG")
+        #expect(editorView.saveFormatLabel == "JPEG")
+        #expect(inlineView.saveFormatLabel == "JPEG")
 
+        preferences.exportFormat = .png
         preferences.autoSaveEnabled = true
         preferences.autoSaveDirectoryPath = FileManager.default.temporaryDirectory.path
         #expect(editorView.saveHelp == "自动保存 PNG (⌘S)")

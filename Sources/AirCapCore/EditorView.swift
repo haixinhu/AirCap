@@ -65,7 +65,7 @@ struct EditorView: View {
                     Label("背景美化", systemImage: store.document.backdrop != nil ? "sparkles.rectangle.stack.fill" : "sparkles.rectangle.stack")
                 }
                 .disabled(store.isTallImage)
-                .help(store.isTallImage ? "超长截图暂不支持背景美化" : (store.document.backdrop == nil ? "开启背景美化" : (store.isBackdropPanelActive ? "收起背景设置" : "调整背景美化")))
+                .help(store.isTallImage ? "超长图不支持背景" : "背景美化")
             }
             ToolbarSpacer(.fixed, placement: .principal)
             ToolbarItemGroup(placement: .principal) {
@@ -75,7 +75,7 @@ struct EditorView: View {
                 )) {
                     Label("翻译", systemImage: "translate")
                 }
-                .help("在原图上离线翻译（未选标注工具时鼠标可直接拖选原文）")
+                .help("原图翻译")
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button { Task { await captureStore.pinCurrentImage() } } label: { Label("置顶贴图", systemImage: "pin") }.disabled(!captureStore.canPerformOutput).help("置顶贴图")
@@ -94,7 +94,7 @@ struct EditorView: View {
                     Label("复制", systemImage: copyFeedback ? "checkmark.circle.fill" : "checkmark")
                 }
                 .buttonStyle(.glassProminent).tint(copyFeedback ? .green : .accentColor)
-                .disabled(!captureStore.canPerformOutput).help("复制图片到剪贴板 (⌘C)")
+                .disabled(!captureStore.canPerformOutput).help("复制 (⌘C)")
                 .modifier(ConditionalShortcut(active: !store.shouldYieldCopyShortcut, key: "c", modifiers: .command))
             }
         }
@@ -192,7 +192,7 @@ struct EditorView: View {
                     Text("\(pw) × \(ph) px").font(.system(size: 11, weight: .medium).monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize()
                         .help(store.document.backdrop != nil ? "含背景美化的导出像素尺寸" : "导出像素尺寸")
                     Spacer(minLength: 0)
-                    FloatingToolbarMenu(title: "\(Int((store.zoom * 100).rounded()))%", help: "缩放比例（支持双指捏合 / ⌘+ / ⌘- / ⌘0 / ⌘1）") {
+                    FloatingToolbarMenu(title: "\(Int((store.zoom * 100).rounded()))%", help: "缩放比例") {
                         Button { store.resetZoomToFit() } label: {
                             if store.isAutoFitZoom { Label("适合窗口 (⌘0)", systemImage: "checkmark") } else { Text("适合窗口 (⌘0)") }
                         }
@@ -211,10 +211,6 @@ struct EditorView: View {
                     if store.isTranslationActive {
                         ImageIntelligenceActionBar(
                             store: store.translationStore,
-                            isTranslationMode: true,
-                            isAnalyzingLiveText: store.isLiveTextAnalyzing,
-                            onToggleTranslation: { withAnimation(motionAnimation) { store.setTranslationActive(false) } },
-                            onCopyFullText: { Task { await store.translationStore.copyFullSourceText(from: store.document.image) } },
                             onSelectDirection: { dir in Task { await store.translationStore.setDirection(dir, image: store.document.image) } },
                             onDownloadLanguagePack: { Task { await store.translationStore.prepareTranslationDownload(image: store.document.image) } },
                             onClose: { withAnimation(motionAnimation) { store.setTranslationActive(false) } }

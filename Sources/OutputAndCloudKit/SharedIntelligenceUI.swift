@@ -218,10 +218,6 @@ public struct FloatingToolbarDivider: View {
 
 public struct ImageIntelligenceActionBar: View {
     @ObservedObject var store: ImageIntelligenceStore
-    let isTranslationMode: Bool
-    var isAnalyzingLiveText = false
-    let onToggleTranslation: () -> Void
-    let onCopyFullText: () -> Void
     let onSelectDirection: (TranslationDirection) -> Void
     let onDownloadLanguagePack: () -> Void
     var onOpenEditor: (() -> Void)?
@@ -229,20 +225,12 @@ public struct ImageIntelligenceActionBar: View {
 
     public init(
         store: ImageIntelligenceStore,
-        isTranslationMode: Bool,
-        isAnalyzingLiveText: Bool = false,
-        onToggleTranslation: @escaping () -> Void,
-        onCopyFullText: @escaping () -> Void,
         onSelectDirection: @escaping (TranslationDirection) -> Void,
         onDownloadLanguagePack: @escaping () -> Void,
         onOpenEditor: (() -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self.store = store
-        self.isTranslationMode = isTranslationMode
-        self.isAnalyzingLiveText = isAnalyzingLiveText
-        self.onToggleTranslation = onToggleTranslation
-        self.onCopyFullText = onCopyFullText
         self.onSelectDirection = onSelectDirection
         self.onDownloadLanguagePack = onDownloadLanguagePack
         self.onOpenEditor = onOpenEditor
@@ -251,82 +239,60 @@ public struct ImageIntelligenceActionBar: View {
 
     public var body: some View {
         HStack(spacing: 6) {
-            if isTranslationMode {
-                if store.isRunning {
-                    HStack(spacing: 5) {
-                        ProgressView().controlSize(.mini)
-                        Text("翻译中…").font(.system(size: 11.5)).foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 4)
-                } else if store.downloadSource != nil && store.downloadTarget != nil {
-                    FloatingToolbarButton(
-                        symbol: "arrow.down.circle",
-                        title: "下载语言包",
-                        help: store.errorMessage ?? "下载系统离线语言包",
-                        isSelected: true,
-                        tint: .accentColor,
-                        iconSize: 12,
-                        action: onDownloadLanguagePack
-                    )
-                } else if let error = store.errorMessage, store.blocks.isEmpty {
-                    HStack(spacing: 4) {
-                        Image(systemName: "exclamationmark.triangle").font(.system(size: 12))
-                        Text("暂无可译文字").font(.system(size: 11.5))
-                    }
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4)
-                    .help(error)
-                } else {
-                    FloatingToolbarMenu(title: directionLabel, help: "切换翻译方向") {
-                        directionOption("自动识别", dir: .automatic)
-                        directionOption("英 → 中", dir: .englishToChinese)
-                        directionOption("中 → 英", dir: .chineseToEnglish)
-                    }
-                    FloatingToolbarDivider(height: 16, horizontalPadding: 0)
-                    let copiedText = store.lastCopiedKind == .fullTranslation || store.lastCopiedKind == .block
-                    FloatingToolbarButton(
-                        symbol: copiedText ? "checkmark" : "doc.on.doc",
-                        title: copiedText ? "已复制" : "复制译文",
-                        help: "复制全部译文（也可直接点击图上某一段单段复制）",
-                        isDisabled: store.translatedText.isEmpty,
-                        tint: copiedText ? .green : nil,
-                        iconSize: 12
-                    ) {
-                        store.copyFullTranslatedText()
-                    }
-                    FloatingToolbarDivider(height: 16, horizontalPadding: 0)
-                    FloatingToolbarButton(
-                        symbol: "eye",
-                        title: "原文",
-                        help: store.showingOriginal ? "切回译文视图" : "按住/点按对照原文",
-                        isSelected: store.showingOriginal,
-                        iconSize: 12
-                    ) {
-                        store.showingOriginal.toggle()
-                    }
+            if store.isRunning {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text("翻译中…").font(.system(size: 11.5)).foregroundStyle(.secondary)
                 }
+                .padding(.horizontal, 4)
+            } else if store.downloadSource != nil && store.downloadTarget != nil {
+                FloatingToolbarButton(
+                    symbol: "arrow.down.circle",
+                    title: "下载语言包",
+                    help: store.errorMessage ?? "下载离线语言包",
+                    isSelected: true,
+                    tint: .accentColor,
+                    iconSize: 12,
+                    action: onDownloadLanguagePack
+                )
+            } else if let error = store.errorMessage, store.blocks.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle").font(.system(size: 12))
+                    Text("暂无可译文字").font(.system(size: 11.5))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+                .help(error)
             } else {
-                if isAnalyzingLiveText {
-                    ProgressView().controlSize(.mini).help("正在识别图中文字…")
+                FloatingToolbarMenu(title: directionLabel, help: "翻译方向") {
+                    directionOption("自动识别", dir: .automatic)
+                    directionOption("英 → 中", dir: .englishToChinese)
+                    directionOption("中 → 英", dir: .chineseToEnglish)
                 }
-                FloatingToolbarButton(
-                    symbol: "translate",
-                    title: "翻译",
-                    help: "将图中文字就地翻译",
-                    isSelected: false,
-                    iconSize: 12,
-                    action: onToggleTranslation
-                )
                 FloatingToolbarDivider(height: 16, horizontalPadding: 0)
-                let copied = store.lastCopiedKind == .fullSource
+                let copiedText = store.lastCopiedKind == .fullTranslation || store.lastCopiedKind == .block
                 FloatingToolbarButton(
-                    symbol: copied ? "checkmark" : "doc.on.doc",
-                    title: copied ? "已复制" : "复制全文",
-                    help: "复制图中全部文字（也可直接在图上拖选）",
-                    tint: copied ? .green : nil,
-                    iconSize: 12,
-                    action: onCopyFullText
-                )
+                    symbol: copiedText ? "checkmark" : "doc.on.doc",
+                    help: "复制译文",
+                    isDisabled: store.translatedText.isEmpty,
+                    tint: copiedText ? .green : nil,
+                    width: 28,
+                    height: 24,
+                    iconSize: 12.5
+                ) {
+                    store.copyFullTranslatedText()
+                }
+                FloatingToolbarDivider(height: 16, horizontalPadding: 0)
+                FloatingToolbarButton(
+                    symbol: "eye",
+                    help: store.showingOriginal ? "显示译文" : "查看原文",
+                    isSelected: store.showingOriginal,
+                    width: 28,
+                    height: 24,
+                    iconSize: 12.5
+                ) {
+                    store.showingOriginal.toggle()
+                }
             }
 
             if onOpenEditor != nil || onClose != nil {
@@ -334,7 +300,7 @@ public struct ImageIntelligenceActionBar: View {
                 if let onOpenEditor {
                     FloatingToolbarButton(
                         symbol: "slider.horizontal.3",
-                        help: "在编辑器中标注",
+                        help: "深度编辑",
                         width: 26,
                         height: 24,
                         iconSize: 12.5,

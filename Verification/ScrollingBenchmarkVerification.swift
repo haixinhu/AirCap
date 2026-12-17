@@ -173,11 +173,12 @@ extension CaptureStore {
                 throw ScrollingBenchmarkError.tileAssemblyFailed
             }
 
-            let webpRoute = ImageExportRoutingPolicy.resolve(pixelWidth: tallW, pixelHeight: tallH, scale: 2.0, requestedFormat: .webp)
-            let heicRoute = ImageExportRoutingPolicy.resolve(pixelWidth: tallW, pixelHeight: tallH, scale: 2.0, requestedFormat: .heic)
-            guard webpRoute.effectiveFormat == .png,
-                  heicRoute.effectiveFormat == .png,
-                  !webpRoute.includeTIFFInPasteboard else {
+            let pngRoute = ImageExportRoutingPolicy.resolve(pixelWidth: tallW, pixelHeight: tallH, scale: 2.0, requestedFormat: .png)
+            let jpegRoute = ImageExportRoutingPolicy.resolve(pixelWidth: tallW, pixelHeight: tallH, scale: 2.0, requestedFormat: .jpeg)
+            guard pngRoute.effectiveFormat == .png,
+                  jpegRoute.effectiveFormat == .jpeg,
+                  !pngRoute.includeTIFFInPasteboard,
+                  !jpegRoute.includeTIFFInPasteboard else {
                 throw ScrollingBenchmarkError.routingFailed
             }
 

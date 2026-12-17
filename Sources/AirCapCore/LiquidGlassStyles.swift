@@ -123,7 +123,7 @@ struct LiquidGlassCounterStepper: View {
         .contextMenu {
             Button("重置为 1") { onChange(range.lowerBound) }
         }
-        .help("编号数值（右键可重置为 1）")
+        .help("当前编号")
     }
 }
 

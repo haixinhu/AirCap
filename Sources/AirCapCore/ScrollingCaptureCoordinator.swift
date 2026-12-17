@@ -290,7 +290,7 @@ private struct ScrollingCaptureHUDView: View {
                     )
                     FloatingToolbarButton(
                         symbol: "checkmark",
-                        help: model.hasExtendedContent ? "复制到剪贴板并完成" : "滚动页面延展内容后复制，也可直接复制",
+                        help: "复制完成",
                         isProminent: model.canComplete,
                         useGlassBackground: false,
                         isDisabled: !model.canComplete,

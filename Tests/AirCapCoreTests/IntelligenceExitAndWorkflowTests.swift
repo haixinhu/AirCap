@@ -212,10 +212,13 @@ extension UIInvariantTests {
 
         let pillModel = QuickTranslatePillModel()
         #expect(pillModel.phase == .translating)
+        #expect(pillModel.copiedTarget == nil)
         pillModel.phase = .ready
         #expect(pillModel.phase == .ready)
-        pillModel.phase = .copied
-        #expect(pillModel.phase == .copied)
+        pillModel.copiedTarget = .text
+        #expect(pillModel.copiedTarget == .text)
+        pillModel.copiedTarget = nil
+        #expect(pillModel.copiedTarget == nil)
 
         let env = makeIsolatedStore()
         let store = env.store
@@ -380,9 +383,10 @@ extension UIInvariantTests {
     func quickTranslateSupportsLightweightCopyImageAlongsideCopyText() async throws {
         let pillModel = QuickTranslatePillModel()
         #expect(pillModel.phase == .translating)
+        #expect(pillModel.copiedTarget == nil)
         pillModel.phase = .ready
-        pillModel.phase = .copiedImage
-        #expect(pillModel.phase == .copiedImage)
+        pillModel.copiedTarget = .image
+        #expect(pillModel.copiedTarget == .image)
 
         let env = makeIsolatedStore()
         let store = env.store
@@ -660,7 +664,7 @@ extension UIInvariantTests {
     }
 
     @Test
-    func quickTranslateIgnoresCopyShortcutsWhileTranslatingAndCopiesOnlyWhenReady() throws {
+    func quickTranslateIgnoresCopyShortcutsWhileTranslatingAndCopiesOnlyWhenReady() async throws {
         let image = try makeSyntheticImage(width: 240, height: 160)
         let qtView = AreaSelectionView(
             snapshot: nil,
@@ -709,7 +713,7 @@ extension UIInvariantTests {
         #expect(!qtView.handleQuickTranslateKeyDown(event: shiftCmdC))
         #expect(finishedCount == 0)
 
-        // Once ready: ⇧⌘C succeeds and triggers copy-image transition
+        // Once ready: ⌘C and ⇧⌘C copy immediately without dismissing the overlay
         let sampleBlock = TranslatedTextBlock(
             sourceText: "Overview",
             translatedText: "概览",
@@ -720,10 +724,43 @@ extension UIInvariantTests {
             backgroundBlue: 1,
             isDarkBackground: false
         )
+        var copiedTexts: [String] = []
+        var copiedImages: [(width: Int, height: Int, scale: Double)] = []
+        qtView.onCopyQuickTranslateText = { text in
+            copiedTexts.append(text)
+        }
+        qtView.onCopyQuickTranslateImage = { image, scale in
+            copiedImages.append((image.width, image.height, scale))
+        }
         qtView.applyQuickTranslateResult(QuickTranslateOverlayResult(blocks: [sampleBlock], translatedText: "概览"))
+
+        #expect(qtView.handleQuickTranslateKeyDown(event: cmdC))
+        #expect(copiedTexts == ["概览"])
+        #expect(finishedCount == 0)
+
         #expect(qtView.handleQuickTranslateKeyDown(event: shiftCmdC))
-        // Immediately pressing ⌘C during .copiedImage feedback transition must not double-fire
-        #expect(!qtView.handleQuickTranslateKeyDown(event: cmdC))
+        for _ in 0..<40 where copiedImages.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(copiedImages.count == 1)
+        #expect(copiedImages.first?.width == image.width)
+        #expect(copiedImages.first?.height == image.height)
+        #expect(finishedCount == 0)
+
+        // Right-click outside or inside exits cleanly via .dismissed
+        let rightClick = try #require(NSEvent.mouseEvent(
+            with: .rightMouseDown,
+            location: NSPoint(x: 30, y: 30),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        ))
+        qtView.rightMouseDown(with: rightClick)
+        #expect(finishedCount == 1)
         qtView.teardownForDealloc()
     }
 

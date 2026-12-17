@@ -286,9 +286,27 @@ public final class CaptureStore: ObservableObject {
                     try await Self.buildQuickTranslateOverlay(for: image)
                 }
             } else {
-                outcome = try await session.captureQuickTranslateSession { image in
-                    try await Self.buildQuickTranslateOverlay(for: image)
-                }
+                outcome = try await session.captureQuickTranslateSession(
+                    translator: { image in
+                        try await Self.buildQuickTranslateOverlay(for: image)
+                    },
+                    onCopyText: { [weak self] text in
+                        guard let self else { return }
+                        self.pasteboardTextCopyHandler(text)
+                        self.status = "已复制译文到剪贴板"
+                    },
+                    onCopyImage: { [weak self] image, scale in
+                        guard let self else { return }
+                        try await self.pasteboardCopyHandler(image, scale)
+                        self.status = "已复制翻译图片到剪贴板"
+                    },
+                    onCopyError: { [weak self] message in
+                        guard let self else { return }
+                        let full = "复制翻译图片失败：\(message)"
+                        self.status = full
+                        self.quickToastHandler(full, true)
+                    }
+                )
             }
             switch outcome {
             case .dismissed:

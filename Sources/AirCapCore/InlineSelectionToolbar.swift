@@ -105,7 +105,7 @@ struct InlineSelectionToolbar: View {
                         )
                         FloatingToolbarButton(
                             symbol: "slider.horizontal.3",
-                            help: "进入深度编辑器（背景美化、放大镜、聚光灯、裁剪旋转）",
+                            help: "深度编辑",
                             width: 32,
                             height: 32,
                             iconSize: 14.5,
@@ -123,7 +123,7 @@ struct InlineSelectionToolbar: View {
 
                     FloatingToolbarButton(
                         symbol: "checkmark",
-                        help: "复制并完成 (Enter / 双击)",
+                        help: "复制 (Enter)",
                         isProminent: true,
                         width: 44,
                         height: 42,
@@ -137,16 +137,6 @@ struct InlineSelectionToolbar: View {
                     FloatingToolbar(spacing: 4, horizontalPadding: 12, verticalPadding: 6, shape: .capsule) {
                         ImageIntelligenceActionBar(
                             store: editor.translationStore,
-                            isTranslationMode: true,
-                            isAnalyzingLiveText: model.isAnalyzingLiveText,
-                            onToggleTranslation: {
-                                withAnimation(motionAnimation) {
-                                    editor.setTranslationActive(false)
-                                }
-                            },
-                            onCopyFullText: {
-                                Task { await editor.translationStore.copyFullSourceText(from: editor.document.image) }
-                            },
                             onSelectDirection: { dir in
                                 Task { await editor.translationStore.setDirection(dir, image: editor.document.image) }
                             },

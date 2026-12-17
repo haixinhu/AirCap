@@ -28,21 +28,18 @@ func retinaPNGContainsExpectedDPI() throws {
 }
 
 @Test
-func exportRoutingPolicyGuardsTallScrollingImagesAgainstWebPHEICAndPasteboardTIFF() throws {
-    let normal = ImageExportRoutingPolicy.resolve(pixelWidth: 1600, pixelHeight: 1200, scale: 2.0, requestedFormat: .webp)
-    #expect(normal.effectiveFormat == .webp)
+func exportRoutingPolicyGuardsTallScrollingImagesAndPasteboardTIFF() throws {
+    #expect(ImageExportFormat.allCases == [.png, .jpeg])
+
+    let normal = ImageExportRoutingPolicy.resolve(pixelWidth: 1600, pixelHeight: 1200, scale: 2.0, requestedFormat: .jpeg)
+    #expect(normal.effectiveFormat == .jpeg)
     #expect(!normal.shouldDownscaleTo1x)
     #expect(normal.includeTIFFInPasteboard)
     #expect(normal.warningMessage == nil)
 
-    let overWebp = ImageExportRoutingPolicy.resolve(pixelWidth: 1200, pixelHeight: 16_400, scale: 2.0, requestedFormat: .webp)
-    #expect(overWebp.effectiveFormat == .png)
-    #expect(!overWebp.includeTIFFInPasteboard)
-    #expect(overWebp.warningMessage != nil)
-
-    let overHeic = ImageExportRoutingPolicy.resolve(pixelWidth: 1200, pixelHeight: 18_000, scale: 2.0, requestedFormat: .heic)
-    #expect(overHeic.effectiveFormat == .png)
-    #expect(!overHeic.includeTIFFInPasteboard)
+    let tallJpeg = ImageExportRoutingPolicy.resolve(pixelWidth: 1200, pixelHeight: 18_000, scale: 2.0, requestedFormat: .jpeg)
+    #expect(tallJpeg.effectiveFormat == .jpeg)
+    #expect(!tallJpeg.includeTIFFInPasteboard)
 
     let extremePng = ImageExportRoutingPolicy.resolve(pixelWidth: 1200, pixelHeight: 26_000, scale: 2.0, requestedFormat: .png)
     #expect(extremePng.effectiveFormat == .png)
@@ -60,7 +57,7 @@ func exportRoutingPolicyGuardsTallScrollingImagesAgainstWebPHEICAndPasteboardTIF
 
 @Test
 @MainActor
-func encodedDataSupportsPNGJPEGHEICAndFilenameTemplatesAndDirectSave() async throws {
+func encodedDataSupportsPNGJPEGAndFilenameTemplatesAndDirectSave() async throws {
     let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     let ctx = try #require(CGContext(
         data: nil, width: 320, height: 200, bitsPerComponent: 8, bytesPerRow: 320 * 4,
@@ -78,8 +75,8 @@ func encodedDataSupportsPNGJPEGHEICAndFilenameTemplatesAndDirectSave() async thr
     #expect(jpegLow.data.count > 100 && jpegHigh.data.count > jpegLow.data.count)
     #expect(jpegLow.data.prefix(2) == Data([0xFF, 0xD8]))
 
-    let heic = try ImageOutputService.encodedData(image: img, scale: 2.0, format: .heic, quality: 0.85)
-    #expect(heic.effectiveFormat == .heic && heic.data.count > 100)
+    let png = try ImageOutputService.encodedData(image: img, scale: 2.0, format: .png, quality: 1.0)
+    #expect(png.effectiveFormat == .png && png.data.count > 100)
 
     let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
     let formatted = ImageFilenameFormatter.format(
@@ -149,8 +146,8 @@ func autoDownscalesTall2xImagesTo1xDuringEncodeAndDirectSave() async throws {
     let savedURL = try await ImageOutputService.saveDirectly(
         image: img,
         scale: 2.0,
-        format: .webp,
-        quality: 0.9,
+        format: .png,
+        quality: 1.0,
         filenameTemplate: "Tall_{width}x{height}",
         directory: tempDir
     )

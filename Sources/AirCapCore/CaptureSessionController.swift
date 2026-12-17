@@ -183,6 +183,9 @@ final class CaptureSessionController {
     private var delayedCont: CheckedContinuation<DelayedCaptureTarget, Error>?
     private var interactiveCont: CheckedContinuation<InteractiveCaptureOutcome, Error>?
     private var quickTranslateHandler: (@MainActor (CGImage) async throws -> QuickTranslateOverlayResult)?
+    private var quickTranslateCopyTextHandler: (@MainActor (String) -> Void)?
+    private var quickTranslateCopyImageHandler: (@MainActor (CGImage, Double) async throws -> Void)?
+    private var quickTranslateCopyErrorHandler: (@MainActor (String) -> Void)?
     private var quickTranslateTask: Task<Void, Never>?
     private var quickTranslateTaskToken = 0
 
@@ -256,7 +259,10 @@ final class CaptureSessionController {
     }
 
     func captureQuickTranslateSession(
-        translator: @escaping @MainActor (CGImage) async throws -> QuickTranslateOverlayResult
+        translator: @escaping @MainActor (CGImage) async throws -> QuickTranslateOverlayResult,
+        onCopyText: (@MainActor (String) -> Void)? = nil,
+        onCopyImage: (@MainActor (CGImage, Double) async throws -> Void)? = nil,
+        onCopyError: (@MainActor (String) -> Void)? = nil
     ) async throws -> QuickTranslateOutcome {
         try ensureIdle()
         guard !Self.isRunningUnderAutomatedTests else {
@@ -265,6 +271,9 @@ final class CaptureSessionController {
         snapshots = try await CaptureService.captureAllDisplays()
         windows = []
         quickTranslateHandler = translator
+        quickTranslateCopyTextHandler = onCopyText
+        quickTranslateCopyImageHandler = onCopyImage
+        quickTranslateCopyErrorHandler = onCopyError
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 quickTranslateCont = cont
@@ -535,6 +544,17 @@ final class CaptureSessionController {
             }
             view.onFinishQuickTranslate = { [weak self] outcome in
                 self?.resumeQuickTranslate(.success(outcome))
+            }
+            view.onCopyQuickTranslateText = { [weak self] text in
+                self?.quickTranslateCopyTextHandler?(text)
+            }
+            view.onCopyQuickTranslateImage = { [weak self] image, scale in
+                if let handler = self?.quickTranslateCopyImageHandler {
+                    try await handler(image, scale)
+                }
+            }
+            view.onCopyQuickTranslateError = { [weak self] message in
+                self?.quickTranslateCopyErrorHandler?(message)
             }
             view.onCompleteOutcome = { [weak self] in self?.resumeInteractive(.success($0)) }
             view.onWindowSelect = { [weak self] in if let win = self?.hoveredWindow { self?.finishWindow(win) } }
@@ -892,6 +912,9 @@ final class CaptureSessionController {
     }
     private func resumeQuickTranslate(_ result: Result<QuickTranslateOutcome, Error>) {
         quickTranslateHandler = nil
+        quickTranslateCopyTextHandler = nil
+        quickTranslateCopyImageHandler = nil
+        quickTranslateCopyErrorHandler = nil
         quickTranslateTask?.cancel()
         quickTranslateTask = nil
         guard let c = quickTranslateCont else { return }
@@ -985,7 +1008,11 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     private let snapshotDisplayID: CGDirectDisplayID
     private let mode: Mode
     var onQuickFinish: ((NSRect) -> Void)?, onHoverSelecting: (() -> Void)?, onEnterInlineEdit: ((NSRect) -> Void)?
-    var onBeginQuickTranslate: ((NSRect) -> Void)?, onFinishQuickTranslate: ((QuickTranslateOutcome) -> Void)?
+    var onBeginQuickTranslate: ((NSRect) -> Void)?
+    var onFinishQuickTranslate: ((QuickTranslateOutcome) -> Void)?
+    var onCopyQuickTranslateText: ((String) -> Void)?
+    var onCopyQuickTranslateImage: ((CGImage, Double) async throws -> Void)?
+    var onCopyQuickTranslateError: ((String) -> Void)?
     var onCompleteOutcome: ((InteractiveCaptureOutcome) -> Void)?
     var onWindowSelect: (() -> Void)?
     var onCancel: (() -> Void)?
@@ -996,7 +1023,9 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     private var quickTranslateResult: QuickTranslateOverlayResult?
     private let quickTranslatePillModel = QuickTranslatePillModel()
     private var quickTranslatePillHost: NSHostingView<QuickTranslateStatusPillView>?
-    private var quickTranslateDismissTask: Task<Void, Never>?
+    private var quickTranslateCopyFeedbackTask: Task<Void, Never>?
+    private var quickTranslateCopyImageTask: Task<Void, Never>?
+    private var isCopyingQuickTranslateImage = false
     var hasQuickTranslateOverlay: Bool { isQuickTranslating }
     var useRGBFormat = false {
         didSet {
@@ -1017,8 +1046,6 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
             hasSelection: selection != nil
         )
     }
-    private var quickTranslateDisplayRect: NSRect?
-    private var quickTranslateMaxAllowedHeight: CGFloat?
     private var capturedResult: CapturedImage?
     private(set) var editor: EditorStore?
     private var toolbarModel = InlineSelectionToolbarModel()
@@ -1222,7 +1249,7 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         shade.addRect(bounds)
         let activeCutout: NSRect?
         if isQuickTranslating {
-            activeCutout = quickTranslateDisplayRect ?? selection
+            activeCutout = selection
         } else {
             let hovered = (start == nil && (mode == .interactiveArea || isDelayedMode))
                 ? CaptureSessionController.validIntersection(hoveredWindowRect, with: bounds)
@@ -1236,9 +1263,8 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         dimMaskLayer.fillColor = NSColor.black.withAlphaComponent(isAnnotating || isQuickTranslating ? 0.42 : 0.28).cgColor
 
         if isQuickTranslating, let selection {
-            let displayRect = quickTranslateDisplayRect ?? selection
             selectionBorderLayer.fillColor = nil
-            selectionBorderLayer.path = CGPath(rect: displayRect, transform: nil)
+            selectionBorderLayer.path = CGPath(rect: selection, transform: nil)
             selectionBorderLayer.strokeColor = (quickTranslateResult == nil
                 ? NSColor.controlAccentColor.withAlphaComponent(0.9)
                 : NSColor.white.withAlphaComponent(0.55)).cgColor
@@ -1343,33 +1369,11 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
 
     private func drawInlineAnnotations() {
         if isQuickTranslating, let selection, let result = quickTranslateResult, !result.blocks.isEmpty {
-            let displayRect = quickTranslateDisplayRect ?? selection
             NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(rect: displayRect).addClip()
-            if displayRect.height > selection.height + 0.5,
-               let surfaceBlock = result.blocks
-                .filter({ $0.role == .body })
-                .max(by: { $0.normalizedRect.width < $1.normalizedRect.width })
-                ?? result.blocks.max(by: { $0.normalizedRect.width < $1.normalizedRect.width }) {
-                let extRect = NSRect(
-                    x: displayRect.minX,
-                    y: displayRect.minY,
-                    width: displayRect.width,
-                    height: selection.minY - displayRect.minY + 2
-                )
-                NSColor(
-                    srgbRed: surfaceBlock.backgroundRed,
-                    green: surfaceBlock.backgroundGreen,
-                    blue: surfaceBlock.backgroundBlue,
-                    alpha: 1.0
-                ).setFill()
-                extRect.fill()
-            }
+            NSBezierPath(rect: selection).addClip()
             TranslationOverlayRenderer.draw(
                 blocks: result.blocks,
                 in: selection,
-                allowVerticalGrowth: true,
-                maxDisplayHeight: quickTranslateMaxAllowedHeight ?? displayRect.height,
                 hoveredID: nil
             )
             NSGraphicsContext.restoreGraphicsState()
@@ -1465,8 +1469,7 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
             if let pillFrame = quickTranslatePillHost?.frame, pillFrame.contains(local) {
                 return
             }
-            let activeRect = quickTranslateDisplayRect ?? selection
-            if let activeRect, !activeRect.contains(local) {
+            if let selection, !selection.contains(local) {
                 onFinishQuickTranslate?(.dismissed)
             }
             return
@@ -1528,9 +1531,8 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         isQuickTranslating = true
         quickTranslateCaptured = captured
         selection = rect
-        quickTranslateDisplayRect = rect
-        quickTranslateMaxAllowedHeight = rect.height
         loupeHost?.isHidden = true
+        quickTranslatePillModel.copiedTarget = nil
         quickTranslatePillModel.phase = .translating
         layoutQuickTranslatePill(for: rect)
         syncSelectionLayers(redrawAnnotations: false)
@@ -1538,25 +1540,10 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
 
     func applyQuickTranslateResult(_ result: QuickTranslateOverlayResult) {
         quickTranslateResult = result
+        quickTranslatePillModel.copiedTarget = nil
         quickTranslatePillModel.phase = .ready
         if let selection {
-            let maxAllowedH = max(selection.height, selection.maxY - 62.0)
-            quickTranslateMaxAllowedHeight = maxAllowedH
-            let layout = TranslationOverlayRenderer.layoutBlocksWithFlow(
-                result.blocks,
-                in: selection,
-                allowVerticalGrowth: true,
-                maxDisplayHeight: maxAllowedH
-            )
-            let displayH = min(maxAllowedH, max(selection.height, layout.requiredDisplayHeight))
-            let displayRect = NSRect(
-                x: selection.minX,
-                y: selection.maxY - displayH,
-                width: selection.width,
-                height: displayH
-            )
-            quickTranslateDisplayRect = displayRect
-            layoutQuickTranslatePill(for: displayRect)
+            layoutQuickTranslatePill(for: selection)
         }
         syncSelectionLayers(redrawAnnotations: true)
     }
@@ -1568,7 +1555,9 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
            let chars = event.charactersIgnoringModifiers?.lowercased(),
            chars == "c" {
             if mods.contains(.shift) {
-                triggerQuickTranslateCopyImage()
+                if !isCopyingQuickTranslateImage {
+                    triggerQuickTranslateCopyImage()
+                }
             } else {
                 triggerQuickTranslateCopy()
             }
@@ -1577,51 +1566,67 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         return false
     }
 
-    private func triggerQuickTranslateCopy() {
-        guard let text = quickTranslateResult?.translatedText, !text.isEmpty else {
-            onFinishQuickTranslate?(.dismissed)
-            return
-        }
-        quickTranslatePillModel.phase = .copied
-        if let rect = quickTranslateDisplayRect ?? selection {
-            layoutQuickTranslatePill(for: rect)
-        }
-        quickTranslateDismissTask?.cancel()
-        quickTranslateDismissTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(320))
-            guard !Task.isCancelled else { return }
-            self?.onFinishQuickTranslate?(.copied(text))
+    private func scheduleQuickTranslateCopiedReset(target: QuickTranslatePillModel.CopiedTarget) {
+        quickTranslatePillModel.copiedTarget = target
+        quickTranslateCopyFeedbackTask?.cancel()
+        quickTranslateCopyFeedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, let self else { return }
+            if self.quickTranslatePillModel.copiedTarget == target {
+                self.quickTranslatePillModel.copiedTarget = nil
+            }
         }
     }
 
-    private func triggerQuickTranslateCopyImage() {
-        guard let captured = quickTranslateCaptured,
-              let result = quickTranslateResult,
-              !result.blocks.isEmpty else {
-            onFinishQuickTranslate?(.dismissed)
-            return
+    private func triggerQuickTranslateCopy() {
+        guard let text = quickTranslateResult?.translatedText, !text.isEmpty else { return }
+        if let onCopyQuickTranslateText {
+            onCopyQuickTranslateText(text)
+        } else {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(text, forType: .string)
         }
+        scheduleQuickTranslateCopiedReset(target: .text)
+    }
+
+    private func triggerQuickTranslateCopyImage() {
+        guard !isCopyingQuickTranslateImage,
+              let captured = quickTranslateCaptured,
+              let result = quickTranslateResult,
+              !result.blocks.isEmpty else { return }
+        isCopyingQuickTranslateImage = true
+        let composited: CGImage
         do {
-            let composited = try TranslationOverlayRenderer.renderCompositeImage(
+            composited = try TranslationOverlayRenderer.renderCompositeImage(
                 base: captured.image,
                 blocks: result.blocks,
                 imageInset: 0,
-                scale: captured.scale,
-                allowVerticalGrowth: true,
-                maxDisplayHeight: quickTranslateMaxAllowedHeight
+                scale: captured.scale
             )
-            quickTranslatePillModel.phase = .copiedImage
-            if let rect = quickTranslateDisplayRect ?? selection {
-                layoutQuickTranslatePill(for: rect)
-            }
-            quickTranslateDismissTask?.cancel()
-            quickTranslateDismissTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(320))
-                guard !Task.isCancelled else { return }
-                self?.onFinishQuickTranslate?(.copiedImage(composited, captured.scale))
-            }
         } catch {
-            onFinishQuickTranslate?(.failed(error.localizedDescription))
+            isCopyingQuickTranslateImage = false
+            onCopyQuickTranslateError?(error.localizedDescription)
+            return
+        }
+        quickTranslateCopyImageTask?.cancel()
+        quickTranslateCopyImageTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isCopyingQuickTranslateImage = false }
+            do {
+                if let onCopyQuickTranslateImage = self.onCopyQuickTranslateImage {
+                    try await onCopyQuickTranslateImage(composited, captured.scale)
+                } else {
+                    let payload = try await ImageOutputService.encodePasteboardPayload(image: composited, scale: captured.scale)
+                    try ImageOutputService.writeToPasteboard(payload: payload)
+                }
+                guard !Task.isCancelled else { return }
+                self.scheduleQuickTranslateCopiedReset(target: .image)
+            } catch is CancellationError {
+                return
+            } catch {
+                self.onCopyQuickTranslateError?(error.localizedDescription)
+            }
         }
     }
 
@@ -1633,8 +1638,7 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
             let view = QuickTranslateStatusPillView(
                 model: quickTranslatePillModel,
                 onCopyText: { [weak self] in self?.triggerQuickTranslateCopy() },
-                onCopyImage: { [weak self] in self?.triggerQuickTranslateCopyImage() },
-                onClose: { [weak self] in self?.onFinishQuickTranslate?(.dismissed) }
+                onCopyImage: { [weak self] in self?.triggerQuickTranslateCopyImage() }
             )
             let created = NSHostingView(rootView: view)
             created.wantsLayer = true
@@ -1645,7 +1649,7 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         }
         host.layoutSubtreeIfNeeded()
         let fit = host.fittingSize
-        let w = max(120, fit.width)
+        let w = max(76, fit.width)
         let h = max(34, fit.height)
         let x = max(12, min(bounds.width - w - 12, rect.midX - w / 2))
         var y = rect.minY - h - 10
@@ -1816,10 +1820,11 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         teardownInlineAnnotation(preserveTranslation: false)
         quickTranslateCaptured = nil
         quickTranslateResult = nil
-        quickTranslateDisplayRect = nil
-        quickTranslateMaxAllowedHeight = nil
-        quickTranslateDismissTask?.cancel()
-        quickTranslateDismissTask = nil
+        quickTranslateCopyFeedbackTask?.cancel()
+        quickTranslateCopyFeedbackTask = nil
+        quickTranslateCopyImageTask?.cancel()
+        quickTranslateCopyImageTask = nil
+        isCopyingQuickTranslateImage = false
         quickTranslatePillHost?.removeFromSuperview()
         quickTranslatePillHost = nil
         snapshotLayerView.layer?.contents = nil
@@ -2266,119 +2271,65 @@ final class QuickTranslatePillModel: ObservableObject {
     enum Phase: Equatable {
         case translating
         case ready
-        case copied
-        case copiedImage
+    }
+
+    enum CopiedTarget: Equatable {
+        case text
+        case image
     }
 
     @Published var phase: Phase = .translating
+    @Published var copiedTarget: CopiedTarget? = nil
 }
 
 private struct QuickTranslateStatusPillView: View {
     @ObservedObject var model: QuickTranslatePillModel
     let onCopyText: () -> Void
     let onCopyImage: () -> Void
-    let onClose: () -> Void
 
     var body: some View {
         GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 switch model.phase {
                 case .translating:
                     ProgressView()
                         .controlSize(.small)
-                    Text("正在翻译…")
+                    Text("翻译中…")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.primary)
-                    Divider()
-                        .frame(height: 14)
-                    Button(action: onClose) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 20, height: 20)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("取消翻译 (Esc)")
 
                 case .ready:
                     Button(action: onCopyText) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "doc.on.doc")
-                                .font(.system(size: 11.5, weight: .semibold))
-                            Text("复制译文")
-                                .font(.system(size: 12, weight: .medium))
-                            Text("⌘C")
-                                .font(.system(size: 10, weight: .medium, design: .rounded))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                        }
-                        .foregroundStyle(.primary)
-                        .contentShape(Capsule())
+                        Image(systemName: model.copiedTarget == .text ? "checkmark" : "doc.text")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(model.copiedTarget == .text ? Color.green : Color.primary)
+                            .frame(width: 30, height: 26)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("复制译文到剪贴板 (⌘C)")
+                    .help("复制译文 (⌘C)")
 
                     Divider()
                         .frame(height: 14)
 
                     Button(action: onCopyImage) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "photo")
-                                .font(.system(size: 11.5, weight: .semibold))
-                            Text("复制图片")
-                                .font(.system(size: 12, weight: .medium))
-                            Text("⇧⌘C")
-                                .font(.system(size: 10, weight: .medium, design: .rounded))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                        }
-                        .foregroundStyle(.primary)
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .help("复制翻译后的图片到剪贴板 (⇧⌘C)")
-
-                    Divider()
-                        .frame(height: 14)
-
-                    Button(action: onClose) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 20, height: 20)
+                        Image(systemName: model.copiedTarget == .image ? "checkmark" : "photo")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(model.copiedTarget == .image ? Color.green : Color.primary)
+                            .frame(width: 30, height: 26)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("关闭 (Esc)")
-
-                case .copied:
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.green)
-                    Text("已复制译文")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.primary)
-
-                case .copiedImage:
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.green)
-                    Text("已复制图片")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.primary)
+                    .help("复制图片 (⇧⌘C)")
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, model.phase == .translating ? 12 : 8)
+            .padding(.vertical, model.phase == .translating ? 6 : 4)
             .glassEffect(.regular, in: .capsule)
         }
         .padding(4)
         .fixedSize()
-        .animation(.easeInOut(duration: 0.16), value: model.phase)
+        .animation(.easeInOut(duration: 0.14), value: model.phase)
+        .animation(.easeInOut(duration: 0.14), value: model.copiedTarget)
     }
 }

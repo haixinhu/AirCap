@@ -7,7 +7,7 @@ import ImageIO
 import UniformTypeIdentifiers
 
 public enum ImageExportFormat: String, Sendable, Equatable, CaseIterable, Identifiable {
-    case png, webp, heic, jpeg
+    case png, jpeg
 
     public var id: String { rawValue }
 
@@ -15,8 +15,6 @@ public enum ImageExportFormat: String, Sendable, Equatable, CaseIterable, Identi
         switch self {
         case .png: "png"
         case .jpeg: "jpg"
-        case .heic: "heic"
-        case .webp: "webp"
         }
     }
 
@@ -24,17 +22,13 @@ public enum ImageExportFormat: String, Sendable, Equatable, CaseIterable, Identi
         switch self {
         case .png: .png
         case .jpeg: .jpeg
-        case .heic: .heic
-        case .webp: .webP
         }
     }
 
     public var displayName: String {
         switch self {
-        case .png: "PNG（无损透明）"
-        case .jpeg: "JPEG（高压缩小体积）"
-        case .heic: "HEIC（高效苹果格式）"
-        case .webp: "WebP"
+        case .png: "PNG（无损）"
+        case .jpeg: "JPEG（小体积）"
         }
     }
 }
@@ -90,8 +84,6 @@ public struct ImageExportRoute: Sendable, Equatable {
 }
 
 public enum ImageExportRoutingPolicy {
-    public static let webpMaxDimension = 16_383
-    public static let heicSafeMaxDimension = 16_384
     public static let pasteboardTIFFMaxPixels = 8_000_000
     public static let pngRecommendedDownscaleHeight = 24_576
 
@@ -110,26 +102,17 @@ public enum ImageExportRoutingPolicy {
             )
         }
         let maxSide = max(pixelWidth, pixelHeight)
-        var effectiveFormat = requestedFormat
         var warning: String?
 
-        if requestedFormat == .webp && maxSide > webpMaxDimension {
-            effectiveFormat = .png
-            warning = "长图尺寸超过 WebP 上限 (16,383 px)，已自动降级为 PNG 导出"
-        } else if requestedFormat == .heic && maxSide > heicSafeMaxDimension {
-            effectiveFormat = .png
-            warning = "长图尺寸超过 HEIC 安全上限 (16,384 px)，已自动降级为 PNG 导出"
-        }
-
         let shouldDownscale = scale > 1.0 && pixelHeight > pngRecommendedDownscaleHeight
-        if shouldDownscale && warning == nil {
+        if shouldDownscale {
             warning = "超长截图已自动按 1× 分辨率导出以提升兼容性"
         }
 
         let includeTIFF = pixelWidth <= pasteboardTIFFMaxPixels / pixelHeight && maxSide <= 8192
 
         return ImageExportRoute(
-            effectiveFormat: effectiveFormat,
+            effectiveFormat: requestedFormat,
             shouldDownscaleTo1x: shouldDownscale,
             includeTIFFInPasteboard: includeTIFF,
             warningMessage: warning

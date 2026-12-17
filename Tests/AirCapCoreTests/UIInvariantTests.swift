@@ -635,27 +635,25 @@ struct UIInvariantTests {
         #expect(prefs.filenameTemplate == "截图 {date} {time}")
         #expect(prefs.filenameNamingPreset == .dateTime)
 
-        prefs.exportQualityPreset = .webOptimizedJPEG
+        #expect(ImageExportFormat.allCases == [.png, .jpeg])
+
+        prefs.exportFormat = .jpeg
         #expect(prefs.exportFormat == .jpeg)
-        #expect(abs(prefs.exportQuality - 0.75) < 1e-6)
-        #expect(prefs.exportQualityPreset == .webOptimizedJPEG)
+        #expect(abs(prefs.exportQuality - 0.88) < 1e-6)
 
-        prefs.exportQualityPreset = .webOptimizedWebP
-        #expect(prefs.exportFormat == .webp)
-        #expect(abs(prefs.exportQuality - 0.80) < 1e-6)
-        #expect(prefs.exportQualityPreset == .webOptimizedWebP)
-
-        prefs.exportQualityPreset = .highQualityHEIC
-        #expect(prefs.exportFormat == .heic)
-        #expect(prefs.exportQualityPreset == .highQualityHEIC)
-
-        prefs.exportQualityPreset = .highQualityJPEG
-        #expect(prefs.exportFormat == .jpeg)
-        #expect(prefs.exportQualityPreset == .highQualityJPEG)
-
-        prefs.exportQualityPreset = .losslessPNG
+        prefs.exportFormat = .png
         #expect(prefs.exportFormat == .png)
-        #expect(prefs.exportQualityPreset == .losslessPNG)
+        #expect(abs(prefs.exportQuality - 1.0) < 1e-6)
+
+        for legacy in ["webp", "heic"] {
+            let legacySuite = "com.aircap.tests.legacy.\(UUID().uuidString)"
+            let legacyDefaults = try #require(UserDefaults(suiteName: legacySuite))
+            legacyDefaults.set(legacy, forKey: "aircap.pref.exportFormat")
+            let migrated = AppPreferences(defaults: legacyDefaults, manageSystemServices: false)
+            #expect(migrated.exportFormat == .jpeg)
+            #expect(abs(migrated.exportQuality - 0.88) < 1e-6)
+            legacyDefaults.removePersistentDomain(forName: legacySuite)
+        }
 
         prefs.filenameTemplate = FilenameNamingPreset.dateTimeDimensions.template ?? ""
         #expect(prefs.filenameNamingPreset == .dateTimeDimensions)

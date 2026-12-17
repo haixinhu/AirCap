@@ -699,9 +699,9 @@ func headingExpandsIntoFreeSpaceWithoutShrinkingFont() throws {
         role: .heading,
         sourceAlignment: .left
     )
-    let laidOut = TranslationOverlayRenderer.layoutBlocksWithFlow([heading], in: imageRect, allowVerticalGrowth: false)
-    #expect(laidOut.items.count == 1)
-    let item = try #require(laidOut.items.first)
+    let laidOut = TranslationOverlayRenderer.layoutBlocks([heading], in: imageRect)
+    #expect(laidOut.count == 1)
+    let item = try #require(laidOut.first)
     #expect(item.cardRect.width > 240)
     #expect(item.font.pointSize >= 20.0)
     #expect(!item.needsTailTruncation)
@@ -730,12 +730,12 @@ func pixelBorderRaycastStopsInsideButtonBounds() async throws {
 }
 
 @Test @MainActor
-func denseChineseToEnglishFlowGrowsDownwardAtComfortableSizeWithZeroOverlapAndZeroTruncation() throws {
+func denseChineseToEnglishFlowStaysInsideFixedBoundsWithZeroOverlap() throws {
     let imageRect = NSRect(x: 0, y: 0, width: 420, height: 220)
     let blocks: [TranslatedTextBlock] = (0..<4).map { idx in
         TranslatedTextBlock(
             sourceText: "第\(idx)段密集中文列表项",
-            translatedText: "Paragraph item \(idx) translated from dense Chinese bullet list into detailed natural English prose that wraps cleanly across multiple lines without shrinking.",
+            translatedText: "Paragraph item \(idx) translated from dense Chinese bullet list into detailed natural English prose that wraps cleanly within fixed bounds.",
             normalizedRect: CGRect(x: 0.04, y: 0.06 + Double(idx) * 0.22, width: 0.88, height: 0.16),
             lineCount: 2,
             backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1,
@@ -747,21 +747,27 @@ func denseChineseToEnglishFlowGrowsDownwardAtComfortableSizeWithZeroOverlapAndZe
             role: .body
         )
     }
-    let output = TranslationOverlayRenderer.layoutBlocksWithFlow(
-        blocks,
-        in: imageRect,
-        allowVerticalGrowth: true,
-        maxDisplayHeight: 800
-    )
-    #expect(output.requiredDisplayHeight > imageRect.height)
-    #expect(output.items.count == 4)
-    for i in output.items.indices {
-        #expect(output.items[i].font.pointSize >= 11.0)
-        #expect(!output.items[i].needsTailTruncation)
-        for j in (i + 1)..<output.items.count {
-            #expect(!output.items[i].cardRect.intersects(output.items[j].cardRect))
+    let items = TranslationOverlayRenderer.layoutBlocks(blocks, in: imageRect)
+    #expect(items.count == 4)
+    for i in items.indices {
+        #expect(items[i].cardRect.minY >= imageRect.minY - 0.5)
+        #expect(items[i].cardRect.maxY <= imageRect.maxY + 0.5)
+        for j in (i + 1)..<items.count {
+            #expect(!items[i].cardRect.intersects(items[j].cardRect))
         }
     }
+
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let ctx = try #require(CGContext(
+        data: nil, width: 420, height: 220, bitsPerComponent: 8, bytesPerRow: 420 * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 420, height: 220))
+    let base = try #require(ctx.makeImage())
+    let composited = try TranslationOverlayRenderer.renderCompositeImage(base: base, blocks: blocks, scale: 1.0)
+    #expect(composited.width == base.width)
+    #expect(composited.height == base.height)
 }
 
 @Test

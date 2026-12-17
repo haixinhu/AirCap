@@ -4,45 +4,6 @@ import Foundation
 import OutputAndCloudKit
 import ServiceManagement
 
-public enum ExportQualityPreset: String, CaseIterable, Identifiable, Sendable {
-    case losslessPNG
-    case highQualityHEIC
-    case highQualityJPEG
-    case webOptimizedJPEG
-    case webOptimizedWebP
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .losslessPNG: "无损（原始像素 · PNG）"
-        case .highQualityHEIC: "高质量（小体积 · HEIC）"
-        case .highQualityJPEG: "高质量（通用兼容 · JPEG）"
-        case .webOptimizedJPEG: "优化（网络分享 · JPEG）"
-        case .webOptimizedWebP: "优化（网络分享 · WebP）"
-        }
-    }
-
-    public var format: ImageExportFormat {
-        switch self {
-        case .losslessPNG: .png
-        case .highQualityHEIC: .heic
-        case .highQualityJPEG, .webOptimizedJPEG: .jpeg
-        case .webOptimizedWebP: .webp
-        }
-    }
-
-    public var quality: Double {
-        switch self {
-        case .losslessPNG: 1.0
-        case .highQualityHEIC: 0.90
-        case .highQualityJPEG: 0.92
-        case .webOptimizedJPEG: 0.75
-        case .webOptimizedWebP: 0.80
-        }
-    }
-}
-
 public enum FilenameNamingPreset: String, CaseIterable, Identifiable, Sendable {
     case dateTime
     case dateTimeDimensions
@@ -204,6 +165,7 @@ public final class AppPreferences: ObservableObject {
         didSet {
             guard !isInitializing else { return }
             defaults.set(exportFormat.rawValue, forKey: Keys.exportFormat)
+            exportQuality = exportFormat == .jpeg ? 0.88 : 1.0
         }
     }
 
@@ -274,14 +236,33 @@ public final class AppPreferences: ObservableObject {
         }
         self.showQuickOCRToast = defaults.bool(forKey: Keys.showQuickOCRToast)
 
-        if let rawFmt = defaults.string(forKey: Keys.exportFormat), let fmt = ImageExportFormat(rawValue: rawFmt) {
-            self.exportFormat = fmt
+        let resolvedFormat: ImageExportFormat
+        let migratedLegacyFormat: Bool
+        if let rawFmt = defaults.string(forKey: Keys.exportFormat) {
+            if let fmt = ImageExportFormat(rawValue: rawFmt) {
+                resolvedFormat = fmt
+                migratedLegacyFormat = false
+            } else if rawFmt == "heic" || rawFmt == "webp" {
+                resolvedFormat = .jpeg
+                defaults.set(ImageExportFormat.jpeg.rawValue, forKey: Keys.exportFormat)
+                migratedLegacyFormat = true
+            } else {
+                resolvedFormat = .png
+                migratedLegacyFormat = false
+            }
         } else {
-            self.exportFormat = .png
+            resolvedFormat = .png
+            migratedLegacyFormat = false
         }
+        self.exportFormat = resolvedFormat
 
-        let storedQ = defaults.object(forKey: Keys.exportQuality) as? Double ?? 0.9
-        self.exportQuality = min(1.0, max(0.5, storedQ))
+        if migratedLegacyFormat {
+            self.exportQuality = 0.88
+            defaults.set(0.88, forKey: Keys.exportQuality)
+        } else {
+            let storedQ = defaults.object(forKey: Keys.exportQuality) as? Double ?? (resolvedFormat == .jpeg ? 0.88 : 1.0)
+            self.exportQuality = min(1.0, max(0.5, storedQ))
+        }
         self.autoSaveEnabled = defaults.bool(forKey: Keys.autoSaveEnabled)
         self.autoSaveDirectoryPath = defaults.string(forKey: Keys.autoSaveDirectoryPath) ?? desktopPath
         self.filenameTemplate = defaults.string(forKey: Keys.filenameTemplate) ?? "截图 {date} {time}"
@@ -306,25 +287,6 @@ public final class AppPreferences: ObservableObject {
         let trimmed = autoSaveDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         return URL(fileURLWithPath: trimmed, isDirectory: true)
-    }
-
-    public var exportQualityPreset: ExportQualityPreset {
-        get {
-            switch exportFormat {
-            case .png:
-                return .losslessPNG
-            case .webp:
-                return .webOptimizedWebP
-            case .heic:
-                return .highQualityHEIC
-            case .jpeg:
-                return exportQuality <= 0.82 ? .webOptimizedJPEG : .highQualityJPEG
-            }
-        }
-        set {
-            exportFormat = newValue.format
-            exportQuality = newValue.quality
-        }
     }
 
     public var filenameNamingPreset: FilenameNamingPreset {

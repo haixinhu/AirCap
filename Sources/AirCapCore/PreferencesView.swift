@@ -145,7 +145,7 @@ public struct HotKeysSettingsView: View {
                             if let st = preferences.hotKeyStatuses[action], st != noErr {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundStyle(.orange)
-                                    .help("系统热键注册冲突 (OSStatus \(st))，可能已被其他应用占用")
+                                    .help("热键已被占用")
                             }
                             HotKeyRecorderControl(
                                 binding: preferences.hotKeys[action],
@@ -272,17 +272,13 @@ public struct CaptureExportSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section("导出画质与格式") {
-                Picker("画质预设", selection: $preferences.exportQualityPreset) {
-                    ForEach(ExportQualityPreset.allCases) { preset in
-                        Text(preset.displayName).tag(preset)
+            Section("导出格式") {
+                Picker("图片格式", selection: $preferences.exportFormat) {
+                    ForEach(ImageExportFormat.allCases) { format in
+                        Text(format.displayName).tag(format)
                     }
                 }
                 .pickerStyle(.menu)
-
-                Text("超长滚动截图将自动安全降级为无损 PNG")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             Section("保存与命名") {

@@ -105,24 +105,10 @@ public struct RenderedTranslationBlock: @unchecked Sendable {
     public let startColor, endColor, textColor: NSColor
 }
 
-public struct TranslationLayoutOutput: @unchecked Sendable {
-    public let items: [RenderedTranslationBlock]
-    public let requiredDisplayHeight: CGFloat
-}
-
 extension TranslationOverlayRenderer {
     public static func layoutBlocks(_ blocks: [TranslatedTextBlock], in imageRect: NSRect) -> [RenderedTranslationBlock] {
-        layoutBlocksWithFlow(blocks, in: imageRect, allowVerticalGrowth: false, maxDisplayHeight: nil).items
-    }
-
-    public static func layoutBlocksWithFlow(
-        _ blocks: [TranslatedTextBlock],
-        in imageRect: NSRect,
-        allowVerticalGrowth: Bool = false,
-        maxDisplayHeight: CGFloat? = nil
-    ) -> TranslationLayoutOutput {
         guard imageRect.width > 4, imageRect.height > 4, !blocks.isEmpty else {
-            return TranslationLayoutOutput(items: [], requiredDisplayHeight: imageRect.height)
+            return []
         }
         var h = Hasher()
         for b in blocks {
@@ -160,14 +146,12 @@ extension TranslationOverlayRenderer {
                 }
             }
         }
-        let growthKey = (allowVerticalGrowth ? 1 : 0) ^ Int(((maxDisplayHeight ?? 0) * 2).rounded())
         let startGen = layoutCache.generation
         let key = LayoutCacheKey(
             rx: Int((imageRect.minX * 2).rounded()),
             ry: Int((imageRect.minY * 2).rounded()),
             rw: Int((imageRect.width * 2).rounded()),
             rh: Int((imageRect.height * 2).rounded()),
-            growthKey: growthKey,
             blocksHash: h.finalize(),
             count: blocks.count
         )
@@ -205,9 +189,7 @@ extension TranslationOverlayRenderer {
         }
 
         var resultSlots = [RenderedTranslationBlock?](repeating: nil, count: blocks.count)
-        let allowedFloorY: CGFloat = allowVerticalGrowth
-            ? (imageRect.maxY - max(imageRect.height, maxDisplayHeight ?? imageRect.height * 2.5))
-            : (imageRect.minY + min(2.0, imageRect.height * 0.1))
+        let allowedFloorY: CGFloat = imageRect.minY + min(2.0, imageRect.height * 0.1)
 
         for group in columnGroups {
             let sortedIndices = group.indices.sorted { baseRects[$0].maxY > baseRects[$1].maxY }
@@ -218,12 +200,11 @@ extension TranslationOverlayRenderer {
                 naturalLineHeights: naturalLineHeights,
                 medianBodyLineH: medianBodyLineH,
                 bodyScale: 1.0,
-                imageRect: imageRect,
-                allowVerticalGrowth: allowVerticalGrowth
+                imageRect: imageRect
             )
             let minGroupY = laidOutGroup.map(\.cardRect.minY).min() ?? imageRect.minY
             if minGroupY < allowedFloorY {
-                var lo: CGFloat = allowVerticalGrowth ? 0.72 : 0.48
+                var lo: CGFloat = 0.48
                 var hi: CGFloat = 1.0
                 for _ in 0..<6 where (hi - lo) > 0.03 {
                     let mid = (lo + hi) * 0.5
@@ -234,8 +215,7 @@ extension TranslationOverlayRenderer {
                         naturalLineHeights: naturalLineHeights,
                         medianBodyLineH: medianBodyLineH,
                         bodyScale: mid,
-                        imageRect: imageRect,
-                        allowVerticalGrowth: allowVerticalGrowth
+                        imageRect: imageRect
                     )
                     if (cand.map(\.cardRect.minY).min() ?? imageRect.minY) >= allowedFloorY {
                         laidOutGroup = cand
@@ -252,15 +232,12 @@ extension TranslationOverlayRenderer {
                         naturalLineHeights: naturalLineHeights,
                         medianBodyLineH: medianBodyLineH,
                         bodyScale: lo,
-                        imageRect: imageRect,
-                        allowVerticalGrowth: allowVerticalGrowth
+                        imageRect: imageRect
                     )
                 }
             }
 
-            if !allowVerticalGrowth {
-                laidOutGroup = packColumnInsideBoundsWithoutOverlap(laidOutGroup, in: imageRect)
-            }
+            laidOutGroup = packColumnInsideBoundsWithoutOverlap(laidOutGroup, in: imageRect)
 
             for (pos, blockIdx) in sortedIndices.enumerated() {
                 resultSlots[blockIdx] = laidOutGroup[pos]
@@ -268,14 +245,11 @@ extension TranslationOverlayRenderer {
         }
 
         var finalItems = resultSlots.compactMap { $0 }
-        if !allowVerticalGrowth && finalItems.count > 1 {
+        if finalItems.count > 1 {
             finalItems = resolveCrossBlockCollisions(finalItems, in: imageRect)
         }
-        let lowestMinY = finalItems.map(\.cardRect.minY).min() ?? imageRect.minY
-        let requiredDisplayHeight = max(imageRect.height, imageRect.maxY - lowestMinY + 6.0)
-        let output = TranslationLayoutOutput(items: finalItems, requiredDisplayHeight: requiredDisplayHeight)
-        _ = layoutCache.insert(output, forKey: key, ifGeneration: startGen)
-        return output
+        _ = layoutCache.insert(finalItems, forKey: key, ifGeneration: startGen)
+        return finalItems
     }
 
     private static func packColumnInsideBoundsWithoutOverlap(
@@ -371,8 +345,7 @@ extension TranslationOverlayRenderer {
         naturalLineHeights: [CGFloat],
         medianBodyLineH: CGFloat,
         bodyScale: CGFloat,
-        imageRect: NSRect,
-        allowVerticalGrowth: Bool
+        imageRect: NSRect
     ) -> [RenderedTranslationBlock] {
         var rendered: [RenderedTranslationBlock] = []
         rendered.reserveCapacity(indices.count)
@@ -472,8 +445,6 @@ extension TranslationOverlayRenderer {
             let maxSingleBlockH: CGFloat
             if let pixelBottomCapY {
                 maxSingleBlockH = max(covered.height, targetTopY - pixelBottomCapY)
-            } else if allowVerticalGrowth {
-                maxSingleBlockH = max(covered.height * 3.5, 10_000)
             } else {
                 maxSingleBlockH = max(covered.height, targetTopY - imageRect.minY - 2.0)
             }

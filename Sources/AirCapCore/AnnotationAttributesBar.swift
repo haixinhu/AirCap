@@ -101,10 +101,11 @@ struct AnnotationAttributesBar: View {
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)
                 FloatingToolbarButton(
                     symbol: "character.textbox",
-                    title: "底色",
-                    help: store.textBackgroundEnabled ? "关闭文字底色（切换为纯文字）" : "开启文字底色",
+                    help: "文字底色",
                     isSelected: store.textBackgroundEnabled,
-                    iconSize: 12
+                    width: 28,
+                    height: 26,
+                    iconSize: 12.5
                 ) {
                     store.textBackgroundEnabled.toggle()
                     store.applyLiveTextBackground()
@@ -122,10 +123,11 @@ struct AnnotationAttributesBar: View {
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)
                 FloatingToolbarButton(
                     symbol: "rectangle",
-                    title: "矩形",
-                    help: store.magnifierShape == .roundedRect ? "切回圆形放大镜" : "切换为圆角矩形放大镜",
+                    help: "放大镜形状",
                     isSelected: store.magnifierShape == .roundedRect,
-                    iconSize: 12
+                    width: 28,
+                    height: 26,
+                    iconSize: 12.5
                 ) {
                     store.magnifierShape = store.magnifierShape == .roundedRect ? .oval : .roundedRect
                     store.applyLiveMagnifierShape()
@@ -138,10 +140,11 @@ struct AnnotationAttributesBar: View {
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)
                 FloatingToolbarButton(
                     symbol: "circle",
-                    title: "圆形",
-                    help: store.spotlightShape == .oval ? "切回圆角矩形聚光灯" : "切换为圆形 / 椭圆聚光灯",
+                    help: "聚光灯形状",
                     isSelected: store.spotlightShape == .oval,
-                    iconSize: 12
+                    width: 28,
+                    height: 26,
+                    iconSize: 12.5
                 ) {
                     store.spotlightShape = store.spotlightShape == .oval ? .roundedRect : .oval
                     store.applyLiveSpotlightShape()
@@ -161,11 +164,12 @@ struct AnnotationAttributesBar: View {
                 if store.isFillableShapeContext {
                     FloatingToolbarDivider(height: 20, horizontalPadding: 3)
                     FloatingToolbarButton(
-                        symbol: "square.fill",
-                        title: "填充",
-                        help: store.shapeFillEnabled ? "切换为空心描边" : "切换为实心填充",
+                        symbol: store.shapeFillEnabled ? "square.fill" : "square",
+                        help: "实心填充",
                         isSelected: store.shapeFillEnabled,
-                        iconSize: 12
+                        width: 28,
+                        height: 26,
+                        iconSize: 12.5
                     ) {
                         store.shapeFillEnabled.toggle()
                         store.applyLiveShapeFill()
