@@ -406,7 +406,7 @@ public enum QuickFeedbackToastPanel {
                 backing: .buffered,
                 defer: false
             )
-            created.level = .screenSaver
+            created.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
             created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
             created.isOpaque = false
             created.backgroundColor = .clear

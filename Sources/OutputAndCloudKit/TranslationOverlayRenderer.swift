@@ -10,8 +10,8 @@ import VisionIntelKit
 public enum TranslationOverlayRenderer {
     struct LayoutCacheKey: Hashable { let rx, ry, rw, rh, growthKey, blocksHash, count: Int }
     static let layoutCache = LRUCache<LayoutCacheKey, TranslationLayoutOutput>(capacity: 16)
-    static let darkInk = NSColor(srgbRed: 0.02, green: 0.02, blue: 0.025, alpha: 1.0)
-    static let lightInk = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+    static let darkInk = NSColor(srgbRed: 0.114, green: 0.114, blue: 0.122, alpha: 1.0)
+    static let lightInk = NSColor(srgbRed: 0.96, green: 0.96, blue: 0.97, alpha: 1.0)
 
     public static var layoutCacheEntryCount: Int { layoutCache.count }
 
@@ -413,7 +413,8 @@ public enum TranslationOverlayRenderer {
                 foregroundBlue: s.fgB,
                 isBoldSource: s.isBoldSource,
                 role: src.role,
-                sourceAlignment: s.sourceAlignment
+                sourceAlignment: s.sourceAlignment,
+                tightInkRectNormalized: s.tightInkRectNormalized
             )
         }
         return ImageTranslationPipelineOutput(
@@ -427,25 +428,84 @@ public enum TranslationOverlayRenderer {
         )
     }
 
-    public static func renderCompositeImage(base: CGImage, blocks: [TranslatedTextBlock], imageInset: CGFloat = 0, scale: Double = 1.0) throws -> CGImage {
-        guard base.width > 0, base.height > 0,
+    public static func renderCompositeImage(
+        base: CGImage,
+        blocks: [TranslatedTextBlock],
+        imageInset: CGFloat = 0,
+        scale: Double = 1.0,
+        allowVerticalGrowth: Bool = false,
+        maxDisplayHeight: CGFloat? = nil
+    ) throws -> CGImage {
+        let effectiveScale = max(1.0, scale)
+        let logicalW = CGFloat(base.width) / effectiveScale
+        let logicalH = CGFloat(base.height) / effectiveScale
+        let baseLogicalTarget = CGRect(x: 0, y: 0, width: logicalW, height: logicalH)
+            .insetBy(dx: imageInset, dy: imageInset)
+
+        var outputLogicalH = logicalH
+        if allowVerticalGrowth, !blocks.isEmpty, baseLogicalTarget.width > 4, baseLogicalTarget.height > 4 {
+            let layout = layoutBlocksWithFlow(
+                blocks,
+                in: baseLogicalTarget,
+                allowVerticalGrowth: true,
+                maxDisplayHeight: maxDisplayHeight
+            )
+            let cappedH = maxDisplayHeight.map { min($0, layout.requiredDisplayHeight) } ?? layout.requiredDisplayHeight
+            outputLogicalH = max(logicalH, cappedH)
+        }
+
+        let outputPxW = base.width
+        let outputPxH = max(base.height, Int((outputLogicalH * effectiveScale).rounded(.up)))
+        guard outputPxW > 0, outputPxH > 0,
               let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(
                 data: nil,
-                width: base.width,
-                height: base.height,
+                width: outputPxW,
+                height: outputPxH,
                 bitsPerComponent: 8,
-                bytesPerRow: base.width * 4,
+                bytesPerRow: outputPxW * 4,
                 space: colorSpace,
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               ) else {
             throw ImageOutputError.compositionFailed
         }
-        let full = CGRect(x: 0, y: 0, width: base.width, height: base.height)
-        context.draw(base, in: full)
-        let target = full.insetBy(dx: imageInset * scale, dy: imageInset * scale)
-        if target.width > 4, target.height > 4 {
-            draw(blocks: blocks, in: target, context: context, hoveredID: nil)
+
+        let extraPxH = outputPxH - base.height
+        if extraPxH > 0,
+           let surfaceBlock = blocks
+            .filter({ $0.role == .body })
+            .max(by: { $0.normalizedRect.width < $1.normalizedRect.width })
+            ?? blocks.max(by: { $0.normalizedRect.width < $1.normalizedRect.width }) {
+            context.setFillColor(CGColor(
+                srgbRed: surfaceBlock.backgroundRed,
+                green: surfaceBlock.backgroundGreen,
+                blue: surfaceBlock.backgroundBlue,
+                alpha: 1.0
+            ))
+            context.fill(CGRect(x: 0, y: 0, width: outputPxW, height: extraPxH + 4))
+        }
+
+        context.draw(base, in: CGRect(x: 0, y: extraPxH, width: base.width, height: base.height))
+
+        let extraLogicalH = CGFloat(extraPxH) / effectiveScale
+        let targetLogical = CGRect(
+            x: baseLogicalTarget.minX,
+            y: baseLogicalTarget.minY + extraLogicalH,
+            width: baseLogicalTarget.width,
+            height: baseLogicalTarget.height
+        )
+        if targetLogical.width > 4, targetLogical.height > 4 {
+            context.saveGState()
+            context.scaleBy(x: effectiveScale, y: effectiveScale)
+            draw(
+                blocks: blocks,
+                in: targetLogical,
+                allowVerticalGrowth: allowVerticalGrowth,
+                maxDisplayHeight: maxDisplayHeight,
+                context: context,
+                hoveredID: nil
+            )
+            context.restoreGState()
         }
         guard let output = context.makeImage() else {
             throw ImageOutputError.compositionFailed

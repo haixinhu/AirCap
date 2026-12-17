@@ -32,9 +32,27 @@ private func makeSyntheticImage(width: Int, height: Int) throws -> CGImage {
     return cg
 }
 
-@MainActor
-@Suite(.serialized)
-struct IntelligenceExitAndWorkflowTests {
+extension UIInvariantTests {
+    @MainActor
+    @Suite(.serialized)
+    struct IntelligenceExitAndWorkflowTests {
+        private func pumpMainRunLoopOnce() {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+
+        private func makeIsolatedStore() -> (store: CaptureStore, prefs: AppPreferences, cleanup: () -> Void) {
+            let suiteName = "AirCap.IntelWorkflow.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+            let prefs = AppPreferences(defaults: defaults)
+            let store = CaptureStore(preferences: prefs)
+            let cleanup = {
+                store.resetOutputHandlersToDefault()
+                store.pinnedManager.closeAll()
+                store.handleEditorSessionEnded()
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+            return (store, prefs, cleanup)
+        }
     @Test
     func pinnedPanelClosesOnEscapeAndCommandW() throws {
         NSApplication.shared.setActivationPolicy(.accessory)
@@ -108,15 +126,10 @@ struct IntelligenceExitAndWorkflowTests {
 
     @Test
     func captureQuickOCRCopiesMergedTextSilentlyByDefaultAndToastsWhenEnabledOrFailed() async throws {
-        let store = CaptureStore.shared
-        let prefs = AppPreferences.shared
-        let prevToastPref = prefs.showQuickOCRToast
-        store.resetOutputHandlersToDefault()
-        defer {
-            prefs.showQuickOCRToast = prevToastPref
-            store.resetOutputHandlersToDefault()
-            store.pinnedManager.closeAll()
-        }
+        let env = makeIsolatedStore()
+        let store = env.store
+        let prefs = env.prefs
+        defer { env.cleanup() }
 
         let sample = try makeSyntheticImage(width: 240, height: 80)
         var copiedText: String?
@@ -204,12 +217,9 @@ struct IntelligenceExitAndWorkflowTests {
         pillModel.phase = .copied
         #expect(pillModel.phase == .copied)
 
-        let store = CaptureStore.shared
-        store.resetOutputHandlersToDefault()
-        defer {
-            store.resetOutputHandlersToDefault()
-            store.pinnedManager.closeAll()
-        }
+        let env = makeIsolatedStore()
+        let store = env.store
+        defer { env.cleanup() }
 
         var copiedText: String?
         var toastCount = 0
@@ -241,16 +251,13 @@ struct IntelligenceExitAndWorkflowTests {
 
     @Test
     func quickOCRUsesColumnOrderedDenoisedLayout() async throws {
-        let store = CaptureStore.shared
-        let prefs = AppPreferences.shared
-        let prevToastPref = prefs.showQuickOCRToast
-        store.resetOutputHandlersToDefault()
+        let env = makeIsolatedStore()
+        let store = env.store
+        let prefs = env.prefs
         OCRService.clearCache()
         defer {
-            prefs.showQuickOCRToast = prevToastPref
-            store.resetOutputHandlersToDefault()
             OCRService.clearCache()
-            store.pinnedManager.closeAll()
+            env.cleanup()
         }
 
         let sample = try makeSyntheticImage(width: 320, height: 180)
@@ -368,4 +375,288 @@ struct IntelligenceExitAndWorkflowTests {
         #expect(pipelineOut.blocks.map(\.translatedText) == intelStore.blocks.map(\.translatedText))
         #expect(pipelineOut.translatedText == intelStore.translatedText)
     }
+
+    @Test
+    func quickTranslateSupportsLightweightCopyImageAlongsideCopyText() async throws {
+        let pillModel = QuickTranslatePillModel()
+        #expect(pillModel.phase == .translating)
+        pillModel.phase = .ready
+        pillModel.phase = .copiedImage
+        #expect(pillModel.phase == .copiedImage)
+
+        let env = makeIsolatedStore()
+        let store = env.store
+        defer { env.cleanup() }
+
+        let sample = try makeSyntheticImage(width: 320, height: 200)
+        var copiedImages: [(width: Int, height: Int, scale: Double)] = []
+        var copiedTexts: [String] = []
+        var toasts: [(String, Bool)] = []
+        store.pasteboardCopyHandler = { image, scale in
+            copiedImages.append((image.width, image.height, scale))
+        }
+        store.pasteboardTextCopyHandler = { text in
+            copiedTexts.append(text)
+        }
+        store.quickToastHandler = { msg, isError in
+            toasts.append((msg, isError))
+        }
+
+        // 1. Copy translated image path copies Retina composite image without saving to disk or opening editor
+        store.quickTranslateSessionHandler = { _ in
+            .copiedImage(sample, 2.0)
+        }
+        await store.captureQuickTranslate()
+        #expect(copiedImages.count == 1)
+        #expect(copiedImages.first?.width == 320)
+        #expect(copiedImages.first?.height == 200)
+        #expect(copiedImages.first?.scale == 2.0)
+        #expect(copiedTexts.isEmpty)
+        #expect(store.pinnedCount == 0)
+        #expect(store.editor == nil)
+        #expect(!store.isCapturing)
+        #expect(toasts.isEmpty)
+
+        // 2. Copy image failure surfaces error toast cleanly without crashing
+        store.pasteboardCopyHandler = { _, _ in
+            throw ImageOutputError.pasteboardWriteFailed
+        }
+        await store.captureQuickTranslate()
+        #expect(toasts.count == 1)
+        #expect(toasts.first?.1 == true)
+        #expect(!store.isCapturing)
+    }
+
+    @Test
+    func captureOverlayWindowLevelStaysBelowForceQuitAndNeverUsesNonActivatingPanel() throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let screen = try #require(NSScreen.main ?? NSScreen.screens.first)
+        let overlayLevel = CaptureSessionController.overlayLevelForTesting
+        let inspectorLevel = CaptureSessionController.inspectorLevelForTesting
+
+        #expect(overlayLevel.rawValue > NSWindow.Level.statusBar.rawValue)
+        #expect(overlayLevel.rawValue < NSWindow.Level.popUpMenu.rawValue)
+        #expect(overlayLevel.rawValue < NSWindow.Level.screenSaver.rawValue)
+        #expect(inspectorLevel.rawValue > overlayLevel.rawValue)
+        #expect(inspectorLevel.rawValue < NSWindow.Level.popUpMenu.rawValue)
+
+        var cancelled = false
+        let panel = CaptureSessionController.makeCapturePanelForTesting(
+            screen: screen,
+            contentView: NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+        ) {
+            cancelled = true
+        }
+        defer { panel.close() }
+
+        #expect(panel.level == overlayLevel)
+        #expect(!panel.styleMask.contains(.nonactivatingPanel))
+        #expect(panel.canBecomeKey)
+        #expect(panel.canBecomeMain)
+        panel.cancelOperation(nil)
+        #expect(cancelled)
+    }
+
+    @Test
+    func automatedTestGuardBlocksLiveFullscreenCaptureOverlayAcrossAllModes() async throws {
+        #expect(CaptureSessionController.isRunningUnderAutomatedTests)
+        let image = try makeSyntheticImage(width: 240, height: 160)
+        let controller = CaptureSessionController()
+        let modes: [CaptureSessionController.TestSessionMode] = [
+            .scrolling,
+            .quickArea,
+            .quickTranslate,
+            .delayedArea,
+            .interactiveArea
+        ]
+
+        for mode in modes {
+            do {
+                try await controller.runNonEmptyDisplayGuardForTesting(mode: mode, image: image)
+                Issue.record("Expected CaptureError.cancelled guard for mode \(mode)")
+            } catch let error as CaptureError {
+                #expect(error == .cancelled)
+            }
+            #expect(!controller.hasActiveSession)
+            #expect(!controller.hasActiveEscapeMonitorsForTesting)
+        }
+    }
+
+    @Test
+    func captureSessionEscapeMonitorsRightClickTaskCancellationAndDeinitAreBulletproof() async throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let image = try makeSyntheticImage(width: 240, height: 160)
+
+        // 1. Staged Escape during inline annotation: exits translation first, then exits session
+        do {
+            let controller = CaptureSessionController()
+            let (inlineView, editor) = controller.makeInlineEditorViewForTesting(image: image, scale: 2)
+            editor.setTranslationActive(true)
+            #expect(editor.isTranslationActive)
+
+            let task = Task { @MainActor in
+                try await controller.runHeadlessEscapeSessionForTesting(
+                    mode: .interactiveArea,
+                    annotatingView: inlineView
+                )
+            }
+            for _ in 0..<40 where !controller.hasActiveSession {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(controller.hasActiveSession)
+            #expect(controller.hasActiveEscapeMonitorsForTesting)
+
+            // First Esc exits translation overlay while keeping capture session alive
+            #expect(controller.handleEscapeKeyEvent())
+            #expect(!editor.isTranslationActive)
+            #expect(controller.hasActiveSession)
+
+            // Second Esc cancels capture session and tears down all monitors
+            #expect(controller.handleEscapeKeyEvent())
+            let outcome = try await task.value
+            #expect(outcome == "cancelled")
+            #expect(!controller.hasActiveSession)
+            #expect(!controller.hasActiveEscapeMonitorsForTesting)
+        }
+
+        // 2. Right-click cancels pre-selection and quick-translate immediately
+        do {
+            let selectingView = AreaSelectionView(
+                snapshot: nil,
+                image: image,
+                scale: 1,
+                cgFrame: ScreenRect(x: 0, y: 0, width: 240, height: 160),
+                displayID: 0,
+                mode: .interactiveArea
+            )
+            var selectionCancelled = false
+            selectingView.onCancel = { selectionCancelled = true }
+            let rightClick = try #require(NSEvent.mouseEvent(
+                with: .rightMouseDown,
+                location: NSPoint(x: 40, y: 40),
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            ))
+            selectingView.rightMouseDown(with: rightClick)
+            #expect(selectionCancelled)
+
+            let qtView = AreaSelectionView(
+                snapshot: nil,
+                image: image,
+                scale: 1,
+                cgFrame: ScreenRect(x: 0, y: 0, width: 240, height: 160),
+                displayID: 0,
+                mode: .quickTranslate
+            )
+            qtView.frame = NSRect(x: 0, y: 0, width: 240, height: 160)
+            let captured = CapturedImage(image: image, scale: 1, displayID: nil, sourceName: "选区", elapsed: nil)
+            qtView.beginQuickTranslate(captured: captured, rect: NSRect(x: 20, y: 20, width: 120, height: 80))
+            var qtDismissed = false
+            qtView.onFinishQuickTranslate = { outcome in
+                if case .dismissed = outcome {
+                    qtDismissed = true
+                }
+            }
+            qtView.rightMouseDown(with: rightClick)
+            #expect(qtDismissed)
+        }
+
+        // 3. External Task cancellation tears down active session and monitors without retain cycle
+        weak var weakController: CaptureSessionController?
+        do {
+            let controller = CaptureSessionController()
+            weakController = controller
+            let task = Task { @MainActor in
+                try await controller.runHeadlessEscapeSessionForTesting(mode: .quickArea)
+            }
+            for _ in 0..<40 where !controller.hasActiveSession {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(controller.hasActiveEscapeMonitorsForTesting)
+            task.cancel()
+            do {
+                _ = try await task.value
+                Issue.record("Expected CaptureError.cancelled when task cancelled")
+            } catch let error as CaptureError {
+                #expect(error == .cancelled)
+            }
+            #expect(!controller.hasActiveSession)
+            #expect(!controller.hasActiveEscapeMonitorsForTesting)
+        }
+        for _ in 0..<10 where weakController != nil {
+            pumpMainRunLoopOnce()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(weakController == nil)
+    }
+
+    @Test
+    func property_randomizedCaptureSessionExitCyclesNeverLeakMonitorsOrTrapSession() async throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        var state: UInt64 = 0xCA97_0027
+        func nextInt(_ upper: Int) -> Int {
+            state &+= 0x9E3779B97F4A7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+            let value = z ^ (z >> 31)
+            return Int(value % UInt64(upper))
+        }
+
+        let modes: [CaptureSessionController.TestSessionMode] = [
+            .scrolling,
+            .quickArea,
+            .quickTranslate,
+            .delayedArea,
+            .interactiveArea
+        ]
+
+        let controller = CaptureSessionController()
+        for _ in 0..<20 {
+            let mode = modes[nextInt(modes.count)]
+            let trigger = nextInt(3)
+            let task = Task { @MainActor in
+                try await controller.runHeadlessEscapeSessionForTesting(mode: mode)
+            }
+            for _ in 0..<40 where !controller.hasActiveSession {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(controller.hasActiveSession)
+            #expect(controller.hasActiveEscapeMonitorsForTesting)
+
+            switch trigger {
+            case 0:
+                #expect(controller.handleEscapeKeyEvent())
+            case 1:
+                controller.cancel()
+            default:
+                task.cancel()
+            }
+
+            switch mode {
+            case .interactiveArea:
+                let out = try await task.value
+                #expect(out == "cancelled")
+            case .quickTranslate:
+                let out = try await task.value
+                #expect(out == "dismissed")
+            case .scrolling, .quickArea, .delayedArea:
+                do {
+                    _ = try await task.value
+                    Issue.record("Expected CaptureError.cancelled for \(mode)")
+                } catch let error as CaptureError {
+                    #expect(error == .cancelled)
+                }
+            }
+
+            #expect(!controller.hasActiveSession)
+            #expect(!controller.hasActiveEscapeMonitorsForTesting)
+        }
+    }
+}
 }

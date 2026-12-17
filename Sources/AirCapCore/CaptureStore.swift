@@ -273,10 +273,16 @@ public final class CaptureStore: ObservableObject {
     }
 
     func captureQuickTranslate() async {
-        await runCaptureSession(prepareStatus: "请框选需要翻译的区域…", cancelStatus: "已取消截图翻译", showMainWindowAfter: false) {
+        let customSession = quickTranslateSessionHandler
+        await runCaptureSession(
+            prepareStatus: "请框选需要翻译的区域…",
+            cancelStatus: "已取消截图翻译",
+            showMainWindowAfter: false,
+            requiresSystemCapture: customSession == nil
+        ) {
             let outcome: QuickTranslateOutcome
-            if let quickTranslateSessionHandler {
-                outcome = try await quickTranslateSessionHandler { image in
+            if let customSession {
+                outcome = try await customSession { image in
                     try await Self.buildQuickTranslateOverlay(for: image)
                 }
             } else {
@@ -290,6 +296,15 @@ public final class CaptureStore: ObservableObject {
             case .copied(let text):
                 pasteboardTextCopyHandler(text)
                 status = "已复制译文到剪贴板"
+            case .copiedImage(let image, let scale):
+                do {
+                    try await pasteboardCopyHandler(image, scale)
+                    status = "已复制翻译图片到剪贴板"
+                } catch {
+                    let message = "复制翻译图片失败：\(error.localizedDescription)"
+                    status = message
+                    quickToastHandler(message, true)
+                }
             case .empty:
                 status = "图中未检测到可翻译的文字"
                 quickToastHandler("图中未检测到可翻译的文字", true)

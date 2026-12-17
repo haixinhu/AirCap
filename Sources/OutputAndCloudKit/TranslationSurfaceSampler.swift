@@ -16,6 +16,7 @@ public struct BlockSurfaceProfile: Sendable {
     public let hasMeasuredFreeSpace: Bool
     public let bottomBlockedByPixelBorder: Bool
     public let sourceAlignment: TranslationTextAlignment
+    public let tightInkRectNormalized: CGRect?
 
     public static let defaultLight = BlockSurfaceProfile(
         startR: 0.98, startG: 0.98, startB: 0.98,
@@ -24,7 +25,8 @@ public struct BlockSurfaceProfile: Sendable {
         fgR: nil, fgG: nil, fgB: nil, isBoldSource: false,
         freeLeftNormalized: 0.0, freeRightNormalized: 1.0, freeBottomNormalized: 1.0,
         hasMeasuredFreeSpace: false, bottomBlockedByPixelBorder: false,
-        sourceAlignment: .left
+        sourceAlignment: .left,
+        tightInkRectNormalized: nil
     )
 }
 
@@ -96,7 +98,8 @@ extension TranslationOverlayRenderer {
                     fgR: nil, fgG: nil, fgB: nil, isBoldSource: false,
                     freeLeftNormalized: 0.0, freeRightNormalized: 1.0, freeBottomNormalized: 1.0,
                     hasMeasuredFreeSpace: false, bottomBlockedByPixelBorder: false,
-                    sourceAlignment: .left
+                    sourceAlignment: .left,
+                    tightInkRectNormalized: nil
                 )
             }
         }
@@ -210,10 +213,38 @@ extension TranslationOverlayRenderer {
         let top = modeColor(tS) ?? all
         let bot = modeColor(bS) ?? all
 
-        let hDiff = abs(left.r - right.r) + abs(left.g - right.g) + abs(left.b - right.b)
-        let vDiff = abs(top.r - bot.r) + abs(top.g - bot.g) + abs(top.b - bot.b)
-        let (start, end, horiz): ((r: Double, g: Double, b: Double), (r: Double, g: Double, b: Double), Bool) =
-            (hDiff > 0.035 || vDiff > 0.035) ? (hDiff >= vDiff ? (left, right, true) : (top, bot, false)) : (all, all, true)
+        @inline(__always)
+        func colorDiff(_ a: (r: Double, g: Double, b: Double), _ b: (r: Double, g: Double, b: Double)) -> Double {
+            abs(a.r - b.r) + abs(a.g - b.g) + abs(a.b - b.b)
+        }
+
+        let hDiff = colorDiff(left, right)
+        let vDiff = colorDiff(top, bot)
+
+        // Verify true spatial gradients along orthogonal edges so a single contaminated edge
+        // (e.g. grazing an adjacent pill badge, icon, or 1px divider) never creates a false gradient box.
+        let tbLeft = modeColor(Array(tS.prefix(3)) + Array(bS.prefix(3))) ?? all
+        let tbRight = modeColor(Array(tS.suffix(3)) + Array(bS.suffix(3))) ?? all
+        let lrTop = modeColor(Array(lS.prefix(3)) + Array(rS.prefix(3))) ?? all
+        let lrBot = modeColor(Array(lS.suffix(3)) + Array(rS.suffix(3))) ?? all
+
+        let isTrueHorizontalGradient = hDiff > 0.045
+            && colorDiff(tbLeft, tbRight) > 0.03
+            && colorDiff(tbLeft, left) < colorDiff(tbLeft, right)
+            && colorDiff(tbRight, right) < colorDiff(tbRight, left)
+        let isTrueVerticalGradient = vDiff > 0.045
+            && colorDiff(lrTop, lrBot) > 0.03
+            && colorDiff(lrTop, top) < colorDiff(lrTop, bot)
+            && colorDiff(lrBot, bot) < colorDiff(lrBot, top)
+
+        let (start, end, horiz): ((r: Double, g: Double, b: Double), (r: Double, g: Double, b: Double), Bool)
+        if isTrueHorizontalGradient && (!isTrueVerticalGradient || hDiff >= vDiff) {
+            (start, end, horiz) = (left, right, true)
+        } else if isTrueVerticalGradient {
+            (start, end, horiz) = (top, bot, false)
+        } else {
+            (start, end, horiz) = (all, all, true)
+        }
         let midBg = ((start.r + end.r) * 0.5, (start.g + end.g) * 0.5, (start.b + end.b) * 0.5)
         let isDark = !PixelColorSampler.prefersDarkForeground(red: midBg.0, green: midBg.1, blue: midBg.2)
 
@@ -223,20 +254,108 @@ extension TranslationOverlayRenderer {
         }.count
         let isComplex = Double(outlierCount) / Double(max(1, allSamples.count)) > 0.35
 
+        // Dense interior ink scan for faithful foreground color (both chromatic and neutral grays)
+        // plus tight pixel ink bounds that reject inflated Vision padding and faint badge overhang.
+        var fgWithDist: [(color: (Double, Double, Double), dist: Double, x: Int, y: Int)] = []
+        let rowSteps = min(max(8, spanY), 24)
+        let colSteps = min(max(16, spanX), 48)
+        var peakDist = 0.0
+        for row in 0...rowSteps {
+            let py = max(0, min(height - 1, minY + spanY * row / max(1, rowSteps)))
+            for col in 0...colSteps {
+                let px = max(0, min(width - 1, minX + spanX * col / max(1, colSteps)))
+                let c = pixel(px, py)
+                let dist = abs(c.0 - midBg.0) + abs(c.1 - midBg.1) + abs(c.2 - midBg.2)
+                if dist > 0.10 {
+                    fgWithDist.append((c, dist, px, py))
+                    if dist > peakDist {
+                        peakDist = dist
+                    }
+                }
+            }
+        }
+
+        let sortedInk = fgWithDist.sorted { $0.dist > $1.dist }
+        let coreInkCount = max(1, sortedInk.count / 5)
+        let coreInk = sortedInk.isEmpty ? [] : Array(sortedInk.prefix(coreInkCount)).map(\.color)
+        let allInkColors = fgWithDist.map(\.color)
+        let fgMedian = sampledInkColor(allInk: allInkColors, coreInk: coreInk)
+
+        var tightInkRectNorm: CGRect?
+        if peakDist > 0.16 && fgWithDist.count >= 4 {
+            let tightThreshold = max(0.14, peakDist * 0.28)
+            var tMinX = maxX
+            var tMaxX = minX
+            var tMinY = maxY
+            var tMaxY = minY
+            var hitCount = 0
+            for sample in fgWithDist where sample.dist >= tightThreshold {
+                if sample.x < tMinX { tMinX = sample.x }
+                if sample.x > tMaxX { tMaxX = sample.x }
+                if sample.y < tMinY { tMinY = sample.y }
+                if sample.y > tMaxY { tMaxY = sample.y }
+                hitCount += 1
+            }
+            if hitCount >= 4 && tMaxX > tMinX && tMaxY > tMinY {
+                // Refine tight bounds at 1px vertical & horizontal resolution around the detected core
+                let refMinY = max(minY, tMinY - max(1, spanY / max(1, rowSteps)))
+                let refMaxY = min(maxY, tMaxY + max(1, spanY / max(1, rowSteps)))
+                let refMinX = max(minX, tMinX - max(1, spanX / max(1, colSteps)))
+                let refMaxX = min(maxX, tMaxX + max(1, spanX / max(1, colSteps)))
+                let refineStepX = max(1, (refMaxX - refMinX) / 80)
+                let refineStepY = max(1, (refMaxY - refMinY) / 48)
+                var exactMinX = refMaxX
+                var exactMaxX = refMinX
+                var exactMinY = refMaxY
+                var exactMaxY = refMinY
+                var exactHits = 0
+                var yCursor = refMinY
+                while yCursor <= refMaxY {
+                    var xCursor = refMinX
+                    while xCursor <= refMaxX {
+                        let c = pixel(xCursor, yCursor)
+                        let d = abs(c.0 - midBg.0) + abs(c.1 - midBg.1) + abs(c.2 - midBg.2)
+                        if d >= tightThreshold {
+                            if xCursor < exactMinX { exactMinX = xCursor }
+                            if xCursor > exactMaxX { exactMaxX = xCursor }
+                            if yCursor < exactMinY { exactMinY = yCursor }
+                            if yCursor > exactMaxY { exactMaxY = yCursor }
+                            exactHits += 1
+                        }
+                        xCursor += refineStepX
+                    }
+                    yCursor += refineStepY
+                }
+                if exactHits >= 4 && exactMaxX > exactMinX && exactMaxY > exactMinY {
+                    tightInkRectNorm = CGRect(
+                        x: Double(exactMinX) / Double(width),
+                        y: Double(exactMinY) / Double(height),
+                        width: Double(exactMaxX - exactMinX + 1) / Double(width),
+                        height: Double(exactMaxY - exactMinY + 1) / Double(height)
+                    )
+                }
+            }
+        }
+
+        let rayMinX = tightInkRectNorm.map { Int(($0.minX * w).rounded(.down)) } ?? minX
+        let rayMaxX = tightInkRectNorm.map { Int(($0.maxX * w).rounded(.up)) } ?? maxX
+        let rayMinY = tightInkRectNorm.map { Int(($0.minY * h).rounded(.down)) } ?? minY
+        let rayMaxY = tightInkRectNorm.map { Int(($0.maxY * h).rounded(.up)) } ?? maxY
+
         let corridor = raycastFreeCorridor(
             pixel: pixel,
             width: width,
             height: height,
-            minX: minX,
-            maxX: maxX,
-            minY: minY,
-            maxY: maxY,
+            minX: rayMinX,
+            maxX: rayMaxX,
+            minY: rayMinY,
+            maxY: rayMaxY,
             bg: midBg,
             allRects: allRects,
             index: index
         )
         let freeLeftNorm = max(0.0, min(Double(normalizedRect.minX), Double(corridor.leftPx) / Double(width)))
-        let freeRightNorm = min(1.0, max(Double(normalizedRect.maxX), Double(corridor.rightPx) / Double(width)))
+        let freeRightNorm = min(1.0, max(Double(tightInkRectNorm?.maxX ?? normalizedRect.maxX), Double(corridor.rightPx) / Double(width)))
         let freeBottomNorm = min(1.0, max(Double(normalizedRect.maxY), Double(corridor.bottomPx) / Double(height)))
 
         let leftSpace = Double(normalizedRect.minX) - freeLeftNorm
@@ -252,23 +371,6 @@ extension TranslationOverlayRenderer {
             sourceAlignment = .left
         }
 
-        var fgWithDist: [(color: (Double, Double, Double), dist: Double)] = []
-        for row in 1...7 {
-            let py = max(0, min(height - 1, minY + spanY * row / 8))
-            for col in 1...15 {
-                let px = max(0, min(width - 1, minX + spanX * col / 16))
-                let c = pixel(px, py)
-                let dist = abs(c.0 - midBg.0) + abs(c.1 - midBg.1) + abs(c.2 - midBg.2)
-                if dist > 0.14 {
-                    fgWithDist.append((c, dist))
-                }
-            }
-        }
-        let sortedInk = fgWithDist.sorted { $0.dist > $1.dist }
-        let coreInkCount = max(1, sortedInk.count / 4)
-        let coreInk = sortedInk.isEmpty ? [] : Array(sortedInk.prefix(coreInkCount)).map(\.color)
-        let fgMedian = uniformHueInkColor(from: coreInk)
-
         return BlockSurfaceProfile(
             startR: start.r, startG: start.g, startB: start.b,
             endR: end.r, endG: end.g, endB: end.b,
@@ -280,7 +382,8 @@ extension TranslationOverlayRenderer {
             freeBottomNormalized: freeBottomNorm,
             hasMeasuredFreeSpace: true,
             bottomBlockedByPixelBorder: corridor.bottomHitPixelBorder,
-            sourceAlignment: sourceAlignment
+            sourceAlignment: sourceAlignment,
+            tightInkRectNormalized: tightInkRectNorm
         )
     }
 
@@ -302,7 +405,7 @@ extension TranslationOverlayRenderer {
         let probeXs = [15, 32, 50, 68, 85].map { max(0, min(width - 1, minX + spanX * $0 / 100)) }
         @inline(__always)
         func matchesBg(_ c: (Double, Double, Double)) -> Bool {
-            abs(c.0 - bg.0) + abs(c.1 - bg.1) + abs(c.2 - bg.2) <= 0.08
+            abs(c.0 - bg.0) + abs(c.1 - bg.1) + abs(c.2 - bg.2) <= 0.055
         }
         let step = max(1, width / 1200)
         let inset = 4
@@ -362,6 +465,40 @@ extension TranslationOverlayRenderer {
             y += step
         }
         return (min(minX, leftPx), max(maxX, rightPx), max(maxY, bottomPx), bottomHitPixelBorder)
+    }
+
+    private static func sampledInkColor(
+        allInk: [(Double, Double, Double)],
+        coreInk: [(Double, Double, Double)]
+    ) -> (r: Double, g: Double, b: Double)? {
+        guard !coreInk.isEmpty, !allInk.isEmpty else { return nil }
+        var chromaticAllCount = 0
+        for c in allInk {
+            let maxC = max(c.0, max(c.1, c.2))
+            let minC = min(c.0, min(c.1, c.2))
+            let delta = maxC - minC
+            let sat = maxC > 0.001 ? delta / maxC : 0
+            if sat >= 0.25 && maxC >= 0.15 && delta > 0.06 {
+                chromaticAllCount += 1
+            }
+        }
+        let chromaticRatio = Double(chromaticAllCount) / Double(allInk.count)
+        if chromaticRatio >= 0.12 {
+            // Either a pure chromatic block (e.g. blue link) or mixed neutral+chromatic prose (rejected -> nil)
+            return uniformHueInkColor(from: coreInk)
+        }
+
+        // Pure neutral / grayscale / subtle-charcoal text (e.g. #848485 muted headers, #3F3F47 nav items)
+        let lums = coreInk.map { PixelColorSampler.relativeLuminance(red: $0.0, green: $0.1, blue: $0.2) }.sorted()
+        let p25 = lums[lums.count / 4]
+        let p75 = lums[(lums.count * 3) / 4]
+        guard (p75 - p25) <= 0.18 else { return nil }
+
+        let m = coreInk.count / 2
+        let r = coreInk.map(\.0).sorted()[m]
+        let g = coreInk.map(\.1).sorted()[m]
+        let b = coreInk.map(\.2).sorted()[m]
+        return (r, g, b)
     }
 
     private static func uniformHueInkColor(from coreInk: [(Double, Double, Double)]) -> (r: Double, g: Double, b: Double)? {

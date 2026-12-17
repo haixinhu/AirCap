@@ -131,12 +131,15 @@ public struct TranslationPOCResult: Sendable {
 public enum TranslationServiceError: LocalizedError {
     case emptyText
     case unavailable(String, source: Locale.Language? = nil, target: Locale.Language? = nil)
+    case timedOut
     public var errorDescription: String? {
         switch self {
         case .emptyText:
             return "没有可翻译的文字"
         case .unavailable(let r, _, _):
             return r
+        case .timedOut:
+            return "系统翻译服务响应超时，请稍后重试"
         }
     }
 }
@@ -166,6 +169,7 @@ public enum TranslationService {
     private struct CacheKey: Hashable {
         let sourceID: String
         let targetID: String
+        let domain: TranslationDomain
         let text: String
     }
     private static let enUS = Locale.Language(identifier: "en-US")
@@ -173,6 +177,7 @@ public enum TranslationService {
     private static let translationCache = LRUCache<CacheKey, String>(capacity: 256)
     @TaskLocal internal static var testTranslatorOverride: (@Sendable ([String], Locale.Language, Locale.Language) async throws -> [String])? = nil
     @TaskLocal internal static var languageAvailabilityOverride: (@Sendable (Locale.Language, Locale.Language) async -> (strategy: TranslationSession.Strategy?, status: LanguageAvailability.Status))? = nil
+    @TaskLocal internal static var translationTimeoutOverride: Duration? = nil
 
     public static var cacheEntryCount: Int { translationCache.count }
     public static var cacheGeneration: UInt64 { translationCache.generation }
@@ -203,14 +208,52 @@ public enum TranslationService {
         let (src, dst) = direction.languages(for: combined)
 
         let dstIsEn = dst == enUS
+        let targetIsChinese = !dstIsEn
+        let isRealSession = testTranslatorOverride == nil
+        let domain: TranslationDomain = isRealSession
+            ? TranslationTerminology.detectDomain(blocks: items)
+            : .generalProse
+
         var outputs = Array(repeating: "", count: texts.count)
-        var reqs: [TranslationSession.Request] = []
+        var reqs: [RequestSpec] = []
         var meta: [(index: Int, key: CacheKey)] = []
         var mixedIndices: [Int] = []
 
         for (i, item) in items.enumerated() where !item.isEmpty {
+            if isRealSession,
+               let glossaryHit = TranslationTerminology.resolveGlossary(
+                   text: item,
+                   targetIsChinese: targetIsChinese,
+                   domain: domain
+               ) {
+                outputs[i] = glossaryHit
+                continue
+            }
+
             let hasHan = PixelColorSampler.containsHan(item)
             let hasLatin = PixelColorSampler.containsLatin(item)
+
+            if isRealSession,
+               let attributed = TranslationTerminology.attributedSourceForTranslation(
+                   item,
+                   targetIsChinese: targetIsChinese
+               ) {
+                let key = CacheKey(
+                    sourceID: src.minimalIdentifier,
+                    targetID: dst.minimalIdentifier,
+                    domain: domain,
+                    text: item
+                )
+                if let hit = translationCache.value(forKey: key) {
+                    outputs[i] = hit
+                    continue
+                }
+                reqs.append(RequestSpec(plainText: item, attributedText: attributed, clientID: String(reqs.count)))
+                meta.append((i, key))
+                outputs[i] = item
+                continue
+            }
+
             if hasHan && hasLatin {
                 mixedIndices.append(i)
                 continue
@@ -219,12 +262,17 @@ public enum TranslationService {
                 outputs[i] = item
                 continue
             }
-            let key = CacheKey(sourceID: src.minimalIdentifier, targetID: dst.minimalIdentifier, text: item)
+            let key = CacheKey(
+                sourceID: src.minimalIdentifier,
+                targetID: dst.minimalIdentifier,
+                domain: domain,
+                text: item
+            )
             if let hit = translationCache.value(forKey: key) {
                 outputs[i] = hit
                 continue
             }
-            reqs.append(TranslationSession.Request(sourceText: item, clientIdentifier: String(reqs.count)))
+            reqs.append(RequestSpec(plainText: item, attributedText: nil, clientID: String(reqs.count)))
             meta.append((i, key))
             outputs[i] = item
         }
@@ -238,7 +286,13 @@ public enum TranslationService {
         }
 
         if reqs.isEmpty && !mixedIndices.isEmpty,
-           let cachedOutputs = fullyCachedMixedTranslation(of: items, mixedIndices: mixedIndices, target: dst, outputs: outputs) {
+           let cachedOutputs = fullyCachedMixedTranslation(
+               of: items,
+               mixedIndices: mixedIndices,
+               target: dst,
+               domain: domain,
+               outputs: outputs
+           ) {
             return TranslationBatchResult(
                 translatedTexts: cachedOutputs,
                 status: "已完成原图分段离线翻译",
@@ -247,8 +301,17 @@ public enum TranslationService {
         }
 
         if let override = testTranslatorOverride {
+            let timeout = translationTimeoutOverride
             if !reqs.isEmpty {
-                let translated = try await override(reqs.map(\.sourceText), src, dst)
+                let reqTexts = reqs.map(\.plainText)
+                let translated: [String]
+                if let timeout {
+                    translated = try await withTranslationTimeout(timeout) {
+                        try await override(reqTexts, src, dst)
+                    }
+                } else {
+                    translated = try await override(reqTexts, src, dst)
+                }
                 for (offset, entry) in meta.enumerated() {
                     let value = translated.indices.contains(offset) ? translated[offset] : entry.key.text
                     outputs[entry.index] = value
@@ -256,7 +319,14 @@ public enum TranslationService {
                 }
             }
             for i in mixedIndices {
-                outputs[i] = try await translateMixedText(items[i], target: dst, session: nil, override: override, startGen: startGen)
+                outputs[i] = try await translateMixedText(
+                    items[i],
+                    target: dst,
+                    domain: domain,
+                    preferHighFidelity: false,
+                    override: override,
+                    startGen: startGen
+                )
             }
             return TranslationBatchResult(translatedTexts: outputs, status: "已完成原图分段离线翻译", elapsed: start.duration(to: .now))
         }
@@ -272,20 +342,42 @@ public enum TranslationService {
             throw TranslationServiceError.unavailable("系统返回未知语言可用性状态")
         }
 
-        let session = selection.strategy.map { TranslationSession(installedSource: src, target: dst, preferredStrategy: $0) }
-            ?? TranslationSession(installedSource: src, target: dst)
-
+        let preferHighFidelity = selection.strategy == .highFidelity
         if !reqs.isEmpty {
-            let responses = try await session.translations(from: reqs)
-            let byID = Dictionary(responses.compactMap { r in r.clientIdentifier.map { ($0, r.targetText) } }, uniquingKeysWith: { $1 })
+            let responses = try await executeTranslations(
+                reqs: reqs,
+                source: src,
+                target: dst,
+                preferHighFidelity: preferHighFidelity
+            )
+            let byID = Dictionary(responses.compactMap { r in r.clientID.map { ($0, r.text) } }, uniquingKeysWith: { $1 })
             for (offset, entry) in meta.enumerated() {
-                let translated = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].targetText : entry.key.text)
-                outputs[entry.index] = translated
-                _ = translationCache.insert(translated, forKey: entry.key, ifGeneration: startGen)
+                let rawTranslated = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].text : entry.key.text)
+                let refined = TranslationTerminology.postProcess(
+                    translated: rawTranslated,
+                    source: entry.key.text,
+                    targetIsChinese: targetIsChinese,
+                    domain: domain
+                )
+                outputs[entry.index] = refined
+                _ = translationCache.insert(refined, forKey: entry.key, ifGeneration: startGen)
             }
         }
         for i in mixedIndices {
-            outputs[i] = try await translateMixedText(items[i], target: dst, session: session, override: nil, startGen: startGen)
+            let rawMixed = try await translateMixedText(
+                items[i],
+                target: dst,
+                domain: domain,
+                preferHighFidelity: preferHighFidelity,
+                override: nil,
+                startGen: startGen
+            )
+            outputs[i] = TranslationTerminology.postProcess(
+                translated: rawMixed,
+                source: items[i],
+                targetIsChinese: targetIsChinese,
+                domain: domain
+            )
         }
         return TranslationBatchResult(translatedTexts: outputs, status: "已完成原图分段离线翻译", elapsed: start.duration(to: .now))
     }
@@ -451,6 +543,7 @@ public enum TranslationService {
         of items: [String],
         mixedIndices: [Int],
         target: Locale.Language,
+        domain: TranslationDomain,
         outputs: [String]
     ) -> [String]? {
         let dstIsEn = target == enUS
@@ -466,7 +559,7 @@ public enum TranslationService {
                       (dstIsEn && segment.containsHan) || (!dstIsEn && segment.containsLatin) else {
                     continue
                 }
-                let key = CacheKey(sourceID: sourceID, targetID: targetID, text: segment.text)
+                let key = CacheKey(sourceID: sourceID, targetID: targetID, domain: domain, text: segment.text)
                 guard let cached = translationCache.value(forKey: key) else {
                     return nil
                 }
@@ -480,7 +573,8 @@ public enum TranslationService {
     private static func translateMixedText(
         _ text: String,
         target: Locale.Language,
-        session: TranslationSession?,
+        domain: TranslationDomain,
+        preferHighFidelity: Bool,
         override: (@Sendable ([String], Locale.Language, Locale.Language) async throws -> [String])?,
         startGen: UInt64
     ) async throws -> String {
@@ -490,38 +584,143 @@ public enum TranslationService {
         let srcID = srcLang.minimalIdentifier
         let dstID = target.minimalIdentifier
         var outs = segs.map(\.text)
-        var reqs: [TranslationSession.Request] = []
+        var reqs: [RequestSpec] = []
         var reqIndices: [Int] = []
         for (i, seg) in segs.enumerated() where !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && ((dstIsEn && seg.containsHan) || (!dstIsEn && seg.containsLatin)) {
-            let key = CacheKey(sourceID: srcID, targetID: dstID, text: seg.text)
+            let key = CacheKey(sourceID: srcID, targetID: dstID, domain: domain, text: seg.text)
             if let hit = translationCache.value(forKey: key) {
                 outs[i] = hit
             } else {
-                reqs.append(TranslationSession.Request(sourceText: seg.text, clientIdentifier: String(reqs.count)))
+                reqs.append(RequestSpec(plainText: seg.text, attributedText: nil, clientID: String(reqs.count)))
                 reqIndices.append(i)
             }
         }
         if !reqs.isEmpty {
             if let override {
-                let translated = try await override(reqs.map(\.sourceText), srcLang, target)
+                let reqTexts = reqs.map(\.plainText)
+                let translated: [String]
+                if let timeout = translationTimeoutOverride {
+                    translated = try await withTranslationTimeout(timeout) {
+                        try await override(reqTexts, srcLang, target)
+                    }
+                } else {
+                    translated = try await override(reqTexts, srcLang, target)
+                }
                 for (offset, segIdx) in reqIndices.enumerated() {
                     let original = segs[segIdx].text
                     let value = translated.indices.contains(offset) ? translated[offset] : original
                     outs[segIdx] = value
-                    _ = translationCache.insert(value, forKey: CacheKey(sourceID: srcID, targetID: dstID, text: original), ifGeneration: startGen)
+                    _ = translationCache.insert(
+                        value,
+                        forKey: CacheKey(sourceID: srcID, targetID: dstID, domain: domain, text: original),
+                        ifGeneration: startGen
+                    )
                 }
-            } else if let session {
-                let responses = try await session.translations(from: reqs)
-                let byID = Dictionary(responses.compactMap { r in r.clientIdentifier.map { ($0, r.targetText) } }, uniquingKeysWith: { $1 })
+            } else {
+                let responses = try await executeTranslations(
+                    reqs: reqs,
+                    source: srcLang,
+                    target: target,
+                    preferHighFidelity: preferHighFidelity
+                )
+                let byID = Dictionary(responses.compactMap { r in r.clientID.map { ($0, r.text) } }, uniquingKeysWith: { $1 })
                 for (offset, segIdx) in reqIndices.enumerated() {
                     let original = segs[segIdx].text
-                    let translated = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].targetText : original)
+                    let translated = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].text : original)
                     outs[segIdx] = translated
-                    _ = translationCache.insert(translated, forKey: CacheKey(sourceID: srcID, targetID: dstID, text: original), ifGeneration: startGen)
+                    _ = translationCache.insert(
+                        translated,
+                        forKey: CacheKey(sourceID: srcID, targetID: dstID, domain: domain, text: original),
+                        ifGeneration: startGen
+                    )
                 }
             }
         }
         return outs.joined()
+    }
+
+    private struct RequestSpec: Sendable {
+        let plainText: String
+        let attributedText: AttributedString?
+        let clientID: String
+
+        func makeRequest() -> TranslationSession.Request {
+            if let attributedText {
+                return TranslationSession.Request(sourceText: attributedText, clientIdentifier: clientID)
+            }
+            return TranslationSession.Request(sourceText: plainText, clientIdentifier: clientID)
+        }
+    }
+
+    private struct TranslatedPair: Sendable {
+        let clientID: String?
+        let text: String
+    }
+
+    private static func makeTranslationSession(
+        source: Locale.Language,
+        target: Locale.Language,
+        preferHighFidelity: Bool
+    ) -> TranslationSession {
+        if preferHighFidelity {
+            return TranslationSession(installedSource: source, target: target, preferredStrategy: .highFidelity)
+        }
+        return TranslationSession(installedSource: source, target: target)
+    }
+
+    private static func isTransientXPCInterruption(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && (nsError.code == 4097 || nsError.code == 4099) {
+            return true
+        }
+        let desc = nsError.localizedDescription.lowercased()
+        return desc.contains("interrupted") || desc.contains("connection to translationd")
+    }
+
+    private static func executeTranslations(
+        reqs: [RequestSpec],
+        source: Locale.Language,
+        target: Locale.Language,
+        preferHighFidelity: Bool
+    ) async throws -> [TranslatedPair] {
+        let timeout = translationTimeoutOverride ?? .seconds(20)
+        return try await withTranslationTimeout(timeout) {
+            let builtRequests = reqs.map { $0.makeRequest() }
+            do {
+                let session = makeTranslationSession(source: source, target: target, preferHighFidelity: preferHighFidelity)
+                let responses = try await session.translations(from: builtRequests)
+                return responses.map { TranslatedPair(clientID: $0.clientIdentifier, text: $0.targetText) }
+            } catch {
+                guard !Task.isCancelled, isTransientXPCInterruption(error) else {
+                    throw error
+                }
+                try await Task.sleep(for: .milliseconds(180))
+                try Task.checkCancellation()
+                let retrySession = makeTranslationSession(source: source, target: target, preferHighFidelity: preferHighFidelity)
+                let responses = try await retrySession.translations(from: builtRequests)
+                return responses.map { TranslatedPair(clientID: $0.clientIdentifier, text: $0.targetText) }
+            }
+        }
+    }
+
+    private static func withTranslationTimeout<T: Sendable>(
+        _ timeout: Duration,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask {
+                try await operation()
+            }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                throw TranslationServiceError.timedOut
+            }
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else {
+                throw CancellationError()
+            }
+            return result
+        }
     }
 
     private static func resolvedStrategyAndStatus(source: Locale.Language, target: Locale.Language) async -> (strategy: TranslationSession.Strategy?, status: LanguageAvailability.Status) {

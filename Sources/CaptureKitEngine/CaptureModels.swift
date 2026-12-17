@@ -30,6 +30,20 @@ public struct DisplaySnapshot: Sendable {
     public let scale: Double
     public let image: CGImage
     public let elapsed: Duration
+
+    public init(
+        displayID: CGDirectDisplayID,
+        cgFrame: ScreenRect,
+        scale: Double,
+        image: CGImage,
+        elapsed: Duration
+    ) {
+        self.displayID = displayID
+        self.cgFrame = cgFrame
+        self.scale = scale
+        self.image = image
+        self.elapsed = elapsed
+    }
 }
 
 public struct CaptureWindowDescriptor: Sendable {

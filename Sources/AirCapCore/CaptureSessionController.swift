@@ -1,6 +1,7 @@
 import AnnotationEditorKit
 import AppKit
 import CaptureKitEngine
+import Carbon.HIToolbox
 import Combine
 import CoreFoundationKit
 import CoreImage
@@ -26,6 +27,7 @@ struct QuickTranslateOverlayResult: Sendable {
 enum QuickTranslateOutcome: Sendable {
     case dismissed
     case copied(String)
+    case copiedImage(CGImage, Double)
     case empty
     case failed(String)
 }
@@ -140,10 +142,38 @@ final class CaptureSessionController {
         return (view, store)
     }
 
-    private var panels: [NSPanel] = [], areaViews: [AreaSelectionView] = []
-    private var snapshots: [DisplaySnapshot] = [], windows: [CaptureWindowDescriptor] = []
-    private var hoveredWindow: CaptureWindowDescriptor?, activeAnnotatingView: AreaSelectionView?
+    nonisolated static var isRunningUnderAutomatedTests: Bool {
+        let info = ProcessInfo.processInfo
+        let name = info.processName.lowercased()
+        if name.contains("testing-helper") || name == "xctest" || name.contains("swiftpm-testing") {
+            return true
+        }
+        return info.environment["XCTestConfigurationFilePath"] != nil
+            || info.environment["AIRCAP_DISABLE_LIVE_CAPTURE_OVERLAY"] == "1"
+    }
+
+    static var overlayLevelForTesting: NSWindow.Level { CapturePanel.overlayLevel }
+    static var inspectorLevelForTesting: NSWindow.Level { CapturePanel.inspectorLevel }
+
+    static func makeCapturePanelForTesting(screen: NSScreen, contentView: NSView, onCancel: @escaping () -> Void) -> NSPanel {
+        let panel = CapturePanel(screen: screen, contentView: contentView)
+        panel.onCancel = onCancel
+        return panel
+    }
+
+    private nonisolated static let escapeHotKeySignature = OSType(0x41435343)
+    private nonisolated static let escapeHotKeyID: UInt32 = 1
+
+    private var panels: [NSPanel] = []
+    private var areaViews: [AreaSelectionView] = []
+    private var snapshots: [DisplaySnapshot] = []
+    private var windows: [CaptureWindowDescriptor] = []
+    private var hoveredWindow: CaptureWindowDescriptor?
+    private var activeAnnotatingView: AreaSelectionView?
     private var keyMonitor: Any?
+    private var globalEscapeMonitor: Any?
+    private var escapeHotKeyRef: EventHotKeyRef?
+    private var escapeEventHandler: EventHandlerRef?
     private var useRGBColorFormat = false
     private var baseWindowIgnoreShadows = true
     private var quickCont: CheckedContinuation<QuickRegionResult, Error>?
@@ -155,26 +185,62 @@ final class CaptureSessionController {
     private var quickTranslateTask: Task<Void, Never>?
     private var quickTranslateTaskToken = 0
 
+    var hasActiveSession: Bool {
+        quickCont != nil
+            || quickTranslateCont != nil
+            || scrollingCont != nil
+            || delayedCont != nil
+            || interactiveCont != nil
+    }
+
+    var hasActiveEscapeMonitorsForTesting: Bool {
+        keyMonitor != nil
+            || globalEscapeMonitor != nil
+            || escapeHotKeyRef != nil
+            || escapeEventHandler != nil
+    }
+
+    isolated deinit {
+        cleanupSession()
+    }
+
     private func ensureIdle() throws {
-        guard quickCont == nil,
-              quickTranslateCont == nil,
-              scrollingCont == nil,
-              delayedCont == nil,
-              interactiveCont == nil else {
+        guard !hasActiveSession else {
             throw CaptureError.sessionAlreadyActive
         }
     }
 
     func captureInteractiveSession() async throws -> InteractiveCaptureOutcome {
         try ensureIdle()
-        async let s = CaptureService.captureAllDisplays(); async let w = CaptureService.availableWindows()
+        async let s = CaptureService.captureAllDisplays()
+        async let w = CaptureService.availableWindows()
         (snapshots, windows) = try await (s, w)
-        return try await withCheckedThrowingContinuation { interactiveCont = $0; showPanels(mode: .interactiveArea) }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                interactiveCont = cont
+                showPanels(mode: .interactiveArea)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancel()
+            }
+        }
     }
 
     func captureQuickRegion() async throws -> QuickRegionResult {
-        try ensureIdle(); snapshots = try await CaptureService.captureAllDisplays(); windows = []
-        return try await withCheckedThrowingContinuation { quickCont = $0; showPanels(mode: .quickArea) }
+        try ensureIdle()
+        snapshots = try await CaptureService.captureAllDisplays()
+        windows = []
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                quickCont = cont
+                showPanels(mode: .quickArea)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancel()
+            }
+        }
     }
 
     func captureQuickTranslateSession(
@@ -184,9 +250,15 @@ final class CaptureSessionController {
         snapshots = try await CaptureService.captureAllDisplays()
         windows = []
         quickTranslateHandler = translator
-        return try await withCheckedThrowingContinuation {
-            quickTranslateCont = $0
-            showPanels(mode: .quickTranslate)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                quickTranslateCont = cont
+                showPanels(mode: .quickTranslate)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancel()
+            }
         }
     }
 
@@ -196,19 +268,142 @@ final class CaptureSessionController {
         async let s = CaptureService.captureAllDisplays()
         async let w = CaptureService.availableWindows()
         (snapshots, windows) = try await (s, w)
-        return try await withCheckedThrowingContinuation { quickCont = $0; showPanels(mode: .window) }.captured
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                quickCont = cont
+                showPanels(mode: .window)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancel()
+            }
+        }.captured
     }
 
     func captureScrollingRegion() async throws -> ScrollingCaptureTarget {
-        try ensureIdle(); snapshots = try await CaptureService.captureAllDisplays(); windows = []
-        return try await withCheckedThrowingContinuation { scrollingCont = $0; showPanels(mode: .quickArea) }
+        try ensureIdle()
+        snapshots = try await CaptureService.captureAllDisplays()
+        windows = []
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                scrollingCont = cont
+                showPanels(mode: .quickArea)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancel()
+            }
+        }
     }
 
     func captureDelayedTarget(seconds: Int) async throws -> DelayedCaptureTarget {
         try ensureIdle()
-        async let s = CaptureService.captureAllDisplays(); async let w = CaptureService.availableWindows()
+        async let s = CaptureService.captureAllDisplays()
+        async let w = CaptureService.availableWindows()
         (snapshots, windows) = try await (s, w)
-        return try await withCheckedThrowingContinuation { delayedCont = $0; showPanels(mode: .delayedArea(seconds: seconds)) }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                delayedCont = cont
+                showPanels(mode: .delayedArea(seconds: seconds))
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancel()
+            }
+        }
+    }
+
+    func runNonEmptyDisplayGuardForTesting(mode: TestSessionMode, image: CGImage) async throws {
+        try ensureIdle()
+        let fakeDisplayID = CGMainDisplayID()
+        snapshots = [
+            DisplaySnapshot(
+                displayID: fakeDisplayID,
+                cgFrame: ScreenRect(x: 0, y: 0, width: Double(image.width), height: Double(image.height)),
+                scale: 1.0,
+                image: image,
+                elapsed: .zero
+            )
+        ]
+        windows = []
+        switch mode {
+        case .scrolling:
+            _ = try await withCheckedThrowingContinuation { cont in
+                scrollingCont = cont
+                showPanels(mode: .quickArea)
+            }
+        case .quickArea:
+            _ = try await withCheckedThrowingContinuation { cont in
+                quickCont = cont
+                showPanels(mode: .quickArea)
+            }
+        case .quickTranslate:
+            quickTranslateHandler = { _ in
+                QuickTranslateOverlayResult(blocks: [], translatedText: "")
+            }
+            _ = try await withCheckedThrowingContinuation { cont in
+                quickTranslateCont = cont
+                showPanels(mode: .quickTranslate)
+            }
+        case .delayedArea:
+            _ = try await withCheckedThrowingContinuation { cont in
+                delayedCont = cont
+                showPanels(mode: .delayedArea(seconds: 3))
+            }
+        case .interactiveArea:
+            _ = try await withCheckedThrowingContinuation { cont in
+                interactiveCont = cont
+                showPanels(mode: .interactiveArea)
+            }
+        }
+    }
+
+    func runHeadlessEscapeSessionForTesting(
+        mode: TestSessionMode,
+        annotatingView: AreaSelectionView? = nil
+    ) async throws -> String {
+        try ensureIdle()
+        activeAnnotatingView = annotatingView
+        installEscapeMonitors()
+        return try await withTaskCancellationHandler {
+            switch mode {
+            case .scrolling:
+                _ = try await withCheckedThrowingContinuation { cont in
+                    scrollingCont = cont
+                }
+                return "scrolling"
+            case .quickArea:
+                _ = try await withCheckedThrowingContinuation { cont in
+                    quickCont = cont
+                }
+                return "quickArea"
+            case .quickTranslate:
+                let outcome = try await withCheckedThrowingContinuation { cont in
+                    quickTranslateCont = cont
+                }
+                if case .dismissed = outcome {
+                    return "dismissed"
+                }
+                return "quickTranslate"
+            case .delayedArea:
+                _ = try await withCheckedThrowingContinuation { cont in
+                    delayedCont = cont
+                }
+                return "delayedArea"
+            case .interactiveArea:
+                let outcome = try await withCheckedThrowingContinuation { cont in
+                    interactiveCont = cont
+                }
+                if case .cancelled = outcome {
+                    return "cancelled"
+                }
+                return "interactiveArea"
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancel()
+            }
+        }
     }
 
     func runQuickTranslateSessionForTesting(
@@ -259,21 +454,57 @@ final class CaptureSessionController {
         }
     }
 
+    @discardableResult
+    func handleEscapeKeyEvent() -> Bool {
+        guard hasActiveSession || !panels.isEmpty else {
+            return false
+        }
+        if let active = activeAnnotatingView {
+            if active.cancelInlineTextOrHexForEscape() {
+                return true
+            }
+            if active.exitIntelligenceModeIfActive() {
+                return true
+            }
+        }
+        cancel()
+        return true
+    }
+
     func cancel() {
-        if quickCont != nil { resumeQuick(.failure(CaptureError.cancelled)) }
-        else if quickTranslateCont != nil { resumeQuickTranslate(.success(.dismissed)) }
-        else if scrollingCont != nil { resumeScrolling(.failure(CaptureError.cancelled)) }
-        else if delayedCont != nil { resumeDelayed(.failure(CaptureError.cancelled)) }
-        else if interactiveCont != nil { resumeInteractive(.success(.cancelled)) }
+        if quickCont != nil {
+            resumeQuick(.failure(CaptureError.cancelled))
+        } else if quickTranslateCont != nil {
+            resumeQuickTranslate(.success(.dismissed))
+        } else if scrollingCont != nil {
+            resumeScrolling(.failure(CaptureError.cancelled))
+        } else if delayedCont != nil {
+            resumeDelayed(.failure(CaptureError.cancelled))
+        } else if interactiveCont != nil {
+            resumeInteractive(.success(.cancelled))
+        } else {
+            cleanupSession()
+        }
     }
 
     private func showPanels(mode: AreaSelectionView.Mode) {
+        guard !snapshots.isEmpty else {
+            resumeActiveContinuation(withError: CaptureError.noDisplay)
+            return
+        }
+        guard !Self.isRunningUnderAutomatedTests else {
+            resumeActiveContinuation(withError: CaptureError.cancelled)
+            return
+        }
         areaViews = snapshots.compactMap { snap in
             guard let scr = NSScreen.screens.first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == snap.displayID }) else { return nil }
             let view = AreaSelectionView(snapshot: snap, mode: mode)
             view.onHoverSelecting = { [weak self] in self?.updateHoveredWindow() }
             view.onQuickFinish = { [weak self] in self?.finishQuickRegion(snapshot: snap, screen: scr, viewRect: $0) }
-            view.onEnterInlineEdit = { [weak self, weak view] r in guard let self, let view else { return }; self.enterInlineEdit(view: view, snapshot: snap, viewRect: r) }
+            view.onEnterInlineEdit = { [weak self, weak view] r in
+                guard let self, let view else { return }
+                self.enterInlineEdit(view: view, snapshot: snap, viewRect: r)
+            }
             view.onBeginQuickTranslate = { [weak self, weak view] r in
                 guard let self, let view else { return }
                 self.beginQuickTranslate(view: view, snapshot: snap, viewRect: r)
@@ -286,7 +517,8 @@ final class CaptureSessionController {
             view.onCancel = { [weak self] in self?.cancel() }
             let panel = CapturePanel(screen: scr, contentView: view)
             panel.onCancel = { [weak self] in self?.cancel() }
-            panels.append(panel); panel.orderFrontRegardless()
+            panels.append(panel)
+            panel.orderFrontRegardless()
             return view
         }
         guard !areaViews.isEmpty else {
@@ -299,19 +531,29 @@ final class CaptureSessionController {
             targetView?.showDelayedModeHint(seconds: seconds)
         }
         NSApp.presentationOptions = [.disableScreenCornerInteractions]
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApp.activate(ignoringOtherApps: true)
         let activePanel = panels.first(where: { $0.frame.contains(mouse) }) ?? panels.first
         activePanel?.makeKeyAndOrderFront(nil)
+        installEscapeMonitors()
+        if mode != .quickArea {
+            updateHoveredWindow()
+        }
+    }
+
+    private func installEscapeMonitors() {
+        removeEscapeMonitors()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            if event.keyCode == 53 {
-                if let a = self.activeAnnotatingView {
-                    if a.isInlineTextActive || a.isEditingHexField { return event }
-                    if a.exitIntelligenceModeIfActive() { return nil }
+            if event.keyCode == UInt16(kVK_Escape) {
+                if self.handleEscapeKeyEvent() {
+                    return nil
                 }
-                self.cancel(); return nil
+                return event
             }
-            if let a = self.activeAnnotatingView { return a.isEditingHexField ? event : (a.handleKeyboardShortcut(event: event) ? nil : event) }
+            if let a = self.activeAnnotatingView {
+                return a.isEditingHexField ? event : (a.handleKeyboardShortcut(event: event) ? nil : event)
+            }
             if self.quickTranslateCont != nil,
                let qView = self.areaViews.first(where: { $0.hasQuickTranslateOverlay }),
                qView.handleQuickTranslateKeyDown(event: event) {
@@ -325,12 +567,112 @@ final class CaptureSessionController {
                 }
                 return nil
             }
-            if event.keyCode == 8, event.modifierFlags.intersection([.command, .control, .option]).isEmpty, self.copyHoveredPixelColor() { return nil }
-            if event.keyCode == 48 { self.useRGBColorFormat.toggle(); self.areaViews.forEach { $0.useRGBFormat = self.useRGBColorFormat; $0.needsDisplay = true }; return nil }
-            let delta: CGPoint? = switch event.keyCode { case 13: CGPoint(x: 0, y: 1); case 1: CGPoint(x: 0, y: -1); case 0: CGPoint(x: -1, y: 0); case 2: CGPoint(x: 1, y: 0); default: nil }
+            if event.keyCode == 8, event.modifierFlags.intersection([.command, .control, .option]).isEmpty, self.copyHoveredPixelColor() {
+                return nil
+            }
+            if event.keyCode == 48 {
+                self.useRGBColorFormat.toggle()
+                self.areaViews.forEach {
+                    $0.useRGBFormat = self.useRGBColorFormat
+                    $0.needsDisplay = true
+                }
+                return nil
+            }
+            let delta: CGPoint? = switch event.keyCode {
+            case 13: CGPoint(x: 0, y: 1)
+            case 1: CGPoint(x: 0, y: -1)
+            case 0: CGPoint(x: -1, y: 0)
+            case 2: CGPoint(x: 1, y: 0)
+            default: nil
+            }
             return delta.map { d in self.areaViews.contains { $0.nudgeSelection(dx: d.x, dy: d.y) } } == true ? nil : event
         }
-        if mode != .quickArea { updateHoveredWindow() }
+
+        var spec = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        var handlerRef: EventHandlerRef?
+        let installStatus = InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, event, ctx in
+                guard let ctx, let event else { return OSStatus(eventNotHandledErr) }
+                var hotKeyID = EventHotKeyID()
+                let paramStatus = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hotKeyID
+                )
+                guard paramStatus == noErr,
+                      hotKeyID.signature == CaptureSessionController.escapeHotKeySignature,
+                      hotKeyID.id == CaptureSessionController.escapeHotKeyID else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                let owner = Unmanaged<CaptureSessionController>.fromOpaque(ctx).takeUnretainedValue()
+                Task { @MainActor [weak owner] in
+                    _ = owner?.handleEscapeKeyEvent()
+                }
+                return noErr
+            },
+            1,
+            &spec,
+            Unmanaged.passUnretained(self).toOpaque(),
+            &handlerRef
+        )
+
+        var hotKeyRef: EventHotKeyRef?
+        let regStatus: OSStatus
+        if installStatus == noErr {
+            let id = EventHotKeyID(signature: Self.escapeHotKeySignature, id: Self.escapeHotKeyID)
+            regStatus = RegisterEventHotKey(
+                UInt32(kVK_Escape),
+                0,
+                id,
+                GetApplicationEventTarget(),
+                0,
+                &hotKeyRef
+            )
+        } else {
+            regStatus = installStatus
+        }
+
+        if installStatus == noErr, regStatus == noErr, let hotKeyRef {
+            escapeEventHandler = handlerRef
+            escapeHotKeyRef = hotKeyRef
+        } else {
+            if let handlerRef {
+                RemoveEventHandler(handlerRef)
+            }
+            globalEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard event.keyCode == UInt16(kVK_Escape) else { return }
+                Task { @MainActor [weak self] in
+                    _ = self?.handleEscapeKeyEvent()
+                }
+            }
+        }
+    }
+
+    private func removeEscapeMonitors() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        if let globalEscapeMonitor {
+            NSEvent.removeMonitor(globalEscapeMonitor)
+            self.globalEscapeMonitor = nil
+        }
+        if let escapeHotKeyRef {
+            UnregisterEventHotKey(escapeHotKeyRef)
+            self.escapeHotKeyRef = nil
+        }
+        if let escapeEventHandler {
+            RemoveEventHandler(escapeEventHandler)
+            self.escapeEventHandler = nil
+        }
     }
 
     private func copyHoveredPixelColor() -> Bool {
@@ -426,7 +768,7 @@ final class CaptureSessionController {
             let captured = try CaptureService.crop(snapshot: snapshot, localRect: localCGRect(from: viewRect, in: snapshot))
             panels.filter { $0 !== view.window }.forEach { $0.orderOut(nil) }
             view.window?.makeKeyAndOrderFront(nil)
-            view.beginQuickTranslate(rect: viewRect)
+            view.beginQuickTranslate(captured: captured, rect: viewRect)
             launchQuickTranslateTask(image: captured.image, handler: handler, view: view)
         } catch {
             resumeQuickTranslate(.success(.failed(error.localizedDescription)))
@@ -518,22 +860,38 @@ final class CaptureSessionController {
     }
     private func clearPanels() {
         areaViews.forEach { $0.teardownForDealloc() }
-        panels.forEach { $0.contentView = nil; $0.close() }; panels = []; areaViews = []
-        if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
-        NSApp.presentationOptions = []
+        panels.forEach {
+            $0.contentView = nil
+            $0.close()
+        }
+        panels = []
+        areaViews = []
+        removeEscapeMonitors()
+        if !Self.isRunningUnderAutomatedTests {
+            NSApp?.presentationOptions = []
+        }
     }
 }
 
 private final class CapturePanel: NSPanel {
+    static let overlayLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
+    static let inspectorLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
+
     var onCancel: (() -> Void)?
+
     init(screen: NSScreen, contentView: NSView) {
-        super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        self.contentView = contentView; level = .screenSaver
+        super.init(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        self.contentView = contentView
+        level = Self.overlayLevel
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         colorSpace = screen.colorSpace
-        isOpaque = false; backgroundColor = .clear; acceptsMouseMovedEvents = true
+        isOpaque = false
+        backgroundColor = .clear
+        acceptsMouseMovedEvents = true
     }
+
     override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
     override func cancelOperation(_ sender: Any?) { onCancel?() }
 }
 
@@ -557,6 +915,7 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     var onCompleteOutcome: ((InteractiveCaptureOutcome) -> Void)?, onWindowSelect: (() -> Void)?, onCancel: (() -> Void)?
     var hoveredWindowRect: NSRect?
     private var isQuickTranslating = false
+    private var quickTranslateCaptured: CapturedImage?
     private var quickTranslateResult: QuickTranslateOverlayResult?
     private let quickTranslatePillModel = QuickTranslatePillModel()
     private var quickTranslatePillHost: NSHostingView<QuickTranslateStatusPillView>?
@@ -980,7 +1339,7 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
                         anchorScreenRect: blockScreenRect,
                         avoidScreenRect: blockScreenRect,
                         pointerScreenPoint: NSEvent.mouseLocation,
-                        level: .screenSaver
+                        level: CapturePanel.inspectorLevel
                     )
                 } else {
                     translationInspector.hide()
@@ -1001,7 +1360,27 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         cursorPoint = local; onHoverSelecting?(); updateLoupeOverlay(); syncSelectionLayers()
     }
 
+    override func rightMouseDown(with event: NSEvent) {
+        if isQuickTranslating {
+            onFinishQuickTranslate?(.dismissed)
+            return
+        }
+        if isAnnotating {
+            if textSession.isActive {
+                textSession.cancel()
+                return
+            }
+            let local = convert(event.locationInWindow, from: nil)
+            if let selection, !selection.contains(local) {
+                onCancel?()
+            }
+            return
+        }
+        onCancel?()
+    }
+
     override func mouseDown(with event: NSEvent) {
+        window?.makeKeyAndOrderFront(nil)
         if mode == .window { onWindowSelect?(); return }
         if isQuickTranslating {
             let local = convert(event.locationInWindow, from: nil)
@@ -1067,8 +1446,9 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         start = nil; selection = nil; syncSelectionLayers()
     }
 
-    func beginQuickTranslate(rect: NSRect) {
+    func beginQuickTranslate(captured: CapturedImage, rect: NSRect) {
         isQuickTranslating = true
+        quickTranslateCaptured = captured
         selection = rect
         quickTranslateDisplayRect = rect
         quickTranslateMaxAllowedHeight = rect.height
@@ -1105,10 +1485,15 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
 
     func handleQuickTranslateKeyDown(event: NSEvent) -> Bool {
         guard isQuickTranslating else { return false }
-        if event.modifierFlags.contains(.command),
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if mods.contains(.command),
            let chars = event.charactersIgnoringModifiers?.lowercased(),
            chars == "c" {
-            triggerQuickTranslateCopy()
+            if mods.contains(.shift) {
+                triggerQuickTranslateCopyImage()
+            } else {
+                triggerQuickTranslateCopy()
+            }
             return true
         }
         return false
@@ -1120,14 +1505,45 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
             return
         }
         quickTranslatePillModel.phase = .copied
-        if let selection {
-            layoutQuickTranslatePill(for: selection)
+        if let rect = quickTranslateDisplayRect ?? selection {
+            layoutQuickTranslatePill(for: rect)
         }
         quickTranslateDismissTask?.cancel()
         quickTranslateDismissTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(350))
+            try? await Task.sleep(for: .milliseconds(320))
             guard !Task.isCancelled else { return }
             self?.onFinishQuickTranslate?(.copied(text))
+        }
+    }
+
+    private func triggerQuickTranslateCopyImage() {
+        guard let captured = quickTranslateCaptured,
+              let result = quickTranslateResult,
+              !result.blocks.isEmpty else {
+            onFinishQuickTranslate?(.dismissed)
+            return
+        }
+        do {
+            let composited = try TranslationOverlayRenderer.renderCompositeImage(
+                base: captured.image,
+                blocks: result.blocks,
+                imageInset: 0,
+                scale: captured.scale,
+                allowVerticalGrowth: true,
+                maxDisplayHeight: quickTranslateMaxAllowedHeight
+            )
+            quickTranslatePillModel.phase = .copiedImage
+            if let rect = quickTranslateDisplayRect ?? selection {
+                layoutQuickTranslatePill(for: rect)
+            }
+            quickTranslateDismissTask?.cancel()
+            quickTranslateDismissTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(320))
+                guard !Task.isCancelled else { return }
+                self?.onFinishQuickTranslate?(.copiedImage(composited, captured.scale))
+            }
+        } catch {
+            onFinishQuickTranslate?(.failed(error.localizedDescription))
         }
     }
 
@@ -1138,7 +1554,8 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         } else {
             let view = QuickTranslateStatusPillView(
                 model: quickTranslatePillModel,
-                onCopy: { [weak self] in self?.triggerQuickTranslateCopy() },
+                onCopyText: { [weak self] in self?.triggerQuickTranslateCopy() },
+                onCopyImage: { [weak self] in self?.triggerQuickTranslateCopyImage() },
                 onClose: { [weak self] in self?.onFinishQuickTranslate?(.dismissed) }
             )
             let created = NSHostingView(rootView: view)
@@ -1242,6 +1659,19 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         editor?.liveTextSelectedText = overlayView.selectedText
     }
 
+    func cancelInlineTextOrHexForEscape() -> Bool {
+        if textSession.isActive {
+            textSession.cancel()
+            return true
+        }
+        if isEditingHexField {
+            editor?.isEditingHexField = false
+            window?.makeFirstResponder(self)
+            return true
+        }
+        return false
+    }
+
     func exitIntelligenceModeIfActive() -> Bool {
         guard let editor, editor.isIntelligenceActive || editor.isTranslationActive else { return false }
         translationInspector.hide()
@@ -1291,6 +1721,8 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     }
     func teardownForDealloc() {
         teardownInlineAnnotation(preserveTranslation: false)
+        quickTranslateCaptured = nil
+        quickTranslateResult = nil
         quickTranslateDisplayRect = nil
         quickTranslateMaxAllowedHeight = nil
         quickTranslateDismissTask?.cancel()
@@ -1742,6 +2174,7 @@ final class QuickTranslatePillModel: ObservableObject {
         case translating
         case ready
         case copied
+        case copiedImage
     }
 
     @Published var phase: Phase = .translating
@@ -1749,7 +2182,8 @@ final class QuickTranslatePillModel: ObservableObject {
 
 private struct QuickTranslateStatusPillView: View {
     @ObservedObject var model: QuickTranslatePillModel
-    let onCopy: () -> Void
+    let onCopyText: () -> Void
+    let onCopyImage: () -> Void
     let onClose: () -> Void
 
     var body: some View {
@@ -1762,10 +2196,21 @@ private struct QuickTranslateStatusPillView: View {
                     Text("正在翻译…")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.primary)
+                    Divider()
+                        .frame(height: 14)
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("取消翻译 (Esc)")
 
                 case .ready:
-                    Button(action: onCopy) {
-                        HStack(spacing: 6) {
+                    Button(action: onCopyText) {
+                        HStack(spacing: 5) {
                             Image(systemName: "doc.on.doc")
                                 .font(.system(size: 11.5, weight: .semibold))
                             Text("复制译文")
@@ -1781,6 +2226,29 @@ private struct QuickTranslateStatusPillView: View {
                         .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    .help("复制译文到剪贴板 (⌘C)")
+
+                    Divider()
+                        .frame(height: 14)
+
+                    Button(action: onCopyImage) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "photo")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("复制图片")
+                                .font(.system(size: 12, weight: .medium))
+                            Text("⇧⌘C")
+                                .font(.system(size: 10, weight: .medium, design: .rounded))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
+                        .foregroundStyle(.primary)
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("复制翻译后的图片到剪贴板 (⇧⌘C)")
 
                     Divider()
                         .frame(height: 14)
@@ -1799,7 +2267,15 @@ private struct QuickTranslateStatusPillView: View {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.green)
-                    Text("已复制")
+                    Text("已复制译文")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
+
+                case .copiedImage:
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.green)
+                    Text("已复制图片")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.primary)
                 }

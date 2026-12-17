@@ -87,21 +87,24 @@ public enum TextLayoutAnalyzer {
             rawBlocks.append(contentsOf: colBlocks)
         }
 
-        // Pass 3: Classify typographic roles using document-wide median line height.
-        let allLineHeights = rawBlocks
-            .flatMap { $0.lineRects.isEmpty ? [$0.normalizedRect] : $0.lineRects }
-            .map(\.height)
-            .sorted()
+        // Pass 3: Classify typographic roles using descender-normalized document-wide median em-height.
+        let allLineHeights = rawBlocks.flatMap { block -> [Double] in
+            let rects = block.lineRects.isEmpty ? [block.normalizedRect] : block.lineRects
+            return rects.map { normalizedEmHeight(text: block.sourceText, rawHeight: $0.height) }
+        }
+        .sorted()
         let globalMedianH = allLineHeights.isEmpty ? medianLineHeight : allLineHeights[allLineHeights.count / 2]
         let classified = rawBlocks.map { block -> OCRTextBlock in
             let lineHeights = (block.lineRects.isEmpty ? [block.normalizedRect] : block.lineRects)
-                .map(\.height)
+                .map { normalizedEmHeight(text: block.sourceText, rawHeight: $0.height) }
                 .sorted()
-            let blockH = lineHeights.isEmpty ? block.normalizedRect.height : lineHeights[lineHeights.count / 2]
+            let blockH = lineHeights.isEmpty
+                ? normalizedEmHeight(text: block.sourceText, rawHeight: block.normalizedRect.height)
+                : lineHeights[lineHeights.count / 2]
             let role: OCRTextBlockRole
-            if block.lineCount <= 2 && blockH >= globalMedianH * 1.20 {
+            if block.lineCount <= 2 && blockH >= globalMedianH * 1.32 {
                 role = .heading
-            } else if blockH <= globalMedianH * 0.78 {
+            } else if blockH <= globalMedianH * 0.74 {
                 role = .caption
             } else {
                 role = .body
@@ -175,7 +178,11 @@ public enum TextLayoutAnalyzer {
                 let prev = prevEntry.observation
                 let minH = max(0.0001, min(prev.normalizedRect.height, next.normalizedRect.height))
                 let gapX = next.normalizedRect.minX - prev.normalizedRect.maxX
-                if gapX >= -minH * 0.35 && gapX <= max(minH * 1.6, 0.02) {
+                let isSeparateCountBadge = isPureCountBadgeText(next.text)
+                    && gapX >= minH * 0.42
+                    && isStandaloneUILabel(prev)
+                    && !endsWithNumberingPrefix(prev.text)
+                if !isSeparateCountBadge && gapX >= -minH * 0.35 && gapX <= max(minH * 1.6, 0.02) {
                     let combinedText = joinRowText(prev.text, next.text)
                     let combinedRect = prev.normalizedRect.union(next.normalizedRect)
                     let combinedTokens = (prev.tokens + next.tokens).sorted { $0.normalizedRect.minX < $1.normalizedRect.minX }
@@ -271,11 +278,13 @@ public enum TextLayoutAnalyzer {
                 }) {
                     let clampedMinX = max(obs.normalizedRect.minX, min(obs.normalizedRect.maxX - 0.002, tokenUnion.minX))
                     let clampedMaxX = max(clampedMinX + 0.002, min(obs.normalizedRect.maxX, tokenUnion.maxX))
+                    let clampedMinY = max(obs.normalizedRect.minY, min(obs.normalizedRect.maxY - 0.002, tokenUnion.minY))
+                    let clampedMaxY = max(clampedMinY + 0.002, min(obs.normalizedRect.maxY, tokenUnion.maxY))
                     updatedRect = CGRect(
                         x: clampedMinX,
-                        y: obs.normalizedRect.minY,
+                        y: clampedMinY,
                         width: clampedMaxX - clampedMinX,
-                        height: obs.normalizedRect.height
+                        height: clampedMaxY - clampedMinY
                     )
                 }
                 return OCRTextObservation(
@@ -322,6 +331,9 @@ public enum TextLayoutAnalyzer {
         guard isShortCJKLabel || isStandaloneUILabel(labelCandidateObs) else {
             return obs
         }
+        guard !endsWithNumberingPrefix(labelPart) else {
+            return obs
+        }
 
         let wideTokenGap: Bool
         if obs.tokens.count >= 2,
@@ -334,7 +346,11 @@ public enum TextLayoutAnalyzer {
             wideTokenGap = false
         }
 
-        let shouldDetach = (isGluedLowercase && obs.confidence <= 0.65) || wideTokenGap
+        let hasSpaceBeforeDigits = beforeDigits.last?.isWhitespace ?? false
+        let lastWordLower = labelPart.split(whereSeparator: \.isWhitespace).last.map { String($0).lowercased() } ?? ""
+        let isGluedLongWord = isGluedLowercase && lastWordLower.count >= 4
+        let isSidebarCountLabel = hasSpaceBeforeDigits && isLikelyCountBadgeLabel(labelPart, lastWordLower: lastWordLower)
+        let shouldDetach = isGluedLongWord || (isGluedLowercase && obs.confidence <= 0.65) || wideTokenGap || isSidebarCountLabel
         guard shouldDetach else { return obs }
 
         var remainingTokens = obs.tokens
@@ -347,11 +363,13 @@ public enum TextLayoutAnalyzer {
         }) {
             let clampedMinX = max(obs.normalizedRect.minX, min(obs.normalizedRect.maxX - 0.002, tokenUnion.minX))
             let clampedMaxX = max(clampedMinX + 0.002, min(obs.normalizedRect.maxX, tokenUnion.maxX))
+            let clampedMinY = max(obs.normalizedRect.minY, min(obs.normalizedRect.maxY - 0.002, tokenUnion.minY))
+            let clampedMaxY = max(clampedMinY + 0.002, min(obs.normalizedRect.maxY, tokenUnion.maxY))
             updatedRect = CGRect(
                 x: clampedMinX,
-                y: obs.normalizedRect.minY,
+                y: clampedMinY,
                 width: clampedMaxX - clampedMinX,
-                height: obs.normalizedRect.height
+                height: clampedMaxY - clampedMinY
             )
         }
         return OCRTextObservation(
@@ -360,6 +378,101 @@ public enum TextLayoutAnalyzer {
             tokens: remainingTokens,
             confidence: obs.confidence
         )
+    }
+
+    private static let numberingPrefixWords: Set<String> = [
+        "step", "part", "phase", "stage", "chapter", "section", "level", "version",
+        "line", "item", "page", "slide", "tab", "row", "col", "column", "day",
+        "week", "month", "year", "top", "no", "no.", "option", "method", "plan",
+        "tier", "grade", "group", "team", "room", "track", "port", "channel",
+        "node", "disk", "core", "screen", "display", "window", "space", "desktop",
+        "macos", "ios", "ipados", "watchos", "visionos", "swift", "xcode", "gpt",
+        "claude", "gemini", "llama", "python", "http", "tls", "usb", "hdmi",
+        "terminal", "gate", "wave", "pass", "batch", "round", "trial", "case"
+    ]
+
+    private static func endsWithNumberingPrefix(_ label: String) -> Bool {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let lastScalar = trimmed.unicodeScalars.last,
+           "第图图表页行章节".unicodeScalars.contains(lastScalar) {
+            return true
+        }
+        for cjkPrefix in ["步骤", "阶段", "版本", "通道", "窗口"] {
+            if trimmed.hasSuffix(cjkPrefix) {
+                return true
+            }
+        }
+        guard let lastWord = trimmed.split(whereSeparator: \.isWhitespace).last else {
+            return false
+        }
+        let lower = lastWord.lowercased()
+        if numberingPrefixWords.contains(lower) {
+            return true
+        }
+        if lastWord.count <= 2 {
+            return true
+        }
+        return false
+    }
+
+    private static func isPureCountBadgeText(_ text: String) -> Bool {
+        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasSuffix("+") {
+            trimmed.removeLast()
+        }
+        guard (1...3).contains(trimmed.count) else { return false }
+        return trimmed.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    private static func isLikelyCountBadgeLabel(_ label: String, lastWordLower: String) -> Bool {
+        guard !lastWordLower.isEmpty else { return false }
+        if PixelColorSampler.containsHan(label) {
+            return label.count <= 8
+        }
+        let singularCategoryNouns: Set<String> = [
+            "inbox", "trash", "spam", "draft", "unread", "starred", "flagged",
+            "archive", "history", "activity", "pending", "active", "queued",
+            "running", "failed", "open", "closed", "all", "today", "upcoming",
+            "watchlist", "backlog", "roadmap", "changelog"
+        ]
+        if singularCategoryNouns.contains(lastWordLower) {
+            return true
+        }
+        // Plural UI category labels (Subagents, Side Issues, Background Tasks, Artifacts, Notifications, Messages...)
+        if lastWordLower.count >= 4 && lastWordLower.hasSuffix("s") && !lastWordLower.hasSuffix("ss") {
+            return true
+        }
+        return false
+    }
+
+    public static func normalizedEmHeight(text: String, rawHeight: Double) -> Double {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, rawHeight > 0 else { return rawHeight }
+        if PixelColorSampler.containsHan(trimmed) {
+            return rawHeight / 0.90
+        }
+        var hasAscender = false
+        var hasDescender = false
+        for ch in trimmed {
+            if ch.isASCII {
+                if ("A"..."Z").contains(ch) || ("0"..."9").contains(ch) || "bdfhklt".contains(ch) {
+                    hasAscender = true
+                }
+                if "gjpqy".contains(ch) {
+                    hasDescender = true
+                }
+            }
+        }
+        let spanFactor: Double
+        switch (hasAscender, hasDescender) {
+        case (true, true): spanFactor = 0.94
+        case (true, false): spanFactor = 0.74
+        case (false, true): spanFactor = 0.72
+        case (false, false): spanFactor = 0.56
+        }
+        return rawHeight / spanFactor
     }
 
     private static func dropIsolatedRowIconNoise(_ row: [OCRTextObservation]) -> [OCRTextObservation] {
@@ -649,6 +762,13 @@ public enum TextLayoutAnalyzer {
 
         if min(cr.maxY, pr.maxY) - max(cr.minY, pr.minY) > minH * 0.5 {
             let gap = cr.minX - pr.maxX
+            let isSeparateCountBadge = isPureCountBadgeText(c.text)
+                && gap >= minH * 0.42
+                && isStandaloneUILabel(prev)
+                && !endsWithNumberingPrefix(prev.text)
+            if isSeparateCountBadge {
+                return false
+            }
             return gap >= -minH * 0.5 && gap <= maxH * 1.25
         }
         if cr.minX - groupRect.maxX > maxH * 1.25 || groupRect.minX - cr.maxX > maxH * 1.25 {
@@ -791,7 +911,7 @@ public enum TextLayoutAnalyzer {
             return false
         }
         if let first = trimmed.unicodeScalars.first,
-           ("a"..."z").contains(first) || ".,)）".unicodeScalars.contains(first) {
+           ".,)）".unicodeScalars.contains(first) {
             return false
         }
         let endsWithEllipsis = trimmed.hasSuffix("...") || trimmed.hasSuffix("…")
@@ -805,6 +925,9 @@ public enum TextLayoutAnalyzer {
         }
 
         if PixelColorSampler.containsHan(trimmed) {
+            if let first = trimmed.unicodeScalars.first, ("a"..."z").contains(first) {
+                return false
+            }
             var effectiveLength = 0
             for scalar in trimmed.unicodeScalars {
                 effectiveLength += PixelColorSampler.isHanScalar(scalar) ? 2 : 1
@@ -820,17 +943,24 @@ public enum TextLayoutAnalyzer {
         guard (1...6).contains(words.count) else { return false }
 
         @inline(__always)
-        func startsWithUpperOrDigit(_ word: Substring) -> Bool {
+        func startsWithUpperOrDigitOrBrandCamel(_ word: Substring) -> Bool {
             guard let scalar = word.unicodeScalars.first else { return false }
-            return ("A"..."Z").contains(scalar) || ("0"..."9").contains(scalar)
+            if ("A"..."Z").contains(scalar) || ("0"..."9").contains(scalar) {
+                return true
+            }
+            if ("a"..."z").contains(scalar) {
+                return word.unicodeScalars.dropFirst().contains { ("A"..."Z").contains($0) }
+            }
+            return false
         }
 
         guard let firstWord = words.first, let lastWord = words.last,
-              startsWithUpperOrDigit(firstWord), startsWithUpperOrDigit(lastWord) else {
+              startsWithUpperOrDigitOrBrandCamel(firstWord),
+              startsWithUpperOrDigitOrBrandCamel(lastWord) else {
             return false
         }
         for word in words where word.count >= 4 {
-            if !startsWithUpperOrDigit(word) {
+            if !startsWithUpperOrDigitOrBrandCamel(word) {
                 return false
             }
         }

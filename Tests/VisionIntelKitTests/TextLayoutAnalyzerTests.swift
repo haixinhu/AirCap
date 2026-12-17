@@ -519,4 +519,101 @@ struct TextLayoutAnalyzerTests {
             #expect(proseLayout.blocks.first?.lineCount == 3)
         }
     }
+
+    @Test
+    func contiguousVisionTokensAndSeparateBadgeRowsDetachCountsWhileTighteningIconHeight() {
+        // Exact contiguous token coordinates produced by Vision on real macOS sidebar screenshot
+        let observations: [OCRTextObservation] = [
+            OCRTextObservation(
+                text: "Overview",
+                normalizedRect: CGRect(x: 0.103, y: 0.060, width: 0.157, height: 0.030),
+                tokens: [OCRTextToken(text: "Overview", normalizedRect: CGRect(x: 0.103, y: 0.060, width: 0.157, height: 0.030))],
+                confidence: 1.0
+            ),
+            OCRTextObservation(
+                text: "④ Browser",
+                normalizedRect: CGRect(x: 0.106, y: 0.350, width: 0.209, height: 0.042),
+                tokens: [
+                    OCRTextToken(text: "④", normalizedRect: CGRect(x: 0.106, y: 0.350, width: 0.038, height: 0.042)),
+                    OCRTextToken(text: "Browser", normalizedRect: CGRect(x: 0.155, y: 0.355, width: 0.160, height: 0.031))
+                ],
+                confidence: 0.30
+            ),
+            OCRTextObservation(
+                text: "★ Plugins",
+                normalizedRect: CGRect(x: 0.105, y: 0.429, width: 0.191, height: 0.038),
+                tokens: [
+                    OCRTextToken(text: "★", normalizedRect: CGRect(x: 0.105, y: 0.429, width: 0.035, height: 0.038)),
+                    OCRTextToken(text: "Plugins", normalizedRect: CGRect(x: 0.154, y: 0.429, width: 0.142, height: 0.038))
+                ],
+                confidence: 0.30
+            ),
+            // Contiguous Vision tokens: "Subagents" maxX == 0.291, "25" minX == 0.290 (gap == -0.001!)
+            OCRTextObservation(
+                text: "Subagents 25",
+                normalizedRect: CGRect(x: 0.100, y: 0.516, width: 0.243, height: 0.037),
+                tokens: [
+                    OCRTextToken(text: "Subagents", normalizedRect: CGRect(x: 0.100, y: 0.516, width: 0.191, height: 0.037)),
+                    OCRTextToken(text: "25", normalizedRect: CGRect(x: 0.290, y: 0.518, width: 0.053, height: 0.035))
+                ],
+                confidence: 0.90
+            ),
+            // Separate same-row badge observation must NOT be re-coalesced into "Side Issues 1"
+            OCRTextObservation(
+                text: "Side Issues",
+                normalizedRect: CGRect(x: 0.100, y: 0.585, width: 0.190, height: 0.031),
+                tokens: [
+                    OCRTextToken(text: "Side", normalizedRect: CGRect(x: 0.100, y: 0.585, width: 0.085, height: 0.031)),
+                    OCRTextToken(text: "Issues", normalizedRect: CGRect(x: 0.190, y: 0.585, width: 0.100, height: 0.031))
+                ],
+                confidence: 0.95
+            ),
+            OCRTextObservation(
+                text: "1",
+                normalizedRect: CGRect(x: 0.315, y: 0.587, width: 0.025, height: 0.028),
+                tokens: [OCRTextToken(text: "1", normalizedRect: CGRect(x: 0.315, y: 0.587, width: 0.025, height: 0.028))],
+                confidence: 0.95
+            ),
+            // High-confidence glued badge must still detach
+            OCRTextObservation(
+                text: "Background Tasks50",
+                normalizedRect: CGRect(x: 0.097, y: 0.655, width: 0.368, height: 0.039),
+                tokens: [
+                    OCRTextToken(text: "Background", normalizedRect: CGRect(x: 0.097, y: 0.655, width: 0.180, height: 0.039)),
+                    OCRTextToken(text: "Tasks", normalizedRect: CGRect(x: 0.285, y: 0.655, width: 0.095, height: 0.039)),
+                    OCRTextToken(text: "50", normalizedRect: CGRect(x: 0.380, y: 0.655, width: 0.085, height: 0.039))
+                ],
+                confidence: 0.92
+            )
+        ]
+
+        let layout = TextLayoutAnalyzer.analyze(observations: observations)
+        let texts = layout.blocks.map(\.sourceText)
+        #expect(texts.contains("Subagents"))
+        #expect(!texts.contains("Subagents 25"))
+        #expect(texts.contains("Side Issues"))
+        #expect(!texts.contains("Side Issues 1"))
+        #expect(texts.contains("Background Tasks"))
+        #expect(!texts.contains("Background Tasks50"))
+
+        // Browser height tightened to token height (0.031, NOT inflated 0.042) and NOT falsely promoted to .heading
+        let browserBlock = layout.blocks.first { $0.sourceText == "Browser" }
+        #expect(browserBlock != nil)
+        #expect((browserBlock?.normalizedRect.height ?? 1.0) <= 0.033)
+        #expect(browserBlock?.role == .body)
+
+        // Plugins (descenders) must ALSO remain .body, NOT falsely promoted to .heading
+        let pluginsBlock = layout.blocks.first { $0.sourceText == "Plugins" }
+        #expect(pluginsBlock?.role == .body)
+
+        // Legitimate numbered phrases stay intact
+        let numbered = [
+            OCRTextObservation(text: "Step 3", normalizedRect: CGRect(x: 0.1, y: 0.10, width: 0.12, height: 0.028), confidence: 0.98),
+            OCRTextObservation(text: "Phase 2", normalizedRect: CGRect(x: 0.1, y: 0.18, width: 0.14, height: 0.028), confidence: 0.98),
+            OCRTextObservation(text: "macOS 27", normalizedRect: CGRect(x: 0.1, y: 0.26, width: 0.16, height: 0.028), confidence: 0.98),
+            OCRTextObservation(text: "Swift 6", normalizedRect: CGRect(x: 0.1, y: 0.34, width: 0.14, height: 0.028), confidence: 0.98)
+        ]
+        let numberedLayout = TextLayoutAnalyzer.analyze(observations: numbered)
+        #expect(numberedLayout.blocks.map(\.sourceText) == ["Step 3", "Phase 2", "macOS 27", "Swift 6"])
+    }
 }

@@ -897,3 +897,159 @@ func buttonTextNeverSpillsPastPixelBottomBorder() async throws {
     // In AppKit Y-up, button bottom border is at y = 60
     #expect(item.cardRect.minY >= 59.0)
 }
+
+@Test
+func surfaceSamplerRecoversMutedGrayAndCharcoalInkAndRejectsAdjacentPillFalseGradient() async throws {
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let width = 360
+    let height = 220
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+    // Row 1 (top-down y=30..52, CG Y-up y=168..190): muted gray #848485 text + adjacent #EAEAEA pill badge on right
+    ctx.setFillColor(CGColor(srgbRed: 132.0 / 255.0, green: 132.0 / 255.0, blue: 133.0 / 255.0, alpha: 1))
+    ctx.fill(CGRect(x: 40, y: 168, width: 90, height: 22))
+    ctx.setFillColor(CGColor(srgbRed: 234.0 / 255.0, green: 234.0 / 255.0, blue: 234.0 / 255.0, alpha: 1))
+    ctx.fill(CGRect(x: 132, y: 164, width: 34, height: 30))
+
+    // Row 2 (top-down y=110..132, CG Y-up y=88..110): soft charcoal #3F3F47 text
+    ctx.setFillColor(CGColor(srgbRed: 63.0 / 255.0, green: 63.0 / 255.0, blue: 71.0 / 255.0, alpha: 1))
+    ctx.fill(CGRect(x: 40, y: 88, width: 100, height: 22))
+
+    let img = try #require(ctx.makeImage())
+    let rect1 = CGRect(x: 38.0 / Double(width), y: 28.0 / Double(height), width: 92.0 / Double(width), height: 26.0 / Double(height))
+    let rect2 = CGRect(x: 38.0 / Double(width), y: 108.0 / Double(height), width: 104.0 / Double(width), height: 26.0 / Double(height))
+
+    let profiles = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: img, rects: [rect1, rect2])
+    #expect(profiles.count == 2)
+
+    // Row 1: flat white surface (no fake gray gradient from adjacent pill!) and muted gray #848485 ink recovered
+    let p1 = profiles[0]
+    #expect(abs(p1.startR - p1.endR) < 0.02)
+    #expect(abs(p1.startG - p1.endG) < 0.02)
+    #expect(abs(p1.startB - p1.endB) < 0.02)
+    #expect(p1.startR > 0.97)
+    let fg1R = try #require(p1.fgR)
+    let fg1G = try #require(p1.fgG)
+    let fg1B = try #require(p1.fgB)
+    #expect(abs(fg1R - 132.0 / 255.0) < 0.04)
+    #expect(abs(fg1G - 132.0 / 255.0) < 0.04)
+    #expect(abs(fg1B - 133.0 / 255.0) < 0.04)
+
+    // Row 2: soft charcoal #3F3F47 ink recovered
+    let p2 = profiles[1]
+    let fg2R = try #require(p2.fgR)
+    let fg2B = try #require(p2.fgB)
+    #expect(abs(fg2R - 63.0 / 255.0) < 0.04)
+    #expect(abs(fg2B - 71.0 / 255.0) < 0.04)
+
+    // Layout preserves both sampled neutral ink colors instead of snapping to harsh pure black
+    let block1 = TranslatedTextBlock(
+        sourceText: "Artifacts",
+        translatedText: "产物",
+        normalizedRect: rect1,
+        lineCount: 1,
+        backgroundRed: p1.startR, backgroundGreen: p1.startG, backgroundBlue: p1.startB,
+        gradientEndRed: p1.endR, gradientEndGreen: p1.endG, gradientEndBlue: p1.endB,
+        gradientIsHorizontal: p1.isHorizontal,
+        isDarkBackground: p1.isDark,
+        isComplexBackground: p1.isComplex,
+        foregroundRed: p1.fgR, foregroundGreen: p1.fgG, foregroundBlue: p1.fgB,
+        role: .body
+    )
+    let laidOut = TranslationOverlayRenderer.layoutBlocks([block1], in: NSRect(x: 0, y: 0, width: width, height: height))
+    let item = try #require(laidOut.first)
+    let inkSRGB = try #require(item.textColor.usingColorSpace(.sRGB))
+    #expect(inkSRGB.redComponent > 0.42 && inkSRGB.redComponent < 0.58)
+}
+
+@Test @MainActor
+func siblingSidebarItemsWithDescenderHeightVarianceRenderWithUniformWeightAndHarmonizedSize() throws {
+    let imageRect = NSRect(x: 0, y: 0, width: 360, height: 433)
+    // Simulate real sidebar where "Files"/"Terminal" have tight ink height 11pt (no descender)
+    // and "Plugins"/"Walkthrough" have tight ink height 14pt (descender), all at identical 15pt font size
+    let rows: [(String, String, Double, Double)] = [
+        ("Review", "审查", 0.13, 22.0 / 866.0),
+        ("Files", "文件", 0.21, 22.0 / 866.0),
+        ("Terminal", "终端", 0.29, 22.0 / 866.0),
+        ("Browser", "浏览器", 0.37, 22.0 / 866.0),
+        ("Plugins", "插件", 0.45, 28.0 / 866.0),
+        ("Walkthrough", "操作指南", 0.74, 28.0 / 866.0)
+    ]
+    let blocks = rows.map { src, dst, y, h in
+        TranslatedTextBlock(
+            sourceText: src,
+            translatedText: dst,
+            normalizedRect: CGRect(x: 0.15, y: y, width: 0.22, height: h),
+            lineCount: 1,
+            backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1,
+            isDarkBackground: false,
+            lineRects: [CGRect(x: 0.15, y: y, width: 0.22, height: h)],
+            foregroundRed: 0.25, foregroundGreen: 0.25, foregroundBlue: 0.28,
+            role: .body
+        )
+    }
+
+    let items = TranslationOverlayRenderer.layoutBlocks(blocks, in: imageRect)
+    #expect(items.count == rows.count)
+    let weights = items.map { NSFontManager.shared.weight(of: $0.font) }
+    let sizes = items.map(\.font.pointSize)
+    // Zero false semibold jumps across uniform regular sidebar items
+    #expect(Set(weights).count == 1)
+    let minSize = try #require(sizes.min())
+    let maxSize = try #require(sizes.max())
+    #expect(maxSize - minSize <= 1.0)
+}
+
+@Test @MainActor
+func retinaCompositeRenderingPreservesLogicalTypographyScale() throws {
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let width = 800
+    let height = 400
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let base = try #require(ctx.makeImage())
+
+    let block = TranslatedTextBlock(
+        sourceText: "Overview",
+        translatedText: "概览",
+        normalizedRect: CGRect(x: 0.10, y: 0.20, width: 0.25, height: 0.14),
+        lineCount: 1,
+        backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1,
+        isDarkBackground: false,
+        foregroundRed: 0.25, foregroundGreen: 0.25, foregroundBlue: 0.28,
+        role: .heading
+    )
+    let rendered = try TranslationOverlayRenderer.renderCompositeImage(base: base, blocks: [block], imageInset: 0, scale: 2.0)
+    #expect(rendered.width == width)
+    #expect(rendered.height == height)
+    let bytes = try #require(CFDataGetBytePtr(try #require(rendered.dataProvider?.data)))
+    var inkCount = 0
+    for y in 60..<180 {
+        for x in 70..<300 {
+            let off = y * rendered.bytesPerRow + x * 4
+            if bytes[off] < 200 {
+                inkCount += 1
+            }
+        }
+    }
+    #expect(inkCount > 100)
+}
