@@ -405,3 +405,121 @@ func outlierLeftLineDoesNotPullParagraphLeftRailAndGrazingOverlapStaysSeparate()
     ]
     #expect(SelectionContourBuilder.clusterCount(for: grazingRects) == 2)
 }
+
+// W2-T3-1 & W2-T3-2: Annotation.isPositionLocked & AnnotationRenderPlan foreground hit-test exclusion
+@Test
+func positionLockedContractAndBackgroundExclusionHitTesting() throws {
+    let snappedRects = [CGRect(x: 40, y: 60, width: 140, height: 20)]
+    let snapped = Annotation(
+        kind: .highlighter,
+        start: CGPoint(x: 40, y: 60),
+        end: CGPoint(x: 180, y: 80),
+        highlightRects: snappedRects
+    )
+    let freehandHighlighter = Annotation(
+        kind: .highlighter,
+        start: CGPoint(x: 40, y: 120),
+        end: CGPoint(x: 180, y: 120),
+        points: [CGPoint(x: 40, y: 120), CGPoint(x: 180, y: 120)]
+    )
+    let rect = Annotation(
+        kind: .rectangle,
+        start: CGPoint(x: 80, y: 50),
+        end: CGPoint(x: 130, y: 90),
+        isFilled: true
+    )
+    let blur = Annotation(kind: .blur, start: CGPoint(x: 200, y: 40), end: CGPoint(x: 260, y: 90))
+    let spotlight = Annotation(kind: .spotlight, start: CGPoint(x: 200, y: 110), end: CGPoint(x: 260, y: 160))
+
+    #expect(snapped.isPositionLocked)
+    #expect(!freehandHighlighter.isPositionLocked)
+    #expect(!rect.isPositionLocked)
+    #expect(!blur.isPositionLocked)
+    #expect(!spotlight.isPositionLocked)
+    for kind in AnnotationKind.allCases where kind != .highlighter {
+        let sample = Annotation(kind: kind, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 50, y: 50))
+        #expect(!sample.isPositionLocked)
+    }
+
+    let doc = AnnotationDocument(
+        image: try makeWhiteTextImage(width: 300, height: 200),
+        scale: 1,
+        annotations: [blur, spotlight, snapped, freehandHighlighter, rect]
+    )
+
+    // Uncovered snapped highlighter point (55, 70)
+    #expect(doc.hitTestAnnotation(at: CGPoint(x: 55, y: 70))?.id == snapped.id)
+    #expect(doc.hitTestForegroundAnnotation(at: CGPoint(x: 55, y: 70)) == nil)
+
+    // Freehand highlighter point (100, 120)
+    #expect(doc.hitTestAnnotation(at: CGPoint(x: 100, y: 120))?.id == freehandHighlighter.id)
+    #expect(doc.hitTestForegroundAnnotation(at: CGPoint(x: 100, y: 120)) == nil)
+
+    // Blur & spotlight points excluded by foreground hit-test
+    #expect(doc.hitTestForegroundAnnotation(at: CGPoint(x: 230, y: 65)) == nil)
+    #expect(doc.hitTestForegroundAnnotation(at: CGPoint(x: 230, y: 135)) == nil)
+
+    // Foreground rectangle overlapping snapped highlighter at (105, 70) still hits
+    #expect(doc.hitTestForegroundAnnotation(at: CGPoint(x: 105, y: 70))?.id == rect.id)
+}
+
+private struct HighlighterSplitMix64 {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        self.state = seed
+    }
+
+    mutating func nextUInt64() -> UInt64 {
+        state &+= 0x9E3779B97F4A7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        return z ^ (z >> 31)
+    }
+
+    mutating func nextDouble(in range: ClosedRange<Double>) -> Double {
+        let unit = Double(nextUInt64() >> 11) / Double(1 << 53)
+        return range.lowerBound + unit * (range.upperBound - range.lowerBound)
+    }
+
+    mutating func nextBool() -> Bool {
+        (nextUInt64() & 1) == 1
+    }
+}
+
+// W2-T3-1 & W2-T3-2 Property: 150 seeded trials verifying isPositionLocked and foreground hit-test exclusion
+@Test
+func property_highlighterPositionLockAndForegroundHitTestExclusion() throws {
+    let base = try makeWhiteTextImage(width: 400, height: 300)
+    var rng = HighlighterSplitMix64(seed: 0x2301_0001)
+
+    for _ in 0..<150 {
+        let x = rng.nextDouble(in: 20...220)
+        let y = rng.nextDouble(in: 20...180)
+        let w = rng.nextDouble(in: 40...120)
+        let h = rng.nextDouble(in: 14...28)
+        let isSnapped = rng.nextBool()
+
+        let highlighter = isSnapped
+            ? Annotation(
+                kind: .highlighter,
+                start: CGPoint(x: x, y: y),
+                end: CGPoint(x: x + w, y: y + h),
+                highlightRects: [CGRect(x: x, y: y, width: w, height: h)]
+            )
+            : Annotation(
+                kind: .highlighter,
+                start: CGPoint(x: x, y: y + h / 2),
+                end: CGPoint(x: x + w, y: y + h / 2),
+                lineWidth: h,
+                points: [CGPoint(x: x, y: y + h / 2), CGPoint(x: x + w, y: y + h / 2)]
+            )
+        #expect(highlighter.isPositionLocked == isSnapped)
+
+        let doc = AnnotationDocument(image: base, scale: 1, annotations: [highlighter])
+        let probe = CGPoint(x: x + w / 2, y: y + h / 2)
+        #expect(doc.hitTestAnnotation(at: probe)?.id == highlighter.id)
+        #expect(doc.hitTestForegroundAnnotation(at: probe) == nil)
+    }
+}

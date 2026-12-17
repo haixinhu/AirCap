@@ -99,6 +99,9 @@ public final class EditorStore: ObservableObject {
     private var cachedTextLineFingerprint: CGImageContentFingerprint?
     private var cachedRawTextLines: [TextLineLayout] = []
     private var textLineLoadTask: Task<Void, Never>?
+    var cachedRawTextLineCountForTesting: Int {
+        cachedRawTextLines.count
+    }
     var detectedTextLines: [TextLineLayout] {
         let pad = document.backdrop?.padding ?? 0
         guard pad != 0 else { return cachedRawTextLines }
@@ -273,6 +276,16 @@ public final class EditorStore: ObservableObject {
         bumpRevision()
     }
 
+    private func invalidateTextLineCache(reloadIfHighlighter: Bool = true) {
+        textLineLoadTask?.cancel()
+        textLineLoadTask = nil
+        cachedTextLineFingerprint = nil
+        cachedRawTextLines = []
+        if reloadIfHighlighter && tool == .highlighter {
+            preloadTextLayoutIfNeeded()
+        }
+    }
+
     private func preloadTextLayoutIfNeeded() {
         let image = document.image
         let fp = CGImageContentFingerprint.forSession(image)
@@ -360,9 +373,7 @@ public final class EditorStore: ObservableObject {
     public func replaceBaseImage(_ image: CGImage, scale: Double) {
         history.clear(); styleEditStart = nil; backdropEditStart = nil; draftTextStart = nil; draftTextID = nil; gestureStart = nil
         document = AnnotationDocument(image: image, scale: scale)
-        textLineLoadTask?.cancel()
-        cachedTextLineFingerprint = nil
-        cachedRawTextLines = []
+        invalidateTextLineCache()
         selectedID = nil; pendingCrop = nil; nextCounterValue = 1; pendingNextCounterValue = 1
         pendingMagnifierShape = magnifierShape
         pendingSpotlightShape = spotlightShape
@@ -654,8 +665,19 @@ public final class EditorStore: ObservableObject {
     }
 
     private func performGeometryMutation(_ work: () throws -> Void) {
-        commitPendingInlineTextIfNeeded(); deactivateModes(); translationStore.reset()
-        commit { try work(); pendingCrop = nil; selectedID = nil }
+        commitPendingInlineTextIfNeeded()
+        deactivateModes()
+        translationStore.reset()
+        var didMutate = false
+        commit {
+            try work()
+            pendingCrop = nil
+            selectedID = nil
+            didMutate = true
+        }
+        if didMutate {
+            invalidateTextLineCache()
+        }
         reapplyAutoFitIfNeeded()
     }
 
@@ -668,18 +690,31 @@ public final class EditorStore: ObservableObject {
         if let next = history.redo(current: document) { document = next; syncAfterHistoryChange() }
     }
     private func syncAfterHistoryChange() {
-        selectedID = nil; pendingCrop = nil; styleEditStart = nil; backdropEditStart = nil; draftTextStart = nil; draftTextID = nil
+        selectedID = nil
+        pendingCrop = nil
+        styleEditStart = nil
+        backdropEditStart = nil
+        draftTextStart = nil
+        draftTextID = nil
         let next = min(99, max(1, document.nextCounterNumber()))
         pendingNextCounterValue = next
         nextCounterValue = next
-        if let b = document.backdrop { backdropPadding = b.padding } else { isBackdropPanelActive = false }
-        reapplyAutoFitIfNeeded(); bumpRevision()
+        if let b = document.backdrop {
+            backdropPadding = b.padding
+        } else {
+            isBackdropPanelActive = false
+        }
+        invalidateTextLineCache()
+        reapplyAutoFitIfNeeded()
+        bumpRevision()
     }
 
     @discardableResult
     public func duplicateSelectedAnnotation(offset: CGVector = CGVector(dx: 16, dy: 16)) -> Annotation? {
         commitPendingInlineTextIfNeeded()
-        guard let sel = selectedAnnotation else { return nil }
+        guard let sel = selectedAnnotation, !sel.isPositionLocked else {
+            return nil
+        }
         let nextNum = sel.kind == .counter ? document.nextCounterNumber() : sel.counterNumber
         var clone = sel.duplicated(counterNumber: nextNum)
         let canvas = CGRect(origin: .zero, size: document.canvasSize)
@@ -701,7 +736,12 @@ public final class EditorStore: ObservableObject {
     }
 
     public func nudgeSelectedAnnotation(dx: Double, dy: Double) {
-        guard dx != 0 || dy != 0, let id = selectedID, let i = document.annotations.firstIndex(where: { $0.id == id }) else { return }
+        guard dx != 0 || dy != 0,
+              let id = selectedID,
+              let i = document.annotations.firstIndex(where: { $0.id == id }),
+              !document.annotations[i].isPositionLocked else {
+            return
+        }
         let canvas = CGRect(origin: .zero, size: document.canvasSize)
         let b = document.annotations[i].bounds
         let clampedDX = max(canvas.minX - b.minX, min(canvas.maxX - b.maxX, dx))

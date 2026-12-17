@@ -20,12 +20,14 @@ func automaticDirectionDetectsEnglishAndHanText() {
 
 @Test
 func emptyTranslationInputIsRejectedWithoutCallingSystemService() async {
-    do {
-        _ = try await TranslationService.translate("  \n ", direction: .automatic)
-        Issue.record("空文本没有被拒绝")
-    } catch TranslationServiceError.emptyText {
-    } catch {
-        Issue.record("返回了非预期错误：\(error)")
+    await TranslationCacheTestMutex.shared.withLock {
+        do {
+            _ = try await TranslationService.translate("  \n ", direction: .automatic)
+            Issue.record("空文本没有被拒绝")
+        } catch TranslationServiceError.emptyText {
+        } catch {
+            Issue.record("返回了非预期错误：\(error)")
+        }
     }
 }
 
@@ -81,39 +83,41 @@ func property16_mixedSegmentationInvariantsAndSpeedup() {
 
 @Test
 func explicitDirectionIsHonoredWithoutFlipping() async throws {
-    TranslationService.clearCache()
-    defer {
+    try await TranslationCacheTestMutex.shared.withLock {
         TranslationService.clearCache()
-    }
-
-    let calls = OSAllocatedUnfairLock<[(src: String, dst: String, texts: [String])]>(initialState: [])
-    try await TranslationService.$testTranslatorOverride.withValue({ texts, src, dst in
-        calls.withLock {
-            $0.append((src: src.minimalIdentifier, dst: dst.minimalIdentifier, texts: texts))
+        defer {
+            TranslationService.clearCache()
         }
-        return texts.map { "[\(src.minimalIdentifier)->\(dst.minimalIdentifier)] \($0)" }
-    }) {
-        // Explicit Zh->En on English-only text must not silently flip to En->Zh
-        let enWithZhToEn = try await TranslationService.translate("Hello world", direction: .chineseToEnglish)
-        #expect(enWithZhToEn.translatedText == "Hello world")
-        #expect(calls.withLock { $0.isEmpty })
 
-        // Explicit En->Zh on Chinese-only text must not silently flip to Zh->En
-        let zhWithEnToZh = try await TranslationService.translate("你好世界", direction: .englishToChinese)
-        #expect(zhWithEnToZh.translatedText == "你好世界")
-        #expect(calls.withLock { $0.isEmpty })
+        let calls = OSAllocatedUnfairLock<[(src: String, dst: String, texts: [String])]>(initialState: [])
+        try await TranslationService.$testTranslatorOverride.withValue({ texts, src, dst in
+            calls.withLock {
+                $0.append((src: src.minimalIdentifier, dst: dst.minimalIdentifier, texts: texts))
+            }
+            return texts.map { "[\(src.minimalIdentifier)->\(dst.minimalIdentifier)] \($0)" }
+        }) {
+            // Explicit Zh->En on English-only text must not silently flip to En->Zh
+            let enWithZhToEn = try await TranslationService.translate("Hello world", direction: .chineseToEnglish)
+            #expect(enWithZhToEn.translatedText == "Hello world")
+            #expect(calls.withLock { $0.isEmpty })
 
-        // Explicit matching directions invoke translator with exact requested pair
-        let enToZh = try await TranslationService.translate("Hello world", direction: .englishToChinese)
-        #expect(enToZh.translatedText == "[en->zh] Hello world")
+            // Explicit En->Zh on Chinese-only text must not silently flip to Zh->En
+            let zhWithEnToZh = try await TranslationService.translate("你好世界", direction: .englishToChinese)
+            #expect(zhWithEnToZh.translatedText == "你好世界")
+            #expect(calls.withLock { $0.isEmpty })
 
-        let zhToEn = try await TranslationService.translate("你好世界", direction: .chineseToEnglish)
-        #expect(zhToEn.translatedText == "[zh->en] 你好世界")
+            // Explicit matching directions invoke translator with exact requested pair
+            let enToZh = try await TranslationService.translate("Hello world", direction: .englishToChinese)
+            #expect(enToZh.translatedText == "[en->zh] Hello world")
 
-        let recorded = calls.withLock { $0 }
-        #expect(recorded.count == 2)
-        #expect(recorded[0].src == "en" && recorded[0].dst == "zh")
-        #expect(recorded[1].src == "zh" && recorded[1].dst == "en")
+            let zhToEn = try await TranslationService.translate("你好世界", direction: .chineseToEnglish)
+            #expect(zhToEn.translatedText == "[zh->en] 你好世界")
+
+            let recorded = calls.withLock { $0 }
+            #expect(recorded.count == 2)
+            #expect(recorded[0].src == "en" && recorded[0].dst == "zh")
+            #expect(recorded[1].src == "zh" && recorded[1].dst == "en")
+        }
     }
 }
 
@@ -178,4 +182,148 @@ func mixedSegmentsKeepBracketPairsAtomicAcrossScripts() {
 
     let unmatched = TranslationService.mixedSegments(in: "请看「API 文档")
     #expect(unmatched.map(\.text).joined() == "请看「API 文档")
+}
+
+// W2-T1-1: Single misrecognized Han icon artifacts in English documents must not flip direction to Zh->En
+@Test
+func automaticDirectionIgnoresSingleMisrecognizedHanIconAndTranslatesEnglishBlocks() async throws {
+    try await TranslationCacheTestMutex.shared.withLock {
+        TranslationService.clearCache()
+        defer { TranslationService.clearCache() }
+
+        let singleArtifactSamples = [
+            "口 Settings",
+            "口 File\n一 Edit\n十 View\nWindow\nHelp",
+            "口口 " + String(repeating: "English UI Label ", count: 4)
+        ]
+        for sample in singleArtifactSamples {
+            let pair = TranslationDirection.automatic.languages(for: sample)
+            #expect(pair.source == Locale.Language(identifier: "en-US"))
+            #expect(pair.target == Locale.Language(identifier: "zh-Hans"))
+        }
+
+        let calls = OSAllocatedUnfairLock<[(src: String, dst: String, texts: [String])]>(initialState: [])
+        let batch = try await TranslationService.$testTranslatorOverride.withValue({ texts, src, dst in
+            calls.withLock {
+                $0.append((src: src.minimalIdentifier, dst: dst.minimalIdentifier, texts: texts))
+            }
+            return texts.map { "译:\($0)" }
+        }) {
+            try await TranslationService.translateBlocks(
+                ["口 File", "Edit Preferences", "Export Screenshot", "十 Help"],
+                direction: .automatic
+            )
+        }
+
+        let recorded = calls.withLock { $0 }
+        #expect(!recorded.isEmpty)
+        #expect(recorded.allSatisfy { $0.src == "en" && $0.dst == "zh" })
+        #expect(batch.translatedTexts[1] == "译:Edit Preferences")
+        #expect(batch.translatedTexts[2] == "译:Export Screenshot")
+    }
+}
+
+// W2-T1-1: Chinese technical prose with ASCII identifiers and short mixed phrases must remain Zh->En
+@Test
+func automaticDirectionPreservesChineseTechnicalProseAndShortMixedPhrases() async throws {
+    try await TranslationCacheTestMutex.shared.withLock {
+        TranslationService.clearCache()
+        defer { TranslationService.clearCache() }
+
+        let zhSamples = [
+            "AnnotationRenderer.swift 新增 RenderLayerMask，支持 .lightHighlighters",
+            "打开 Settings",
+            "X 坐标与 Z 序",
+            "A 类",
+            "纯中文内容"
+        ]
+        for sample in zhSamples {
+            let pair = TranslationDirection.automatic.languages(for: sample)
+            #expect(pair.source == Locale.Language(identifier: "zh-Hans"))
+            #expect(pair.target == Locale.Language(identifier: "en-US"))
+        }
+
+        let calls = OSAllocatedUnfairLock<[(src: String, dst: String)]>(initialState: [])
+        _ = try await TranslationService.$testTranslatorOverride.withValue({ texts, src, dst in
+            calls.withLock {
+                $0.append((src: src.minimalIdentifier, dst: dst.minimalIdentifier))
+            }
+            return texts.map { "EN:\($0)" }
+        }) {
+            try await TranslationService.translateBlocks(
+                ["AnnotationRenderer.swift 新增 RenderLayerMask，支持 .lightHighlighters", "打开 Settings"],
+                direction: .automatic
+            )
+        }
+        let recorded = calls.withLock { $0 }
+        #expect(!recorded.isEmpty)
+        #expect(recorded.allSatisfy { $0.src == "zh" && $0.dst == "en" })
+    }
+}
+
+// W2-T1-1 Property: 300 seeded trials verifying script-mass dominance invariant across permutations & artifacts
+@Test
+func property17_automaticDirectionScriptMassDominanceInvariant() async throws {
+    await TranslationCacheTestMutex.shared.withLock {
+        TranslationService.clearCache()
+        defer { TranslationService.clearCache() }
+
+        var rng = TransSplitMix64(seed: 0x2101_0017)
+        let hanArtifacts = ["口", "一", "十", "日", "中", "工"]
+        let englishPhrases = [
+            "Open File",
+            "Save Document",
+            "Preferences Window",
+            "Export Screenshot",
+            "Keyboard Shortcuts",
+            "Display Resolution",
+            "Color Profile"
+        ]
+        let chineseClauses = [
+            "新增渲染图层遮罩",
+            "修复截图窗口枚举边界",
+            "支持原地分段离线翻译",
+            "保留原始色彩空间配置",
+            "优化高亮贴合文本算法"
+        ]
+        let codeIdentifiers = [
+            "AnnotationRenderer",
+            "RenderLayerMask",
+            "CaptureService",
+            "EditorStore",
+            "CGColorSpace"
+        ]
+
+        for _ in 0..<300 {
+            // 1. English-dominant page with 1-3 isolated single-Han icon artifacts
+            let blockCount = rng.nextInt(in: 2...5)
+            var enBlocks: [String] = []
+            for _ in 0..<blockCount {
+                enBlocks.append(englishPhrases[rng.nextInt(in: 0...(englishPhrases.count - 1))])
+            }
+            let artifactCount = rng.nextInt(in: 1...3)
+            for _ in 0..<artifactCount {
+                let icon = hanArtifacts[rng.nextInt(in: 0...(hanArtifacts.count - 1))]
+                let idx = rng.nextInt(in: 0...(enBlocks.count - 1))
+                enBlocks[idx] = "\(icon) \(enBlocks[idx])"
+            }
+            let enDoc = enBlocks.joined(separator: "\n")
+            let enPair = TranslationDirection.automatic.languages(for: enDoc)
+            #expect(enPair.source == Locale.Language(identifier: "en-US"))
+            #expect(enPair.target == Locale.Language(identifier: "zh-Hans"))
+
+            // 2. Chinese-dominant technical page with ASCII identifiers
+            let zhClauseCount = rng.nextInt(in: 1...3)
+            var zhParts: [String] = []
+            for _ in 0..<zhClauseCount {
+                let zh = chineseClauses[rng.nextInt(in: 0...(chineseClauses.count - 1))]
+                let id = codeIdentifiers[rng.nextInt(in: 0...(codeIdentifiers.count - 1))]
+                zhParts.append("\(id) \(zh)")
+            }
+            let zhDoc = zhParts.joined(separator: "\n")
+            let zhPair = TranslationDirection.automatic.languages(for: zhDoc)
+            #expect(zhPair.source == Locale.Language(identifier: "zh-Hans"))
+            #expect(zhPair.target == Locale.Language(identifier: "en-US"))
+        }
+    }
 }

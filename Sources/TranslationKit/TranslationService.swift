@@ -11,10 +11,104 @@ public enum TranslationDirection: Sendable, Hashable {
         case .englishToChinese: return (Locale.Language(identifier: "en-US"), Locale.Language(identifier: "zh-Hans"))
         case .chineseToEnglish: return (Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "en-US"))
         case .automatic:
-            return PixelColorSampler.containsHan(text)
+            return Self.isHanDominant(text)
                 ? (Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "en-US"))
                 : (Locale.Language(identifier: "en-US"), Locale.Language(identifier: "zh-Hans"))
         }
+    }
+
+    private static func isHanDominant(_ text: String) -> Bool {
+        var totalHan = 0
+        var genuineHan = 0
+        var runLen = 0
+        var firstRunScalar: Unicode.Scalar?
+        var hasDistinctHanInRun = false
+
+        var totalLatin = 0
+        var effectiveLatinProse = 0
+        var tokenLatinCount = 0
+        var tokenIsTechnical = false
+        var prevWasLowerLatin = false
+        var prevWasDot = false
+
+        @inline(__always)
+        func flushHanRun() {
+            guard runLen > 0 else { return }
+            totalHan += runLen
+            if runLen >= 2 && hasDistinctHanInRun {
+                genuineHan += runLen
+            }
+            runLen = 0
+            firstRunScalar = nil
+            hasDistinctHanInRun = false
+        }
+
+        @inline(__always)
+        func flushLatinToken() {
+            if tokenLatinCount > 0 {
+                totalLatin += tokenLatinCount
+                effectiveLatinProse += tokenIsTechnical ? min(tokenLatinCount, 2) : tokenLatinCount
+            }
+            tokenLatinCount = 0
+            tokenIsTechnical = false
+            prevWasLowerLatin = false
+            prevWasDot = false
+        }
+
+        for scalar in text.unicodeScalars {
+            if PixelColorSampler.isHanScalar(scalar) {
+                if let first = firstRunScalar {
+                    if scalar != first {
+                        hasDistinctHanInRun = true
+                    }
+                    runLen += 1
+                } else {
+                    firstRunScalar = scalar
+                    hasDistinctHanInRun = false
+                    runLen = 1
+                }
+                prevWasLowerLatin = false
+                prevWasDot = false
+                continue
+            }
+
+            flushHanRun()
+
+            if scalar.properties.isWhitespace {
+                flushLatinToken()
+                continue
+            }
+
+            let v = scalar.value
+            let isAsciiUpper = (0x0041...0x005A).contains(v)
+            let isAsciiLower = (0x0061...0x007A).contains(v)
+            let isAsciiDigit = (0x0030...0x0039).contains(v)
+
+            if prevWasDot && (isAsciiUpper || isAsciiLower || isAsciiDigit || v == 0x005F) {
+                tokenIsTechnical = true
+            }
+            if v == 0x003A || v == 0x002F || v == 0x005F || v == 0x0028 || v == 0x0029 {
+                tokenIsTechnical = true
+            }
+            if prevWasLowerLatin && isAsciiUpper {
+                tokenIsTechnical = true
+            }
+
+            if PixelColorSampler.isLatinScalar(scalar) {
+                tokenLatinCount += 1
+            }
+
+            prevWasLowerLatin = isAsciiLower
+            prevWasDot = (v == 0x002E)
+        }
+
+        flushHanRun()
+        flushLatinToken()
+
+        guard totalHan > 0 else { return false }
+        if totalLatin <= 1 { return true }
+        guard genuineHan > 0 else { return false }
+        return genuineHan * 30 > effectiveLatinProse
     }
 }
 
@@ -106,16 +200,7 @@ public enum TranslationService {
 
         let start = ContinuousClock.now
         let startGen = translationCache.generation
-        var (src, dst) = direction.languages(for: combined)
-        if direction == .automatic {
-            if dst == enUS && !PixelColorSampler.containsHan(combined) {
-                src = enUS
-                dst = zhHans
-            } else if dst == zhHans && !PixelColorSampler.containsLatin(combined) && PixelColorSampler.containsHan(combined) {
-                src = zhHans
-                dst = enUS
-            }
-        }
+        let (src, dst) = direction.languages(for: combined)
 
         let dstIsEn = dst == enUS
         var outputs = Array(repeating: "", count: texts.count)

@@ -59,6 +59,12 @@ final class CanvasInteractionEngine {
     }
 
     private func selectOrOptionClone(_ hit: Annotation, optionClone: Bool, in store: EditorStore) {
+        if hit.isPositionLocked {
+            store.selectAnnotation(id: hit.id)
+            draggingID = nil
+            dragOriginAnnotation = nil
+            return
+        }
         if optionClone {
             let nextNum = hit.kind == .counter ? store.document.nextCounterNumber() : hit.counterNumber
             let clone = hit.duplicated(counterNumber: nextNum)

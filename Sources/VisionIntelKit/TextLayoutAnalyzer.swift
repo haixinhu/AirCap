@@ -441,12 +441,19 @@ public enum TextLayoutAnalyzer {
         let sortedGaps = candidateGaps.sorted()
         let medianGap: Double? = sortedGaps.isEmpty ? nil : sortedGaps[sortedGaps.count / 2]
 
+        let columnWidth = max(0.0, columnMaxX - columnMinX)
         // Strictly contiguous clustering: only test against the immediately preceding group (zero leapfrog merging).
         var groups: [(items: [OCRTextObservation], rect: CGRect)] = []
         for obs in sorted {
             if !groups.isEmpty {
                 let lastIdx = groups.count - 1
-                if shouldMerge(obs, into: groups[lastIdx].items, groupRect: groups[lastIdx].rect, medianInterLineGap: medianGap) {
+                if shouldMerge(
+                    obs,
+                    into: groups[lastIdx].items,
+                    groupRect: groups[lastIdx].rect,
+                    columnWidth: columnWidth,
+                    medianInterLineGap: medianGap
+                ) {
                     groups[lastIdx].items.append(obs)
                     groups[lastIdx].rect = groups[lastIdx].rect.union(obs.normalizedRect)
                     continue
@@ -490,6 +497,7 @@ public enum TextLayoutAnalyzer {
         _ c: OCRTextObservation,
         into group: [OCRTextObservation],
         groupRect: CGRect,
+        columnWidth: Double,
         medianInterLineGap: Double?
     ) -> Bool {
         guard let prev = group.last else { return false }
@@ -511,6 +519,32 @@ public enum TextLayoutAnalyzer {
         }
 
         let prevTrimmed = prev.text.trimmingCharacters(in: .whitespaces)
+        let cTrimmed = c.text.trimmingCharacters(in: .whitespaces)
+        let prevEndsWithSentenceTerminal = prevTrimmed.unicodeScalars.last.map {
+            "。.!?！？".unicodeScalars.contains($0)
+        } ?? false
+        let cEndsWithSentenceTerminal = cTrimmed.unicodeScalars.last.map {
+            "。.!?！？".unicodeScalars.contains($0)
+        } ?? false
+        let prevIsWrappingProse = pr.width >= 0.28
+            && !prevEndsWithSentenceTerminal
+            && !isStandaloneUIBadge(prev)
+            && !isStandaloneUILabel(prev)
+        let cHasModifierGlyph = c.text.unicodeScalars.contains {
+            "⌘⌥⌃⇧⎋⏎⌫⇥".unicodeScalars.contains($0)
+        }
+        let blockByBadgeC = isStandaloneUIBadge(c) && (cHasModifierGlyph || !prevIsWrappingProse)
+
+        if isAtomicSymbolOrDivider(prev.text)
+            || isAtomicSymbolOrDivider(c.text)
+            || blockByBadgeC
+            || (group.count == 1 && isStandaloneUIBadge(prev)) {
+            return false
+        }
+        if isStandaloneUILabel(prev) && isStandaloneUILabel(c) {
+            return false
+        }
+
         let firstTrimmed = group[0].text.trimmingCharacters(in: .whitespaces)
         let isHangingIndent = cr.minX >= groupRect.minX - maxH * 0.35
             && cr.minX <= groupRect.minX + maxH * 2.8
@@ -521,7 +555,9 @@ public enum TextLayoutAnalyzer {
         guard alignedX else { return false }
 
         let vGap = cr.minY - pr.maxY
-        let isOrphanTail = cr.width < pr.width * 0.68 && cr.width < groupRect.width * 0.68
+        let isOrphanTail = (pr.width >= 0.20 || group.count >= 2 || (cEndsWithSentenceTerminal && !prevEndsWithSentenceTerminal && cr.width < pr.width * 0.68))
+            && cr.width < pr.width * 0.68
+            && cr.width < groupRect.width * 0.68
         if isOrphanTail && vGap >= -minH * 0.48 && vGap <= max(maxH * 1.42, (medianInterLineGap ?? maxH) * 1.45) {
             return min(cr.maxX, groupRect.maxX) > max(cr.minX, groupRect.minX)
         }
@@ -532,8 +568,7 @@ public enum TextLayoutAnalyzer {
             && !OCRTextFormatter.isListItemStart(firstTrimmed) {
             return false
         }
-        if let last = prevTrimmed.last,
-           "。.!?！？".contains(last),
+        if prevEndsWithSentenceTerminal,
            pr.width < groupRect.width * 0.68 {
             return false
         }
@@ -542,6 +577,126 @@ public enum TextLayoutAnalyzer {
         return vGap >= -minH * 0.48
             && vGap <= maxAllowedVGap
             && min(cr.maxX, groupRect.maxX) > max(cr.minX, groupRect.minX)
+    }
+
+    private static func isAtomicSymbolOrDivider(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        return !trimmed.unicodeScalars.contains {
+            CharacterSet.letters.contains($0) || CharacterSet.decimalDigits.contains($0)
+        }
+    }
+
+    private static func isStandaloneUIBadge(_ obs: OCRTextObservation) -> Bool {
+        let trimmed = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 14 else { return false }
+        if trimmed.unicodeScalars.contains(where: { "⌘⌥⌃⇧⎋⏎⌫⇥".unicodeScalars.contains($0) }) {
+            return true
+        }
+        let scalars = trimmed.unicodeScalars
+        let hasWhitespace = scalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) })
+        if !hasWhitespace {
+            let hasDigit = scalars.contains(where: { ("0"..."9").contains($0) })
+            if hasDigit {
+                let isVersionPrefix = scalars.first.map { $0 == "v" || $0 == "V" } ?? false
+                let body = isVersionPrefix ? scalars.dropFirst() : scalars[...]
+                var trailingLetters = 0
+                var sawNonLeadingLetter = false
+                var allBadgeChars = !body.isEmpty
+                for s in body {
+                    if ("0"..."9").contains(s) || ".+-/%".unicodeScalars.contains(s) {
+                        if sawNonLeadingLetter {
+                            allBadgeChars = false
+                            break
+                        }
+                    } else if ("a"..."z").contains(s) || ("A"..."Z").contains(s) {
+                        sawNonLeadingLetter = true
+                        trailingLetters += 1
+                        if trailingLetters > 2 {
+                            allBadgeChars = false
+                            break
+                        }
+                    } else {
+                        allBadgeChars = false
+                        break
+                    }
+                }
+                if allBadgeChars {
+                    return true
+                }
+            }
+        }
+        let badgeScalars = scalars.last == Unicode.Scalar(0x0021) ? scalars.dropLast() : scalars[...]
+        if badgeScalars.count >= 2 && trimmed.count <= 8 {
+            var hasUpper = false
+            var allUpperOrDigit = true
+            for s in badgeScalars {
+                if ("A"..."Z").contains(s) {
+                    hasUpper = true
+                } else if !("0"..."9").contains(s) {
+                    allUpperOrDigit = false
+                    break
+                }
+            }
+            if hasUpper && allUpperOrDigit {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isStandaloneUILabel(_ obs: OCRTextObservation) -> Bool {
+        let trimmed = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let last = trimmed.unicodeScalars.last,
+           ",，、;；:-—(（[".unicodeScalars.contains(last) {
+            return false
+        }
+        if let first = trimmed.unicodeScalars.first,
+           ("a"..."z").contains(first) || ".,)）".unicodeScalars.contains(first) {
+            return false
+        }
+        let endsWithEllipsis = trimmed.hasSuffix("...") || trimmed.hasSuffix("…")
+        if !endsWithEllipsis,
+           let last = trimmed.unicodeScalars.last,
+           "。.!?！？".unicodeScalars.contains(last) {
+            return false
+        }
+        guard Double(obs.normalizedRect.width) < 0.30 else {
+            return false
+        }
+
+        if PixelColorSampler.containsHan(trimmed) {
+            var effectiveLength = 0
+            for scalar in trimmed.unicodeScalars {
+                effectiveLength += PixelColorSampler.isHanScalar(scalar) ? 2 : 1
+            }
+            return effectiveLength <= 36
+        }
+
+        let hasAsciiLetter = trimmed.unicodeScalars.contains {
+            ("A"..."Z").contains($0) || ("a"..."z").contains($0)
+        }
+        guard hasAsciiLetter else { return false }
+        let words = trimmed.split(whereSeparator: \.isWhitespace)
+        guard (1...6).contains(words.count) else { return false }
+
+        @inline(__always)
+        func startsWithUpperOrDigit(_ word: Substring) -> Bool {
+            guard let scalar = word.unicodeScalars.first else { return false }
+            return ("A"..."Z").contains(scalar) || ("0"..."9").contains(scalar)
+        }
+
+        guard let firstWord = words.first, let lastWord = words.last,
+              startsWithUpperOrDigit(firstWord), startsWithUpperOrDigit(lastWord) else {
+            return false
+        }
+        for word in words where word.count >= 4 {
+            if !startsWithUpperOrDigit(word) {
+                return false
+            }
+        }
+        return true
     }
 
     private static func boundingBox(of items: [OCRTextObservation]) -> CGRect? {

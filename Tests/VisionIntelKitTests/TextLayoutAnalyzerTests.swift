@@ -180,4 +180,142 @@ struct TextLayoutAnalyzerTests {
         #expect(layout.orderedPlainText.contains("Z 序"))
         #expect(layout.orderedPlainText.contains("C 语言"))
     }
+
+    // W2-T1-2: Vertical macOS menu items, icons/dividers, and UI badges must stay in separate blocks
+    @Test
+    func verticalMenuItemsIconsDividersAndBadgesStaySeparateBlocks() {
+        // 1. Stacked macOS menu items
+        let menuItems = [
+            "New File",
+            "Open...",
+            "Save As",
+            "Export PDF",
+            "Quit"
+        ]
+        let menuObs = menuItems.enumerated().map { idx, text in
+            OCRTextObservation(
+                text: text,
+                normalizedRect: CGRect(x: 0.08, y: 0.10 + Double(idx) * 0.042, width: 0.14, height: 0.024)
+            )
+        }
+        let menuLayout = TextLayoutAnalyzer.analyze(observations: menuObs)
+        #expect(menuLayout.blocks.count == menuItems.count)
+        #expect(menuLayout.blocks.allSatisfy { $0.lineCount == 1 })
+
+        // 2. Interleaved dividers and icons
+        let iconDividerObs = [
+            OCRTextObservation(text: "Preferences", normalizedRect: CGRect(x: 0.08, y: 0.10, width: 0.15, height: 0.024)),
+            OCRTextObservation(text: "───", normalizedRect: CGRect(x: 0.08, y: 0.140, width: 0.16, height: 0.022)),
+            OCRTextObservation(text: "⚙", normalizedRect: CGRect(x: 0.08, y: 0.178, width: 0.03, height: 0.024)),
+            OCRTextObservation(text: "›", normalizedRect: CGRect(x: 0.08, y: 0.218, width: 0.025, height: 0.024)),
+            OCRTextObservation(text: "Shortcuts", normalizedRect: CGRect(x: 0.08, y: 0.258, width: 0.13, height: 0.024))
+        ]
+        let iconLayout = TextLayoutAnalyzer.analyze(observations: iconDividerObs)
+        #expect(iconLayout.blocks.count == 5)
+        #expect(iconLayout.blocks.allSatisfy { $0.lineCount == 1 })
+
+        // 3. Stacked UI badges and shortcut chips
+        let badgeObs = [
+            OCRTextObservation(text: "NEW", normalizedRect: CGRect(x: 0.08, y: 0.10, width: 0.06, height: 0.024)),
+            OCRTextObservation(text: "PRO", normalizedRect: CGRect(x: 0.08, y: 0.140, width: 0.06, height: 0.024)),
+            OCRTextObservation(text: "⌘C", normalizedRect: CGRect(x: 0.08, y: 0.180, width: 0.05, height: 0.024)),
+            OCRTextObservation(text: "12d", normalizedRect: CGRect(x: 0.08, y: 0.220, width: 0.05, height: 0.024)),
+            OCRTextObservation(text: "Smart Highlighter", normalizedRect: CGRect(x: 0.08, y: 0.260, width: 0.18, height: 0.024))
+        ]
+        let badgeLayout = TextLayoutAnalyzer.analyze(observations: badgeObs)
+        #expect(badgeLayout.blocks.count == 5)
+        #expect(badgeLayout.blocks.allSatisfy { $0.lineCount == 1 })
+    }
+
+    private struct LayoutSplitMix64 {
+        private var state: UInt64
+
+        init(seed: UInt64) {
+            self.state = seed
+        }
+
+        mutating func nextUInt64() -> UInt64 {
+            state &+= 0x9E3779B97F4A7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+            return z ^ (z >> 31)
+        }
+
+        mutating func nextInt(in range: ClosedRange<Int>) -> Int {
+            let span = UInt64(range.upperBound - range.lowerBound + 1)
+            return range.lowerBound + Int(nextUInt64() % span)
+        }
+
+        mutating func nextDouble(in range: ClosedRange<Double>) -> Double {
+            let unit = Double(nextUInt64() >> 11) / Double(1 << 53)
+            return range.lowerBound + unit * (range.upperBound - range.lowerBound)
+        }
+
+        mutating func nextBool() -> Bool {
+            (nextUInt64() & 1) == 1
+        }
+
+        mutating func pick<T>(_ items: [T]) -> T {
+            items[nextInt(in: 0...(items.count - 1))]
+        }
+    }
+
+    // W2-T1-2 Property: 200 seeded trials verifying UI items/badges/dividers stay separate while wrapped prose merges
+    @Test
+    func property_uiMenuItemsAndBadgesStaySeparateWhileWrappedProseMerges() {
+        var rng = LayoutSplitMix64(seed: 0x2102_0002)
+        let uiTokens = [
+            "New File", "Open...", "Save As", "Export PDF", "Quit",
+            "NEW", "PRO", "BETA", "⌘C", "⌥⌘S", "12d", "v2.4", "99+",
+            "───", "---", "⚙", "›", "✓"
+        ]
+        let proseLines = [
+            "Automatic layout analysis aligns every column cleanly without",
+            "splitting wrapped sentences across narrow sidebars while keeping",
+            "adjacent buttons and shortcut badges strictly separated into",
+            "distinct atomic regions."
+        ]
+
+        for _ in 0..<200 {
+            let lineH = 0.022
+            var obs: [OCRTextObservation] = []
+
+            // Left column (x = 0.05..0.22): stacked UI menu items, badges & dividers at tight vertical gaps (0.5h..1.1h)
+            let uiCount = rng.nextInt(in: 3...7)
+            var y = 0.08
+            for _ in 0..<uiCount {
+                let text = rng.pick(uiTokens)
+                let w = text.count <= 3 ? 0.05 : rng.nextDouble(in: 0.09...0.16)
+                obs.append(OCRTextObservation(
+                    text: text,
+                    normalizedRect: CGRect(x: 0.05, y: y, width: w, height: lineH)
+                ))
+                y += lineH + lineH * rng.nextDouble(in: 0.5...1.1)
+            }
+
+            // Right column (x = 0.48..0.92): wrapped 2-4 line prose paragraph with optional short orphan tail
+            let proseCount = rng.nextInt(in: 2...4)
+            var py = 0.08
+            for i in 0..<proseCount {
+                let isLast = (i == proseCount - 1)
+                let text = isLast ? proseLines[3] : proseLines[i]
+                let w = isLast ? 0.16 : rng.nextDouble(in: 0.34...0.44)
+                obs.append(OCRTextObservation(
+                    text: text,
+                    normalizedRect: CGRect(x: 0.48, y: py, width: w, height: lineH)
+                ))
+                py += lineH + lineH * rng.nextDouble(in: 0.45...1.05)
+            }
+
+            let layout = TextLayoutAnalyzer.analyze(observations: obs)
+            let leftBlocks = layout.blocks.filter { $0.normalizedRect.maxX < 0.35 }
+            let rightBlocks = layout.blocks.filter { $0.normalizedRect.minX > 0.40 }
+
+            #expect(leftBlocks.count == uiCount)
+            #expect(leftBlocks.allSatisfy { $0.lineCount == 1 })
+            #expect(rightBlocks.count == 1)
+            #expect(rightBlocks.first?.lineCount == proseCount)
+        }
+    }
 }

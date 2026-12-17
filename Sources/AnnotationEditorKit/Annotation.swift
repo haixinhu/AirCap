@@ -127,7 +127,7 @@ public struct AnnotationRenderPlan: Sendable {
         excludeBackgroundEffects: Bool = false
     ) -> Annotation? {
         let layers: [[Annotation]] = excludeBackgroundEffects
-            ? [privileged, callouts, baseAnnotations, highlighters]
+            ? [privileged, callouts, baseAnnotations]
             : [privileged, callouts, baseAnnotations, highlighters, spotlights, visibleBlurs]
         for layer in layers {
             for annotation in layer.reversed() {
@@ -180,6 +180,10 @@ public struct Annotation: Identifiable, Sendable, Equatable {
 
     public var semanticZIndex: Int {
         renderLayer.rawValue
+    }
+
+    public var isPositionLocked: Bool {
+        kind == .highlighter && !highlightRects.isEmpty
     }
 
     public init(

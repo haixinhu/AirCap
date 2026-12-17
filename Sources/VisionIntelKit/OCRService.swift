@@ -100,9 +100,17 @@ public enum OCRTextFormatter {
     public static func isListItemStart(_ line: String) -> Bool {
         if ["•", "·", "●", "◦", "▪", "- ", "* "].contains(where: line.hasPrefix) { return true }
         let scalars = line.unicodeScalars
-        var i = scalars.startIndex, digits = 0
-        while i < scalars.endIndex, ("0"..."9").contains(scalars[i]) { digits += 1; i = scalars.index(after: i) }
-        return digits > 0 && i < scalars.endIndex && [".", "、", ")"].contains(scalars[i])
+        var i = scalars.startIndex
+        var digits = 0
+        while i < scalars.endIndex, ("0"..."9").contains(scalars[i]) {
+            digits += 1
+            i = scalars.index(after: i)
+        }
+        guard digits > 0, i < scalars.endIndex, [".", "、", ")"].contains(scalars[i]) else {
+            return false
+        }
+        let after = scalars.index(after: i)
+        return after == scalars.endIndex || !("0"..."9").contains(scalars[after])
     }
 
     public static func containsTranslatableText(_ text: String) -> Bool {

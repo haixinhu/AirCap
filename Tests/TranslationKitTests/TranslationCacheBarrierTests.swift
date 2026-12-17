@@ -4,75 +4,101 @@ import os
 import Testing
 @testable import TranslationKit
 
+actor TranslationCacheTestMutex {
+    static let shared = TranslationCacheTestMutex()
+    private var isLocked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func withLock<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
+        while isLocked {
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
+        }
+        isLocked = true
+        defer {
+            isLocked = false
+            if !waiters.isEmpty {
+                waiters.removeFirst().resume()
+            }
+        }
+        return try await operation()
+    }
+}
+
 @Suite(.serialized)
 struct TranslationCacheBarrierTests {
     @Test
     func clearCacheMidFlightPreventsStaleTranslationWriteBack() async throws {
-        TranslationService.clearCache()
-        defer {
+        try await TranslationCacheTestMutex.shared.withLock {
             TranslationService.clearCache()
-        }
-
-        let contBox = OSAllocatedUnfairLock<CheckedContinuation<[String], Error>?>(initialState: nil)
-        let started = OSAllocatedUnfairLock(initialState: false)
-
-        let task = Task {
-            try await TranslationService.$testTranslatorOverride.withValue({ _, _, _ in
-                try await withCheckedThrowingContinuation { cont in
-                    contBox.withLock { $0 = cont }
-                    started.withLock { $0 = true }
-                }
-            }) {
-                try await TranslationService.translateBlocks(["SecretPhrase"], direction: .englishToChinese)
+            defer {
+                TranslationService.clearCache()
             }
-        }
-        while !started.withLock({ $0 }) {
-            await Task.yield()
-        }
 
-        TranslationService.clearCache()
-        #expect(TranslationService.cacheEntryCount == 0)
+            let contBox = OSAllocatedUnfairLock<CheckedContinuation<[String], Error>?>(initialState: nil)
+            let started = OSAllocatedUnfairLock(initialState: false)
 
-        let cont = contBox.withLock { c -> CheckedContinuation<[String], Error>? in
-            let current = c
-            c = nil
-            return current
+            let task = Task {
+                try await TranslationService.$testTranslatorOverride.withValue({ _, _, _ in
+                    try await withCheckedThrowingContinuation { cont in
+                        contBox.withLock { $0 = cont }
+                        started.withLock { $0 = true }
+                    }
+                }) {
+                    try await TranslationService.translateBlocks(["SecretPhrase"], direction: .englishToChinese)
+                }
+            }
+            while !started.withLock({ $0 }) {
+                await Task.yield()
+            }
+
+            TranslationService.clearCache()
+            #expect(TranslationService.cacheEntryCount == 0)
+
+            let cont = contBox.withLock { c -> CheckedContinuation<[String], Error>? in
+                let current = c
+                c = nil
+                return current
+            }
+            cont?.resume(returning: ["敏感译文"])
+
+            let result = try await task.value
+            #expect(result.translatedTexts == ["敏感译文"])
+            #expect(TranslationService.cacheEntryCount == 0)
         }
-        cont?.resume(returning: ["敏感译文"])
-
-        let result = try await task.value
-        #expect(result.translatedTexts == ["敏感译文"])
-        #expect(TranslationService.cacheEntryCount == 0)
     }
 
     @Test
     func fullyCachedMixedTranslationSkipsAvailabilityAndSessionCreation() async throws {
-        TranslationService.clearCache()
-        defer {
+        try await TranslationCacheTestMutex.shared.withLock {
             TranslationService.clearCache()
-        }
-
-        try await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
-            texts.map { text in
-                switch text {
-                case "准备测试": return "Ready"
-                case "混排": return "Mixed"
-                default: return text
-                }
+            defer {
+                TranslationService.clearCache()
             }
-        }) {
-            _ = try await TranslationService.translateBlocks(["准备测试", "混排 Hello"], direction: .chineseToEnglish)
-        }
 
-        let availabilityCalls = OSAllocatedUnfairLock(initialState: 0)
-        let result = try await TranslationService.$languageAvailabilityOverride.withValue({ _, _ in
-            availabilityCalls.withLock { $0 += 1 }
-            return (nil, .unsupported)
-        }) {
-            try await TranslationService.translateBlocks(["准备测试", "混排 Hello"], direction: .chineseToEnglish)
+            try await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
+                texts.map { text in
+                    switch text {
+                    case "准备测试": return "Ready"
+                    case "混排": return "Mixed"
+                    default: return text
+                    }
+                }
+            }) {
+                _ = try await TranslationService.translateBlocks(["准备测试", "混排 Hello"], direction: .chineseToEnglish)
+            }
+
+            let availabilityCalls = OSAllocatedUnfairLock(initialState: 0)
+            let result = try await TranslationService.$languageAvailabilityOverride.withValue({ _, _ in
+                availabilityCalls.withLock { $0 += 1 }
+                return (nil, .unsupported)
+            }) {
+                try await TranslationService.translateBlocks(["准备测试", "混排 Hello"], direction: .chineseToEnglish)
+            }
+            #expect(result.translatedTexts == ["Ready", "Mixed Hello"])
+            #expect(availabilityCalls.withLock { $0 } == 0)
         }
-        #expect(result.translatedTexts == ["Ready", "Mixed Hello"])
-        #expect(availabilityCalls.withLock { $0 } == 0)
     }
 
     @Test @MainActor
