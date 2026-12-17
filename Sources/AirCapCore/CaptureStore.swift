@@ -41,6 +41,7 @@ public final class CaptureStore: ObservableObject {
     typealias QuickTranslateSessionHandler = @MainActor (@escaping @MainActor (CGImage) async throws -> QuickTranslateOverlayResult) async throws -> QuickTranslateOutcome
     typealias PasteboardTextCopyHandler = @MainActor (String) -> Void
     typealias QuickToastHandler = @MainActor (String, Bool) -> Void
+    typealias WindowCaptureHandler = @MainActor () async throws -> CapturedImage
 
     private var captured: CapturedImage?
     private let preferences: AppPreferences
@@ -50,6 +51,8 @@ public final class CaptureStore: ObservableObject {
     public let pinnedManager = PinnedWindowManager()
     private let editorWindow = EditorWindowController()
     private let hotKeys = HotKeyManager()
+    private var isHotKeysSuspended = false
+    var isHotKeysSuspendedForTesting: Bool { isHotKeysSuspended }
     private(set) var hasCompletedCurrentSession = false
 
     var documentRenderHandler: DocumentRenderHandler = { doc in
@@ -66,6 +69,7 @@ public final class CaptureStore: ObservableObject {
     var quickRegionHandler: QuickRegionHandler?
     var quickOCRHandler: QuickOCRHandler?
     var quickTranslateSessionHandler: QuickTranslateSessionHandler?
+    var windowCaptureHandler: WindowCaptureHandler?
     var pasteboardTextCopyHandler: PasteboardTextCopyHandler = { text in
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
@@ -103,6 +107,7 @@ public final class CaptureStore: ObservableObject {
         quickRegionHandler = nil
         quickOCRHandler = nil
         quickTranslateSessionHandler = nil
+        windowCaptureHandler = nil
         pasteboardTextCopyHandler = { text in
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
@@ -138,11 +143,42 @@ public final class CaptureStore: ObservableObject {
                 usesAutoSaveDirectory: preferences.autoSaveEnabled
             )
         }
+        preferences.onHotKeyRecordingChanged = { [weak self] active in
+            self?.setHotKeysSuspended(active)
+        }
+        preferences.hotKeyConflictProbe = { [weak self] action, binding in
+            guard let self else {
+                return noErr
+            }
+            if !self.isHotKeysSuspended,
+               let current = self.hotKeys.registeredBinding(for: action),
+               current.keyCode == binding.keyCode,
+               current.modifiers == binding.carbonModifiers {
+                return noErr
+            }
+            return HotKeyManager.probeAvailable(keyCode: binding.keyCode, modifiers: binding.carbonModifiers)
+        }
     }
     var isEditorWindowVisible: Bool { editorWindow.allNonPanelWindow?.isVisible == true }
     var pinnedCount: Int { pinnedManager.panelCount }
 
+    func registeredHotKeyBindingForTesting(_ action: HotKeyAction) -> (keyCode: UInt32, modifiers: UInt32)? {
+        hotKeys.registeredBinding(for: action)
+    }
+
+    func setHotKeysSuspended(_ suspended: Bool) {
+        isHotKeysSuspended = suspended
+        if suspended {
+            hotKeys.unregisterAll()
+        } else {
+            registerHotKeys()
+        }
+    }
+
     func registerHotKeys() {
+        guard !isHotKeysSuspended else {
+            return
+        }
         for action in HotKeyAction.configurableActions {
             hotKeys.unregister(action: action)
         }
@@ -357,7 +393,13 @@ public final class CaptureStore: ObservableObject {
     }
 
     func captureWindow() async {
-        await performCapture { [session] in try await session.captureWindowSelection(ignoreShadows: true) }
+        let customWindowCapture = windowCaptureHandler
+        await performCapture(requiresSystemCapture: customWindowCapture == nil) { [session] in
+            if let customWindowCapture {
+                return try await customWindowCapture()
+            }
+            return try await session.captureWindowSelection(ignoreShadows: true)
+        }
     }
 
     func captureScrolling() async {
@@ -383,7 +425,6 @@ public final class CaptureStore: ObservableObject {
         guard !isCapturing else { return }
         isCapturing = true
         status = prepareStatus
-        var succeeded = false
         defer {
             isCapturing = false
             purgeSensitiveCachesIfIdle()
@@ -394,7 +435,6 @@ public final class CaptureStore: ObservableObject {
                 await hideWindowsBeforeCapture()
             }
             try await body()
-            succeeded = true
         } catch CaptureError.cancelled {
             status = cancelStatus
         } catch {
@@ -402,13 +442,21 @@ public final class CaptureStore: ObservableObject {
         }
         isCapturing = false
         purgeSensitiveCachesIfIdle()
-        if showMainWindowAfter && (!succeeded || editor != nil) {
+        if showMainWindowAfter && editor != nil {
             showMainWindow()
         }
     }
 
-    private func performCapture(_ operation: @MainActor () async throws -> CapturedImage) async {
-        await runCaptureSession(prepareStatus: "正在准备真实截图", cancelStatus: "已取消截图", showMainWindowAfter: true) {
+    private func performCapture(
+        requiresSystemCapture: Bool = true,
+        _ operation: @MainActor () async throws -> CapturedImage
+    ) async {
+        await runCaptureSession(
+            prepareStatus: "正在准备真实截图",
+            cancelStatus: "已取消截图",
+            showMainWindowAfter: true,
+            requiresSystemCapture: requiresSystemCapture
+        ) {
             present(try await operation())
         }
     }

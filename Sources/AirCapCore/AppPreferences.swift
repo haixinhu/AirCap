@@ -67,7 +67,7 @@ public enum FilenameNamingPreset: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public struct HotKeyBinding: Codable, Sendable, Equatable {
+public struct HotKeyBinding: Codable, Sendable, Equatable, Hashable {
     public let keyCode: UInt32
     public let carbonModifiers: UInt32
 
@@ -245,6 +245,9 @@ public final class AppPreferences: ObservableObject {
 
     var onDockVisibilityChanged: ((Bool) -> Void)?
     var onHotKeysChanged: (() -> Void)?
+    var onHotKeyRecordingChanged: ((Bool) -> Void)?
+    var hotKeyConflictProbe: ((HotKeyAction, HotKeyBinding) -> OSStatus)?
+    private var isHotKeyRecordingActive = false
 
     public static var defaultHotKeys: [HotKeyAction: HotKeyBinding] {
         let mods = UInt32(controlKey | optionKey | cmdKey)
@@ -338,6 +341,12 @@ public final class AppPreferences: ObservableObject {
         hotKeys.first { $0.key != action && $0.value == binding }?.key
     }
 
+    public func setHotKeyRecordingActive(_ active: Bool) {
+        guard active != isHotKeyRecordingActive else { return }
+        isHotKeyRecordingActive = active
+        onHotKeyRecordingChanged?(active)
+    }
+
     @discardableResult
     public func setHotKey(_ binding: HotKeyBinding?, for action: HotKeyAction) -> String? {
         guard HotKeyAction.configurableActions.contains(action) else { return nil }
@@ -348,7 +357,14 @@ public final class AppPreferences: ObservableObject {
             if let conflict = conflictingAction(for: binding, excluding: action) {
                 return "与「\(conflict.displayTitle)」快捷键冲突"
             }
+            if let probe = hotKeyConflictProbe {
+                let status = probe(action, binding)
+                if status != noErr {
+                    return "快捷键已被系统或其他应用占用 (OSStatus \(status))"
+                }
+            }
             hotKeys[action] = binding
+            hotKeyStatuses.removeValue(forKey: action)
         } else {
             hotKeys.removeValue(forKey: action)
             hotKeyStatuses.removeValue(forKey: action)

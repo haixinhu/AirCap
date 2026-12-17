@@ -83,15 +83,22 @@ public final class EditorStore: ObservableObject {
     public let translationStore = ImageIntelligenceStore()
 
     private var translationObservation: AnyCancellable?
-    var onCommitInlineText, onCancelInlineText: (() -> Void)?
+    var onCommitInlineText: (() -> Void)?
+    var onCancelInlineText: (() -> Void)?
+    var onUndoInlineText: (() -> Bool)?
     public var isEditingTextInput: Bool { isEditingInlineText || isEditingHexField }
     var shouldYieldCopyShortcut: Bool { isEditingTextInput || !liveTextSelectedText.isEmpty }
 
     private var history = AnnotationHistory()
+    var undoCountForTesting: Int {
+        history.undoCount
+    }
     private var pendingNextCounterValue = 1
     private var pendingMagnifierShape: EffectShape = .oval
     private var pendingSpotlightShape: EffectShape = .roundedRect
     private var pendingShapeFillEnabled = false
+    private var pendingTextSize = 24.0
+    private var pendingTextBackgroundEnabled = false
     private var standardToolColor = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
     private var standardToolLineWidth = 5.5
     private var highlighterToolColor = Color(.sRGB, red: 1.0, green: 0.94, blue: 0.28, opacity: 1)
@@ -113,8 +120,11 @@ public final class EditorStore: ObservableObject {
             )
         }
     }
-    private var gestureStart, styleEditStart, backdropEditStart, draftTextStart: AnnotationDocument?
-    private var draftTextID: UUID?
+    private var gestureStart: AnnotationDocument?
+    private var styleEditStart: AnnotationDocument?
+    private var backdropEditStart: AnnotationDocument?
+    private var inlineEditSession: (startDoc: AnnotationDocument, id: UUID, isDraft: Bool)?
+    private var lastNudge: (id: UUID, dx: Double, dy: Double, time: ContinuousClock.Instant)?
     private var isSyncingSelection = false
     public private(set) var isAutoFitZoom = true
     private var lastViewportSize: CGSize = .zero
@@ -211,6 +221,7 @@ public final class EditorStore: ObservableObject {
                 history.push(intermediate)
             }
         }
+        lastNudge = nil
         gestureStart = nil
         bumpRevision()
     }
@@ -232,6 +243,8 @@ public final class EditorStore: ObservableObject {
         magnifierShape = pendingMagnifierShape
         spotlightShape = pendingSpotlightShape
         shapeFillEnabled = pendingShapeFillEnabled
+        textSize = pendingTextSize
+        textBackgroundEnabled = pendingTextBackgroundEnabled
         if tool == .highlighter {
             color = highlighterToolColor
             lineWidth = highlighterToolLineWidth
@@ -241,9 +254,20 @@ public final class EditorStore: ObservableObject {
         }
     }
 
-    func deselectAfterCancelledDraft() {
+    private func clearSelectionAndRestorePresets(forceRestore: Bool = false) {
+        let hadSelection = selectedID != nil
         selectedID = nil
-        restoreToolPresets()
+        styleEditStart = nil
+        lastNudge = nil
+        if hadSelection || forceRestore {
+            isSyncingSelection = true
+            restoreToolPresets()
+            isSyncingSelection = false
+        }
+    }
+
+    func deselectAfterCancelledDraft() {
+        clearSelectionAndRestorePresets(forceRestore: true)
         bumpRevision()
     }
 
@@ -258,16 +282,16 @@ public final class EditorStore: ObservableObject {
                 standardToolColor = color
                 standardToolLineWidth = lineWidth
             }
+            if oldTool == .text {
+                pendingTextSize = textSize
+                pendingTextBackgroundEnabled = textBackgroundEnabled
+            }
         }
         deactivateModes()
         tool = newTool
-        if newTool != .select, !(newTool == .text && isEditingInlineText), selectedID != nil {
-            selectedID = nil
-        }
-        if selectedID == nil && ((oldTool == .highlighter) != (newTool == .highlighter)) {
-            isSyncingSelection = true
-            restoreToolPresets()
-            isSyncingSelection = false
+        if !(newTool == .text && isEditingInlineText) {
+            let needsHighlighterSync = selectedID == nil && ((oldTool == .highlighter) != (newTool == .highlighter))
+            clearSelectionAndRestorePresets(forceRestore: needsHighlighterSync)
         }
         if newTool == .highlighter {
             preloadTextLayoutIfNeeded()
@@ -335,8 +359,14 @@ public final class EditorStore: ObservableObject {
         guard !isTallImage else { return }
         commitPendingInlineTextIfNeeded()
         if document.backdrop == nil { setBackdropEnabled(true) }
-        if !isBackdropPanelActive { deactivateModes(except: .backdrop); isBackdropPanelActive = true; selectedID = nil; pendingCrop = nil }
-        else { isBackdropPanelActive = false }
+        if !isBackdropPanelActive {
+            deactivateModes(except: .backdrop)
+            isBackdropPanelActive = true
+            clearSelectionAndRestorePresets()
+            pendingCrop = nil
+        } else {
+            isBackdropPanelActive = false
+        }
         bumpRevision()
     }
 
@@ -356,29 +386,52 @@ public final class EditorStore: ObservableObject {
     }
 
     public func setLiveTextActive(_ active: Bool) {
-        if active { commitPendingInlineTextIfNeeded(); selectedID = nil; pendingCrop = nil; deactivateModes(except: .liveText); isLiveTextActive = true }
-        else { deactivateModes(except: isTranslationActive ? .translation : (isBackdropPanelActive ? .backdrop : nil)) }
+        if active {
+            commitPendingInlineTextIfNeeded()
+            clearSelectionAndRestorePresets()
+            pendingCrop = nil
+            deactivateModes(except: .liveText)
+            isLiveTextActive = true
+        } else {
+            deactivateModes(except: isTranslationActive ? .translation : (isBackdropPanelActive ? .backdrop : nil))
+        }
         bumpRevision()
     }
 
     public func setTranslationActive(_ active: Bool) {
         if active {
-            commitPendingInlineTextIfNeeded(); selectedID = nil; pendingCrop = nil
-            deactivateModes(except: .translation); isTranslationActive = true
-            let img = document.image; Task { [weak self] in await self?.translationStore.translateImage(img) }
-        } else { isTranslationActive = false }
+            commitPendingInlineTextIfNeeded()
+            clearSelectionAndRestorePresets()
+            pendingCrop = nil
+            deactivateModes(except: .translation)
+            isTranslationActive = true
+            let img = document.image
+            Task { [weak self] in
+                await self?.translationStore.translateImage(img)
+            }
+        } else {
+            isTranslationActive = false
+        }
         bumpRevision()
     }
 
     public func replaceBaseImage(_ image: CGImage, scale: Double) {
-        history.clear(); styleEditStart = nil; backdropEditStart = nil; draftTextStart = nil; draftTextID = nil; gestureStart = nil
+        history.clear()
+        backdropEditStart = nil
+        inlineEditSession = nil
+        gestureStart = nil
         document = AnnotationDocument(image: image, scale: scale)
         invalidateTextLineCache()
-        selectedID = nil; pendingCrop = nil; nextCounterValue = 1; pendingNextCounterValue = 1
+        pendingCrop = nil
+        nextCounterValue = 1
+        pendingNextCounterValue = 1
+        clearSelectionAndRestorePresets(forceRestore: true)
         pendingMagnifierShape = magnifierShape
         pendingSpotlightShape = spotlightShape
         pendingShapeFillEnabled = shapeFillEnabled
-        deactivateModes(); translationStore.reset(); bumpRevision()
+        deactivateModes()
+        translationStore.reset()
+        bumpRevision()
     }
 
     public func removeBackdrop() { setBackdropEnabled(false); isBackdropPanelActive = false }
@@ -390,12 +443,16 @@ public final class EditorStore: ObservableObject {
         let wasSpotlight = prevKind == .spotlight
         let wasFillable = prevKind?.supportsFill == true
         if id != nil { isBackdropPanelActive = false }
-        styleEditStart = nil; selectedID = id
+        styleEditStart = nil
+        lastNudge = nil
+        selectedID = id
         if let id, let ann = document.annotations.first(where: { $0.id == id }) {
             isSyncingSelection = true
             color = Color(.sRGB, red: ann.color.red, green: ann.color.green, blue: ann.color.blue, opacity: ann.color.alpha)
-            lineWidth = ann.lineWidth; blurIntensity = ann.blurIntensity; magnification = ann.magnification
-            spotlightDimOpacity = ann.dimOpacity; textBackgroundEnabled = ann.textBackground != nil
+            lineWidth = ann.lineWidth
+            blurIntensity = ann.blurIntensity
+            magnification = ann.magnification
+            spotlightDimOpacity = ann.dimOpacity
             if ann.kind.supportsFill {
                 if !wasFillable { pendingShapeFillEnabled = shapeFillEnabled }
                 shapeFillEnabled = ann.isFilled
@@ -414,12 +471,21 @@ public final class EditorStore: ObservableObject {
             } else if wasSpotlight {
                 spotlightShape = pendingSpotlightShape
             }
-            if ann.kind == .text { textSize = ann.textSize; text = ann.text }
+            if ann.kind == .text {
+                textSize = ann.textSize
+                text = ann.text
+                textBackgroundEnabled = ann.textBackground != nil
+            } else {
+                textSize = pendingTextSize
+                textBackgroundEnabled = pendingTextBackgroundEnabled
+            }
             if ann.kind == .counter {
                 if !wasCounter { pendingNextCounterValue = nextCounterValue }
                 nextCounterValue = min(99, max(1, ann.counterNumber))
                 counterDiameter = max(24, min(64, min(ann.bounds.width, ann.bounds.height)))
-            } else if wasCounter { nextCounterValue = pendingNextCounterValue }
+            } else if wasCounter {
+                nextCounterValue = pendingNextCounterValue
+            }
             isSyncingSelection = false
         } else {
             isSyncingSelection = true
@@ -437,10 +503,18 @@ public final class EditorStore: ObservableObject {
         let number = min(99, max(1, rawNumber))
         let r = max(12.0, counterDiameter / 2.0)
         let ann = Annotation(kind: .counter, start: CGPoint(x: point.x - r, y: point.y - r), end: CGPoint(x: point.x + r, y: point.y + r), color: rgbaColor(), counterNumber: number)
-        commit { document.annotations.append(ann); selectedID = nil }
+        let hadSelection = selectedID != nil
+        commit {
+            document.annotations.append(ann)
+            selectedID = nil
+        }
         let next = min(99, number + 1)
         pendingNextCounterValue = next
-        nextCounterValue = next
+        if hadSelection {
+            clearSelectionAndRestorePresets(forceRestore: true)
+        } else {
+            nextCounterValue = next
+        }
         return ann
     }
 
@@ -463,31 +537,52 @@ public final class EditorStore: ObservableObject {
 
     func deleteSelected() {
         guard let selectedID else { return }
-        if draftTextStart != nil && draftTextID == selectedID { cancelPendingInlineTextIfNeeded(); discardDraftTextAnnotation(id: selectedID); return }
-        if isEditingInlineText { cancelPendingInlineTextIfNeeded() }
+        if let session = inlineEditSession, session.id == selectedID {
+            if session.isDraft {
+                cancelPendingInlineTextIfNeeded()
+                discardDraftTextAnnotation(id: selectedID)
+                return
+            } else {
+                cancelPendingInlineTextIfNeeded()
+                cancelInlineTextEdit(id: selectedID)
+            }
+        } else if isEditingInlineText {
+            cancelPendingInlineTextIfNeeded()
+        }
         let prevKind = selectedAnnotation?.kind
         let wasCounter = prevKind == .counter
-        let wasMagnifier = prevKind == .magnifier
-        let wasSpotlight = prevKind == .spotlight
-        let wasFillable = prevKind?.supportsFill == true
-        commit { document.removeAnnotationAndCompactCounters(id: selectedID); self.selectedID = nil }
+        commit {
+            document.removeAnnotationAndCompactCounters(id: selectedID)
+            self.selectedID = nil
+        }
         if wasCounter {
             let next = min(99, max(1, document.nextCounterNumber()))
             pendingNextCounterValue = next
-            nextCounterValue = next
         }
-        if wasMagnifier { magnifierShape = pendingMagnifierShape }
-        if wasSpotlight { spotlightShape = pendingSpotlightShape }
-        if wasFillable { shapeFillEnabled = pendingShapeFillEnabled }
+        clearSelectionAndRestorePresets(forceRestore: true)
     }
 
-    private func mutateSelectedStyle(matching predicate: (Annotation) -> Bool = { _ in true }, allowDraft: Bool = false, isEditing: Bool = false, _ mutation: (inout Annotation) -> Bool) {
+    private func mutateSelectedStyle(matching predicate: (Annotation) -> Bool = { _ in true }, isEditing: Bool = false, _ mutation: (inout Annotation) -> Bool) {
         guard !isSyncingSelection, let selectedID, let idx = document.annotations.firstIndex(where: { $0.id == selectedID && predicate($0) }) else { return }
-        let isDraft = draftTextStart != nil && draftTextID == selectedID
-        if !isDraft && styleEditStart == nil { styleEditStart = document }
-        if mutation(&document.annotations[idx]) { bumpRevision() }
-        if isDraft { if !allowDraft { styleEditStart = nil }; return }
-        if !isEditing, let start = styleEditStart { styleEditStart = nil; if start.annotations != document.annotations { history.push(start) }; bumpRevision() }
+        let isInlineSession = inlineEditSession?.id == selectedID
+        if !isInlineSession && styleEditStart == nil {
+            styleEditStart = document
+        }
+        if mutation(&document.annotations[idx]) {
+            bumpRevision()
+        }
+        if isInlineSession {
+            styleEditStart = nil
+            return
+        }
+        if !isEditing, let start = styleEditStart {
+            styleEditStart = nil
+            if start.annotations != document.annotations {
+                history.push(start)
+                lastNudge = nil
+            }
+            bumpRevision()
+        }
     }
 
     private func mutateStyleIndices(_ indices: [Int], isEditing: Bool, _ mutation: (inout Annotation) -> Bool) {
@@ -496,7 +591,14 @@ public final class EditorStore: ObservableObject {
         var changed = false
         for i in indices where mutation(&document.annotations[i]) { changed = true }
         if changed { bumpRevision() }
-        if !isEditing, let start = styleEditStart { styleEditStart = nil; if start.annotations != document.annotations { history.push(start) }; bumpRevision() }
+        if !isEditing, let start = styleEditStart {
+            styleEditStart = nil
+            if start.annotations != document.annotations {
+                history.push(start)
+                lastNudge = nil
+            }
+            bumpRevision()
+        }
     }
 
     public func applyLiveColor(isEditing: Bool = false) {
@@ -508,9 +610,13 @@ public final class EditorStore: ObservableObject {
                 standardToolColor = color
             }
         }
-        mutateSelectedStyle(allowDraft: true, isEditing: isEditing) {
+        mutateSelectedStyle(isEditing: isEditing) {
             guard $0.color != rgba else { return false }
-            $0.color = rgba; if $0.kind == .text, $0.textBackground != nil { $0.textBackground = rgba }; return true
+            $0.color = rgba
+            if $0.kind == .text, $0.textBackground != nil {
+                $0.textBackground = rgba
+            }
+            return true
         }
     }
     func applyLiveLineWidth(isEditing: Bool) {
@@ -579,59 +685,149 @@ public final class EditorStore: ObservableObject {
         let v = spotlightDimOpacity; mutateStyleIndices(indices, isEditing: isEditing) { guard $0.dimOpacity != v else { return false }; $0.dimOpacity = v; return true }
     }
     public func applyLiveTextBackground() {
-        let bg = defaultTextBackground(); mutateSelectedStyle(matching: { $0.kind == .text }, allowDraft: true) { guard $0.textBackground != bg else { return false }; $0.textBackground = bg; return true }
+        if selectedID == nil {
+            pendingTextBackgroundEnabled = textBackgroundEnabled
+        }
+        let bg = defaultTextBackground()
+        mutateSelectedStyle(matching: { $0.kind == .text }) {
+            guard $0.textBackground != bg else { return false }
+            $0.textBackground = bg
+            return true
+        }
     }
+
     public func applyLiveTextSize() {
-        let clamped = min(144, max(8, textSize)), editingInline = isEditingInlineText
-        mutateSelectedStyle(matching: { $0.kind == .text }, allowDraft: true) { ann in
+        let clamped = min(144, max(8, textSize))
+        let editingInline = isEditingInlineText
+        if selectedID == nil {
+            pendingTextSize = clamped
+        }
+        mutateSelectedStyle(matching: { $0.kind == .text }) { ann in
             guard abs(ann.textSize - clamped) > 0.01 else { return false }
             ann.textSize = clamped
-            if !editingInline { let f = fittedClampedTextBounds(text: ann.text, textSize: clamped, origin: ann.bounds.origin); ann.start = f.origin; ann.end = CGPoint(x: f.maxX, y: f.maxY) }
+            if !editingInline {
+                let f = fittedClampedTextBounds(text: ann.text, textSize: clamped, origin: ann.bounds.origin)
+                ann.start = f.origin
+                ann.end = CGPoint(x: f.maxX, y: f.maxY)
+            }
             return true
         }
     }
 
     public func beginDraftTextAnnotation(at point: CGPoint) -> Annotation {
-        draftTextStart = document
+        let startDoc = document
         let f = fittedClampedTextBounds(text: "", textSize: textSize, origin: point)
-        let ann = Annotation(kind: .text, start: f.origin, end: CGPoint(x: f.maxX, y: f.maxY), color: rgbaColor(), lineWidth: lineWidth, text: "", textSize: textSize, textBackground: defaultTextBackground())
-        draftTextID = ann.id; document.annotations.append(ann); selectedID = ann.id; bumpRevision()
+        let ann = Annotation(
+            kind: .text,
+            start: f.origin,
+            end: CGPoint(x: f.maxX, y: f.maxY),
+            color: rgbaColor(),
+            lineWidth: lineWidth,
+            text: "",
+            textSize: textSize,
+            textBackground: defaultTextBackground()
+        )
+        inlineEditSession = (startDoc: startDoc, id: ann.id, isDraft: true)
+        document.annotations.append(ann)
+        selectedID = ann.id
+        bumpRevision()
         return ann
     }
 
-    func commitDraftTextAnnotation(id: UUID, text rawText: String) {
-        guard let startDoc = draftTextStart, draftTextID == id else { updateText(id: id, text: rawText); return }
-        draftTextStart = nil; draftTextID = nil
-        applyFittedText(id: id, rawText: rawText, precomputedUndoDoc: startDoc)
+    func beginExistingTextEdit(id: UUID) {
+        guard document.annotations.contains(where: { $0.id == id && $0.kind == .text }) else { return }
+        if inlineEditSession?.id == id { return }
+        inlineEditSession = (startDoc: document, id: id, isDraft: false)
     }
 
-    func updateText(id: UUID, text rawText: String) { applyFittedText(id: id, rawText: rawText, precomputedUndoDoc: nil) }
-
-    private func applyFittedText(id: UUID, rawText: String, precomputedUndoDoc: AnnotationDocument?) {
+    func commitInlineTextEdit(id: UUID, text rawText: String) {
+        let session = inlineEditSession?.id == id ? inlineEditSession : nil
+        inlineEditSession = nil
+        styleEditStart = nil
+        let isDraft = session?.isDraft ?? false
         let isEmpty = rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if isEmpty {
-            if precomputedUndoDoc != nil {
-                document.annotations.removeAll { $0.id == id }; if selectedID == id { selectedID = nil }; bumpRevision()
-            } else { commit { document.annotations.removeAll { $0.id == id }; if selectedID == id { selectedID = nil } } }
+            if let session {
+                if isDraft {
+                    document = session.startDoc
+                    clearSelectionAndRestorePresets(forceRestore: true)
+                    bumpRevision()
+                } else {
+                    let startDoc = session.startDoc
+                    document.annotations.removeAll { $0.id == id }
+                    clearSelectionAndRestorePresets(forceRestore: true)
+                    history.push(startDoc)
+                    bumpRevision()
+                }
+            } else {
+                commit {
+                    document.annotations.removeAll { $0.id == id }
+                    if selectedID == id {
+                        selectedID = nil
+                    }
+                }
+                clearSelectionAndRestorePresets(forceRestore: true)
+            }
             return
         }
+
         guard let i = document.annotations.firstIndex(where: { $0.id == id && $0.kind == .text }) else { return }
-        let cur = document.annotations[i], fitted = fittedClampedTextBounds(text: rawText, textSize: cur.textSize, origin: cur.bounds.origin)
-        if precomputedUndoDoc == nil, cur.text == rawText, abs(cur.bounds.width - fitted.width) <= 0.5, abs(cur.bounds.height - fitted.height) <= 0.5 {
-            selectedID = id; bumpRevision(); return
+        let cur = document.annotations[i]
+        let fitted = fittedClampedTextBounds(text: rawText, textSize: cur.textSize, origin: cur.bounds.origin)
+        if let session {
+            if !isDraft,
+               document.annotations == session.startDoc.annotations,
+               cur.text == rawText,
+               abs(cur.bounds.width - fitted.width) <= 0.5,
+               abs(cur.bounds.height - fitted.height) <= 0.5 {
+                selectedID = id
+                bumpRevision()
+                return
+            }
+            document.annotations[i].text = rawText
+            document.annotations[i].start = fitted.origin
+            document.annotations[i].end = CGPoint(x: fitted.maxX, y: fitted.maxY)
+            selectedID = id
+            text = rawText
+            if document.annotations != session.startDoc.annotations {
+                history.push(session.startDoc)
+                lastNudge = nil
+            }
+            bumpRevision()
+        } else {
+            if cur.text == rawText,
+               abs(cur.bounds.width - fitted.width) <= 0.5,
+               abs(cur.bounds.height - fitted.height) <= 0.5 {
+                selectedID = id
+                bumpRevision()
+                return
+            }
+            commit {
+                self.document.annotations[i].text = rawText
+                self.document.annotations[i].start = fitted.origin
+                self.document.annotations[i].end = CGPoint(x: fitted.maxX, y: fitted.maxY)
+                self.selectedID = id
+                self.text = rawText
+            }
         }
-        let apply = {
-            self.document.annotations[i].text = rawText
-            self.document.annotations[i].start = fitted.origin; self.document.annotations[i].end = CGPoint(x: fitted.maxX, y: fitted.maxY)
-            self.selectedID = id; self.text = rawText
+    }
+
+    func cancelInlineTextEdit(id: UUID) {
+        guard let session = inlineEditSession, session.id == id else { return }
+        inlineEditSession = nil
+        styleEditStart = nil
+        document = session.startDoc
+        if session.isDraft {
+            clearSelectionAndRestorePresets(forceRestore: true)
+        } else {
+            selectAnnotation(id: id)
         }
-        if let startDoc = precomputedUndoDoc { apply(); history.push(startDoc); bumpRevision() } else { commit { apply() } }
+        bumpRevision()
     }
 
     public func discardDraftTextAnnotation(id: UUID) {
-        guard draftTextStart != nil, draftTextID == id else { return }
-        draftTextStart = nil; draftTextID = nil; document.annotations.removeAll { $0.id == id }
-        if selectedID == id { selectedID = nil }; bumpRevision()
+        guard let session = inlineEditSession, session.id == id, session.isDraft else { return }
+        cancelInlineTextEdit(id: id)
     }
 
     func fittedClampedTextBounds(text: String, textSize: Double, origin: CGPoint) -> CGRect {
@@ -668,6 +864,7 @@ public final class EditorStore: ObservableObject {
         commitPendingInlineTextIfNeeded()
         deactivateModes()
         translationStore.reset()
+        let hadSelection = selectedID != nil
         var didMutate = false
         commit {
             try work()
@@ -676,29 +873,49 @@ public final class EditorStore: ObservableObject {
             didMutate = true
         }
         if didMutate {
+            let next = min(99, max(1, document.nextCounterNumber()))
+            pendingNextCounterValue = next
+            if hadSelection {
+                clearSelectionAndRestorePresets(forceRestore: true)
+            } else {
+                nextCounterValue = next
+            }
             invalidateTextLineCache()
         }
         reapplyAutoFitIfNeeded()
     }
 
     public func undo() {
-        if isEditingInlineText { cancelPendingInlineTextIfNeeded(); return }
-        if let prev = history.undo(current: document) { document = prev; syncAfterHistoryChange() }
+        lastNudge = nil
+        if isEditingInlineText {
+            if onUndoInlineText?() == true {
+                return
+            }
+            cancelPendingInlineTextIfNeeded()
+            return
+        }
+        if let prev = history.undo(current: document) {
+            document = prev
+            syncAfterHistoryChange()
+        }
     }
+
     func redo() {
+        lastNudge = nil
         if isEditingInlineText { commitPendingInlineTextIfNeeded() }
-        if let next = history.redo(current: document) { document = next; syncAfterHistoryChange() }
+        if let next = history.redo(current: document) {
+            document = next
+            syncAfterHistoryChange()
+        }
     }
+
     private func syncAfterHistoryChange() {
-        selectedID = nil
         pendingCrop = nil
-        styleEditStart = nil
         backdropEditStart = nil
-        draftTextStart = nil
-        draftTextID = nil
+        inlineEditSession = nil
         let next = min(99, max(1, document.nextCounterNumber()))
         pendingNextCounterValue = next
-        nextCounterValue = next
+        clearSelectionAndRestorePresets(forceRestore: true)
         if let b = document.backdrop {
             backdropPadding = b.padding
         } else {
@@ -747,9 +964,23 @@ public final class EditorStore: ObservableObject {
         let clampedDX = max(canvas.minX - b.minX, min(canvas.maxX - b.maxX, dx))
         let clampedDY = max(canvas.minY - b.minY, min(canvas.maxY - b.maxY, dy))
         guard clampedDX != 0 || clampedDY != 0 else { return }
+
+        let now = ContinuousClock.now
+        if let prev = lastNudge,
+           prev.id == id,
+           prev.dx == dx,
+           prev.dy == dy,
+           prev.time.duration(to: now) <= .milliseconds(600) {
+            document.annotations[i].translate(by: CGVector(dx: clampedDX, dy: clampedDY))
+            lastNudge = (id: id, dx: dx, dy: dy, time: now)
+            bumpRevision()
+            return
+        }
+
         commit {
             document.annotations[i].translate(by: CGVector(dx: clampedDX, dy: clampedDY))
         }
+        lastNudge = (id: id, dx: dx, dy: dy, time: now)
     }
 
     public func renderedImage() throws -> CGImage {
@@ -813,7 +1044,15 @@ public final class EditorStore: ObservableObject {
     }
     func rgbaColor() -> RGBAColor { let c = srgbComponents(of: color, fallback: .red); return RGBAColor(red: c.red, green: c.green, blue: c.blue, alpha: c.alpha) }
     private func commit(_ mutation: () throws -> Void) {
+        lastNudge = nil
         let prev = document
-        do { try mutation(); history.push(prev); bumpRevision() } catch { document = prev; errorMessage = error.localizedDescription }
+        do {
+            try mutation()
+            history.push(prev)
+            bumpRevision()
+        } catch {
+            document = prev
+            errorMessage = error.localizedDescription
+        }
     }
 }

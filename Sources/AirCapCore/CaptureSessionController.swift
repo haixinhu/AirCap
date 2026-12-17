@@ -86,6 +86,60 @@ final class CaptureSessionController {
         }
     }
 
+    nonisolated static func validIntersection(_ rect: CGRect?, with bounds: CGRect) -> CGRect? {
+        guard let rect,
+              !rect.isNull,
+              !rect.isInfinite,
+              !bounds.isNull,
+              !bounds.isInfinite,
+              rect.origin.x.isFinite,
+              rect.origin.y.isFinite,
+              rect.width.isFinite,
+              rect.height.isFinite,
+              bounds.origin.x.isFinite,
+              bounds.origin.y.isFinite,
+              bounds.width.isFinite,
+              bounds.height.isFinite else {
+            return nil
+        }
+        let inter = rect.intersection(bounds)
+        guard !inter.isNull,
+              !inter.isEmpty,
+              inter.origin.x.isFinite,
+              inter.origin.y.isFinite,
+              inter.width.isFinite,
+              inter.height.isFinite,
+              inter.width > 0,
+              inter.height > 0 else {
+            return nil
+        }
+        return inter
+    }
+
+    func makeInlineEditorViewForTesting(image: CGImage, scale: Double) -> (view: AreaSelectionView, editor: EditorStore) {
+        let normalizedScale = max(1.0, scale)
+        let frame = ScreenRect(
+            x: 0,
+            y: 0,
+            width: Double(image.width) / normalizedScale,
+            height: Double(image.height) / normalizedScale
+        )
+        let view = AreaSelectionView(
+            snapshot: nil,
+            image: image,
+            scale: normalizedScale,
+            cgFrame: frame,
+            displayID: 0,
+            mode: .interactiveArea
+        )
+        let rect = NSRect(x: 0, y: 0, width: frame.width, height: frame.height)
+        view.frame = rect
+        let captured = CapturedImage(image: image, scale: normalizedScale, displayID: nil, sourceName: "选区截图", elapsed: nil)
+        view.beginInlineAnnotation(captured: captured, rect: rect)
+        let store = view.editor!
+        return (view, store)
+    }
+
     private var panels: [NSPanel] = [], areaViews: [AreaSelectionView] = []
     private var snapshots: [DisplaySnapshot] = [], windows: [CaptureWindowDescriptor] = []
     private var hoveredWindow: CaptureWindowDescriptor?, activeAnnotatingView: AreaSelectionView?
@@ -304,7 +358,14 @@ final class CaptureSessionController {
         let mouse = NSEvent.mouseLocation, ph = NSScreen.screens.first?.frame.height ?? 0, pt = CGPoint(x: mouse.x, y: ph - mouse.y)
         hoveredWindow = windows.first { CGRect(x: $0.frame.x, y: $0.frame.y, width: $0.frame.width, height: $0.frame.height).contains(pt) }
         for view in areaViews {
-            view.hoveredWindowRect = hoveredWindow.map { NSRect(x: $0.frame.x - view.snapshot.cgFrame.x, y: view.snapshot.cgFrame.height - ($0.frame.y - view.snapshot.cgFrame.y) - $0.frame.height, width: $0.frame.width, height: $0.frame.height) }
+            view.hoveredWindowRect = hoveredWindow.map {
+                NSRect(
+                    x: $0.frame.x - view.snapshotCGFrame.x,
+                    y: view.snapshotCGFrame.height - ($0.frame.y - view.snapshotCGFrame.y) - $0.frame.height,
+                    width: $0.frame.width,
+                    height: $0.frame.height
+                )
+            }
             view.useRGBFormat = useRGBColorFormat
             view.needsDisplay = true
         }
@@ -463,7 +524,7 @@ private final class CapturePanel: NSPanel {
 }
 
 @MainActor
-private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
+final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     enum Mode: Equatable { case quickArea, quickTranslate, interactiveArea, window, delayedArea(seconds: Int) }
 
     private var isDelayedMode: Bool {
@@ -471,7 +532,11 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         return false
     }
 
-    let snapshot: DisplaySnapshot
+    let snapshot: DisplaySnapshot?
+    private let snapshotImage: CGImage
+    private let snapshotScale: Double
+    let snapshotCGFrame: ScreenRect
+    private let snapshotDisplayID: CGDirectDisplayID
     private let mode: Mode
     var onQuickFinish: ((NSRect) -> Void)?, onHoverSelecting: (() -> Void)?, onEnterInlineEdit: ((NSRect) -> Void)?
     var onBeginQuickTranslate: ((NSRect) -> Void)?, onFinishQuickTranslate: ((QuickTranslateOutcome) -> Void)?
@@ -504,7 +569,9 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     }
     private var quickTranslateDisplayRect: NSRect?
     private var quickTranslateMaxAllowedHeight: CGFloat?
-    private var capturedResult: CapturedImage?, editor: EditorStore?, toolbarModel = InlineSelectionToolbarModel()
+    private var capturedResult: CapturedImage?
+    private(set) var editor: EditorStore?
+    private var toolbarModel = InlineSelectionToolbarModel()
     private var toolbarHost: NSHostingView<InlineSelectionToolbar>?
     private var cancellables: Set<AnyCancellable> = []
     private let loupeModel = LoupeCardModel()
@@ -561,15 +628,38 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
 
     var isInlineTextActive: Bool { textSession.isActive }
     var isEditingHexField: Bool { editor?.isEditingHexField == true }
-    init(snapshot: DisplaySnapshot, mode: Mode) {
-        self.snapshot = snapshot; self.mode = mode
+    convenience init(snapshot: DisplaySnapshot, mode: Mode) {
+        self.init(
+            snapshot: snapshot,
+            image: snapshot.image,
+            scale: snapshot.scale,
+            cgFrame: snapshot.cgFrame,
+            displayID: snapshot.displayID,
+            mode: mode
+        )
+    }
+
+    init(
+        snapshot: DisplaySnapshot?,
+        image: CGImage,
+        scale: Double,
+        cgFrame: ScreenRect,
+        displayID: CGDirectDisplayID,
+        mode: Mode
+    ) {
+        self.snapshot = snapshot
+        self.snapshotImage = image
+        self.snapshotScale = scale
+        self.snapshotCGFrame = cgFrame
+        self.snapshotDisplayID = displayID
+        self.mode = mode
         super.init(frame: .zero)
         wantsLayer = true
         layerUsesCoreImageFilters = true
 
         snapshotLayerView.wantsLayer = true
-        snapshotLayerView.layer?.contents = snapshot.image
-        snapshotLayerView.layer?.contentsScale = CGFloat(max(1.0, snapshot.scale))
+        snapshotLayerView.layer?.contents = image
+        snapshotLayerView.layer?.contentsScale = CGFloat(max(1.0, scale))
         snapshotLayerView.layer?.contentsGravity = .resize
         snapshotLayerView.autoresizingMask = [.width, .height]
         addSubview(snapshotLayerView)
@@ -654,7 +744,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         if mode == .window {
             dimMaskLayer.path = CGPath(rect: bounds, transform: nil)
             dimMaskLayer.fillColor = NSColor.black.withAlphaComponent(0.12).cgColor
-            if let h = hoveredWindowRect?.intersection(bounds) {
+            if let h = CaptureSessionController.validIntersection(hoveredWindowRect, with: bounds) {
                 selectionBorderLayer.path = CGPath(rect: h, transform: nil)
                 selectionBorderLayer.fillColor = NSColor.systemBlue.withAlphaComponent(0.18).cgColor
                 selectionBorderLayer.strokeColor = NSColor.systemBlue.cgColor
@@ -683,7 +773,10 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         if isQuickTranslating {
             activeCutout = quickTranslateDisplayRect ?? selection
         } else {
-            activeCutout = selection ?? (start == nil && (mode == .interactiveArea || isDelayedMode) ? hoveredWindowRect?.intersection(bounds) : nil)
+            let hovered = (start == nil && (mode == .interactiveArea || isDelayedMode))
+                ? CaptureSessionController.validIntersection(hoveredWindowRect, with: bounds)
+                : nil
+            activeCutout = selection ?? hovered
         }
         if let active = activeCutout {
             shade.addRect(active)
@@ -752,7 +845,9 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             selectionBorderLayer.path = CGPath(rect: selection, transform: nil)
             selectionBorderLayer.strokeColor = NSColor.systemBlue.cgColor
             selectionBorderLayer.lineWidth = 2
-        } else if (mode == .interactiveArea || isDelayedMode), start == nil, let h = hoveredWindowRect?.intersection(bounds) {
+        } else if (mode == .interactiveArea || isDelayedMode),
+                  start == nil,
+                  let h = CaptureSessionController.validIntersection(hoveredWindowRect, with: bounds) {
             selectionBorderLayer.path = CGPath(rect: h, transform: nil)
             selectionBorderLayer.strokeColor = NSColor.systemBlue.cgColor
             selectionBorderLayer.lineWidth = 2.5
@@ -916,8 +1011,17 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         let cur = convert(event.locationInWindow, from: nil); cursorPoint = cur
         var w = abs(cur.x - start.x), h = abs(cur.y - start.y)
         if event.modifierFlags.contains(.shift) { w = max(w, h); h = w }
-        let raw = NSRect(x: cur.x >= start.x ? start.x : start.x - w, y: cur.y >= start.y ? start.y : start.y - h, width: w, height: h).intersection(bounds)
-        selection = SelectionRectGeometry.snapToPixels(raw, scale: CGFloat(snapshot.scale), in: bounds)
+        let rawRect = NSRect(
+            x: cur.x >= start.x ? start.x : start.x - w,
+            y: cur.y >= start.y ? start.y : start.y - h,
+            width: w,
+            height: h
+        )
+        if let raw = CaptureSessionController.validIntersection(rawRect, with: bounds) {
+            selection = SelectionRectGeometry.snapToPixels(raw, scale: CGFloat(snapshotScale), in: bounds)
+        } else {
+            selection = nil
+        }
         updateLoupeOverlay()
         syncSelectionLayers()
     }
@@ -926,7 +1030,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         guard mode != .window, !isQuickTranslating else { return }
         if isAnnotating { handleAnnotatingMouseUp(); return }
         if let selection, selection.width >= 4, selection.height >= 4 {
-            let snapped = SelectionRectGeometry.snapToPixels(selection, scale: CGFloat(snapshot.scale), in: bounds)
+            let snapped = SelectionRectGeometry.snapToPixels(selection, scale: CGFloat(snapshotScale), in: bounds)
             self.selection = snapped
             if mode == .interactiveArea {
                 onEnterInlineEdit?(snapped)
@@ -937,8 +1041,11 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             }
             return
         }
-        if (mode == .interactiveArea || isDelayedMode), let h = hoveredWindowRect?.intersection(bounds), h.width >= 8, h.height >= 8 {
-            let snapped = SelectionRectGeometry.snapToPixels(h, scale: CGFloat(snapshot.scale), in: bounds)
+        if (mode == .interactiveArea || isDelayedMode),
+           let h = CaptureSessionController.validIntersection(hoveredWindowRect, with: bounds),
+           h.width >= 8,
+           h.height >= 8 {
+            let snapped = SelectionRectGeometry.snapToPixels(h, scale: CGFloat(snapshotScale), in: bounds)
             selection = snapped
             if mode == .interactiveArea { onEnterInlineEdit?(snapped) } else { onQuickFinish?(snapped) }
             return
@@ -1050,14 +1157,27 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
 
     func sampleColorAtCursor() -> SampledPixelColor? {
         guard let pt = cursorPoint ?? (window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) }) else { return nil }
-        return PixelColorSampler.sample(from: snapshot.image, pixelX: Int((pt.x * snapshot.scale).rounded(.down)), pixelY: Int(((snapshot.cgFrame.height - pt.y) * snapshot.scale).rounded(.down)))
+        return PixelColorSampler.sample(
+            from: snapshotImage,
+            pixelX: Int((pt.x * snapshotScale).rounded(.down)),
+            pixelY: Int(((snapshotCGFrame.height - pt.y) * snapshotScale).rounded(.down))
+        )
     }
 
     func beginInlineAnnotation(captured: CapturedImage, rect: NSRect) {
         isAnnotating = true; capturedResult = captured; selection = rect
         loupeHost?.isHidden = true
         let store = EditorStore(document: AnnotationDocument(image: captured.image, scale: captured.scale))
-        store.zoom = 1.0; store.onCommitInlineText = { [weak self] in self?.textSession.commit() }; store.onCancelInlineText = { [weak self] in self?.textSession.cancel() }
+        store.zoom = 1.0
+        store.onCommitInlineText = { [weak self] in
+            self?.textSession.commit()
+        }
+        store.onCancelInlineText = { [weak self] in
+            self?.textSession.cancel()
+        }
+        store.onUndoInlineText = { [weak self] in
+            self?.textSession.undoTyping() ?? false
+        }
         editor = store
         let toolbar = InlineSelectionToolbar(
             editor: store, model: toolbarModel,
@@ -1076,9 +1196,14 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             onCopyAndClose: { [weak self] in self?.finishInline { .copy($0, $1) } }, onCancel: { [weak self] in self?.textSession.cancel(); self?.onCancel?() },
             onStartScrolling: { [weak self] in
                 guard let self, let rect = self.selection, let scr = self.window?.screen ?? NSScreen.main else { return }
-                let local = ScreenRect(x: rect.origin.x, y: self.snapshot.cgFrame.height - rect.origin.y - rect.height, width: rect.width, height: rect.height)
+                let local = ScreenRect(
+                    x: rect.origin.x,
+                    y: self.snapshotCGFrame.height - rect.origin.y - rect.height,
+                    width: rect.width,
+                    height: rect.height
+                )
                 let global = NSRect(x: scr.frame.origin.x + rect.origin.x, y: scr.frame.origin.y + rect.origin.y, width: rect.width, height: rect.height)
-                self.onCompleteOutcome?(.startScrolling(ScrollingCaptureTarget(displayID: self.snapshot.displayID, localCGRect: local, screenRect: global, scale: self.snapshot.scale)))
+                self.onCompleteOutcome?(.startScrolling(ScrollingCaptureTarget(displayID: self.snapshotDisplayID, localCGRect: local, screenRect: global, scale: self.snapshotScale)))
             }
         )
         let host = NSHostingView(rootView: toolbar); host.wantsLayer = true; host.layer?.backgroundColor = NSColor.clear.cgColor
@@ -1099,6 +1224,10 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
 
     func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect { CGRect(x: 0, y: 0, width: 1, height: 1) }
 
+    func textSelectionDidChange(_ overlayView: ImageAnalysisOverlayView) {
+        editor?.liveTextSelectedText = overlayView.selectedText
+    }
+
     func exitIntelligenceModeIfActive() -> Bool {
         guard let editor, editor.isIntelligenceActive || editor.isTranslationActive else { return false }
         translationInspector.hide()
@@ -1112,6 +1241,9 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
 
     private func syncLiveTextOverlay() {
         guard let editor, let selection else { return }
+        if !editor.isLiveTextActive && !editor.liveTextSelectedText.isEmpty {
+            editor.liveTextSelectedText = ""
+        }
         liveTextController.sync(in: self, below: toolbarHost, frame: selection, active: editor.isLiveTextActive, image: editor.document.image, delegate: self) { [weak self] analyzing in
             self?.toolbarModel.isAnalyzingLiveText = analyzing
         }
@@ -1129,6 +1261,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         interactionEngine.reset(clearFreehandMemory: true)
         editor?.onCommitInlineText = nil
         editor?.onCancelInlineText = nil
+        editor?.onUndoInlineText = nil
         toolbarHost?.removeFromSuperview()
         toolbarHost = nil
         sizeBadgeHost?.removeFromSuperview()
@@ -1156,10 +1289,35 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         if textSession.isActive || isEditingHexField { return false }
         guard let editor, let capturedResult else { return false }
         if event.keyCode == 36 || event.keyCode == 76 { onCompleteOutcome?(.copy(capturedResult, editor)); return true }
-        if event.modifierFlags.contains(.command), let chars = event.charactersIgnoringModifiers?.lowercased() {
-            if chars == "z" { if event.modifierFlags.contains(.shift) { editor.redo() } else { editor.undo() }; invalidateAnnotationOverlay(); return true }
-            if chars == "d" { _ = editor.duplicateSelectedAnnotation(); invalidateAnnotationOverlay(); return true }
-            if chars == "s" { onCompleteOutcome?(.save(capturedResult, editor)); return true }
+        let baseMods = event.modifierFlags.intersection([.command, .control, .option])
+        if let chars = event.charactersIgnoringModifiers?.lowercased() {
+            if baseMods == .command, chars == "c" {
+                guard !editor.shouldYieldCopyShortcut else {
+                    return false
+                }
+                finishInline { .copy($0, $1) }
+                return true
+            }
+            if event.modifierFlags.contains(.command) {
+                if chars == "z" {
+                    if event.modifierFlags.contains(.shift) {
+                        editor.redo()
+                    } else {
+                        editor.undo()
+                    }
+                    invalidateAnnotationOverlay()
+                    return true
+                }
+                if chars == "d" {
+                    _ = editor.duplicateSelectedAnnotation()
+                    invalidateAnnotationOverlay()
+                    return true
+                }
+                if chars == "s" {
+                    onCompleteOutcome?(.save(capturedResult, editor))
+                    return true
+                }
+            }
         }
         if event.keyCode == 51 || event.keyCode == 117 { editor.deleteSelected(); invalidateAnnotationOverlay(); return true }
         if editor.selectedID != nil {
@@ -1183,7 +1341,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             if let delta {
                 let moved = SelectionRectGeometry.snapToPixels(
                     SelectionRectGeometry.move(selection, delta: delta, in: bounds),
-                    scale: CGFloat(snapshot.scale),
+                    scale: CGFloat(snapshotScale),
                     in: bounds
                 )
                 self.selection = moved; applyRecroppedSelection(moved); layoutToolbar(for: moved, recomputeSize: false); invalidateAnnotationOverlay(); return true
@@ -1250,14 +1408,14 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         switch dragMode {
         case .move(let sm, let sr):
             let moved = SelectionRectGeometry.move(sr, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds)
-            let next = SelectionRectGeometry.snapToPixels(moved, scale: CGFloat(snapshot.scale), in: bounds)
+            let next = SelectionRectGeometry.snapToPixels(moved, scale: CGFloat(snapshotScale), in: bounds)
             self.selection = next
             updateSizeBadgeOverlay(for: next)
             syncSelectionLayers(redrawAnnotations: false)
             return
         case .resize(let h, let sm, let sr):
             let resized = SelectionRectGeometry.resize(sr, handle: h, delta: CGPoint(x: local.x - sm.x, y: local.y - sm.y), in: bounds)
-            let next = SelectionRectGeometry.snapToPixels(resized, scale: CGFloat(snapshot.scale), in: bounds)
+            let next = SelectionRectGeometry.snapToPixels(resized, scale: CGFloat(snapshotScale), in: bounds)
             self.selection = next
             updateSizeBadgeOverlay(for: next)
             syncSelectionLayers(redrawAnnotations: false)
@@ -1287,8 +1445,8 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
     }
 
     private func applyRecroppedSelection(_ rect: NSRect) {
-        guard let editor else { return }
-        let localCG = ScreenRect(x: rect.origin.x, y: snapshot.cgFrame.height - rect.origin.y - rect.height, width: rect.width, height: rect.height)
+        guard let editor, let snapshot else { return }
+        let localCG = ScreenRect(x: rect.origin.x, y: snapshotCGFrame.height - rect.origin.y - rect.height, width: rect.width, height: rect.height)
         guard let recropped = try? CaptureService.crop(snapshot: snapshot, localRect: localCG) else { return }
         capturedResult = recropped
         editor.replaceBaseImage(recropped.image, scale: recropped.scale)
@@ -1304,7 +1462,7 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
             sizeBadgeHost?.isHidden = true
             return
         }
-        let nextLabel = "\(Int((rect.width * snapshot.scale).rounded())) × \(Int((rect.height * snapshot.scale).rounded())) px"
+        let nextLabel = "\(Int((rect.width * snapshotScale).rounded())) × \(Int((rect.height * snapshotScale).rounded())) px"
         let host: PassthroughSizeBadgeHost
         if let existing = sizeBadgeHost {
             host = existing
@@ -1343,13 +1501,13 @@ private final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate 
         }
         let sampled = sampleColorAtCursor() ?? SampledPixelColor(red: 0, green: 0, blue: 0)
         let isDragging = selection != nil
-        let label = selection.map { "\(Int(($0.width * snapshot.scale).rounded())) × \(Int(($0.height * snapshot.scale).rounded())) px" }
+        let label = selection.map { "\(Int(($0.width * snapshotScale).rounded())) × \(Int(($0.height * snapshotScale).rounded())) px" }
             ?? (useRGBFormat ? sampled.rgbString : sampled.hexString)
-        let px = Int((point.x * snapshot.scale).rounded(.down))
-        let py = Int(((snapshot.cgFrame.height - point.y) * snapshot.scale).rounded(.down))
+        let px = Int((point.x * snapshotScale).rounded(.down))
+        let py = Int(((snapshotCGFrame.height - point.y) * snapshotScale).rounded(.down))
         var patchImage: CGImage?
-        if let loupe = SelectionRectGeometry.loupeSample(pixelX: px, pixelY: py, imageWidth: snapshot.image.width, imageHeight: snapshot.image.height, radius: 5) {
-            patchImage = snapshot.image.cropping(to: CGRect(x: loupe.cropX, y: loupe.cropY, width: loupe.sampleWidth, height: loupe.sampleHeight))
+        if let loupe = SelectionRectGeometry.loupeSample(pixelX: px, pixelY: py, imageWidth: snapshotImage.width, imageHeight: snapshotImage.height, radius: 5) {
+            patchImage = snapshotImage.cropping(to: CGRect(x: loupe.cropX, y: loupe.cropY, width: loupe.sampleWidth, height: loupe.sampleHeight))
         }
 
         loupeModel.patchImage = patchImage

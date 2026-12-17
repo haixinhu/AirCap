@@ -13,7 +13,9 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
     private var container: NSView?
     private var field: NSTextField?
     private(set) var activeAnnotationID: UUID?
-    private var isDraft = false, isClosing = false
+    private var isDraft = false
+    private var isClosing = false
+    private var lastSelectedRange: NSRange?
 
     var isActive: Bool { field != nil }
 
@@ -26,22 +28,52 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
     func begin(_ annotation: Annotation, isDraft: Bool) {
         close()
         guard let hostView, let store = storeProvider() else { return }
-        self.isDraft = isDraft; activeAnnotationID = annotation.id
+        if !isDraft {
+            store.beginExistingTextEdit(id: annotation.id)
+        }
+        self.isDraft = isDraft
+        activeAnnotationID = annotation.id
+        lastSelectedRange = nil
         let layout = computeLayout(for: annotation, text: annotation.text)
         let containerView = NSView(frame: layout.containerFrame)
         containerView.wantsLayer = true
 
         let tf = NSTextField(frame: layout.fieldFrame)
-        tf.delegate = self; tf.stringValue = annotation.text; tf.placeholderString = "输入文字…"
-        tf.isBordered = false; tf.isBezeled = false; tf.focusRingType = .none
-        tf.drawsBackground = false; tf.backgroundColor = .clear; tf.lineBreakMode = .byWordWrapping
-        tf.usesSingleLineMode = false; tf.cell?.wraps = true; tf.cell?.isScrollable = false
-        tf.isEditable = true; tf.isSelectable = true
-        containerView.addSubview(tf); container = containerView; field = tf
-        styleEditor(for: annotation); hostView.addSubview(containerView); store.isEditingInlineText = true
-        hostView.window?.makeFirstResponder(tf); styleEditor(for: annotation)
-        if !annotation.text.isEmpty { tf.currentEditor()?.selectAll(nil) }
+        tf.delegate = self
+        tf.stringValue = annotation.text
+        tf.placeholderString = "输入文字…"
+        tf.isBordered = false
+        tf.isBezeled = false
+        tf.focusRingType = .none
+        tf.drawsBackground = false
+        tf.backgroundColor = .clear
+        tf.lineBreakMode = .byWordWrapping
+        tf.usesSingleLineMode = false
+        tf.cell?.wraps = true
+        tf.cell?.isScrollable = false
+        tf.isEditable = true
+        tf.isSelectable = true
+        containerView.addSubview(tf)
+        container = containerView
+        field = tf
+        styleEditor(for: annotation)
+        hostView.addSubview(containerView)
+        store.isEditingInlineText = true
+        hostView.window?.makeFirstResponder(tf)
+        tf.currentEditor()?.undoManager?.removeAllActions()
+        styleEditor(for: annotation)
+        if !annotation.text.isEmpty {
+            tf.currentEditor()?.selectAll(nil)
+        }
         onNeedsDisplay()
+    }
+
+    func undoTyping() -> Bool {
+        guard let um = field?.currentEditor()?.undoManager, um.canUndo else {
+            return false
+        }
+        um.undo()
+        return true
     }
 
     func setTextForVerification(_ text: String) {
@@ -51,33 +83,68 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
     func syncLifecycle() {
         guard let id = activeAnnotationID, let store = storeProvider() else { return }
         guard let ann = store.document.annotations.first(where: { $0.id == id && $0.kind == .text }),
-              !store.isBackdropPanelActive, store.tool != .crop, store.selectedID == id else { commit(); return }
+              !store.isBackdropPanelActive, store.tool != .crop, store.selectedID == id else {
+            commit()
+            return
+        }
         styleEditor(for: ann)
+        if store.isEditingInlineText,
+           !store.isEditingHexField,
+           let win = hostView?.window,
+           win.isKeyWindow,
+           (win.childWindows?.isEmpty ?? true),
+           win.attachedSheet == nil,
+           let field,
+           win.firstResponder !== field,
+           win.firstResponder !== field.currentEditor() {
+            let currentRange = (field.currentEditor() as? NSTextView)?.selectedRange() ?? lastSelectedRange
+            win.makeFirstResponder(field)
+            if let currentRange, let tv = field.currentEditor() as? NSTextView {
+                let len = (tv.string as NSString).length
+                let loc = min(currentRange.location, len)
+                let rLen = min(currentRange.length, len - loc)
+                tv.setSelectedRange(NSRange(location: loc, length: rLen))
+            }
+            lastSelectedRange = nil
+        }
     }
 
     func commit() {
         guard !isClosing, let field, let id = activeAnnotationID else { return }
         isClosing = true
-        let value = field.currentEditor()?.string ?? field.stringValue, wasDraft = isDraft, store = storeProvider()
+        let value = field.currentEditor()?.string ?? field.stringValue
+        let store = storeProvider()
         close()
-        if wasDraft { store?.commitDraftTextAnnotation(id: id, text: value) } else { store?.updateText(id: id, text: value) }
+        store?.commitInlineTextEdit(id: id, text: value)
         isClosing = false
     }
 
     func cancel() {
         guard !isClosing else { return }
         isClosing = true
-        let id = activeAnnotationID, wasDraft = isDraft, store = storeProvider()
+        let id = activeAnnotationID
+        let store = storeProvider()
         close()
-        if wasDraft, let id { store?.discardDraftTextAnnotation(id: id) }
+        if let id {
+            store?.cancelInlineTextEdit(id: id)
+        }
         isClosing = false
     }
 
     func close() {
-        field?.delegate = nil; field?.removeFromSuperview(); container?.removeFromSuperview()
-        container = nil; field = nil; activeAnnotationID = nil; isDraft = false
+        field?.currentEditor()?.undoManager?.removeAllActions()
+        field?.delegate = nil
+        field?.removeFromSuperview()
+        container?.removeFromSuperview()
+        container = nil
+        field = nil
+        activeAnnotationID = nil
+        isDraft = false
+        lastSelectedRange = nil
         storeProvider()?.isEditingInlineText = false
-        if let hostView { hostView.window?.makeFirstResponder(hostView) }
+        if let hostView {
+            hostView.window?.makeFirstResponder(hostView)
+        }
         onNeedsDisplay()
     }
 
@@ -86,7 +153,7 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
         let zoom = max(0.25, zoomProvider())
         let targetFont = NSFont.systemFont(ofSize: annotation.textSize * zoom, weight: .semibold)
         let color = NSColor(srgbRed: annotation.color.red, green: annotation.color.green, blue: annotation.color.blue, alpha: annotation.color.alpha)
-        let prefersDark = AnnotationRenderer.prefersDarkForeground(on: annotation.color)
+        let prefersDark = AnnotationRenderer.prefersDarkBadgeInk(on: annotation.color)
         let targetTextColor: NSColor
         let targetAlignment: NSTextAlignment
         if annotation.textBackground != nil {
@@ -156,5 +223,20 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
         return false
     }
 
-    func controlTextDidEndEditing(_ obj: Notification) { if !isClosing { commit() } }
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard !isClosing else { return }
+        if storeProvider()?.isEditingHexField == true {
+            if let tv = field?.currentEditor() as? NSTextView {
+                lastSelectedRange = tv.selectedRange()
+            }
+            return
+        }
+        if let win = hostView?.window, !(win.childWindows?.isEmpty ?? true) || win.attachedSheet != nil {
+            if let tv = field?.currentEditor() as? NSTextView {
+                lastSelectedRange = tv.selectedRange()
+            }
+            return
+        }
+        commit()
+    }
 }

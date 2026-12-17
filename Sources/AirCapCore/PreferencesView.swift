@@ -221,8 +221,16 @@ public struct HotKeysSettingsView: View {
         .formStyle(.grouped)
         .scrollDisabled(true)
         .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: recordingAction) { _, newValue in
+            preferences.setHotKeyRecordingActive(newValue != nil)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            recordingAction = nil
+            preferences.setHotKeyRecordingActive(false)
+        }
         .onDisappear {
             recordingAction = nil
+            preferences.setHotKeyRecordingActive(false)
         }
     }
 }

@@ -59,6 +59,7 @@ struct EditorCanvasRepresentable: NSViewRepresentable {
     private func wire(_ canvas: EditorCanvasView) {
         store.onCommitInlineText = { [weak canvas] in canvas?.commitInlineTextEditing() }
         store.onCancelInlineText = { [weak canvas] in canvas?.cancelInlineTextEditing() }
+        store.onUndoInlineText = { [weak canvas] in canvas?.undoInlineTextEditing() ?? false }
     }
 }
 
@@ -125,6 +126,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     func syncInlineEditorLifecycle() { textSession.syncLifecycle() }
     func commitInlineTextEditing() { textSession.commit() }
     func cancelInlineTextEditing() { textSession.cancel() }
+    func undoInlineTextEditing() -> Bool { textSession.undoTyping() }
 
     public override func layout() {
         super.layout()
@@ -250,6 +252,12 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
             return super.hitTest(point)
         }
         let local = convert(point, from: superview)
+        guard bounds.contains(local) else {
+            return super.hitTest(point)
+        }
+        if store.selectedID != nil {
+            return self
+        }
         if let sel = store.selectedAnnotation, interactionEngine.hasSelectedHandle(at: local, for: sel) {
             return self
         }
@@ -414,14 +422,21 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         }
     }
 
+    static func snapGuideDirtyRect(for guide: SnapGuideLine) -> NSRect {
+        let minSpan = min(guide.start, guide.end)
+        let spanLength = max(4.0, abs(guide.end - guide.start) + 4.0)
+        switch guide.axis {
+        case .vertical:
+            return NSRect(x: guide.position - 2.0, y: minSpan - 2.0, width: 4.0, height: spanLength)
+        case .horizontal:
+            return NSRect(x: minSpan - 2.0, y: guide.position - 2.0, width: spanLength, height: 4.0)
+        }
+    }
+
     private func currentInteractionBounds() -> NSRect? {
         var rect = interactionEngine.dragRect ?? store.pendingCrop ?? store.selectedAnnotation?.visualBounds
         for guide in interactionEngine.activeSnapGuides {
-            let guideRect = switch guide.axis {
-            case .vertical: NSRect(x: guide.position, y: guide.start, width: 0, height: guide.end - guide.start)
-            case .horizontal: NSRect(x: guide.start, y: guide.position, width: guide.end - guide.start, height: 0)
-            }
-            rect = Self.combinedDirtyRect(rect, guideRect)
+            rect = Self.combinedDirtyRect(rect, Self.snapGuideDirtyRect(for: guide))
         }
         return rect
     }
@@ -511,7 +526,12 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         }
         store.pendingCrop = nil
         interactionEngine.dragRect = nil
-        needsDisplay = true
+        if store.selectedID != nil {
+            store.selectAnnotation(id: nil)
+            invalidateCanvas()
+            return
+        }
+        invalidateCanvas()
     }
 
     private func documentPoint(_ event: NSEvent) -> CGPoint {

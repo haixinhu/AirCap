@@ -42,6 +42,14 @@ public struct PinnedImageState: Sendable, Equatable {
     public private(set) var zoom = 1.0, opacity = 1.0
     public init() {}
     public mutating func applyScrollZoom(delta: Double) { zoom = min(4, max(0.2, zoom * (1 - delta * 0.08))) }
+    public mutating func applyScrollZoom(delta: Double, isPrecise: Bool) {
+        if isPrecise {
+            let clampedStep = max(-30.0, min(30.0, delta))
+            zoom = min(4.0, max(0.2, zoom * (1.0 - clampedStep * 0.008)))
+        } else {
+            applyScrollZoom(delta: delta)
+        }
+    }
     public mutating func setZoom(_ value: Double) { zoom = min(4.0, max(0.2, value)) }
     public mutating func applyMagnification(_ magnification: Double) { zoom = min(4.0, max(0.2, zoom * (1.0 + magnification))) }
     public mutating func applyOpacityKey(_ key: Int) { if (1...9).contains(key) { opacity = Double(key) / 10.0 } }
@@ -59,10 +67,11 @@ final class PinnedHUDModel: ObservableObject {
     }
 
     @Published var isIntelligenceActive = false
+    @Published var isCompactCloseOnly = false
     @Published var actionFeedback: ActionFeedbackState = .idle
 }
 
-private struct PinnedOverlayHUDView: View {
+struct PinnedOverlayHUDView: View {
     @ObservedObject var model: PinnedHUDModel
     let onClose: () -> Void
     let onToggleIntelligence: () -> Void
@@ -93,43 +102,57 @@ private struct PinnedOverlayHUDView: View {
     }
 
     var body: some View {
-        FloatingToolbar(spacing: 2, horizontalPadding: 4, verticalPadding: 3) {
-            FloatingToolbarButton(
-                symbol: "xmark",
-                help: "取消置顶 (Esc / 双击)",
-                width: 24,
-                height: 24,
-                iconSize: 10.5,
-                action: onClose
-            )
-            FloatingToolbarDivider(height: 14, horizontalPadding: 2)
-            FloatingToolbarButton(
-                symbol: "text.viewfinder",
-                help: "文字识别与翻译 (T)",
-                isSelected: model.isIntelligenceActive,
-                width: 24,
-                height: 24,
-                iconSize: 11.5,
-                action: onToggleIntelligence
-            )
-            FloatingToolbarButton(
-                symbol: copySymbol,
-                help: copyHelp,
-                tint: copyTint,
-                width: 24,
-                height: 24,
-                iconSize: 11.5,
-                action: onCopy
-            )
-            if case .failed(let title, _) = model.actionFeedback {
-                Text(title)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.red)
-                    .padding(.horizontal, 5)
+        if model.isCompactCloseOnly {
+            FloatingToolbar(spacing: 0, horizontalPadding: 2, verticalPadding: 1) {
+                FloatingToolbarButton(
+                    symbol: "xmark",
+                    help: "取消置顶 (Esc / 双击)",
+                    width: 18,
+                    height: 18,
+                    iconSize: 9.5,
+                    action: onClose
+                )
             }
+            .fixedSize()
+        } else {
+            FloatingToolbar(spacing: 2, horizontalPadding: 4, verticalPadding: 3) {
+                FloatingToolbarButton(
+                    symbol: "xmark",
+                    help: "取消置顶 (Esc / 双击)",
+                    width: 24,
+                    height: 24,
+                    iconSize: 10.5,
+                    action: onClose
+                )
+                FloatingToolbarDivider(height: 14, horizontalPadding: 2)
+                FloatingToolbarButton(
+                    symbol: "text.viewfinder",
+                    help: "文字识别与翻译 (T)",
+                    isSelected: model.isIntelligenceActive,
+                    width: 24,
+                    height: 24,
+                    iconSize: 11.5,
+                    action: onToggleIntelligence
+                )
+                FloatingToolbarButton(
+                    symbol: copySymbol,
+                    help: copyHelp,
+                    tint: copyTint,
+                    width: 24,
+                    height: 24,
+                    iconSize: 11.5,
+                    action: onCopy
+                )
+                if case .failed(let title, _) = model.actionFeedback {
+                    Text(title)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 5)
+                }
+            }
+            .padding(4)
+            .fixedSize()
         }
-        .padding(4)
-        .fixedSize()
     }
 }
 
@@ -151,8 +174,10 @@ final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDelegate {
     private let onAction: (Action) -> Void
     var onResizeDrag: ((ResizeEdge, NSPoint, NSPoint, NSRect) -> Void)?
     var onPinchZoom: ((Double) -> Void)?
-    private let hudModel = PinnedHUDModel()
-    private let overlayHUDHost: NSHostingView<PinnedOverlayHUDView>
+    let hudModel = PinnedHUDModel()
+    let overlayHUDHost: NSHostingView<PinnedOverlayHUDView>
+    private var hudTopConstraint: NSLayoutConstraint?
+    private var hudLeadingConstraint: NSLayoutConstraint?
     private let liveTextController = LiveTextOverlayController()
     private let translationInspector = TranslationInspectorPanelController()
     private var hoverTrackingArea: NSTrackingArea?, hoveredBlockID: UUID?
@@ -162,6 +187,7 @@ final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDelegate {
     private var actionFeedbackTask: Task<Void, Never>?
     private(set) var isLiveTextActive = false
     private(set) var isTranslationActive = false
+    internal private(set) var hasLiveTextSelection = false
 
     init(image: NSImage, cgImage: CGImage, intelligenceStore: ImageIntelligenceStore, hasOpenEditor: @escaping () -> Bool, onAction: @escaping (Action) -> Void) {
         self.image = image
@@ -186,10 +212,11 @@ final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDelegate {
         super.init(frame: .zero)
         pendingCopy = { [weak self] in self?.copyTapped() }
         addSubview(overlayHUDHost)
-        NSLayoutConstraint.activate([
-            overlayHUDHost.topAnchor.constraint(equalTo: topAnchor, constant: 6),
-            overlayHUDHost.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6)
-        ])
+        let topConstraint = overlayHUDHost.topAnchor.constraint(equalTo: topAnchor, constant: 6)
+        let leadingConstraint = overlayHUDHost.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6)
+        self.hudTopConstraint = topConstraint
+        self.hudLeadingConstraint = leadingConstraint
+        NSLayoutConstraint.activate([topConstraint, leadingConstraint])
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
@@ -227,10 +254,29 @@ final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDelegate {
         hoverTrackingArea = area
     }
 
+    override func layout() {
+        updateHUDLayoutMode()
+        super.layout()
+    }
+
+    private func updateHUDLayoutMode() {
+        let compact = bounds.width < 114 || bounds.height < 44
+        if hudModel.isCompactCloseOnly != compact {
+            hudModel.isCompactCloseOnly = compact
+        }
+        let inset: CGFloat = compact ? 2 : 6
+        if hudTopConstraint?.constant != inset {
+            hudTopConstraint?.constant = inset
+        }
+        if hudLeadingConstraint?.constant != inset {
+            hudLeadingConstraint?.constant = inset
+        }
+    }
+
     override func mouseEntered(with event: NSEvent) {
         isPointerInside = true
         needsDisplay = true
-        guard (bounds.width >= 96 && bounds.height >= 40) || isLiveTextActive || isTranslationActive else { return }
+        updateHUDLayoutMode()
         NSAnimationContext.runAnimationGroup {
             $0.duration = 0.14
             overlayHUDHost.animator().alphaValue = 1
@@ -386,18 +432,26 @@ final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDelegate {
     func setMode(liveText: Bool, translation: Bool) {
         isLiveTextActive = liveText
         isTranslationActive = translation
+        if !liveText {
+            hasLiveTextSelection = false
+        }
         if !translation {
             hoveredBlockID = nil
             translationInspector.hide()
         }
         let intelActive = liveText || translation
         hudModel.isIntelligenceActive = intelActive
+        updateHUDLayoutMode()
         if intelActive {
-            overlayHUDHost.alphaValue = (bounds.width >= 36 && bounds.height >= 20) ? 1 : 0
+            overlayHUDHost.alphaValue = (bounds.width >= 24 && bounds.height >= 20) ? 1 : 0
         }
         liveTextController.sync(in: self, below: overlayHUDHost, active: liveText, image: cgImage, delegate: self)
         window?.invalidateCursorRects(for: self)
         needsDisplay = true
+    }
+
+    internal func setLiveTextSelectionForTesting(_ selected: Bool) {
+        hasLiveTextSelection = selected
     }
 
     func hideTranslationInspector() {
@@ -413,6 +467,10 @@ final class PinnedImageContentView: NSView, ImageAnalysisOverlayViewDelegate {
     }
 
     func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect { CGRect(x: 0, y: 0, width: 1, height: 1) }
+
+    func textSelectionDidChange(_ overlayView: ImageAnalysisOverlayView) {
+        hasLiveTextSelection = isLiveTextActive && !overlayView.selectedText.isEmpty
+    }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = NSMenu()
@@ -626,10 +684,17 @@ public final class PinnedImagePanel: NSPanel {
         contentView = nil
         super.close()
     }
-    public override func scrollWheel(with event: NSEvent) { applyScrollZoom(delta: event.scrollingDeltaY) }
+    public override func scrollWheel(with event: NSEvent) {
+        guard event.momentumPhase.isEmpty else { return }
+        applyScrollZoom(delta: event.scrollingDeltaY, isPrecise: event.hasPreciseScrollingDeltas)
+    }
 
     public func applyScrollZoom(delta: Double) {
-        state.applyScrollZoom(delta: delta)
+        applyScrollZoom(delta: delta, isPrecise: false)
+    }
+
+    public func applyScrollZoom(delta: Double, isPrecise: Bool) {
+        state.applyScrollZoom(delta: delta, isPrecise: isPrecise)
         applyZoomFrame()
     }
     public func applyPinchZoom(magnification: Double) {
@@ -788,14 +853,46 @@ public final class PinnedImagePanel: NSPanel {
         }
     }
 
+    private func handleCommandShortcut(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags.contains(.command), !flags.contains(.control), !flags.contains(.option) else {
+            return false
+        }
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "w":
+            close()
+            return true
+        case "c":
+            if isLiveTextActive, (contentView as? PinnedImageContentView)?.hasLiveTextSelection == true {
+                return false
+            }
+            copyImage()
+            return true
+        case "s":
+            saveImage()
+            return true
+        case "=", "+":
+            state.setZoom(state.zoom * 1.15)
+            applyCenteredZoomFrame()
+            return true
+        case "-":
+            state.setZoom(state.zoom / 1.15)
+            applyCenteredZoomFrame()
+            return true
+        case "0":
+            resetZoom()
+            return true
+        default:
+            return false
+        }
+    }
+
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.keyCode == 53 {
             handleEscapeKey()
             return true
         }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "w" {
-            close()
+        if handleCommandShortcut(with: event) {
             return true
         }
         return super.performKeyEquivalent(with: event)
@@ -811,27 +908,17 @@ public final class PinnedImagePanel: NSPanel {
             handleEscapeKey()
             return
         }
-        guard !flags.contains(.command) else {
-            switch event.charactersIgnoringModifiers?.lowercased() {
-            case "w": close()
-            case "c": copyImage()
-            case "s": saveImage()
-            case "=", "+":
-                state.setZoom(state.zoom * 1.15)
-                applyCenteredZoomFrame()
-            case "-":
-                state.setZoom(state.zoom / 1.15)
-                applyCenteredZoomFrame()
-            case "0": resetZoom()
-            default: break
-            }
+        if flags.contains(.command) {
+            _ = handleCommandShortcut(with: event)
             return
         }
         if event.charactersIgnoringModifiers?.lowercased() == "t" {
             toggleIntelligence()
             return
         }
-        if let chars = event.charactersIgnoringModifiers, chars.count == 1, let key = Int(chars) { applyOpacityKey(key) }
+        if let chars = event.charactersIgnoringModifiers, chars.count == 1, let key = Int(chars) {
+            applyOpacityKey(key)
+        }
     }
 
     private func handleEscapeKey() {

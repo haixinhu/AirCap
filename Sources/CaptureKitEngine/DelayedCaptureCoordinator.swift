@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreFoundationKit
 import Foundation
 import SwiftUI
@@ -21,10 +22,27 @@ public struct DelayedCaptureTarget: Sendable, Equatable {
 public final class DelayedCaptureCoordinator {
     private var panel: CountdownPanel?
     private var borderPanel: DelayedRegionBorderPanel?
-    private var keyMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var globalKeyMonitor: Any?
+    private var escapeHotKeyRef: EventHotKeyRef?
+    private var escapeEventHandler: EventHandlerRef?
+    private var sleepTask: Task<Void, any Error>?
+    private var isSessionActive = false
+    private var isCountdownActive = false
     private var cancelled = false
 
+    private nonisolated static let escapeHotKeySignature = OSType(0x41434443)
+    private nonisolated static let escapeHotKeyID: UInt32 = 1
+
     public init() {}
+
+    var hasActiveEscapeMonitorsForTesting: Bool {
+        localKeyMonitor != nil || globalKeyMonitor != nil || escapeHotKeyRef != nil || escapeEventHandler != nil
+    }
+
+    isolated deinit {
+        cleanupPanelsAndMonitor()
+    }
 
     public static func hudOrigin(hudSize: NSSize, selectionRect: NSRect?, visibleFrame: NSRect) -> NSPoint {
         let margin: CGFloat = 8
@@ -67,8 +85,13 @@ public final class DelayedCaptureCoordinator {
         localRect: ScreenRect? = nil,
         selectionScreenRect: NSRect? = nil
     ) async throws -> CapturedImage {
+        guard !isSessionActive else { throw CaptureError.sessionAlreadyActive }
         guard seconds > 0 else { throw CaptureError.invalidDelay }
+        isSessionActive = true
+        defer { isSessionActive = false }
+        cleanupPanelsAndMonitor()
         cancelled = false
+        isCountdownActive = true
 
         if let selectionScreenRect {
             let border = DelayedRegionBorderPanel(selectionScreenRect: selectionScreenRect)
@@ -80,13 +103,7 @@ public final class DelayedCaptureCoordinator {
         self.panel = panel
         panel.orderFrontRegardless()
 
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 {
-                self?.cancel()
-                return nil
-            }
-            return event
-        }
+        installEscapeMonitors()
 
         let targetDisplayID = displayID
             ?? ((screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0)
@@ -95,7 +112,16 @@ public final class DelayedCaptureCoordinator {
             for rem in stride(from: seconds, through: 1, by: -1) {
                 if cancelled { throw CaptureError.cancelled }
                 panel.updateRemaining(rem)
-                try await Task.sleep(for: .seconds(1))
+                let stepSleep = Task { try await Task.sleep(for: .seconds(1)) }
+                sleepTask = stepSleep
+                do {
+                    try await stepSleep.value
+                } catch {
+                    sleepTask = nil
+                    if cancelled { throw CaptureError.cancelled }
+                    throw error
+                }
+                sleepTask = nil
             }
             if cancelled { throw CaptureError.cancelled }
             cleanupPanelsAndMonitor()
@@ -108,15 +134,113 @@ public final class DelayedCaptureCoordinator {
         }
     }
 
+    @discardableResult
+    func handleEscapeKeyEvent() -> Bool {
+        guard isCountdownActive, !cancelled else { return false }
+        cancel()
+        return true
+    }
+
     public func cancel() {
         cancelled = true
         cleanupPanelsAndMonitor()
     }
 
+    private func installEscapeMonitors() {
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == UInt16(kVK_Escape), self?.handleEscapeKeyEvent() == true {
+                return nil
+            }
+            return event
+        }
+
+        var spec = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        var handlerRef: EventHandlerRef?
+        let installStatus = InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, event, ctx in
+                guard let ctx, let event else { return OSStatus(eventNotHandledErr) }
+                var hotKeyID = EventHotKeyID()
+                let paramStatus = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hotKeyID
+                )
+                guard paramStatus == noErr,
+                      hotKeyID.signature == DelayedCaptureCoordinator.escapeHotKeySignature,
+                      hotKeyID.id == DelayedCaptureCoordinator.escapeHotKeyID else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                let owner = Unmanaged<DelayedCaptureCoordinator>.fromOpaque(ctx).takeUnretainedValue()
+                Task { @MainActor [weak owner] in
+                    _ = owner?.handleEscapeKeyEvent()
+                }
+                return noErr
+            },
+            1,
+            &spec,
+            Unmanaged.passUnretained(self).toOpaque(),
+            &handlerRef
+        )
+
+        var hotKeyRef: EventHotKeyRef?
+        let regStatus: OSStatus
+        if installStatus == noErr {
+            let id = EventHotKeyID(signature: Self.escapeHotKeySignature, id: Self.escapeHotKeyID)
+            regStatus = RegisterEventHotKey(
+                UInt32(kVK_Escape),
+                0,
+                id,
+                GetApplicationEventTarget(),
+                0,
+                &hotKeyRef
+            )
+        } else {
+            regStatus = installStatus
+        }
+
+        if installStatus == noErr, regStatus == noErr, let hotKeyRef {
+            escapeEventHandler = handlerRef
+            escapeHotKeyRef = hotKeyRef
+        } else {
+            if let handlerRef {
+                RemoveEventHandler(handlerRef)
+            }
+            globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard event.keyCode == UInt16(kVK_Escape) else { return }
+                Task { @MainActor [weak self] in
+                    _ = self?.handleEscapeKeyEvent()
+                }
+            }
+        }
+    }
+
     private func cleanupPanelsAndMonitor() {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
+        isCountdownActive = false
+        sleepTask?.cancel()
+        sleepTask = nil
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
+        }
+        if let globalKeyMonitor {
+            NSEvent.removeMonitor(globalKeyMonitor)
+            self.globalKeyMonitor = nil
+        }
+        if let escapeHotKeyRef {
+            UnregisterEventHotKey(escapeHotKeyRef)
+            self.escapeHotKeyRef = nil
+        }
+        if let escapeEventHandler {
+            RemoveEventHandler(escapeEventHandler)
+            self.escapeEventHandler = nil
         }
         panel?.close()
         panel = nil
