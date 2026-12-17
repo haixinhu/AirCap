@@ -365,7 +365,7 @@ public enum TranslationTerminology {
                 uiScore += 2
             }
 
-            if !protectedSpans(in: block).isEmpty {
+            if hasStrongCodeSpan(in: block) {
                 uiScore += 2
             }
 
@@ -427,6 +427,22 @@ public enum TranslationTerminology {
         }
     }
 
+    public static func isEntirelyProtected(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let spans = protectedSpans(in: trimmed)
+        guard !spans.isEmpty else { return false }
+        var coveredScalars = 0
+        for span in spans {
+            coveredScalars += trimmed[span].unicodeScalars.count
+        }
+        let significantScalars = trimmed.unicodeScalars.filter { scalar in
+            !scalar.properties.isWhitespace
+                && !CharacterSet.punctuationCharacters.contains(scalar)
+        }.count
+        return significantScalars > 0 && coveredScalars >= significantScalars
+    }
+
     public static func protectedSpans(in text: String) -> [Range<String.Index>] {
         guard !text.isEmpty else { return [] }
         var candidates: [Range<String.Index>] = []
@@ -444,8 +460,30 @@ public enum TranslationTerminology {
             let rawRange = trimBoundaryPunctuation(in: text, range: start..<idx)
             guard rawRange.lowerBound < rawRange.upperBound else { continue }
             let token = String(text[rawRange])
-            if shouldProtectToken(token) {
+            if !token.unicodeScalars.contains(where: PixelColorSampler.isHanScalar) && shouldProtectToken(token) {
                 candidates.append(rawRange)
+                continue
+            }
+            // Also extract embedded non-Han tokens when CJK text directly touches code/shortcuts without spaces
+            if token.unicodeScalars.contains(where: PixelColorSampler.isHanScalar) {
+                var subCursor = rawRange.lowerBound
+                while subCursor < rawRange.upperBound {
+                    while subCursor < rawRange.upperBound,
+                          isCJKOrCJKPunctuation(text[subCursor]) {
+                        subCursor = text.index(after: subCursor)
+                    }
+                    guard subCursor < rawRange.upperBound else { break }
+                    let subStart = subCursor
+                    while subCursor < rawRange.upperBound,
+                          !isCJKOrCJKPunctuation(text[subCursor]) {
+                        subCursor = text.index(after: subCursor)
+                    }
+                    let subTrimmed = trimBoundaryPunctuation(in: text, range: subStart..<subCursor)
+                    if subTrimmed.lowerBound < subTrimmed.upperBound,
+                       shouldProtectToken(String(text[subTrimmed])) {
+                        candidates.append(subTrimmed)
+                    }
+                }
             }
         }
 
@@ -458,6 +496,39 @@ public enum TranslationTerminology {
             }
         }
         return merged
+    }
+
+    private static func isCJKOrCJKPunctuation(_ ch: Character) -> Bool {
+        guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else {
+            return ch.unicodeScalars.contains(where: PixelColorSampler.isHanScalar)
+        }
+        if PixelColorSampler.isHanScalar(scalar) {
+            return true
+        }
+        return "，。！？；：、（）《》「」『』【】“”‘’`".unicodeScalars.contains(scalar)
+    }
+
+    private static func hasStrongCodeSpan(in text: String) -> Bool {
+        for span in protectedSpans(in: text) {
+            let token = String(text[span])
+            let lower = token.lowercased()
+            if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+                continue
+            }
+            if isConsumerBrandCamelCase(lower) {
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
+    private static func isConsumerBrandCamelCase(_ lower: String) -> Bool {
+        let brands: Set<String> = [
+            "youtube", "iphone", "ipad", "ipados", "imac", "airpods", "linkedin",
+            "whatsapp", "tiktok", "paypal", "ebay", "mastercard", "wordle", "fedex"
+        ]
+        return brands.contains(lower)
     }
 
     public static func attributedSourceForTranslation(
@@ -604,8 +675,10 @@ public enum TranslationTerminology {
             return true
         }
 
-        // Keyboard shortcuts containing macOS modifier glyphs
-        if token.unicodeScalars.contains(where: { "⌘⌥⌃⇧⎋⏎⌫⇥".unicodeScalars.contains($0) }) {
+        // Keyboard shortcuts containing macOS modifier glyphs (must not swallow surrounding CJK prose)
+        if token.count <= 10,
+           !token.unicodeScalars.contains(where: PixelColorSampler.isHanScalar),
+           token.unicodeScalars.contains(where: { "⌘⌥⌃⇧⎋⏎⌫⇥".unicodeScalars.contains($0) }) {
             return true
         }
 
@@ -669,9 +742,12 @@ public enum TranslationTerminology {
                 if knownExtensions.contains(ext) {
                     return true
                 }
-                // Dotted code identifier (e.g. CaptureStore.shared, NSColor.white)
+                // Dotted code identifier (e.g. CaptureStore.shared, NSColor.white, a.b.c)
+                // Reject single-letter abbreviations like U.S.A or e.g.
                 let firstPart = String(parts[0])
-                if hasInternalCaseTransition(firstPart) || token.contains("()") || parts.count >= 3 {
+                let isSingleLetterAbbreviation = parts.allSatisfy { $0.count == 1 }
+                if !isSingleLetterAbbreviation
+                    && (hasInternalCaseTransition(firstPart) || token.contains("()") || parts.count >= 3) {
                     return true
                 }
             }
@@ -684,9 +760,10 @@ public enum TranslationTerminology {
             }
         }
 
-        // camelCase or PascalCase multi-hump identifiers (RenderLayerMask, camelCase, macOS stays protected too if desired? No, let's check!)
+        // camelCase or PascalCase identifiers (RenderLayerMask, camelCase, iOS, iPad, tvOS, gRPC)
         if token.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "(" || $0 == ")" || $0 == ":") }) {
-            if hasInternalCaseTransition(token) && token.count >= 5 {
+            let startsLower = token.unicodeScalars.first.map { (0x0061...0x007A).contains($0.value) } ?? false
+            if hasInternalCaseTransition(token) && (token.count >= 5 || (startsLower && token.count >= 3)) {
                 return true
             }
         }
@@ -719,8 +796,8 @@ public enum TranslationTerminology {
         var lower = range.lowerBound
         var upper = range.upperBound
 
-        let leadingTrim: Set<Character> = ["(", "[", "{", "\"", "'", "“", "‘", "（", "「", "『", "《", "【", ","]
-        let trailingTrim: Set<Character> = [",", ";", ":", "!", "?", "\"", "'", "”", "’", "，", "。", "！", "？", "；", "：", "）", "」", "』", "》", "】", "]", "}"]
+        let leadingTrim: Set<Character> = ["(", "[", "{", "\"", "'", "`", "“", "‘", "（", "「", "『", "《", "【", ","]
+        let trailingTrim: Set<Character> = [",", ";", ":", "!", "?", "\"", "'", "`", "”", "’", "，", "。", "！", "？", "；", "：", "）", "」", "』", "》", "】", "]", "}"]
 
         while lower < upper, leadingTrim.contains(text[lower]) {
             lower = text.index(after: lower)
@@ -782,11 +859,18 @@ public enum TranslationTerminology {
     }
 
     private static func wordBoundaryContains(_ haystack: String, keyword: String) -> Bool {
-        guard let range = haystack.range(of: keyword) else { return false }
-        let beforeOK = range.lowerBound == haystack.startIndex
-            || !haystack[haystack.index(before: range.lowerBound)].isLetter
-        let afterOK = range.upperBound == haystack.endIndex
-            || !haystack[range.upperBound].isLetter
-        return beforeOK && afterOK
+        var searchStart = haystack.startIndex
+        while searchStart < haystack.endIndex,
+              let range = haystack.range(of: keyword, range: searchStart..<haystack.endIndex) {
+            let beforeOK = range.lowerBound == haystack.startIndex
+                || !haystack[haystack.index(before: range.lowerBound)].isLetter
+            let afterOK = range.upperBound == haystack.endIndex
+                || !haystack[range.upperBound].isLetter
+            if beforeOK && afterOK {
+                return true
+            }
+            searchStart = haystack.index(after: range.lowerBound)
+        }
+        return false
     }
 }

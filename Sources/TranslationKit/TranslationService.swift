@@ -178,6 +178,7 @@ public enum TranslationService {
     @TaskLocal internal static var testTranslatorOverride: (@Sendable ([String], Locale.Language, Locale.Language) async throws -> [String])? = nil
     @TaskLocal internal static var languageAvailabilityOverride: (@Sendable (Locale.Language, Locale.Language) async -> (strategy: TranslationSession.Strategy?, status: LanguageAvailability.Status))? = nil
     @TaskLocal internal static var translationTimeoutOverride: Duration? = nil
+    @TaskLocal internal static var enableTerminologyWithTestOverride: Bool = false
 
     public static var cacheEntryCount: Int { translationCache.count }
     public static var cacheGeneration: UInt64 { translationCache.generation }
@@ -209,8 +210,8 @@ public enum TranslationService {
 
         let dstIsEn = dst == enUS
         let targetIsChinese = !dstIsEn
-        let isRealSession = testTranslatorOverride == nil
-        let domain: TranslationDomain = isRealSession
+        let applyTerminology = testTranslatorOverride == nil || enableTerminologyWithTestOverride
+        let domain: TranslationDomain = applyTerminology
             ? TranslationTerminology.detectDomain(blocks: items)
             : .generalProse
 
@@ -220,7 +221,7 @@ public enum TranslationService {
         var mixedIndices: [Int] = []
 
         for (i, item) in items.enumerated() where !item.isEmpty {
-            if isRealSession,
+            if applyTerminology,
                let glossaryHit = TranslationTerminology.resolveGlossary(
                    text: item,
                    targetIsChinese: targetIsChinese,
@@ -233,27 +234,6 @@ public enum TranslationService {
             let hasHan = PixelColorSampler.containsHan(item)
             let hasLatin = PixelColorSampler.containsLatin(item)
 
-            if isRealSession,
-               let attributed = TranslationTerminology.attributedSourceForTranslation(
-                   item,
-                   targetIsChinese: targetIsChinese
-               ) {
-                let key = CacheKey(
-                    sourceID: src.minimalIdentifier,
-                    targetID: dst.minimalIdentifier,
-                    domain: domain,
-                    text: item
-                )
-                if let hit = translationCache.value(forKey: key) {
-                    outputs[i] = hit
-                    continue
-                }
-                reqs.append(RequestSpec(plainText: item, attributedText: attributed, clientID: String(reqs.count)))
-                meta.append((i, key))
-                outputs[i] = item
-                continue
-            }
-
             if hasHan && hasLatin {
                 mixedIndices.append(i)
                 continue
@@ -262,6 +242,16 @@ public enum TranslationService {
                 outputs[i] = item
                 continue
             }
+
+            if applyTerminology && TranslationTerminology.isEntirelyProtected(item) {
+                outputs[i] = item
+                continue
+            }
+
+            let attributed: AttributedString? = applyTerminology
+                ? TranslationTerminology.attributedSourceForTranslation(item, targetIsChinese: targetIsChinese)
+                : nil
+
             let key = CacheKey(
                 sourceID: src.minimalIdentifier,
                 targetID: dst.minimalIdentifier,
@@ -272,7 +262,7 @@ public enum TranslationService {
                 outputs[i] = hit
                 continue
             }
-            reqs.append(RequestSpec(plainText: item, attributedText: nil, clientID: String(reqs.count)))
+            reqs.append(RequestSpec(plainText: item, attributedText: attributed, clientID: String(reqs.count)))
             meta.append((i, key))
             outputs[i] = item
         }
@@ -291,6 +281,7 @@ public enum TranslationService {
                mixedIndices: mixedIndices,
                target: dst,
                domain: domain,
+               applyTerminology: applyTerminology,
                outputs: outputs
            ) {
             return TranslationBatchResult(
@@ -313,25 +304,42 @@ public enum TranslationService {
                     translated = try await override(reqTexts, src, dst)
                 }
                 for (offset, entry) in meta.enumerated() {
-                    let value = translated.indices.contains(offset) ? translated[offset] : entry.key.text
+                    let raw = translated.indices.contains(offset) ? translated[offset] : entry.key.text
+                    let value = applyTerminology
+                        ? TranslationTerminology.postProcess(
+                            translated: raw,
+                            source: entry.key.text,
+                            targetIsChinese: targetIsChinese,
+                            domain: domain
+                        )
+                        : raw
                     outputs[entry.index] = value
                     _ = translationCache.insert(value, forKey: entry.key, ifGeneration: startGen)
                 }
             }
             for i in mixedIndices {
-                outputs[i] = try await translateMixedText(
+                let rawMixed = try await translateMixedText(
                     items[i],
                     target: dst,
                     domain: domain,
+                    applyTerminology: applyTerminology,
                     preferHighFidelity: false,
                     override: override,
                     startGen: startGen
                 )
+                outputs[i] = applyTerminology
+                    ? TranslationTerminology.postProcess(
+                        translated: rawMixed,
+                        source: items[i],
+                        targetIsChinese: targetIsChinese,
+                        domain: domain
+                    )
+                    : rawMixed
             }
             return TranslationBatchResult(translatedTexts: outputs, status: "已完成原图分段离线翻译", elapsed: start.duration(to: .now))
         }
 
-        let selection = await resolvedStrategyAndStatus(source: src, target: dst)
+        let selection = try await resolvedStrategyAndStatus(source: src, target: dst)
         switch selection.status {
         case .installed: break
         case .supported:
@@ -368,6 +376,7 @@ public enum TranslationService {
                 items[i],
                 target: dst,
                 domain: domain,
+                applyTerminology: true,
                 preferHighFidelity: preferHighFidelity,
                 override: nil,
                 startGen: startGen
@@ -544,9 +553,11 @@ public enum TranslationService {
         mixedIndices: [Int],
         target: Locale.Language,
         domain: TranslationDomain,
+        applyTerminology: Bool,
         outputs: [String]
     ) -> [String]? {
         let dstIsEn = target == enUS
+        let targetIsChinese = !dstIsEn
         let sourceID = (dstIsEn ? zhHans : enUS).minimalIdentifier
         let targetID = target.minimalIdentifier
         var outputs = outputs
@@ -559,27 +570,56 @@ public enum TranslationService {
                       (dstIsEn && segment.containsHan) || (!dstIsEn && segment.containsLatin) else {
                     continue
                 }
+                if applyTerminology {
+                    if TranslationTerminology.isEntirelyProtected(segment.text) {
+                        continue
+                    }
+                    if let hit = TranslationTerminology.resolveGlossary(
+                        text: segment.text,
+                        targetIsChinese: targetIsChinese,
+                        domain: domain
+                    ) {
+                        translatedSegments[segmentIndex] = preserveEdgeWhitespace(original: segment.text, replacement: hit)
+                        continue
+                    }
+                }
                 let key = CacheKey(sourceID: sourceID, targetID: targetID, domain: domain, text: segment.text)
                 guard let cached = translationCache.value(forKey: key) else {
                     return nil
                 }
                 translatedSegments[segmentIndex] = cached
             }
-            outputs[index] = translatedSegments.joined()
+            let joined = translatedSegments.joined()
+            outputs[index] = applyTerminology
+                ? TranslationTerminology.postProcess(
+                    translated: joined,
+                    source: items[index],
+                    targetIsChinese: targetIsChinese,
+                    domain: domain
+                )
+                : joined
         }
         return outputs
+    }
+
+    private static func preserveEdgeWhitespace(original: String, replacement: String) -> String {
+        let leading = original.prefix(while: { $0.isWhitespace })
+        let trailing = String(original.reversed().prefix(while: { $0.isWhitespace }).reversed())
+        return "\(leading)\(replacement)\(trailing)"
     }
 
     private static func translateMixedText(
         _ text: String,
         target: Locale.Language,
         domain: TranslationDomain,
+        applyTerminology: Bool,
         preferHighFidelity: Bool,
         override: (@Sendable ([String], Locale.Language, Locale.Language) async throws -> [String])?,
         startGen: UInt64
     ) async throws -> String {
         let segs = mixedSegments(in: text)
         let dstIsEn = target == enUS
+        let targetIsChinese = !dstIsEn
         let srcLang = dstIsEn ? zhHans : enUS
         let srcID = srcLang.minimalIdentifier
         let dstID = target.minimalIdentifier
@@ -587,11 +627,27 @@ public enum TranslationService {
         var reqs: [RequestSpec] = []
         var reqIndices: [Int] = []
         for (i, seg) in segs.enumerated() where !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && ((dstIsEn && seg.containsHan) || (!dstIsEn && seg.containsLatin)) {
+            if applyTerminology {
+                if TranslationTerminology.isEntirelyProtected(seg.text) {
+                    continue
+                }
+                if let hit = TranslationTerminology.resolveGlossary(
+                    text: seg.text,
+                    targetIsChinese: targetIsChinese,
+                    domain: domain
+                ) {
+                    outs[i] = preserveEdgeWhitespace(original: seg.text, replacement: hit)
+                    continue
+                }
+            }
             let key = CacheKey(sourceID: srcID, targetID: dstID, domain: domain, text: seg.text)
             if let hit = translationCache.value(forKey: key) {
                 outs[i] = hit
             } else {
-                reqs.append(RequestSpec(plainText: seg.text, attributedText: nil, clientID: String(reqs.count)))
+                let attributed: AttributedString? = applyTerminology
+                    ? TranslationTerminology.attributedSourceForTranslation(seg.text, targetIsChinese: targetIsChinese)
+                    : nil
+                reqs.append(RequestSpec(plainText: seg.text, attributedText: attributed, clientID: String(reqs.count)))
                 reqIndices.append(i)
             }
         }
@@ -668,13 +724,28 @@ public enum TranslationService {
         return TranslationSession(installedSource: source, target: target)
     }
 
-    private static func isTransientXPCInterruption(_ error: Error) -> Bool {
+    internal static func isTransientXPCInterruption(_ error: Error, depth: Int = 0) -> Bool {
+        guard depth < 6 else { return false }
         let nsError = error as NSError
         if nsError.domain == NSCocoaErrorDomain && (nsError.code == 4097 || nsError.code == 4099) {
             return true
         }
         let desc = nsError.localizedDescription.lowercased()
-        return desc.contains("interrupted") || desc.contains("connection to translationd")
+        if desc.contains("interrupted")
+            || desc.contains("connection to translationd")
+            || desc.contains("connection invalidated") {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error,
+           isTransientXPCInterruption(underlying, depth: depth + 1) {
+            return true
+        }
+        if let multiple = nsError.userInfo[NSMultipleUnderlyingErrorsKey] as? [Error] {
+            for child in multiple where isTransientXPCInterruption(child, depth: depth + 1) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func executeTranslations(
@@ -703,33 +774,108 @@ public enum TranslationService {
         }
     }
 
-    private static func withTranslationTimeout<T: Sendable>(
-        _ timeout: Duration,
-        operation: @escaping @Sendable () async throws -> T
-    ) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask {
-                try await operation()
+    private final class TimeoutRaceState<T: Sendable>: @unchecked Sendable {
+        struct Inner {
+            var continuation: CheckedContinuation<T, Error>?
+            var pendingResult: Result<T, Error>?
+            var finished = false
+            var workerTask: Task<Void, Never>?
+            var timerTask: Task<Void, Never>?
+        }
+
+        private let lock = OSAllocatedUnfairLock(initialState: Inner())
+
+        func install(
+            continuation: CheckedContinuation<T, Error>,
+            workerTask: Task<Void, Never>,
+            timerTask: Task<Void, Never>
+        ) {
+            let earlyResult = lock.withLock { state -> Result<T, Error>? in
+                if state.finished {
+                    let resolved = state.pendingResult ?? .failure(CancellationError())
+                    state.pendingResult = nil
+                    return resolved
+                }
+                state.continuation = continuation
+                state.workerTask = workerTask
+                state.timerTask = timerTask
+                return nil
             }
-            group.addTask {
-                try await Task.sleep(for: timeout)
-                throw TranslationServiceError.timedOut
+            if let earlyResult {
+                workerTask.cancel()
+                timerTask.cancel()
+                continuation.resume(with: earlyResult)
             }
-            defer { group.cancelAll() }
-            guard let result = try await group.next() else {
-                throw CancellationError()
+        }
+
+        func finish(with result: Result<T, Error>) {
+            let payload = lock.withLock { state -> (CheckedContinuation<T, Error>?, Task<Void, Never>?, Task<Void, Never>?) in
+                guard !state.finished else { return (nil, nil, nil) }
+                state.finished = true
+                guard let cont = state.continuation else {
+                    state.pendingResult = result
+                    return (nil, nil, nil)
+                }
+                let worker = state.workerTask
+                let timer = state.timerTask
+                state.continuation = nil
+                state.workerTask = nil
+                state.timerTask = nil
+                return (cont, worker, timer)
             }
-            return result
+            payload.1?.cancel()
+            payload.2?.cancel()
+            payload.0?.resume(with: result)
         }
     }
 
-    private static func resolvedStrategyAndStatus(source: Locale.Language, target: Locale.Language) async -> (strategy: TranslationSession.Strategy?, status: LanguageAvailability.Status) {
+    /// True non-blocking timeout race: even if an underlying Apple XPC call (`translationd`)
+    /// ignores Swift cooperative cancellation and hangs indefinitely, the caller resumes
+    /// immediately with `TranslationServiceError.timedOut` (or `CancellationError`).
+    internal static func withTranslationTimeout<T: Sendable>(
+        _ timeout: Duration,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let race = TimeoutRaceState<T>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let worker = Task.detached(priority: .userInitiated) {
+                    do {
+                        let value = try await operation()
+                        race.finish(with: .success(value))
+                    } catch {
+                        race.finish(with: .failure(error))
+                    }
+                }
+                let timer = Task.detached(priority: .userInitiated) {
+                    do {
+                        try await Task.sleep(for: timeout)
+                        race.finish(with: .failure(TranslationServiceError.timedOut))
+                    } catch {
+                        // Cancelled because worker completed or parent task cancelled
+                    }
+                }
+                race.install(continuation: continuation, workerTask: worker, timerTask: timer)
+                if Task.isCancelled {
+                    race.finish(with: .failure(CancellationError()))
+                }
+            }
+        } onCancel: {
+            race.finish(with: .failure(CancellationError()))
+        }
+    }
+
+    private static func resolvedStrategyAndStatus(source: Locale.Language, target: Locale.Language) async throws -> (strategy: TranslationSession.Strategy?, status: LanguageAvailability.Status) {
         if let languageAvailabilityOverride {
             return await languageAvailabilityOverride(source, target)
         }
-        if await LanguageAvailability(preferredStrategy: .highFidelity).status(from: source, to: target) == .installed {
-            return (.highFidelity, .installed)
+        let timeout = translationTimeoutOverride ?? .seconds(10)
+        let probe: (preferHighFidelity: Bool, status: LanguageAvailability.Status) = try await withTranslationTimeout(timeout) {
+            if await LanguageAvailability(preferredStrategy: .highFidelity).status(from: source, to: target) == .installed {
+                return (true, .installed)
+            }
+            return (false, await LanguageAvailability().status(from: source, to: target))
         }
-        return (nil, await LanguageAvailability().status(from: source, to: target))
+        return (probe.preferHighFidelity ? .highFidelity : nil, probe.status)
     }
 }

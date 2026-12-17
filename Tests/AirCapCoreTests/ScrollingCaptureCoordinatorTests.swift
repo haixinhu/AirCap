@@ -258,4 +258,26 @@ struct ScrollingCaptureCoordinatorTests {
         #expect(errStats.bufferedCount == 0)
         #expect(errStats.pushedCount == errStats.poppedCount + errStats.droppedCount + UInt64(errStats.bufferedCount))
     }
+
+    @Test
+    func parentTaskCancellationCancelsScrollingCaptureAndTearsDownStream() async throws {
+        let engine = MockScrollingFrameStreamEngine(scale: 1.0, pixelWidth: 360, pixelHeight: 440)
+        let coordinator = ScrollingCaptureCoordinator(streamEngine: engine, showsOverlayUI: false)
+        let hotKeys = HotKeyManager()
+
+        let task = Task {
+            try await coordinator.capture(target: makeTarget(), hotKeyManager: hotKeys)
+        }
+        try await waitUntil { engine.currentRing != nil }
+        task.cancel()
+
+        do {
+            _ = try await task.value
+            Issue.record("Expected CaptureError.cancelled when parent task cancelled")
+        } catch let error as CaptureError {
+            #expect(error == .cancelled)
+        }
+        try await waitUntil { !engine.stopDiscardFlags.isEmpty }
+        #expect(engine.stopDiscardFlags == [true])
+    }
 }

@@ -174,6 +174,7 @@ final class CaptureSessionController {
     private var globalEscapeMonitor: Any?
     private var escapeHotKeyRef: EventHotKeyRef?
     private var escapeEventHandler: EventHandlerRef?
+    private var keyWindowObservers: [NSObjectProtocol] = []
     private var useRGBColorFormat = false
     private var baseWindowIgnoreShadows = true
     private var quickCont: CheckedContinuation<QuickRegionResult, Error>?
@@ -198,6 +199,11 @@ final class CaptureSessionController {
             || globalEscapeMonitor != nil
             || escapeHotKeyRef != nil
             || escapeEventHandler != nil
+            || !keyWindowObservers.isEmpty
+    }
+
+    var hasActiveGlobalEscapeHotKeyForTesting: Bool {
+        escapeHotKeyRef != nil || globalEscapeMonitor != nil
     }
 
     isolated deinit {
@@ -212,6 +218,9 @@ final class CaptureSessionController {
 
     func captureInteractiveSession() async throws -> InteractiveCaptureOutcome {
         try ensureIdle()
+        guard !Self.isRunningUnderAutomatedTests else {
+            throw CaptureError.cancelled
+        }
         async let s = CaptureService.captureAllDisplays()
         async let w = CaptureService.availableWindows()
         (snapshots, windows) = try await (s, w)
@@ -229,6 +238,9 @@ final class CaptureSessionController {
 
     func captureQuickRegion() async throws -> QuickRegionResult {
         try ensureIdle()
+        guard !Self.isRunningUnderAutomatedTests else {
+            throw CaptureError.cancelled
+        }
         snapshots = try await CaptureService.captureAllDisplays()
         windows = []
         return try await withTaskCancellationHandler {
@@ -247,6 +259,9 @@ final class CaptureSessionController {
         translator: @escaping @MainActor (CGImage) async throws -> QuickTranslateOverlayResult
     ) async throws -> QuickTranslateOutcome {
         try ensureIdle()
+        guard !Self.isRunningUnderAutomatedTests else {
+            throw CaptureError.cancelled
+        }
         snapshots = try await CaptureService.captureAllDisplays()
         windows = []
         quickTranslateHandler = translator
@@ -264,6 +279,9 @@ final class CaptureSessionController {
 
     func captureWindowSelection(ignoreShadows: Bool = true) async throws -> CapturedImage {
         try ensureIdle()
+        guard !Self.isRunningUnderAutomatedTests else {
+            throw CaptureError.cancelled
+        }
         baseWindowIgnoreShadows = ignoreShadows
         async let s = CaptureService.captureAllDisplays()
         async let w = CaptureService.availableWindows()
@@ -282,6 +300,9 @@ final class CaptureSessionController {
 
     func captureScrollingRegion() async throws -> ScrollingCaptureTarget {
         try ensureIdle()
+        guard !Self.isRunningUnderAutomatedTests else {
+            throw CaptureError.cancelled
+        }
         snapshots = try await CaptureService.captureAllDisplays()
         windows = []
         return try await withTaskCancellationHandler {
@@ -298,6 +319,9 @@ final class CaptureSessionController {
 
     func captureDelayedTarget(seconds: Int) async throws -> DelayedCaptureTarget {
         try ensureIdle()
+        guard !Self.isRunningUnderAutomatedTests else {
+            throw CaptureError.cancelled
+        }
         async let s = CaptureService.captureAllDisplays()
         async let w = CaptureService.availableWindows()
         (snapshots, windows) = try await (s, w)
@@ -515,6 +539,7 @@ final class CaptureSessionController {
             view.onCompleteOutcome = { [weak self] in self?.resumeInteractive(.success($0)) }
             view.onWindowSelect = { [weak self] in if let win = self?.hoveredWindow { self?.finishWindow(win) } }
             view.onCancel = { [weak self] in self?.cancel() }
+            view.onTextInputFocusChanged = { [weak self] in self?.syncGlobalEscapeHotKeySuspension() }
             let panel = CapturePanel(screen: scr, contentView: view)
             panel.onCancel = { [weak self] in self?.cancel() }
             panels.append(panel)
@@ -546,6 +571,9 @@ final class CaptureSessionController {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             if event.keyCode == UInt16(kVK_Escape) {
+                if self.activeAnnotatingView?.hasActiveMarkedText == true {
+                    return event
+                }
                 if self.handleEscapeKeyEvent() {
                     return nil
                 }
@@ -588,6 +616,44 @@ final class CaptureSessionController {
             return delta.map { d in self.areaViews.contains { $0.nudgeSelection(dx: d.x, dy: d.y) } } == true ? nil : event
         }
 
+        let nc = NotificationCenter.default
+        let becameKey = nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncGlobalEscapeHotKeySuspension()
+            }
+        }
+        let resignedKey = nc.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncGlobalEscapeHotKeySuspension()
+            }
+        }
+        keyWindowObservers = [becameKey, resignedKey]
+        syncGlobalEscapeHotKeySuspension()
+    }
+
+    func syncGlobalEscapeHotKeySuspension(assumeKeyWindowForTesting: Bool = false) {
+        guard keyMonitor != nil else {
+            removeGlobalEscapeFallback()
+            return
+        }
+        let isEditingTextInKeyPanel: Bool
+        if let active = activeAnnotatingView,
+           active.isInlineTextActive || active.isEditingHexField {
+            isEditingTextInKeyPanel = assumeKeyWindowForTesting || (active.window?.isKeyWindow == true)
+        } else {
+            isEditingTextInKeyPanel = false
+        }
+        if isEditingTextInKeyPanel {
+            // Yield global Esc while the capture panel is key and actively editing inline text/hex
+            // so macOS IME candidate windows consume Esc natively; local keyMonitor + NSTextField
+            // still handle Esc, and didResignKeyNotification restores global Esc if focus leaves.
+            removeGlobalEscapeFallback()
+        } else if escapeHotKeyRef == nil && globalEscapeMonitor == nil {
+            installGlobalEscapeFallback()
+        }
+    }
+
+    private func installGlobalEscapeFallback() {
         var spec = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
@@ -656,11 +722,7 @@ final class CaptureSessionController {
         }
     }
 
-    private func removeEscapeMonitors() {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
-        }
+    private func removeGlobalEscapeFallback() {
         if let globalEscapeMonitor {
             NSEvent.removeMonitor(globalEscapeMonitor)
             self.globalEscapeMonitor = nil
@@ -673,6 +735,18 @@ final class CaptureSessionController {
             RemoveEventHandler(escapeEventHandler)
             self.escapeEventHandler = nil
         }
+    }
+
+    private func removeEscapeMonitors() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        for observer in keyWindowObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        keyWindowObservers.removeAll()
+        removeGlobalEscapeFallback()
     }
 
     private func copyHoveredPixelColor() -> Bool {
@@ -912,7 +986,10 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     private let mode: Mode
     var onQuickFinish: ((NSRect) -> Void)?, onHoverSelecting: (() -> Void)?, onEnterInlineEdit: ((NSRect) -> Void)?
     var onBeginQuickTranslate: ((NSRect) -> Void)?, onFinishQuickTranslate: ((QuickTranslateOutcome) -> Void)?
-    var onCompleteOutcome: ((InteractiveCaptureOutcome) -> Void)?, onWindowSelect: (() -> Void)?, onCancel: (() -> Void)?
+    var onCompleteOutcome: ((InteractiveCaptureOutcome) -> Void)?
+    var onWindowSelect: (() -> Void)?
+    var onCancel: (() -> Void)?
+    var onTextInputFocusChanged: (() -> Void)?
     var hoveredWindowRect: NSRect?
     private var isQuickTranslating = false
     private var quickTranslateCaptured: CapturedImage?
@@ -1000,6 +1077,7 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     )
 
     var isInlineTextActive: Bool { textSession.isActive }
+    var hasActiveMarkedText: Bool { textSession.hasMarkedText }
     var isEditingHexField: Bool { editor?.isEditingHexField == true }
     convenience init(snapshot: DisplaySnapshot, mode: Mode) {
         self.init(
@@ -1484,7 +1562,7 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     }
 
     func handleQuickTranslateKeyDown(event: NSEvent) -> Bool {
-        guard isQuickTranslating else { return false }
+        guard isQuickTranslating, quickTranslatePillModel.phase == .ready else { return false }
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if mods.contains(.command),
            let chars = event.charactersIgnoringModifiers?.lowercased(),
@@ -1648,9 +1726,24 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
             .sink { [weak self] in
                 guard let self else { return }
                 if self.editor?.isTranslationActive != true { self.hoveredTranslationBlockID = nil }
-                self.textSession.syncLifecycle(); self.syncLiveTextOverlay(); self.window?.invalidateCursorRects(for: self); self.invalidateAnnotationOverlay()
-                if let sel = self.selection { DispatchQueue.main.async { [weak self] in self?.layoutToolbar(for: sel, recomputeSize: true) } }
+                self.textSession.syncLifecycle()
+                self.syncLiveTextOverlay()
+                self.window?.invalidateCursorRects(for: self)
+                self.invalidateAnnotationOverlay()
+                if let sel = self.selection {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.layoutToolbar(for: sel, recomputeSize: true)
+                    }
+                }
             }.store(in: &cancellables)
+        Publishers.Merge(
+            store.$isEditingInlineText.removeDuplicates().map { _ in () },
+            store.$isEditingHexField.removeDuplicates().map { _ in () }
+        )
+        .sink { [weak self] in
+            self?.onTextInputFocusChanged?()
+        }
+        .store(in: &cancellables)
     }
 
     func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect { CGRect(x: 0, y: 0, width: 1, height: 1) }

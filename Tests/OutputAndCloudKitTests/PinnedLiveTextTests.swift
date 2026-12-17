@@ -1053,3 +1053,119 @@ func retinaCompositeRenderingPreservesLogicalTypographyScale() throws {
     }
     #expect(inkCount > 100)
 }
+
+@Test @MainActor
+func surfaceSamplerDetectsRenderedBoldVsRegularTypographyAndPreservesSemiboldInLayout() async throws {
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let width = 560
+    let height = 240
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+    // Draw real macOS CoreText regular text on top half (CG Y-up y=155..195 -> top-down y=45..85)
+    // and bold text on bottom half (CG Y-up y=55..95 -> top-down y=145..185) at identical 28px size
+    let regularAttr = NSAttributedString(
+        string: "Workspace Settings",
+        attributes: [
+            .font: NSFont.systemFont(ofSize: 28, weight: .regular),
+            .foregroundColor: NSColor(srgbRed: 0.12, green: 0.12, blue: 0.14, alpha: 1)
+        ]
+    )
+    let boldAttr = NSAttributedString(
+        string: "Workspace Settings",
+        attributes: [
+            .font: NSFont.systemFont(ofSize: 28, weight: .bold),
+            .foregroundColor: NSColor(srgbRed: 0.12, green: 0.12, blue: 0.14, alpha: 1)
+        ]
+    )
+    let regLine = CTLineCreateWithAttributedString(regularAttr)
+    ctx.textPosition = CGPoint(x: 40, y: 162)
+    CTLineDraw(regLine, ctx)
+
+    let boldLine = CTLineCreateWithAttributedString(boldAttr)
+    ctx.textPosition = CGPoint(x: 40, y: 62)
+    CTLineDraw(boldLine, ctx)
+
+    let img = try #require(ctx.makeImage())
+    let regularNorm = CGRect(x: 34.0 / Double(width), y: 42.0 / Double(height), width: 320.0 / Double(width), height: 42.0 / Double(height))
+    let boldNorm = CGRect(x: 34.0 / Double(width), y: 142.0 / Double(height), width: 320.0 / Double(width), height: 42.0 / Double(height))
+
+    let profiles = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: img, rects: [regularNorm, boldNorm])
+    #expect(profiles.count == 2)
+    #expect(!profiles[0].isBoldSource)
+    #expect(profiles[1].isBoldSource)
+
+    // Verify layout engine preserves bold weight for body-sized bold source and distinguishes cache keys
+    TranslationOverlayRenderer.clearLayoutCache()
+    let regularBlock = TranslatedTextBlock(
+        id: UUID(),
+        sourceText: "Workspace Settings",
+        translatedText: "工作区设置",
+        normalizedRect: regularNorm,
+        lineCount: 1,
+        backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1,
+        isDarkBackground: false,
+        isBoldSource: profiles[0].isBoldSource,
+        role: .body,
+        tightInkRectNormalized: profiles[0].tightInkRectNormalized
+    )
+    let boldBlock = TranslatedTextBlock(
+        id: UUID(),
+        sourceText: "Workspace Settings",
+        translatedText: "工作区设置",
+        normalizedRect: boldNorm,
+        lineCount: 1,
+        backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1,
+        isDarkBackground: false,
+        isBoldSource: profiles[1].isBoldSource,
+        role: .body,
+        tightInkRectNormalized: profiles[1].tightInkRectNormalized
+    )
+    let items = TranslationOverlayRenderer.layoutBlocks([regularBlock, boldBlock], in: NSRect(x: 0, y: 0, width: 280, height: 120))
+    #expect(items.count == 2)
+    let regWeight = NSFontManager.shared.weight(of: items[0].font)
+    let boldWeight = NSFontManager.shared.weight(of: items[1].font)
+    #expect(boldWeight > regWeight)
+}
+
+@Test
+func tightInkBoundsIncludeMutedSecondarySuffixSoOriginalPixelsAreNeverLeftGhosting() async throws {
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let width = 320
+    let height = 100
+    let ctx = try #require(CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+    // Left primary text in pure black (#000000, peakDist = 3.0) at x=30..120
+    ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
+    ctx.fill(CGRect(x: 30, y: 40, width: 90, height: 20))
+    // Right secondary muted suffix in #B0B0B0 (RGB L1 dist = 0.92? Wait: #C4C4C4 has L1 dist = 0.69 < 0.84!) at x=150..230
+    ctx.setFillColor(CGColor(srgbRed: 0.77, green: 0.77, blue: 0.77, alpha: 1))
+    ctx.fill(CGRect(x: 150, y: 40, width: 80, height: 20))
+
+    let img = try #require(ctx.makeImage())
+    let rect = CGRect(x: 24.0 / Double(width), y: 34.0 / Double(height), width: 216.0 / Double(width), height: 32.0 / Double(height))
+    let profiles = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: img, rects: [rect])
+    let tight = try #require(profiles.first?.tightInkRectNormalized)
+    // Tight ink rect MUST enclose both the black primary text AND the muted #C4C4C4 suffix up to x=230
+    #expect(tight.minX <= 32.0 / Double(width))
+    #expect(tight.maxX >= 226.0 / Double(width))
+}

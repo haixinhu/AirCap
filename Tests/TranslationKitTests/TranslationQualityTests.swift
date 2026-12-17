@@ -265,4 +265,116 @@ struct TranslationQualityTests {
             }
         }
     }
+
+    @Test
+    func translationServiceTimeoutUnblocksImmediatelyOnNonCancellableXPCHang() async throws {
+        let leaked = UncheckedContinuationBox()
+        defer { leaked.release() }
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        do {
+            _ = try await TranslationService.withTranslationTimeout(.milliseconds(70)) {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
+                    leaked.store(cont)
+                }
+            }
+            Issue.record("Expected TranslationServiceError.timedOut on non-cancellable hang")
+        } catch let error as TranslationServiceError {
+            if case .timedOut = error {
+                let elapsed = start.duration(to: clock.now)
+                #expect(elapsed < .seconds(2))
+            } else {
+                Issue.record("Expected .timedOut, got \(error)")
+            }
+        }
+    }
+
+    @Test
+    func transientXPCDetectionUnwrapsNestedUnderlyingCocoaErrors() {
+        let innerXPC = NSError(domain: NSCocoaErrorDomain, code: 4097, userInfo: nil)
+        let wrapped = NSError(
+            domain: "com.apple.Translation.Error",
+            code: 12,
+            userInfo: [NSUnderlyingErrorKey: innerXPC]
+        )
+        #expect(TranslationService.isTransientXPCInterruption(wrapped))
+
+        let nonTransient = NSError(
+            domain: "com.apple.Translation.Error",
+            code: 99,
+            userInfo: [NSLocalizedDescriptionKey: "Language pack missing"]
+        )
+        #expect(!TranslationService.isTransientXPCInterruption(nonTransient))
+    }
+
+    @Test
+    func protectedSpansAndDomainDetectionHandleBackticksCJKAdjacencyShortBrandsAndAbbreviations() async throws {
+        // Backticks, CJK-adjacent tokens, and short brand identifiers
+        let backtickSentence = "Modify `AnnotationRenderer.swift` for iOS and gRPC support."
+        let backtickExtracted = TranslationTerminology.protectedSpans(in: backtickSentence).map { String(backtickSentence[$0]) }
+        #expect(backtickExtracted.contains("AnnotationRenderer.swift"))
+        #expect(backtickExtracted.contains("iOS"))
+        #expect(backtickExtracted.contains("gRPC"))
+
+        let cjkAdjacent = "修改CaptureStore.shared并运行--disable-sandbox后按⌘C完成"
+        let cjkExtracted = TranslationTerminology.protectedSpans(in: cjkAdjacent).map { String(cjkAdjacent[$0]) }
+        #expect(cjkExtracted.contains("CaptureStore.shared"))
+        #expect(cjkExtracted.contains("--disable-sandbox"))
+        #expect(cjkExtracted.contains("⌘C"))
+
+        // Single-letter abbreviations like U.S.A. must NOT be protected as code identifiers
+        let usaSentence = "Manufactured in the U.S.A. for everyday use."
+        let usaExtracted = TranslationTerminology.protectedSpans(in: usaSentence).map { String(usaSentence[$0]) }
+        #expect(!usaExtracted.contains("U.S.A"))
+
+        // Generic consumer URLs / YouTube / iPhone prose must NOT flip domain to .softwareUI
+        let consumerProse = [
+            "Watch our vacation vlog on YouTube at https://example.com/vlog",
+            "Shot entirely on iPhone during our trip to Kyoto."
+        ]
+        #expect(TranslationTerminology.detectDomain(blocks: consumerProse) == .generalProse)
+
+        // wordBoundaryContains finds later whole-word match even after a non-boundary prefix match
+        let reviewDoc = ["unreviewable code review checklist"]
+        #expect(TranslationTerminology.detectDomain(blocks: reviewDoc) == .softwareUI)
+
+        // Mixed-language translation with terminology enabled preserves embedded code identifiers verbatim
+        try await TranslationCacheTestMutex.shared.withLock {
+            TranslationService.clearCache()
+            defer { TranslationService.clearCache() }
+
+            let result = try await TranslationService.$enableTerminologyWithTestOverride.withValue(true) {
+                try await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
+                    texts.map { "译:\($0)" }
+                }) {
+                    try await TranslationService.translateBlocks(
+                        ["Overview", "已启用 CaptureStore.shared"],
+                        direction: .englishToChinese
+                    )
+                }
+            }
+            #expect(result.translatedTexts[0] == "概览")
+            #expect(result.translatedTexts[1] == "已启用 CaptureStore.shared")
+        }
+    }
+}
+
+private final class UncheckedContinuationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<String, Error>?
+
+    func store(_ cont: CheckedContinuation<String, Error>) {
+        lock.lock()
+        continuation = cont
+        lock.unlock()
+    }
+
+    func release() {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(throwing: CancellationError())
+    }
 }

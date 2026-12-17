@@ -371,6 +371,8 @@ public final class ScrollingCaptureCoordinator {
     private var hudModel: ScrollingHUDModel?
     private var activeTarget: ScrollingCaptureTarget?
     private var activeHotKeyManager: HotKeyManager?
+    private var fallbackLocalEscapeMonitor: Any?
+    private var fallbackGlobalEscapeMonitor: Any?
     private var startClock: ContinuousClock.Instant?
 
     public init() {
@@ -381,6 +383,10 @@ public final class ScrollingCaptureCoordinator {
     internal init(streamEngine: any ScrollingFrameStreamControlling, showsOverlayUI: Bool = true) {
         self.streamEngine = streamEngine
         self.showsOverlayUI = showsOverlayUI
+    }
+
+    isolated deinit {
+        teardownUIAndState(cancelStitcher: true)
     }
 
     static func hudFrame(forSelection selection: NSRect, hudSize: NSSize, inVisibleFrame visibleFrame: NSRect) -> NSRect {
@@ -429,15 +435,36 @@ public final class ScrollingCaptureCoordinator {
             hudPanel = panel
             panel.orderFrontRegardless()
 
-            _ = hotKeyManager.register(action: .cancelScrolling, keyCode: UInt32(kVK_Escape), modifiers: 0) { [weak self] in
+            let regStatus = hotKeyManager.register(action: .cancelScrolling, keyCode: UInt32(kVK_Escape), modifiers: 0) { [weak self] in
                 self?.cancel()
+            }
+            if regStatus != noErr {
+                fallbackLocalEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                    if event.keyCode == UInt16(kVK_Escape) {
+                        self?.cancel()
+                        return nil
+                    }
+                    return event
+                }
+                fallbackGlobalEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                    guard event.keyCode == UInt16(kVK_Escape) else { return }
+                    Task { @MainActor [weak self] in
+                        self?.cancel()
+                    }
+                }
             }
         }
 
-        return try await withCheckedThrowingContinuation { cont in
-            self.continuation = cont
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                self.continuation = cont
+                Task { @MainActor [weak self] in
+                    await self?.startStreamAndStitcher(target: target, model: model)
+                }
+            }
+        } onCancel: {
             Task { @MainActor [weak self] in
-                await self?.startStreamAndStitcher(target: target, model: model)
+                self?.cancel()
             }
         }
     }
@@ -697,6 +724,14 @@ public final class ScrollingCaptureCoordinator {
     private func teardownUIAndState(cancelStitcher: Bool) {
         activeHotKeyManager?.unregister(action: .cancelScrolling)
         activeHotKeyManager = nil
+        if let fallbackLocalEscapeMonitor {
+            NSEvent.removeMonitor(fallbackLocalEscapeMonitor)
+            self.fallbackLocalEscapeMonitor = nil
+        }
+        if let fallbackGlobalEscapeMonitor {
+            NSEvent.removeMonitor(fallbackGlobalEscapeMonitor)
+            self.fallbackGlobalEscapeMonitor = nil
+        }
         consumerTask?.cancel()
         consumerTask = nil
         if cancelStitcher {

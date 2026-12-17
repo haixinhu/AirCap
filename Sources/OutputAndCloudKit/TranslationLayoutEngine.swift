@@ -131,6 +131,8 @@ extension TranslationOverlayRenderer {
             h.combine(b.lineCount)
             h.combine(b.isDarkBackground)
             h.combine(b.isComplexBackground)
+            h.combine(b.isBoldSource)
+            h.combine(b.gradientIsHorizontal)
             h.combine(b.hasMeasuredFreeSpace)
             h.combine(b.bottomBlockedByPixelBorder)
             h.combine(b.role)
@@ -141,7 +143,10 @@ extension TranslationOverlayRenderer {
             ] {
                 h.combine(Int((v * 10_000).rounded()))
             }
-            for v in [b.backgroundRed, b.backgroundGreen, b.backgroundBlue, b.gradientEndRed] {
+            for v in [
+                b.backgroundRed, b.backgroundGreen, b.backgroundBlue,
+                b.gradientEndRed, b.gradientEndGreen, b.gradientEndBlue
+            ] {
                 h.combine(Int((v * 255).rounded()))
             }
             if let fr = b.foregroundRed, let fg = b.foregroundGreen, let fb = b.foregroundBlue {
@@ -387,8 +392,8 @@ extension TranslationOverlayRenderer {
             let baseRect = baseRects[idx]
             let naturalEmH = naturalLineHeights[idx]
             let isHeading = block.role == .heading
-                || block.isBoldSource
                 || (block.lineCount == 1 && naturalEmH >= medianBodyLineH * 1.32)
+            let isBold = isHeading || block.isBoldSource
             let isCaption = !isHeading && block.role == .caption
 
             // Harmonize sibling single-line body items in the same column whose em-heights are within 14%
@@ -405,16 +410,13 @@ extension TranslationOverlayRenderer {
             let headingOpticalScale: CGFloat = targetHasHan ? 0.86 : 0.82
 
             let rawStartSize: CGFloat
-            let weight: NSFont.Weight
+            let weight: NSFont.Weight = isBold ? .semibold : .regular
             if isHeading {
                 rawStartSize = max(10.5, min(32.0, naturalEmH * headingOpticalScale))
-                weight = .semibold
             } else if isCaption {
                 rawStartSize = max(8.5, min(18.0, naturalEmH * bodyOpticalScale * bodyScale))
-                weight = .regular
             } else {
                 rawStartSize = max(9.0, min(26.0, harmonizedBodyEmH * bodyOpticalScale * bodyScale))
-                weight = .regular
             }
             let minSize = isHeading ? max(9.5, rawStartSize * 0.72) : max(7.0, min(10.0, naturalEmH * 0.50))
 
@@ -680,12 +682,13 @@ extension TranslationOverlayRenderer {
         var font = item.font
         var tight = item.isTightlyFitted
         var spacing = item.lineSpacingFactor
+        let preservedWeight: NSFont.Weight = NSFontManager.shared.weight(of: item.font) >= 7 ? .semibold : .regular
         if !fitsCompletely(item.block.translatedText, font: font, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: spacing) && font.pointSize > 7.0 {
             var lo: CGFloat = 7.0
             var hi = font.pointSize
             for _ in 0..<6 where (hi - lo) > 0.2 {
                 let mid = (lo + hi) * 0.5
-                let cand = NSFont.systemFont(ofSize: mid, weight: .regular)
+                let cand = NSFont.systemFont(ofSize: mid, weight: preservedWeight)
                 if fitsCompletely(item.block.translatedText, font: cand, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: 0.02) {
                     font = cand
                     spacing = 0.02
@@ -695,7 +698,7 @@ extension TranslationOverlayRenderer {
                 }
             }
             if !fitsCompletely(item.block.translatedText, font: font, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: 0.02) {
-                font = NSFont.systemFont(ofSize: 7.0, weight: .regular)
+                font = NSFont.systemFont(ofSize: 7.0, weight: preservedWeight)
                 spacing = 0.02
             }
             tight = true

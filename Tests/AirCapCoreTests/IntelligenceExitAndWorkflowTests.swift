@@ -658,5 +658,135 @@ extension UIInvariantTests {
             #expect(!controller.hasActiveEscapeMonitorsForTesting)
         }
     }
+
+    @Test
+    func quickTranslateIgnoresCopyShortcutsWhileTranslatingAndCopiesOnlyWhenReady() throws {
+        let image = try makeSyntheticImage(width: 240, height: 160)
+        let qtView = AreaSelectionView(
+            snapshot: nil,
+            image: image,
+            scale: 1,
+            cgFrame: ScreenRect(x: 0, y: 0, width: 240, height: 160),
+            displayID: 0,
+            mode: .quickTranslate
+        )
+        qtView.frame = NSRect(x: 0, y: 0, width: 240, height: 160)
+        let captured = CapturedImage(image: image, scale: 1, displayID: nil, sourceName: "选区", elapsed: nil)
+        qtView.beginQuickTranslate(captured: captured, rect: NSRect(x: 20, y: 20, width: 120, height: 80))
+
+        var finishedCount = 0
+        qtView.onFinishQuickTranslate = { _ in
+            finishedCount += 1
+        }
+
+        let cmdC = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "c",
+            charactersIgnoringModifiers: "c",
+            isARepeat: false,
+            keyCode: 8
+        ))
+        let shiftCmdC = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .shift],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "C",
+            charactersIgnoringModifiers: "c",
+            isARepeat: false,
+            keyCode: 8
+        ))
+
+        // While still translating: ⌘C and ⇧⌘C MUST be ignored and must NOT dismiss/cancel translation
+        #expect(!qtView.handleQuickTranslateKeyDown(event: cmdC))
+        #expect(!qtView.handleQuickTranslateKeyDown(event: shiftCmdC))
+        #expect(finishedCount == 0)
+
+        // Once ready: ⇧⌘C succeeds and triggers copy-image transition
+        let sampleBlock = TranslatedTextBlock(
+            sourceText: "Overview",
+            translatedText: "概览",
+            normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.2),
+            lineCount: 1,
+            backgroundRed: 1,
+            backgroundGreen: 1,
+            backgroundBlue: 1,
+            isDarkBackground: false
+        )
+        qtView.applyQuickTranslateResult(QuickTranslateOverlayResult(blocks: [sampleBlock], translatedText: "概览"))
+        #expect(qtView.handleQuickTranslateKeyDown(event: shiftCmdC))
+        // Immediately pressing ⌘C during .copiedImage feedback transition must not double-fire
+        #expect(!qtView.handleQuickTranslateKeyDown(event: cmdC))
+        qtView.teardownForDealloc()
+    }
+
+    @Test
+    func captureSessionYieldsGlobalEscapeHotKeyForIMEWhileEditingTextInKeyPanel() async throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let image = try makeSyntheticImage(width: 240, height: 160)
+        let controller = CaptureSessionController()
+        let (inlineView, editor) = controller.makeInlineEditorViewForTesting(image: image, scale: 1)
+
+        let task = Task { @MainActor in
+            try await controller.runHeadlessEscapeSessionForTesting(
+                mode: .interactiveArea,
+                annotatingView: inlineView
+            )
+        }
+        for _ in 0..<40 where !controller.hasActiveSession {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(controller.hasActiveGlobalEscapeHotKeyForTesting)
+
+        // When editing hex/text in key capture panel: global Carbon Esc yields so IME handles Esc natively
+        editor.isEditingHexField = true
+        controller.syncGlobalEscapeHotKeySuspension(assumeKeyWindowForTesting: true)
+        #expect(!controller.hasActiveGlobalEscapeHotKeyForTesting)
+
+        // If focus leaves capture panel (not key): global Esc immediately restores so user can never get trapped
+        controller.syncGlobalEscapeHotKeySuspension(assumeKeyWindowForTesting: false)
+        #expect(controller.hasActiveGlobalEscapeHotKeyForTesting)
+
+        // When text/hex editing ends: global Esc stays active
+        editor.isEditingHexField = false
+        controller.syncGlobalEscapeHotKeySuspension(assumeKeyWindowForTesting: true)
+        #expect(controller.hasActiveGlobalEscapeHotKeyForTesting)
+
+        controller.cancel()
+        let outcome = try await task.value
+        #expect(outcome == "cancelled")
+        #expect(!controller.hasActiveEscapeMonitorsForTesting)
+    }
+
+    @Test
+    func automatedTestGuardBlocksLiveCaptureEntryPointsImmediately() async {
+        let controller = CaptureSessionController()
+        do {
+            _ = try await controller.captureInteractiveSession()
+            Issue.record("Expected CaptureError.cancelled in automated test harness")
+        } catch let error as CaptureError {
+            #expect(error == .cancelled)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+        do {
+            _ = try await controller.captureQuickTranslateSession { _ in
+                QuickTranslateOverlayResult(blocks: [], translatedText: "")
+            }
+            Issue.record("Expected CaptureError.cancelled in automated test harness")
+        } catch let error as CaptureError {
+            #expect(error == .cancelled)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+        #expect(!controller.hasActiveSession)
+    }
 }
 }

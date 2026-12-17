@@ -282,8 +282,11 @@ extension TranslationOverlayRenderer {
         let fgMedian = sampledInkColor(allInk: allInkColors, coreInk: coreInk)
 
         var tightInkRectNorm: CGRect?
+        var exactBoundsPx: (minX: Int, maxX: Int, minY: Int, maxY: Int)?
         if peakDist > 0.16 && fgWithDist.count >= 4 {
-            let tightThreshold = max(0.14, peakDist * 0.28)
+            // Keep tightThreshold low enough that muted/anti-aliased strokes and secondary suffixes
+            // inside the same block are always enclosed and erased (never left behind as ghost pixels).
+            let tightThreshold = min(0.24, max(0.08, peakDist * 0.10))
             var tMinX = maxX
             var tMaxX = minX
             var tMinY = maxY
@@ -327,6 +330,7 @@ extension TranslationOverlayRenderer {
                     yCursor += refineStepY
                 }
                 if exactHits >= 4 && exactMaxX > exactMinX && exactMaxY > exactMinY {
+                    exactBoundsPx = (exactMinX, exactMaxX, exactMinY, exactMaxY)
                     tightInkRectNorm = CGRect(
                         x: Double(exactMinX) / Double(width),
                         y: Double(exactMinY) / Double(height),
@@ -336,6 +340,14 @@ extension TranslationOverlayRenderer {
                 }
             }
         }
+
+        let isBoldSource = detectBoldStrokeWeight(
+            pixel: pixel,
+            bounds: exactBoundsPx,
+            bg: midBg,
+            peakDist: peakDist,
+            isComplex: isComplex
+        )
 
         let rayMinX = tightInkRectNorm.map { Int(($0.minX * w).rounded(.down)) } ?? minX
         let rayMaxX = tightInkRectNorm.map { Int(($0.maxX * w).rounded(.up)) } ?? maxX
@@ -376,7 +388,7 @@ extension TranslationOverlayRenderer {
             endR: end.r, endG: end.g, endB: end.b,
             isHorizontal: horiz, isDark: isDark, isComplex: isComplex,
             fgR: fgMedian?.r, fgG: fgMedian?.g, fgB: fgMedian?.b,
-            isBoldSource: false,
+            isBoldSource: isBoldSource,
             freeLeftNormalized: freeLeftNorm,
             freeRightNormalized: freeRightNorm,
             freeBottomNormalized: freeBottomNorm,
@@ -385,6 +397,64 @@ extension TranslationOverlayRenderer {
             sourceAlignment: sourceAlignment,
             tightInkRectNormalized: tightInkRectNorm
         )
+    }
+
+    private static func detectBoldStrokeWeight(
+        pixel: (Int, Int) -> (Double, Double, Double),
+        bounds: (minX: Int, maxX: Int, minY: Int, maxY: Int)?,
+        bg: (Double, Double, Double),
+        peakDist: Double,
+        isComplex: Bool
+    ) -> Bool {
+        guard !isComplex, peakDist >= 0.32, let b = bounds else {
+            return false
+        }
+        let tightW = b.maxX - b.minX + 1
+        let tightH = b.maxY - b.minY + 1
+        // Only estimate bold stroke width on single-line-like boxes with enough resolution
+        guard tightH >= 12, tightW >= 18, Double(tightW) / Double(tightH) >= 1.2 else {
+            return false
+        }
+        let coreThreshold = max(0.24, peakDist * 0.48)
+        let bandStartY = b.minY + (tightH * 22) / 100
+        let bandEndY = b.minY + (tightH * 78) / 100
+        let rowStep = max(1, (bandEndY - bandStartY) / 14)
+        let maxStemWidth = max(3, Int((Double(tightH) * 0.45).rounded()))
+
+        var stemRuns: [Int] = []
+        var corePixels = 0
+        var scannedPixels = 0
+        var y = bandStartY
+        while y <= bandEndY {
+            var currentRun = 0
+            for x in b.minX...b.maxX {
+                let c = pixel(x, y)
+                let dist = abs(c.0 - bg.0) + abs(c.1 - bg.1) + abs(c.2 - bg.2)
+                scannedPixels += 1
+                if dist >= coreThreshold {
+                    corePixels += 1
+                    currentRun += 1
+                } else {
+                    if currentRun >= 1 && currentRun <= maxStemWidth {
+                        stemRuns.append(currentRun)
+                    }
+                    currentRun = 0
+                }
+            }
+            if currentRun >= 1 && currentRun <= maxStemWidth {
+                stemRuns.append(currentRun)
+            }
+            y += rowStep
+        }
+        guard stemRuns.count >= 8, scannedPixels > 0 else {
+            return false
+        }
+        stemRuns.sort()
+        let medianStem = Double(stemRuns[stemRuns.count / 2])
+        let p75Stem = Double(stemRuns[(stemRuns.count * 3) / 4])
+        let strokeRatio = (medianStem * 0.65 + p75Stem * 0.35) / Double(tightH)
+        let inkDensity = Double(corePixels) / Double(scannedPixels)
+        return (strokeRatio >= 0.145 && inkDensity >= 0.22) || (strokeRatio >= 0.175 && inkDensity >= 0.16)
     }
 
     private static func raycastFreeCorridor(

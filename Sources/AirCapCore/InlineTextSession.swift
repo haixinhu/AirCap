@@ -18,6 +18,7 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
     private var lastSelectedRange: NSRange?
 
     var isActive: Bool { field != nil }
+    var hasMarkedText: Bool { (field?.currentEditor() as? NSTextView)?.hasMarkedText() == true }
 
     init(hostView: NSView, storeProvider: @escaping () -> EditorStore?, docToView: @escaping (CGPoint) -> NSPoint, containerBounds: @escaping () -> NSRect, zoomProvider: @escaping () -> Double, onNeedsDisplay: @escaping () -> Void) {
         self.hostView = hostView; self.storeProvider = storeProvider; self.docToView = docToView
