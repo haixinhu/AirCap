@@ -434,7 +434,10 @@ public enum TranslationTerminology {
         guard !spans.isEmpty else { return false }
         var coveredScalars = 0
         for span in spans {
-            coveredScalars += trimmed[span].unicodeScalars.count
+            coveredScalars += trimmed[span].unicodeScalars.filter { scalar in
+                !scalar.properties.isWhitespace
+                    && !CharacterSet.punctuationCharacters.contains(scalar)
+            }.count
         }
         let significantScalars = trimmed.unicodeScalars.filter { scalar in
             !scalar.properties.isWhitespace

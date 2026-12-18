@@ -164,6 +164,11 @@ public struct TranslationTextSegment: Sendable, Equatable {
     public let containsHan, containsLatin: Bool
 }
 
+private struct TranslationSegmentLocation: Hashable {
+    let block: Int
+    let segment: Int
+}
+
 public enum TranslationService {
     private struct CacheKey: Hashable {
         let sourceID: String
@@ -206,7 +211,6 @@ public enum TranslationService {
         let start = ContinuousClock.now
         let startGen = translationCache.generation
         let (src, dst) = direction.languages(for: combined)
-
         let dstIsEn = dst == enUS
         let targetIsChinese = !dstIsEn
         let applyTerminology = testTranslatorOverride == nil || enableTerminologyWithTestOverride
@@ -214,128 +218,111 @@ public enum TranslationService {
             ? TranslationTerminology.detectDomain(blocks: items)
             : .generalProse
 
-        var outputs = Array(repeating: "", count: texts.count)
+        var outputs = items
+        var segmentsByBlock: [Int: [TranslationTextSegment]] = [:]
+        var directSegmentOutputs: [TranslationSegmentLocation: String] = [:]
+        var translatedByKey: [CacheKey: String] = [:]
+        var blocksToRefine: Set<Int> = []
         var reqs: [RequestSpec] = []
-        var meta: [(index: Int, key: CacheKey)] = []
-        var mixedIndices: [Int] = []
+        var requestKeys: [CacheKey] = []
+        var requestedKeys: Set<CacheKey> = []
 
-        for (i, item) in items.enumerated() where !item.isEmpty {
+        for (index, item) in items.enumerated() where !item.isEmpty {
             if applyTerminology,
                let glossaryHit = TranslationTerminology.resolveGlossary(
                    text: item,
                    targetIsChinese: targetIsChinese,
                    domain: domain
                ) {
-                outputs[i] = glossaryHit
+                outputs[index] = glossaryHit
                 continue
             }
 
             let hasHan = PixelColorSampler.containsHan(item)
             let hasLatin = PixelColorSampler.containsLatin(item)
+            let segments = hasHan && hasLatin
+                ? mixedSegments(in: item)
+                : [TranslationTextSegment(text: item, containsHan: hasHan, containsLatin: hasLatin)]
+            segmentsByBlock[index] = segments
 
-            if hasHan && hasLatin {
-                mixedIndices.append(i)
-                continue
+            for (segmentIndex, segment) in segments.enumerated() {
+                let canonical = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !canonical.isEmpty else { continue }
+                let needsTranslation = dstIsEn ? segment.containsHan : segment.containsLatin
+                guard needsTranslation else { continue }
+                blocksToRefine.insert(index)
+                let location = TranslationSegmentLocation(block: index, segment: segmentIndex)
+
+                if applyTerminology && TranslationTerminology.isEntirelyProtected(segment.text) {
+                    continue
+                }
+                if applyTerminology,
+                   let hit = TranslationTerminology.resolveGlossary(
+                       text: segment.text,
+                       targetIsChinese: targetIsChinese,
+                       domain: domain
+                   ) {
+                    directSegmentOutputs[location] = hit
+                    continue
+                }
+
+                let key = CacheKey(sourceID: src.minimalIdentifier, targetID: dst.minimalIdentifier, domain: domain, text: canonical)
+                if let cached = translationCache.value(forKey: key) {
+                    translatedByKey[key] = cached
+                    continue
+                }
+                if requestedKeys.insert(key).inserted {
+                    let attributed = applyTerminology
+                        ? TranslationTerminology.attributedSourceForTranslation(canonical, targetIsChinese: targetIsChinese)
+                        : nil
+                    requestKeys.append(key)
+                    reqs.append(RequestSpec(plainText: canonical, attributedText: attributed, clientID: String(reqs.count)))
+                }
             }
-            if (!hasHan && !hasLatin) || (dstIsEn && !hasHan) || (!dstIsEn && !hasLatin) {
-                outputs[i] = item
-                continue
-            }
+        }
 
-            if applyTerminology && TranslationTerminology.isEntirelyProtected(item) {
-                outputs[i] = item
-                continue
-            }
-
-            let attributed: AttributedString? = applyTerminology
-                ? TranslationTerminology.attributedSourceForTranslation(item, targetIsChinese: targetIsChinese)
-                : nil
-
-            let key = CacheKey(
-                sourceID: src.minimalIdentifier,
-                targetID: dst.minimalIdentifier,
+        if reqs.isEmpty {
+            return finishTranslationBlocks(
+                outputs: outputs,
+                items: items,
+                segmentsByBlock: segmentsByBlock,
+                directSegmentOutputs: directSegmentOutputs,
+                translatedByKey: translatedByKey,
+                blocksToRefine: blocksToRefine,
+                applyTerminology: applyTerminology,
+                targetIsChinese: targetIsChinese,
                 domain: domain,
-                text: item
-            )
-            if let hit = translationCache.value(forKey: key) {
-                outputs[i] = hit
-                continue
-            }
-            reqs.append(RequestSpec(plainText: item, attributedText: attributed, clientID: String(reqs.count)))
-            meta.append((i, key))
-            outputs[i] = item
-        }
-
-        if reqs.isEmpty && mixedIndices.isEmpty {
-            return TranslationBatchResult(
-                translatedTexts: outputs,
-                status: "已完成原图分段离线翻译",
-                elapsed: start.duration(to: .now)
-            )
-        }
-
-        if reqs.isEmpty && !mixedIndices.isEmpty,
-           let cachedOutputs = fullyCachedMixedTranslation(
-               of: items,
-               mixedIndices: mixedIndices,
-               target: dst,
-               domain: domain,
-               applyTerminology: applyTerminology,
-               outputs: outputs
-           ) {
-            return TranslationBatchResult(
-                translatedTexts: cachedOutputs,
-                status: "已完成原图分段离线翻译",
-                elapsed: start.duration(to: .now)
+                start: start
             )
         }
 
         if let override = testTranslatorOverride {
-            let timeout = translationTimeoutOverride
-            if !reqs.isEmpty {
-                let reqTexts = reqs.map(\.plainText)
-                let translated: [String]
-                if let timeout {
-                    translated = try await withTranslationTimeout(timeout) {
-                        try await override(reqTexts, src, dst)
-                    }
-                } else {
-                    translated = try await override(reqTexts, src, dst)
+            let reqTexts = reqs.map(\.plainText)
+            let translated: [String]
+            if let timeout = translationTimeoutOverride {
+                translated = try await withTranslationTimeout(timeout) {
+                    try await override(reqTexts, src, dst)
                 }
-                for (offset, entry) in meta.enumerated() {
-                    let raw = translated.indices.contains(offset) ? translated[offset] : entry.key.text
-                    let value = applyTerminology
-                        ? TranslationTerminology.postProcess(
-                            translated: raw,
-                            source: entry.key.text,
-                            targetIsChinese: targetIsChinese,
-                            domain: domain
-                        )
-                        : raw
-                    outputs[entry.index] = value
-                    _ = translationCache.insert(value, forKey: entry.key, ifGeneration: startGen)
-                }
+            } else {
+                translated = try await override(reqTexts, src, dst)
             }
-            for i in mixedIndices {
-                let rawMixed = try await translateMixedText(
-                    items[i],
-                    target: dst,
-                    domain: domain,
-                    applyTerminology: applyTerminology,
-                    preferHighFidelity: false,
-                    override: override,
-                    startGen: startGen
-                )
-                outputs[i] = applyTerminology
-                    ? TranslationTerminology.postProcess(
-                        translated: rawMixed,
-                        source: items[i],
-                        targetIsChinese: targetIsChinese,
-                        domain: domain
-                    )
-                    : rawMixed
+            for (offset, key) in requestKeys.enumerated() {
+                let value = translated.indices.contains(offset) ? translated[offset] : key.text
+                translatedByKey[key] = value
+                _ = translationCache.insert(value, forKey: key, ifGeneration: startGen)
             }
-            return TranslationBatchResult(translatedTexts: outputs, status: "已完成原图分段离线翻译", elapsed: start.duration(to: .now))
+            return finishTranslationBlocks(
+                outputs: outputs,
+                items: items,
+                segmentsByBlock: segmentsByBlock,
+                directSegmentOutputs: directSegmentOutputs,
+                translatedByKey: translatedByKey,
+                blocksToRefine: blocksToRefine,
+                applyTerminology: applyTerminology,
+                targetIsChinese: targetIsChinese,
+                domain: domain,
+                start: start
+            )
         }
 
         let selection = try await resolvedStrategyAndStatus(source: src, target: dst)
@@ -349,45 +336,87 @@ public enum TranslationService {
             throw TranslationServiceError.unavailable("系统返回未知语言可用性状态")
         }
 
-        let preferHighFidelity = selection.strategy == .highFidelity
-        if !reqs.isEmpty {
-            let responses = try await executeTranslations(
-                reqs: reqs,
-                source: src,
-                target: dst,
-                preferHighFidelity: preferHighFidelity
-            )
-            let byID = Dictionary(responses.compactMap { r in r.clientID.map { ($0, r.text) } }, uniquingKeysWith: { $1 })
-            for (offset, entry) in meta.enumerated() {
-                let rawTranslated = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].text : entry.key.text)
-                let refined = TranslationTerminology.postProcess(
-                    translated: rawTranslated,
-                    source: entry.key.text,
+        let responses = try await executeTranslations(
+            reqs: reqs,
+            source: src,
+            target: dst,
+            preferHighFidelity: selection.strategy == .highFidelity
+        )
+        let byID = Dictionary(responses.compactMap { response in
+            response.clientID.map { ($0, response.text) }
+        }, uniquingKeysWith: { $1 })
+        for (offset, key) in requestKeys.enumerated() {
+            let value = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].text : key.text)
+            translatedByKey[key] = value
+            _ = translationCache.insert(value, forKey: key, ifGeneration: startGen)
+        }
+        return finishTranslationBlocks(
+            outputs: outputs,
+            items: items,
+            segmentsByBlock: segmentsByBlock,
+            directSegmentOutputs: directSegmentOutputs,
+            translatedByKey: translatedByKey,
+            blocksToRefine: blocksToRefine,
+            applyTerminology: applyTerminology,
+            targetIsChinese: targetIsChinese,
+            domain: domain,
+            start: start
+        )
+    }
+
+    private static func finishTranslationBlocks(
+        outputs: [String],
+        items: [String],
+        segmentsByBlock: [Int: [TranslationTextSegment]],
+        directSegmentOutputs: [TranslationSegmentLocation: String],
+        translatedByKey: [CacheKey: String],
+        blocksToRefine: Set<Int>,
+        applyTerminology: Bool,
+        targetIsChinese: Bool,
+        domain: TranslationDomain,
+        start: ContinuousClock.Instant
+    ) -> TranslationBatchResult {
+        let targetIsEnglish = !targetIsChinese
+        let sourceID = (targetIsEnglish ? zhHans : enUS).minimalIdentifier
+        let targetID = (targetIsEnglish ? enUS : zhHans).minimalIdentifier
+        var outputs = outputs
+        for (blockIndex, segments) in segmentsByBlock {
+            var joined = ""
+            for (segmentIndex, segment) in segments.enumerated() {
+                let location = TranslationSegmentLocation(block: blockIndex, segment: segmentIndex)
+                let canonical = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let needsTranslation = targetIsEnglish ? segment.containsHan : segment.containsLatin
+                var translated: String?
+                if !canonical.isEmpty && needsTranslation {
+                    if applyTerminology && TranslationTerminology.isEntirelyProtected(segment.text) {
+                        translated = nil
+                    } else if let direct = directSegmentOutputs[location] {
+                        translated = direct
+                    } else {
+                        let key = CacheKey(sourceID: sourceID, targetID: targetID, domain: domain, text: canonical)
+                        translated = translatedByKey[key]
+                    }
+                }
+                if let translated {
+                    joined += preserveEdgeWhitespace(original: segment.text, replacement: translated)
+                } else {
+                    joined += segment.text
+                }
+            }
+            outputs[blockIndex] = applyTerminology && blocksToRefine.contains(blockIndex)
+                ? TranslationTerminology.postProcess(
+                    translated: joined,
+                    source: items[blockIndex],
                     targetIsChinese: targetIsChinese,
                     domain: domain
                 )
-                outputs[entry.index] = refined
-                _ = translationCache.insert(refined, forKey: entry.key, ifGeneration: startGen)
-            }
+                : joined
         }
-        for i in mixedIndices {
-            let rawMixed = try await translateMixedText(
-                items[i],
-                target: dst,
-                domain: domain,
-                applyTerminology: true,
-                preferHighFidelity: preferHighFidelity,
-                override: nil,
-                startGen: startGen
-            )
-            outputs[i] = TranslationTerminology.postProcess(
-                translated: rawMixed,
-                source: items[i],
-                targetIsChinese: targetIsChinese,
-                domain: domain
-            )
-        }
-        return TranslationBatchResult(translatedTexts: outputs, status: "已完成原图分段离线翻译", elapsed: start.duration(to: .now))
+        return TranslationBatchResult(
+            translatedTexts: outputs,
+            status: "已完成原图分段离线翻译",
+            elapsed: start.duration(to: .now)
+        )
     }
 
     @inline(__always)
@@ -547,151 +576,10 @@ public enum TranslationService {
         return result
     }
 
-    private static func fullyCachedMixedTranslation(
-        of items: [String],
-        mixedIndices: [Int],
-        target: Locale.Language,
-        domain: TranslationDomain,
-        applyTerminology: Bool,
-        outputs: [String]
-    ) -> [String]? {
-        let dstIsEn = target == enUS
-        let targetIsChinese = !dstIsEn
-        let sourceID = (dstIsEn ? zhHans : enUS).minimalIdentifier
-        let targetID = target.minimalIdentifier
-        var outputs = outputs
-
-        for index in mixedIndices {
-            let segments = mixedSegments(in: items[index])
-            var translatedSegments = segments.map(\.text)
-            for (segmentIndex, segment) in segments.enumerated() {
-                guard !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      (dstIsEn && segment.containsHan) || (!dstIsEn && segment.containsLatin) else {
-                    continue
-                }
-                if applyTerminology {
-                    if TranslationTerminology.isEntirelyProtected(segment.text) {
-                        continue
-                    }
-                    if let hit = TranslationTerminology.resolveGlossary(
-                        text: segment.text,
-                        targetIsChinese: targetIsChinese,
-                        domain: domain
-                    ) {
-                        translatedSegments[segmentIndex] = preserveEdgeWhitespace(original: segment.text, replacement: hit)
-                        continue
-                    }
-                }
-                let key = CacheKey(sourceID: sourceID, targetID: targetID, domain: domain, text: segment.text)
-                guard let cached = translationCache.value(forKey: key) else {
-                    return nil
-                }
-                translatedSegments[segmentIndex] = cached
-            }
-            let joined = translatedSegments.joined()
-            outputs[index] = applyTerminology
-                ? TranslationTerminology.postProcess(
-                    translated: joined,
-                    source: items[index],
-                    targetIsChinese: targetIsChinese,
-                    domain: domain
-                )
-                : joined
-        }
-        return outputs
-    }
-
     private static func preserveEdgeWhitespace(original: String, replacement: String) -> String {
         let leading = original.prefix(while: { $0.isWhitespace })
         let trailing = String(original.reversed().prefix(while: { $0.isWhitespace }).reversed())
         return "\(leading)\(replacement)\(trailing)"
-    }
-
-    private static func translateMixedText(
-        _ text: String,
-        target: Locale.Language,
-        domain: TranslationDomain,
-        applyTerminology: Bool,
-        preferHighFidelity: Bool,
-        override: (@Sendable ([String], Locale.Language, Locale.Language) async throws -> [String])?,
-        startGen: UInt64
-    ) async throws -> String {
-        let segs = mixedSegments(in: text)
-        let dstIsEn = target == enUS
-        let targetIsChinese = !dstIsEn
-        let srcLang = dstIsEn ? zhHans : enUS
-        let srcID = srcLang.minimalIdentifier
-        let dstID = target.minimalIdentifier
-        var outs = segs.map(\.text)
-        var reqs: [RequestSpec] = []
-        var reqIndices: [Int] = []
-        for (i, seg) in segs.enumerated() where !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && ((dstIsEn && seg.containsHan) || (!dstIsEn && seg.containsLatin)) {
-            if applyTerminology {
-                if TranslationTerminology.isEntirelyProtected(seg.text) {
-                    continue
-                }
-                if let hit = TranslationTerminology.resolveGlossary(
-                    text: seg.text,
-                    targetIsChinese: targetIsChinese,
-                    domain: domain
-                ) {
-                    outs[i] = preserveEdgeWhitespace(original: seg.text, replacement: hit)
-                    continue
-                }
-            }
-            let key = CacheKey(sourceID: srcID, targetID: dstID, domain: domain, text: seg.text)
-            if let hit = translationCache.value(forKey: key) {
-                outs[i] = hit
-            } else {
-                let attributed: AttributedString? = applyTerminology
-                    ? TranslationTerminology.attributedSourceForTranslation(seg.text, targetIsChinese: targetIsChinese)
-                    : nil
-                reqs.append(RequestSpec(plainText: seg.text, attributedText: attributed, clientID: String(reqs.count)))
-                reqIndices.append(i)
-            }
-        }
-        if !reqs.isEmpty {
-            if let override {
-                let reqTexts = reqs.map(\.plainText)
-                let translated: [String]
-                if let timeout = translationTimeoutOverride {
-                    translated = try await withTranslationTimeout(timeout) {
-                        try await override(reqTexts, srcLang, target)
-                    }
-                } else {
-                    translated = try await override(reqTexts, srcLang, target)
-                }
-                for (offset, segIdx) in reqIndices.enumerated() {
-                    let original = segs[segIdx].text
-                    let value = translated.indices.contains(offset) ? translated[offset] : original
-                    outs[segIdx] = value
-                    _ = translationCache.insert(
-                        value,
-                        forKey: CacheKey(sourceID: srcID, targetID: dstID, domain: domain, text: original),
-                        ifGeneration: startGen
-                    )
-                }
-            } else {
-                let responses = try await executeTranslations(
-                    reqs: reqs,
-                    source: srcLang,
-                    target: target,
-                    preferHighFidelity: preferHighFidelity
-                )
-                let byID = Dictionary(responses.compactMap { r in r.clientID.map { ($0, r.text) } }, uniquingKeysWith: { $1 })
-                for (offset, segIdx) in reqIndices.enumerated() {
-                    let original = segs[segIdx].text
-                    let translated = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].text : original)
-                    outs[segIdx] = translated
-                    _ = translationCache.insert(
-                        translated,
-                        forKey: CacheKey(sourceID: srcID, targetID: dstID, domain: domain, text: original),
-                        ifGeneration: startGen
-                    )
-                }
-            }
-        }
-        return outs.joined()
     }
 
     private struct RequestSpec: Sendable {
