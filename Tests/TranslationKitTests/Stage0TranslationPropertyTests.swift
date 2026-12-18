@@ -76,17 +76,18 @@ struct Stage0TranslationPropertyTests {
                 ("请打开 \(token) 后退出", false)
             ]
             for (input, targetIsChinese) in inputs {
-                guard case .attributed(let attributed) = TranslationTerminology.prepareTranslationSource(
+                guard case .attributed(let source) = TranslationTerminology.prepareTranslationSource(
                     input,
                     targetIsChinese: targetIsChinese
                 ) else {
                     Issue.record("Expected attributed source at iteration=\(iteration) input=\(input)")
                     continue
                 }
+                let attributed = source.attributedText
                 let skipped = attributed.runs.filter { $0.translation.skipsTranslation == true }.map {
                     String(attributed[$0.range].characters)
                 }
-                #expect(skipped.contains(token), "iteration=\(iteration) input=\(input) skipped=\(skipped)")
+                #expect(skipped == source.placeholders.map(\.sentinel), "iteration=\(iteration) input=\(input) skipped=\(skipped)")
             }
         }
 

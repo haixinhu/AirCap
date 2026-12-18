@@ -159,6 +159,14 @@ public struct TranslationBatchResult: Sendable {
     }
 }
 
+public enum TranslationStrategyOverride: Sendable {
+    case highFidelity, lowLatency
+
+    fileprivate var sessionStrategy: TranslationSession.Strategy {
+        self == .highFidelity ? .highFidelity : .lowLatency
+    }
+}
+
 public enum TranslationService {
     private struct CacheKey: Hashable {
         let sourceID: String
@@ -171,6 +179,16 @@ public enum TranslationService {
     @TaskLocal internal static var languageAvailabilityOverride: (@Sendable (Locale.Language, Locale.Language) async -> (strategy: TranslationSession.Strategy?, status: LanguageAvailability.Status))? = nil
     @TaskLocal internal static var translationTimeoutOverride: Duration? = nil
     @TaskLocal internal static var enableTerminologyWithTestOverride: Bool = false
+    @TaskLocal private static var translationStrategyOverride: TranslationStrategyOverride? = nil
+
+    public static func withTranslationStrategyOverride<T: Sendable>(
+        _ strategy: TranslationStrategyOverride,
+        operation: () async throws -> T
+    ) async rethrows -> T {
+        try await $translationStrategyOverride.withValue(strategy) {
+            try await operation()
+        }
+    }
 
     public static var cacheEntryCount: Int { translationCache.count }
     public static var cacheGeneration: UInt64 { translationCache.generation }
@@ -205,26 +223,35 @@ public enum TranslationService {
         var outputs = items
         var translationKeysByIndex: [Int: CacheKey] = [:]
         var translatedByKey: [CacheKey: String] = [:]
+        var failedKeys: Set<CacheKey> = []
         var reqs: [RequestSpec] = []
         var requestKeys: [CacheKey] = []
         var requestedKeys: Set<CacheKey> = []
 
         for (index, item) in items.enumerated() where !item.isEmpty {
+            let encodedText: String
             let attributed: AttributedString?
+            let placeholders: [ProtectedPlaceholder]
             if applyTerminology {
                 switch TranslationTerminology.prepareTranslationSource(item, targetIsChinese: targetIsChinese) {
                 case .skip:
                     continue
                 case .plain:
+                    encodedText = item
                     attributed = nil
-                case .attributed(let value):
-                    attributed = value
+                    placeholders = []
+                case .attributed(let source):
+                    encodedText = source.encodedText
+                    attributed = source.attributedText
+                    placeholders = source.placeholders
                 }
             } else {
                 guard targetIsChinese ? PixelColorSampler.containsLatin(item) : PixelColorSampler.containsHan(item) else {
                     continue
                 }
+                encodedText = item
                 attributed = nil
+                placeholders = []
             }
 
             let key = CacheKey(sourceID: src.minimalIdentifier, targetID: dst.minimalIdentifier, text: item)
@@ -233,7 +260,12 @@ public enum TranslationService {
                 translatedByKey[key] = cached
             } else if requestedKeys.insert(key).inserted {
                 requestKeys.append(key)
-                reqs.append(RequestSpec(plainText: item, attributedText: attributed, clientID: String(reqs.count)))
+                reqs.append(RequestSpec(
+                    plainText: encodedText,
+                    attributedText: attributed,
+                    placeholders: placeholders,
+                    clientID: String(reqs.count)
+                ))
             }
         }
 
@@ -250,8 +282,14 @@ public enum TranslationService {
                 }
                 for (offset, key) in requestKeys.enumerated() {
                     let value = translated.indices.contains(offset) ? translated[offset] : key.text
-                    translatedByKey[key] = value
-                    _ = translationCache.insert(value, forKey: key, ifGeneration: startGen)
+                    storeTranslation(
+                        value,
+                        request: reqs[offset],
+                        key: key,
+                        translatedByKey: &translatedByKey,
+                        failedKeys: &failedKeys,
+                        startGeneration: startGen
+                    )
                 }
             } else {
                 let selection = try await resolvedStrategyAndStatus(source: src, target: dst)
@@ -276,14 +314,20 @@ public enum TranslationService {
                 }, uniquingKeysWith: { $1 })
                 for (offset, key) in requestKeys.enumerated() {
                     let value = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].text : key.text)
-                    translatedByKey[key] = value
-                    _ = translationCache.insert(value, forKey: key, ifGeneration: startGen)
+                    storeTranslation(
+                        value,
+                        request: reqs[offset],
+                        key: key,
+                        translatedByKey: &translatedByKey,
+                        failedKeys: &failedKeys,
+                        startGeneration: startGen
+                    )
                 }
             }
         }
 
         for (index, key) in translationKeysByIndex {
-            guard let translated = translatedByKey[key] else { continue }
+            guard !failedKeys.contains(key), let translated = translatedByKey[key] else { continue }
             outputs[index] = applyTerminology
                 ? TranslationTerminology.postProcess(
                     translated: translated,
@@ -302,6 +346,7 @@ public enum TranslationService {
     private struct RequestSpec: Sendable {
         let plainText: String
         let attributedText: AttributedString?
+        let placeholders: [ProtectedPlaceholder]
         let clientID: String
 
         func makeRequest() -> TranslationSession.Request {
@@ -312,13 +357,35 @@ public enum TranslationService {
         }
     }
 
+    private static func storeTranslation(
+        _ translated: String,
+        request: RequestSpec,
+        key: CacheKey,
+        translatedByKey: inout [CacheKey: String],
+        failedKeys: inout Set<CacheKey>,
+        startGeneration: UInt64
+    ) {
+        let restored = request.placeholders.isEmpty
+            ? translated
+            : TranslationTerminology.restoreProtectedPlaceholders(
+                in: translated,
+                placeholders: request.placeholders
+            )
+        guard let restored else {
+            failedKeys.insert(key)
+            return
+        }
+        translatedByKey[key] = restored
+        _ = translationCache.insert(restored, forKey: key, ifGeneration: startGeneration)
+    }
+
     private static func makeTranslationSession(
         source: Locale.Language,
         target: Locale.Language,
-        preferHighFidelity: Bool
+        strategy: TranslationSession.Strategy?
     ) -> TranslationSession {
-        if preferHighFidelity {
-            return TranslationSession(installedSource: source, target: target, preferredStrategy: .highFidelity)
+        if let strategy = translationStrategyOverride?.sessionStrategy ?? strategy {
+            return TranslationSession(installedSource: source, target: target, preferredStrategy: strategy)
         }
         return TranslationSession(installedSource: source, target: target)
     }
@@ -368,7 +435,11 @@ public enum TranslationService {
         return try await withTranslationTimeout(timeout) {
             let builtRequests = reqs.map { $0.makeRequest() }
             do {
-                let session = makeTranslationSession(source: source, target: target, preferHighFidelity: preferHighFidelity)
+                let session = makeTranslationSession(
+                    source: source,
+                    target: target,
+                    strategy: preferHighFidelity ? .highFidelity : nil
+                )
                 let responses = try await translateCancellably(session: session, requests: builtRequests)
                 return responses.map { (clientID: $0.clientIdentifier, text: $0.targetText) }
             } catch {
@@ -377,7 +448,11 @@ public enum TranslationService {
                 }
                 try await Task.sleep(for: .milliseconds(180))
                 try Task.checkCancellation()
-                let retrySession = makeTranslationSession(source: source, target: target, preferHighFidelity: preferHighFidelity)
+                let retrySession = makeTranslationSession(
+                    source: source,
+                    target: target,
+                    strategy: preferHighFidelity ? .highFidelity : nil
+                )
                 let responses = try await translateCancellably(session: retrySession, requests: builtRequests)
                 return responses.map { (clientID: $0.clientIdentifier, text: $0.targetText) }
             }

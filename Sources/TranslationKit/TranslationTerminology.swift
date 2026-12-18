@@ -1,8 +1,24 @@
 import CoreFoundationKit
 import Foundation
 
+public struct ProtectedPlaceholder: Sendable, Equatable {
+    public let sentinel: String
+    public let original: String
+
+    public init(sentinel: String, original: String) {
+        self.sentinel = sentinel
+        self.original = original
+    }
+}
+
+public struct ProtectedTranslationSource: Sendable {
+    public let encodedText: String
+    public let attributedText: AttributedString
+    public let placeholders: [ProtectedPlaceholder]
+}
+
 public enum PreparedTranslationSource: Sendable {
-    case skip, plain, attributed(AttributedString)
+    case skip, plain, attributed(ProtectedTranslationSource)
 }
 
 public enum TranslationTerminology {
@@ -21,15 +37,49 @@ public enum TranslationTerminology {
             return .skip
         }
 
-        var attributed = AttributedString(trimmed)
-        for span in spans {
-            if let attrStart = AttributedString.Index(span.lowerBound, within: attributed),
-               let attrEnd = AttributedString.Index(span.upperBound, within: attributed),
-               attrStart < attrEnd {
-                attributed[attrStart..<attrEnd].translation.skipsTranslation = true
-            }
+        let sentinels = collisionFreeSentinels(in: trimmed, count: spans.count)
+        var encoded = ""
+        var placeholders: [ProtectedPlaceholder] = []
+        var markedRanges: [Range<String.Index>] = []
+        var cursor = trimmed.startIndex
+        for (span, sentinel) in zip(spans, sentinels) {
+            encoded += trimmed[cursor..<span.lowerBound]
+            let start = encoded.endIndex
+            encoded += sentinel
+            markedRanges.append(start..<encoded.endIndex)
+            placeholders.append(ProtectedPlaceholder(sentinel: sentinel, original: String(trimmed[span])))
+            cursor = span.upperBound
         }
-        return .attributed(attributed)
+        encoded += trimmed[cursor..<trimmed.endIndex]
+
+        var attributed = AttributedString(encoded)
+        for range in markedRanges {
+            guard let attrStart = AttributedString.Index(range.lowerBound, within: attributed),
+                  let attrEnd = AttributedString.Index(range.upperBound, within: attributed),
+                  attrStart < attrEnd else {
+                return .skip
+            }
+            attributed[attrStart..<attrEnd].translation.skipsTranslation = true
+        }
+        return .attributed(ProtectedTranslationSource(
+            encodedText: encoded,
+            attributedText: attributed,
+            placeholders: placeholders
+        ))
+    }
+
+    private static func collisionFreeSentinels(in text: String, count: Int) -> [String] {
+        var salt = text.contains("⟪") || text.contains("⟫") ? 1 : 0
+        while true {
+            let sentinels = (0..<count).map { index in
+                salt == 0 ? "⟪\(index)⟫" : "⟪\(salt)#\(index)⟫"
+            }
+            if Set(sentinels).count == count,
+               sentinels.allSatisfy({ !text.contains($0) }) {
+                return sentinels
+            }
+            salt += 1
+        }
     }
 
     public static func isEntirelyProtected(_ text: String) -> Bool {
@@ -125,10 +175,39 @@ public enum TranslationTerminology {
         _ text: String,
         targetIsChinese: Bool
     ) -> AttributedString? {
-        guard case .attributed(let attributed) = prepareTranslationSource(text, targetIsChinese: targetIsChinese) else {
+        guard case .attributed(let source) = prepareTranslationSource(text, targetIsChinese: targetIsChinese) else {
             return nil
         }
-        return attributed
+        return source.attributedText
+    }
+
+    public static func restoreProtectedPlaceholders(
+        in translated: String,
+        placeholders: [ProtectedPlaceholder]
+    ) -> String? {
+        var replacements: [(range: Range<String.Index>, original: String)] = []
+        for placeholder in placeholders {
+            guard let match = translated.range(of: placeholder.sentinel),
+                  translated.range(
+                      of: placeholder.sentinel,
+                      range: match.upperBound..<translated.endIndex
+                  ) == nil else {
+                return nil
+            }
+            replacements.append((match, placeholder.original))
+        }
+        replacements.sort { $0.range.lowerBound < $1.range.lowerBound }
+
+        var restored = ""
+        var cursor = translated.startIndex
+        for replacement in replacements {
+            guard cursor <= replacement.range.lowerBound else { return nil }
+            restored += translated[cursor..<replacement.range.lowerBound]
+            restored += replacement.original
+            cursor = replacement.range.upperBound
+        }
+        restored += translated[cursor..<translated.endIndex]
+        return restored
     }
 
     private static func hasTranslatableRemainder(
