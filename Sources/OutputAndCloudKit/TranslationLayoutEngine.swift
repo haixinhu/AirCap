@@ -28,6 +28,7 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Hashable {
     public let backgroundRed, backgroundGreen, backgroundBlue: Double
     public let gradientEndRed, gradientEndGreen, gradientEndBlue: Double
     public let gradientIsHorizontal, isDarkBackground, isComplexBackground: Bool
+    public let isDisplayP3: Bool
     public let columnNormalizedMinX: Double
     public let columnNormalizedMaxX: Double
     public let freeLeftNormalized: Double
@@ -58,7 +59,8 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Hashable {
         isBoldSource: Bool = false,
         role: OCRTextBlockRole = .body,
         sourceAlignment: TranslationTextAlignment = .left,
-        tightInkRectNormalized: CGRect? = nil
+        tightInkRectNormalized: CGRect? = nil,
+        isDisplayP3: Bool = false
     ) {
         self.id = id
         self.sourceText = sourceText
@@ -74,6 +76,7 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Hashable {
         self.gradientIsHorizontal = gradientIsHorizontal
         self.isDarkBackground = isDarkBackground
         self.isComplexBackground = isComplexBackground
+        self.isDisplayP3 = isDisplayP3
         self.columnNormalizedMinX = columnNormalizedMinX
         self.columnNormalizedMaxX = columnNormalizedMaxX
         self.freeLeftNormalized = freeLeftNormalized ?? columnNormalizedMinX
@@ -560,54 +563,60 @@ extension TranslationOverlayRenderer {
     }
 
     private static func resolvedSurfaceColors(for block: TranslatedTextBlock) -> (isFrosted: Bool, startColor: NSColor, endColor: NSColor, textColor: NSColor) {
+        func color(_ red: Double, _ green: Double, _ blue: Double) -> NSColor {
+            block.isDisplayP3
+                ? NSColor(displayP3Red: red, green: green, blue: blue, alpha: 1)
+                : NSColor(srgbRed: red, green: green, blue: blue, alpha: 1)
+        }
         let rawStart = (block.backgroundRed, block.backgroundGreen, block.backgroundBlue)
         let rawEnd = (block.gradientEndRed, block.gradientEndGreen, block.gradientEndBlue)
         let midRGB = ((rawStart.0 + rawEnd.0) * 0.5, (rawStart.1 + rawEnd.1) * 0.5, (rawStart.2 + rawEnd.2) * 0.5)
-        let darkInkChoice = PixelColorSampler.prefersDarkForeground(red: midRGB.0, green: midRGB.1, blue: midRGB.2)
+        let darkInkChoice = if block.isComplexBackground, let patch = TranslationOverlayRenderer.patchCache.value(forKey: block.id) {
+            !patch.isDark
+        } else {
+            PixelColorSampler.prefersDarkForeground(red: midRGB.0, green: midRGB.1, blue: midRGB.2)
+        }
         let defaultInkRGB: (Double, Double, Double) = darkInkChoice ? (0.04, 0.04, 0.05) : (0.99, 0.99, 0.99)
         let minContrast = min(wcagContrast(rawStart, defaultInkRGB), wcagContrast(rawEnd, defaultInkRGB))
         let isFrosted = block.isComplexBackground || minContrast < 4.5
+        let darkForeground = color(0.114, 0.114, 0.122)
+        let lightForeground = color(0.96, 0.96, 0.97)
 
         if isFrosted {
             if darkInkChoice {
-                let c = NSColor(srgbRed: 0.95 + rawStart.0 * 0.04, green: 0.95 + rawStart.1 * 0.04, blue: 0.96 + rawStart.2 * 0.04, alpha: 1)
-                return (true, c, c, darkInk)
+                let c = color(0.95 + rawStart.0 * 0.04, 0.95 + rawStart.1 * 0.04, 0.96 + rawStart.2 * 0.04)
+                return (true, c, c, darkForeground)
             } else {
-                let c = NSColor(srgbRed: 0.09 + rawStart.0 * 0.07, green: 0.10 + rawStart.1 * 0.07, blue: 0.12 + rawStart.2 * 0.07, alpha: 1)
-                return (true, c, c, lightInk)
+                let c = color(0.09 + rawStart.0 * 0.07, 0.10 + rawStart.1 * 0.07, 0.12 + rawStart.2 * 0.07)
+                return (true, c, c, lightForeground)
             }
         }
-        let startC = NSColor(srgbRed: rawStart.0, green: rawStart.1, blue: rawStart.2, alpha: 1)
-        let endC = NSColor(srgbRed: rawEnd.0, green: rawEnd.1, blue: rawEnd.2, alpha: 1)
+        let startC = color(rawStart.0, rawStart.1, rawStart.2)
+        let endC = color(rawEnd.0, rawEnd.1, rawEnd.2)
         let fg: NSColor
         if let fr = block.foregroundRed, let fgVal = block.foregroundGreen, let fb = block.foregroundBlue {
             let fgRGB = (fr, fgVal, fb)
             let contrast = wcagContrast(midRGB, fgRGB)
             if contrast >= 2.6 {
-                // Preserve exact original ink hierarchy (muted gray section headers, soft charcoal body, colored links)
-                fg = NSColor(srgbRed: fr, green: fgVal, blue: fb, alpha: 1)
+                fg = color(fr, fgVal, fb)
             } else if contrast >= 1.4 {
-                // Gently boost contrast along the original ink tone until readable without snapping to pure black
                 let targetRGB: (Double, Double, Double) = darkInkChoice ? (0.114, 0.114, 0.122) : (0.96, 0.96, 0.97)
                 var chosen = fgRGB
                 for step in 1...8 {
                     let t = Double(step) / 8.0
-                    let cand = (
+                    chosen = (
                         fgRGB.0 + (targetRGB.0 - fgRGB.0) * t,
                         fgRGB.1 + (targetRGB.1 - fgRGB.1) * t,
                         fgRGB.2 + (targetRGB.2 - fgRGB.2) * t
                     )
-                    chosen = cand
-                    if wcagContrast(midRGB, cand) >= 3.0 {
-                        break
-                    }
+                    if wcagContrast(midRGB, chosen) >= 3.0 { break }
                 }
-                fg = NSColor(srgbRed: chosen.0, green: chosen.1, blue: chosen.2, alpha: 1)
+                fg = color(chosen.0, chosen.1, chosen.2)
             } else {
-                fg = darkInkChoice ? darkInk : lightInk
+                fg = darkInkChoice ? darkForeground : lightForeground
             }
         } else {
-            fg = darkInkChoice ? darkInk : lightInk
+            fg = darkInkChoice ? darkForeground : lightForeground
         }
         return (false, startC, endC, fg)
     }

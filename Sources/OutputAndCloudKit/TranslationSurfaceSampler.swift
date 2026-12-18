@@ -17,6 +17,24 @@ public struct BlockSurfaceProfile: Sendable {
     public let bottomBlockedByPixelBorder: Bool
     public let sourceAlignment: TranslationTextAlignment
     public let tightInkRectNormalized: CGRect?
+    public let isDisplayP3: Bool
+
+    init(
+        startR: Double, startG: Double, startB: Double, endR: Double, endG: Double, endB: Double,
+        isHorizontal: Bool, isDark: Bool, isComplex: Bool, fgR: Double?, fgG: Double?, fgB: Double?,
+        isBoldSource: Bool, freeLeftNormalized: Double, freeRightNormalized: Double, freeBottomNormalized: Double,
+        hasMeasuredFreeSpace: Bool, bottomBlockedByPixelBorder: Bool, sourceAlignment: TranslationTextAlignment,
+        tightInkRectNormalized: CGRect?, isDisplayP3: Bool = false
+    ) {
+        self.startR = startR; self.startG = startG; self.startB = startB
+        self.endR = endR; self.endG = endG; self.endB = endB
+        self.isHorizontal = isHorizontal; self.isDark = isDark; self.isComplex = isComplex
+        self.fgR = fgR; self.fgG = fgG; self.fgB = fgB; self.isBoldSource = isBoldSource
+        self.freeLeftNormalized = freeLeftNormalized; self.freeRightNormalized = freeRightNormalized
+        self.freeBottomNormalized = freeBottomNormalized; self.hasMeasuredFreeSpace = hasMeasuredFreeSpace
+        self.bottomBlockedByPixelBorder = bottomBlockedByPixelBorder; self.sourceAlignment = sourceAlignment
+        self.tightInkRectNormalized = tightInkRectNormalized; self.isDisplayP3 = isDisplayP3
+    }
 
     public static let defaultLight = BlockSurfaceProfile(
         startR: 0.98, startG: 0.98, startB: 0.98,
@@ -38,6 +56,7 @@ extension TranslationOverlayRenderer {
         let ptr: UnsafePointer<UInt8>
         let bytesPerRow: Int
         let isBGRA: Bool
+        let alphaOffset: Int?
     }
 
     public static func sampleBlockBackground(image: CGImage, normalizedRect: CGRect) -> (r: Double, g: Double, b: Double, isDark: Bool) {
@@ -65,74 +84,61 @@ extension TranslationOverlayRenderer {
         return sampleSurfaceProfilesSync(image: image, rects: rects)
     }
 
-    private static func sampleSurfaceProfilesSync(
-        image: CGImage,
-        rects: [CGRect]
-    ) -> [BlockSurfaceProfile] {
-        guard !rects.isEmpty, image.width > 0, image.height > 0 else {
+    private static func sampleSurfaceProfilesSync(image: CGImage, rects: [CGRect]) -> [BlockSurfaceProfile] {
+        guard !rects.isEmpty, image.width > 0, image.height > 0, !Task.isCancelled else {
             return Array(repeating: .defaultLight, count: rects.count)
         }
-        if Task.isCancelled { return Array(repeating: .defaultLight, count: rects.count) }
-        if let zeroCopy = directSurfaceBuffer(for: image) {
-            var profiles: [BlockSurfaceProfile] = []
-            profiles.reserveCapacity(rects.count)
-            for idx in rects.indices {
-                if Task.isCancelled { return Array(repeating: .defaultLight, count: rects.count) }
-                profiles.append(sampleSurfaceProfile(
-                    inBuffer: zeroCopy.ptr,
-                    bytesPerRow: zeroCopy.bytesPerRow,
-                    isBGRA: zeroCopy.isBGRA,
-                    width: image.width,
-                    height: image.height,
-                    normalizedRect: rects[idx],
-                    allRects: rects,
-                    index: idx
-                ))
-            }
-            return profiles
+        let isDisplayP3 = image.colorSpace?.name == CGColorSpace.displayP3
+        if let direct = directSurfaceBuffer(for: image) {
+            return collectSurfaceProfiles(
+                bytes: direct.ptr, bytesPerRow: direct.bytesPerRow, isBGRA: direct.isBGRA,
+                alphaOffset: direct.alphaOffset, width: image.width, height: image.height,
+                rects: rects, isDisplayP3: isDisplayP3
+            )
         }
-        let maxDim = 2048.0
-        let scale = min(1.0, maxDim / Double(max(image.width, image.height)))
-        let bufW = max(1, Int((Double(image.width) * scale).rounded()))
-        let bufH = max(1, Int((Double(image.height) * scale).rounded()))
-        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        var bytes = [UInt8](repeating: 0, count: bufW * bufH * 4)
-        guard let ctx = CGContext(
-            data: &bytes,
-            width: bufW,
-            height: bufH,
-            bitsPerComponent: 8,
-            bytesPerRow: bufW * 4,
-            space: srgb,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return Array(repeating: .defaultLight, count: rects.count)
+        let scale = min(1.0, 2048.0 / Double(max(image.width, image.height)))
+        let width = max(1, Int((Double(image.width) * scale).rounded()))
+        let height = max(1, Int((Double(image.height) * scale).rounded()))
+        let sourceSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        var context = CGContext(
+            data: &bytes, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: sourceSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )
+        if context == nil, sourceSpace.name != CGColorSpace.displayP3 {
+            context = CGContext(
+                data: &bytes, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpace(name: CGColorSpace.displayP3)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )
         }
-        ctx.interpolationQuality = .none
-        if Task.isCancelled { return Array(repeating: .defaultLight, count: rects.count) }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: bufW, height: bufH))
-
+        guard let context else { return Array(repeating: .defaultLight, count: rects.count) }
+        context.interpolationQuality = .none
+        guard !Task.isCancelled else { return Array(repeating: .defaultLight, count: rects.count) }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         return bytes.withUnsafeBufferPointer { raw in
-            guard let base = raw.baseAddress else {
-                return Array(repeating: .defaultLight, count: rects.count)
-            }
-            var profiles: [BlockSurfaceProfile] = []
-            profiles.reserveCapacity(rects.count)
-            for idx in rects.indices {
-                if Task.isCancelled { return Array(repeating: .defaultLight, count: rects.count) }
-                profiles.append(sampleSurfaceProfile(
-                    inBuffer: base,
-                    bytesPerRow: bufW * 4,
-                    isBGRA: false,
-                    width: bufW,
-                    height: bufH,
-                    normalizedRect: rects[idx],
-                    allRects: rects,
-                    index: idx
-                ))
-            }
-            return profiles
+            guard let base = raw.baseAddress else { return Array(repeating: .defaultLight, count: rects.count) }
+            return collectSurfaceProfiles(
+                bytes: base, bytesPerRow: width * 4, isBGRA: false, alphaOffset: 3,
+                width: width, height: height, rects: rects, isDisplayP3: isDisplayP3
+            )
         }
+    }
+
+    private static func collectSurfaceProfiles(
+        bytes: UnsafePointer<UInt8>, bytesPerRow: Int, isBGRA: Bool, alphaOffset: Int?,
+        width: Int, height: Int, rects: [CGRect], isDisplayP3: Bool
+    ) -> [BlockSurfaceProfile] {
+        var profiles: [BlockSurfaceProfile] = []
+        profiles.reserveCapacity(rects.count)
+        for index in rects.indices {
+            if Task.isCancelled { return Array(repeating: .defaultLight, count: rects.count) }
+            profiles.append(sampleSurfaceProfile(
+                inBuffer: bytes, bytesPerRow: bytesPerRow, isBGRA: isBGRA, alphaOffset: alphaOffset,
+                width: width, height: height, normalizedRect: rects[index], allRects: rects,
+                index: index, isDisplayP3: isDisplayP3
+            ))
+        }
+        return profiles
     }
 
     private static func directSurfaceBuffer(for image: CGImage) -> DirectSurfaceBuffer? {
@@ -140,7 +146,8 @@ extension TranslationOverlayRenderer {
               image.height <= 2048,
               image.bitsPerComponent == 8,
               image.bitsPerPixel == 32,
-              image.colorSpace?.name == CGColorSpace.sRGB,
+              let colorSpaceName = image.colorSpace?.name,
+              colorSpaceName == CGColorSpace.sRGB || colorSpaceName == CGColorSpace.displayP3,
               let data = image.dataProvider?.data,
               CFDataGetLength(data) >= image.bytesPerRow * image.height,
               let ptr = CFDataGetBytePtr(data) else {
@@ -153,18 +160,25 @@ extension TranslationOverlayRenderer {
         let isBGRA = (order == .byteOrder32Little)
             && (alpha == .premultipliedFirst || alpha == .first || alpha == .noneSkipFirst)
         guard isRGBA || isBGRA else { return nil }
-        return DirectSurfaceBuffer(data: data, ptr: ptr, bytesPerRow: image.bytesPerRow, isBGRA: isBGRA)
+        let alphaOffset: Int? = if alpha == .premultipliedFirst || alpha == .first { 0 }
+            else if alpha == .premultipliedLast || alpha == .last { 3 }
+            else { nil }
+        return DirectSurfaceBuffer(
+            data: data, ptr: ptr, bytesPerRow: image.bytesPerRow, isBGRA: isBGRA, alphaOffset: alphaOffset
+        )
     }
 
     private static func sampleSurfaceProfile(
         inBuffer bytes: UnsafePointer<UInt8>,
         bytesPerRow: Int,
         isBGRA: Bool,
+        alphaOffset: Int?,
         width: Int,
         height: Int,
         normalizedRect: CGRect,
         allRects: [CGRect],
-        index: Int
+        index: Int,
+        isDisplayP3: Bool
     ) -> BlockSurfaceProfile {
         let w = CGFloat(width)
         let h = CGFloat(height)
@@ -190,6 +204,11 @@ extension TranslationOverlayRenderer {
             }
             return (Double(bytes[off]) / 255.0, Double(bytes[off + 1]) / 255.0, Double(bytes[off + 2]) / 255.0)
         }
+        func alpha(_ x: Int, _ y: Int) -> Double {
+            guard let alphaOffset else { return 1.0 }
+            let cx = max(0, min(width - 1, x)), cy = max(0, min(height - 1, y))
+            return Double(bytes[cy &* bytesPerRow &+ cx &* 4 &+ alphaOffset]) / 255.0
+        }
         func median(_ samples: [(Double, Double, Double)]) -> (r: Double, g: Double, b: Double)? {
             guard !samples.isEmpty else { return nil }
             let m = samples.count / 2
@@ -210,18 +229,27 @@ extension TranslationOverlayRenderer {
             return median(best)
         }
 
+        func trimmed(_ samples: [(Double, Double, Double)]) -> [(Double, Double, Double)] {
+            guard samples.count >= 5, let middle = median(samples) else { return samples }
+            let ranked = samples.map { sample -> (sample: (Double, Double, Double), distance: Double) in
+                let distance = abs(sample.0 - middle.r) + abs(sample.1 - middle.g) + abs(sample.2 - middle.b)
+                return (sample, distance)
+            }
+            return ranked.sorted { $0.distance < $1.distance }.prefix(samples.count - samples.count / 5).map(\.sample)
+        }
+
         let ys = (0...8).map { max(0, min(height - 1, minY + spanY * $0 / 8)) }
         let xs = (0...8).map { max(0, min(width - 1, minX + spanX * $0 / 8)) }
-        let lS = ys.map { pixel(leftX, $0) }
-        let rS = ys.map { pixel(rightX, $0) }
-        let tS = xs.map { pixel($0, topY) }
-        let bS = xs.map { pixel($0, botY) }
+        let lS = ys.compactMap { alpha(leftX, $0) >= 0.92 ? pixel(leftX, $0) : nil }
+        let rS = ys.compactMap { alpha(rightX, $0) >= 0.92 ? pixel(rightX, $0) : nil }
+        let tS = xs.compactMap { alpha($0, topY) >= 0.92 ? pixel($0, topY) : nil }
+        let bS = xs.compactMap { alpha($0, botY) >= 0.92 ? pixel($0, botY) : nil }
         let allSamples = lS + rS + tS + bS
-        let all = modeColor(allSamples) ?? (1.0, 1.0, 1.0)
-        let left = modeColor(lS) ?? all
-        let right = modeColor(rS) ?? all
-        let top = modeColor(tS) ?? all
-        let bot = modeColor(bS) ?? all
+        let all = modeColor(trimmed(allSamples)) ?? (1.0, 1.0, 1.0)
+        let left = modeColor(trimmed(lS)) ?? all
+        let right = modeColor(trimmed(rS)) ?? all
+        let top = modeColor(trimmed(tS)) ?? all
+        let bot = modeColor(trimmed(bS)) ?? all
 
         @inline(__always)
         func colorDiff(_ a: (r: Double, g: Double, b: Double), _ b: (r: Double, g: Double, b: Double)) -> Double {
@@ -231,27 +259,9 @@ extension TranslationOverlayRenderer {
         let hDiff = colorDiff(left, right)
         let vDiff = colorDiff(top, bot)
 
-        // Verify true spatial gradients along orthogonal edges so a single contaminated edge
-        // (e.g. grazing an adjacent pill badge, icon, or 1px divider) never creates a false gradient box.
-        let tbLeft = modeColor(Array(tS.prefix(3)) + Array(bS.prefix(3))) ?? all
-        let tbRight = modeColor(Array(tS.suffix(3)) + Array(bS.suffix(3))) ?? all
-        let lrTop = modeColor(Array(lS.prefix(3)) + Array(rS.prefix(3))) ?? all
-        let lrBot = modeColor(Array(lS.suffix(3)) + Array(rS.suffix(3))) ?? all
-
-        let isTrueHorizontalGradient = hDiff > 0.045
-            && colorDiff(tbLeft, tbRight) > 0.03
-            && colorDiff(tbLeft, left) < colorDiff(tbLeft, right)
-            && colorDiff(tbRight, right) < colorDiff(tbRight, left)
-        let isTrueVerticalGradient = vDiff > 0.045
-            && colorDiff(lrTop, lrBot) > 0.03
-            && colorDiff(lrTop, top) < colorDiff(lrTop, bot)
-            && colorDiff(lrBot, bot) < colorDiff(lrBot, top)
-
         let (start, end, horiz): ((r: Double, g: Double, b: Double), (r: Double, g: Double, b: Double), Bool)
-        if isTrueHorizontalGradient && (!isTrueVerticalGradient || hDiff >= vDiff) {
-            (start, end, horiz) = (left, right, true)
-        } else if isTrueVerticalGradient {
-            (start, end, horiz) = (top, bot, false)
+        if max(hDiff, vDiff) > 0.36 {
+            (start, end, horiz) = hDiff >= vDiff ? (left, right, true) : (top, bot, false)
         } else {
             (start, end, horiz) = (all, all, true)
         }
@@ -262,7 +272,7 @@ extension TranslationOverlayRenderer {
         let outlierCount = allSamples.filter {
             abs(PixelColorSampler.relativeLuminance(red: $0.0, green: $0.1, blue: $0.2) - modeLum) > 0.18
         }.count
-        let isComplex = Double(outlierCount) / Double(max(1, allSamples.count)) > 0.35
+        let hasComplexEdges = Double(outlierCount) / Double(max(1, allSamples.count)) > 0.35
 
         // Dense interior ink scan for faithful foreground color (both chromatic and neutral grays)
         // plus tight pixel ink bounds that reject inflated Vision padding and faint badge overhang.
@@ -285,11 +295,13 @@ extension TranslationOverlayRenderer {
             }
         }
 
+        let interiorCoverage = Double(fgWithDist.count) / Double((rowSteps + 1) * (colSteps + 1))
         let sortedInk = fgWithDist.sorted { $0.dist > $1.dist }
         let coreInkCount = max(1, sortedInk.count / 5)
         let coreInk = sortedInk.isEmpty ? [] : Array(sortedInk.prefix(coreInkCount)).map(\.color)
         let allInkColors = fgWithDist.map(\.color)
         let fgMedian = sampledInkColor(allInk: allInkColors, coreInk: coreInk)
+        let isComplex = hasComplexEdges || (peakDist > 0.45 && interiorCoverage > 0.38 && fgMedian == nil)
 
         var tightInkRectNorm: CGRect?
         var exactBoundsPx: (minX: Int, maxX: Int, minY: Int, maxY: Int)?
@@ -405,7 +417,8 @@ extension TranslationOverlayRenderer {
             hasMeasuredFreeSpace: true,
             bottomBlockedByPixelBorder: corridor.bottomHitPixelBorder,
             sourceAlignment: sourceAlignment,
-            tightInkRectNormalized: tightInkRectNorm
+            tightInkRectNormalized: tightInkRectNorm,
+            isDisplayP3: isDisplayP3
         )
     }
 
