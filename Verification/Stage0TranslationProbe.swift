@@ -737,24 +737,36 @@ private let stage3ChineseSources = [
     "把 AirCap.png 上传到 https://example.com/releases"
 ]
 
-@MainActor
-private func stage3Availability(
+nonisolated private func stage3Availability(
     source: Locale.Language,
-    target: Locale.Language
+    target: Locale.Language,
+    strategy: TranslationSession.Strategy
 ) async -> LanguageAvailability.Status {
-    await LanguageAvailability(preferredStrategy: .highFidelity).status(from: source, to: target)
+    await LanguageAvailability(preferredStrategy: strategy).status(from: source, to: target)
+}
+
+private func stage3ExactOccurrences(of token: String, in text: String) -> Int {
+    guard !token.isEmpty else { return 0 }
+    var count = 0
+    var cursor = text.startIndex
+    while let range = text.range(of: token, range: cursor..<text.endIndex) {
+        count += 1
+        cursor = range.upperBound
+    }
+    return count
 }
 
 @MainActor
 private func stage3RunDirectionProbe(
     name: String,
+    strategyName: String,
     direction: TranslationDirection,
     sources: [String],
     availability: LanguageAvailability.Status,
     log: (String) -> Void
 ) async {
     guard availability == .installed else {
-        log("C3 direction=\(name) SKIPPED=language_pack_not_installed")
+        log("C3 strategy=\(strategyName) direction=\(name) SKIPPED=language_pack_not_installed")
         return
     }
     for iteration in 0..<3 {
@@ -762,27 +774,32 @@ private func stage3RunDirectionProbe(
         do {
             let result = try await TranslationService.translateBlocks(sources, direction: direction)
             if result.requiresDownload {
-                log("C3 direction=\(name) iteration=\(iteration) REQUIRES_DOWNLOAD=\(result.status)")
+                log("C3 strategy=\(strategyName) direction=\(name) iteration=\(iteration) REQUIRES_DOWNLOAD=\(result.status)")
                 return
             }
             var tokenCount = 0
             var preservedCount = 0
+            var sentinelResidualLines = 0
             for (index, source) in sources.enumerated() {
                 let translated = result.translatedTexts.indices.contains(index)
                     ? result.translatedTexts[index]
                     : "<MISSING_OUTPUT>"
                 let tokens = TranslationTerminology.protectedSpans(in: source).map { String(source[$0]) }
-                let preserved = tokens.filter { translated.contains($0) }.count
+                let preserved = tokens.filter {
+                    stage3ExactOccurrences(of: $0, in: source) == stage3ExactOccurrences(of: $0, in: translated)
+                }.count
+                let sentinelFree = !translated.contains("⟪") && !translated.contains("⟫")
+                if !sentinelFree { sentinelResidualLines += 1 }
                 tokenCount += tokens.count
                 preservedCount += preserved
-                log("C3 direction=\(name) iteration=\(iteration) index=\(index) SOURCE=\(source)")
+                log("C3 strategy=\(strategyName) direction=\(name) iteration=\(iteration) index=\(index) SOURCE=\(source)")
                 log("C3 TRANSLATION=\(translated)")
-                log("C3 PROTECTED=\(tokens) preserved=\(preserved)/\(tokens.count)")
+                log("C3 PROTECTED=\(tokens) preserved=\(preserved)/\(tokens.count) sentinel_free=\(sentinelFree)")
             }
             let ratio = tokenCount == 0 ? 1.0 : Double(preservedCount) / Double(tokenCount)
-            log("C3 direction=\(name) iteration=\(iteration) protected_exact=\(preservedCount)/\(tokenCount) ratio=\(ratio)")
+            log("C3 strategy=\(strategyName) direction=\(name) iteration=\(iteration) protected_exact=\(preservedCount)/\(tokenCount) ratio=\(ratio) sentinel_residual_lines=\(sentinelResidualLines)")
         } catch {
-            log("C3 direction=\(name) iteration=\(iteration) ERROR=\(error)")
+            log("C3 strategy=\(strategyName) direction=\(name) iteration=\(iteration) ERROR=\(error)")
         }
     }
 }
@@ -854,11 +871,12 @@ private func stage3MeasureParallelRound(
 
 @MainActor
 private func stage3RunParallelProbe(
+    strategyName: String,
     availability: LanguageAvailability.Status,
     log: (String) -> Void
 ) async {
     guard availability == .installed else {
-        log("C3 parallel SKIPPED=language_pack_not_installed")
+        log("C3 strategy=\(strategyName) parallel SKIPPED=language_pack_not_installed")
         return
     }
     guard let fixture = stage0Image(
@@ -881,7 +899,7 @@ private func stage3RunParallelProbe(
             }
         }
     ) else {
-        log("C3 parallel ERROR=image_creation_failed")
+        log("C3 strategy=\(strategyName) parallel ERROR=image_creation_failed")
         return
     }
     let rects = (0..<96).map { index in
@@ -900,13 +918,13 @@ private func stage3RunParallelProbe(
         for iteration in 0..<3 {
             let measurement = try await stage3MeasureParallelRound(image: fixture.image, rects: rects, sources: sources)
             if measurement.requiresDownload {
-                log("C3 parallel iteration=\(iteration) REQUIRES_DOWNLOAD=true")
+                log("C3 strategy=\(strategyName) parallel iteration=\(iteration) REQUIRES_DOWNLOAD=true")
                 return
             }
-            log("C3 parallel fixture=\(fixture.name) iteration=\(iteration) rects=\(rects.count) translate_only_ms=\(measurement.translateOnlyMs) sample_only_ms=\(measurement.sampleOnlyMs) serial_sum_ms=\(measurement.serialSumMs) parallel_wall_ms=\(measurement.parallelWallMs) translated=\(measurement.translatedCount) profiles=\(measurement.profileCount)")
+            log("C3 strategy=\(strategyName) parallel fixture=\(fixture.name) iteration=\(iteration) rects=\(rects.count) translate_only_ms=\(measurement.translateOnlyMs) sample_only_ms=\(measurement.sampleOnlyMs) serial_sum_ms=\(measurement.serialSumMs) parallel_wall_ms=\(measurement.parallelWallMs) translated=\(measurement.translatedCount) profiles=\(measurement.profileCount)")
         }
     } catch {
-        log("C3 parallel ERROR=\(error)")
+        log("C3 strategy=\(strategyName) parallel ERROR=\(error)")
     }
 }
 
@@ -933,31 +951,45 @@ func runStage3TranslationProbe() async {
         print(line)
         lines.append(line)
     }
-    log("Stage3 probe macOS=\(ProcessInfo.processInfo.operatingSystemVersionString)")
+    log("Stage3.5 probe macOS=\(ProcessInfo.processInfo.operatingSystemVersionString)")
     let en = Locale.Language(identifier: "en-US")
     let zh = Locale.Language(identifier: "zh-Hans")
-    let enZh = await stage3Availability(source: en, target: zh)
-    let zhEn = await stage3Availability(source: zh, target: en)
-    log("C3 availability_en_zh_highFidelity=\(enZh)")
-    log("C3 availability_zh_en_highFidelity=\(zhEn)")
-    await stage3RunDirectionProbe(
-        name: "en-zh",
-        direction: .englishToChinese,
-        sources: stage3EnglishSources,
-        availability: enZh,
-        log: log
-    )
-    await stage3RunDirectionProbe(
-        name: "zh-en",
-        direction: .chineseToEnglish,
-        sources: stage3ChineseSources,
-        availability: zhEn,
-        log: log
-    )
-    await stage3RunParallelProbe(availability: enZh, log: log)
+    let strategies: [(String, TranslationSession.Strategy, TranslationStrategyOverride)] = [
+        ("highFidelity", .highFidelity, .highFidelity),
+        ("lowLatency", .lowLatency, .lowLatency)
+    ]
+    for (strategyName, sessionStrategy, override) in strategies {
+        let enZh = await stage3Availability(source: en, target: zh, strategy: sessionStrategy)
+        let zhEn = await stage3Availability(source: zh, target: en, strategy: sessionStrategy)
+        log("C3 availability_en_zh_\(strategyName)=\(enZh)")
+        log("C3 availability_zh_en_\(strategyName)=\(zhEn)")
+        await TranslationService.withTranslationStrategyOverride(override) {
+            await stage3RunDirectionProbe(
+                name: "en-zh",
+                strategyName: strategyName,
+                direction: .englishToChinese,
+                sources: stage3EnglishSources,
+                availability: enZh,
+                log: log
+            )
+            await stage3RunDirectionProbe(
+                name: "zh-en",
+                strategyName: strategyName,
+                direction: .chineseToEnglish,
+                sources: stage3ChineseSources,
+                availability: zhEn,
+                log: log
+            )
+            await stage3RunParallelProbe(
+                strategyName: strategyName,
+                availability: enZh,
+                log: log
+            )
+        }
+    }
 
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-    let output = root.appendingPathComponent("Build/Stage3TranslationProbe.log")
+    let output = root.appendingPathComponent("Build/Stage35TranslationProbe.log")
     do {
         try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
         try lines.joined(separator: "\n").write(to: output, atomically: true, encoding: .utf8)

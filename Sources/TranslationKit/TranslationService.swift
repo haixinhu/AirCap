@@ -181,9 +181,9 @@ public enum TranslationService {
     @TaskLocal internal static var enableTerminologyWithTestOverride: Bool = false
     @TaskLocal private static var translationStrategyOverride: TranslationStrategyOverride? = nil
 
-    public static func withTranslationStrategyOverride<T: Sendable>(
+    nonisolated(nonsending) public static func withTranslationStrategyOverride<T: Sendable>(
         _ strategy: TranslationStrategyOverride,
-        operation: () async throws -> T
+        operation: nonisolated(nonsending) () async throws -> T
     ) async rethrows -> T {
         try await $translationStrategyOverride.withValue(strategy) {
             try await operation()
