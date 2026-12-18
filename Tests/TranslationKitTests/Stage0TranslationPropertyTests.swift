@@ -41,7 +41,7 @@ struct Stage0TranslationPropertyTests {
             let input = "\(verb) https://example.com/\(path)"
             if TranslationTerminology.isEntirelyProtected(input) {
                 failure = "iteration=\(iteration) input=\(input)"
-                break
+
             }
         }
         #expect(failure == nil, "\(failure ?? "")")
@@ -62,7 +62,7 @@ struct Stage0TranslationPropertyTests {
             }
             if joined != input || !flagsMatch {
                 failure = "iteration=\(iteration) input=\(input) segments=\(segments)"
-                break
+
             }
         }
         for input in ["(foo [bar)", "(123)", "版本（2.0）更新", "第（1）章说明", "中文) English"] {
@@ -91,7 +91,7 @@ struct Stage0TranslationPropertyTests {
                 }
                 if result.translatedTexts.count != inputs.count {
                     failure = "outputConservation iteration=\(iteration) outputs=\(result.translatedTexts.count) inputs=\(inputs)"
-                    break
+
                 }
                 if iteration == 0 {
                     print("C7 observed_batch_calls=\(calls.withLock { $0.count }) inputs=\(inputs)")
@@ -114,7 +114,7 @@ struct Stage0TranslationPropertyTests {
                 let recorded = requests.withLock { $0 }
                 if recorded != [token] {
                     cacheFailure = "cache iteration=\(iteration) requests=\(recorded)"
-                    break
+
                 }
             }
             TranslationService.clearCache()

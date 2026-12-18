@@ -103,7 +103,7 @@ struct Stage0VisionPropertyTests {
             let total = layout.blocks.reduce(0) { $0 + $1.sourceObservationCount }
             if total != count {
                 duplicateFailure = "count=\(count) actual=\(total)"
-                break
+
             }
         }
         #expect(duplicateFailure == nil, "\(duplicateFailure ?? "")")
@@ -126,12 +126,12 @@ struct Stage0VisionPropertyTests {
                     let intersection = blocks[i].normalizedRect.intersection(blocks[j].normalizedRect)
                     if !intersection.isNull && intersection.width > 0 && intersection.height > 0 {
                         overlapFailure = "iteration=\(iteration) height=\(height) blocks=\(blocks.map(\.normalizedRect))"
-                        break
+
                     }
                 }
-                if overlapFailure != nil { break }
+                if overlapFailure != nil {  }
             }
-            if overlapFailure != nil { break }
+            if overlapFailure != nil {  }
         }
         #expect(overlapFailure == nil, "\(overlapFailure ?? "")")
     }
@@ -157,7 +157,7 @@ struct Stage0VisionPropertyTests {
             let expected = Float((leftConfidence + rightConfidence) * 0.5)
             if merged.count != 1 || abs(merged[0].confidence - expected) > 0.0001 {
                 failure = "iteration=\(iteration) expected=\(expected) actual=\(merged.map(\.confidence))"
-                break
+
             }
         }
         #expect(failure == nil, "\(failure ?? "")")

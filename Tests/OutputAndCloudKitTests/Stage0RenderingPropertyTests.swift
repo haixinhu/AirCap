@@ -101,7 +101,7 @@ struct Stage0RenderingPropertyTests {
             let cached = TranslationOverlayRenderer.layoutBlocks([second], in: rect)
             if cached.first?.block.sourceText != second.sourceText {
                 failure = "sourceText iteration=\(iteration)"
-                break
+
             }
         }
         #expect(failure == nil, "\(failure ?? "")")
@@ -117,7 +117,7 @@ struct Stage0RenderingPropertyTests {
             let fresh = TranslationOverlayRenderer.layoutBlocks([second], in: rect)
             if cached.first?.lineAppRects != fresh.first?.lineAppRects {
                 failure = "lineRects iteration=\(iteration) width=\(width)"
-                break
+
             }
         }
         #expect(failure == nil, "\(failure ?? "")")
@@ -136,7 +136,7 @@ struct Stage0RenderingPropertyTests {
             let fresh = TranslationOverlayRenderer.layoutBlocks([second], in: rect)
             if cached.first?.cardRect != fresh.first?.cardRect {
                 columnFailure = "columns iteration=\(iteration) min=\(minX) max=\(maxX)"
-                break
+
             }
         }
         #expect(columnFailure == nil, "\(columnFailure ?? "")")
@@ -176,12 +176,12 @@ struct Stage0RenderingPropertyTests {
                     let intersection = rendered[i].cardRect.intersection(rendered[j].cardRect)
                     if !intersection.isNull && intersection.width > 0 && intersection.height > 0 {
                         failure = "iteration=\(iteration) canvas=\(canvas) cards=\(rendered.map(\.cardRect))"
-                        break
+
                     }
                 }
-                if failure != nil { break }
+                if failure != nil {  }
             }
-            if failure != nil { break }
+            if failure != nil {  }
         }
         #expect(failure == nil, "\(failure ?? "")")
     }
@@ -199,7 +199,7 @@ struct Stage0RenderingPropertyTests {
             let batch = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: image, rects: [rect])[0]
             if single.isComplex != batch.isComplex || single.isHorizontal != batch.isHorizontal {
                 failure = "iteration=\(iteration) start=\(start) end=\(end) single=(complex:\(single.isComplex),horizontal:\(single.isHorizontal)) batch=(complex:\(batch.isComplex),horizontal:\(batch.isHorizontal))"
-                break
+
             }
         }
         #expect(failure == nil, "\(failure ?? "")")
