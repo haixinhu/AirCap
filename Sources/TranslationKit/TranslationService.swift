@@ -250,12 +250,12 @@ public enum TranslationService {
                 guard !canonical.isEmpty else { continue }
                 let needsTranslation = dstIsEn ? segment.containsHan : segment.containsLatin
                 guard needsTranslation else { continue }
-                blocksToRefine.insert(index)
                 let location = TranslationSegmentLocation(block: index, segment: segmentIndex)
 
                 if applyTerminology && TranslationTerminology.isEntirelyProtected(segment.text) {
                     continue
                 }
+                blocksToRefine.insert(index)
                 if applyTerminology,
                    let hit = TranslationTerminology.resolveGlossary(
                        text: segment.text,

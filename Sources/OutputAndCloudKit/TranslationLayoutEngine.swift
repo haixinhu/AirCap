@@ -235,9 +235,18 @@ extension TranslationOverlayRenderer {
         let count = result.count
         let available = max(0, topY - floorY)
         let gap = count > 1 ? min(2.0, available / CGFloat(count * 4)) : 0
-        let sliceH = max(0, (available - gap * CGFloat(count - 1)) / CGFloat(count))
+        let usable = max(0, available - gap * CGFloat(count - 1))
+        let minSliceH = min(4.0, usable / CGFloat(count))
+        let extraPool = max(0, usable - minSliceH * CGFloat(count))
+        let desiredExtra = result.map { max(0, $0.cardRect.height - minSliceH) }
+        let desiredTotal = desiredExtra.reduce(0, +)
+        var cursorTop = topY
         for index in 0..<count {
-            let bottom = topY - CGFloat(index + 1) * sliceH - CGFloat(index) * gap
+            let share = desiredTotal > 0
+                ? extraPool * desiredExtra[index] / desiredTotal
+                : extraPool / CGFloat(count)
+            let sliceH = minSliceH + share
+            let bottom = cursorTop - sliceH
             let sliceRect = NSRect(
                 x: result[index].cardRect.minX,
                 y: bottom,
@@ -247,6 +256,7 @@ extension TranslationOverlayRenderer {
             if sliceRect != result[index].cardRect {
                 result[index] = refitBlock(result[index], inside: sliceRect)
             }
+            cursorTop = bottom - gap
         }
         return result
     }

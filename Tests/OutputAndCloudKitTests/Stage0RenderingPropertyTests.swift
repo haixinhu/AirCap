@@ -208,7 +208,7 @@ struct Stage0RenderingPropertyTests {
     }
 
     @Test @MainActor
-    func storeConcurrentDownloadsShareOneCoordinatorWindow() async throws {
+    func storeConcurrentDownloadsShareOneCoordinatorWindowAndTranslateOnce() async throws {
         let context = CGContext(
             data: nil,
             width: 32,
@@ -236,14 +236,20 @@ struct Stage0RenderingPropertyTests {
         store.downloadSource = Locale.Language(identifier: "en-US")
         store.downloadTarget = Locale.Language(identifier: "zh-Hans")
 
+        var translationCount = 0
+        store.translationAfterDownloadHandler = { translationCount += 1 }
         let first = Task { @MainActor in await store.prepareTranslationDownload(image: image) }
         await Task.yield()
         let second = Task { @MainActor in await store.prepareTranslationDownload(image: image) }
+        await Task.yield()
+        let third = Task { @MainActor in await store.prepareTranslationDownload(image: image) }
         await Task.yield()
         #expect(windowCount == 1)
         completion?(true)
         await first.value
         await second.value
+        await third.value
         #expect(windowCount == 1)
+        #expect(translationCount == 1)
     }
 }
