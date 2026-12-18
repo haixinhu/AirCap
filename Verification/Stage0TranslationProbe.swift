@@ -704,3 +704,266 @@ func runStage0TranslationProbe() async {
     }
     NSApp.terminate(nil)
 }
+
+
+private let stage3EnglishSources = [
+    "Artifacts",
+    "Terminal",
+    "Running background tasks.",
+    "Open Terminal to inspect logs",
+    "Open Settings and push main to origin",
+    "Run swift test --disable-sandbox in Terminal",
+    "Put OutputAndCloudKit.framework into Build",
+    "已启用 CaptureStore.shared",
+    "CaptureStore.swift — 123",
+    "Open Sources/AirCapCore/CaptureStore.swift in AirCap",
+    "Inspect https://github.com/haixinhu/AirCap with RenderLayerMask",
+    "Save AirCap.png using ImageOutputService",
+    "Run git -C /Users/huhaixin/AirCap status",
+    "Enable .lightHighlighters for TranslationOverlayRenderer",
+    "Upload Build/AirCap.app to https://example.com/releases"
+]
+
+private let stage3ChineseSources = [
+    "第0项 保存 document0 到 folder0",
+    "请用 Terminal 执行 git status",
+    "把 main 分支推送到 origin",
+    "使用 RenderLayerMask 渲染文本",
+    "保存 CaptureStore.swift 到 Desktop",
+    "打开 https://example.com/a/b",
+    "将 OutputAndCloudKit.framework 放入 Build 目录",
+    "点击 Settings 后打开 Privacy & Security",
+    "请检查 Sources/AirCapCore/CaptureStore.swift 并运行 swift test",
+    "把 AirCap.png 上传到 https://example.com/releases"
+]
+
+@MainActor
+private func stage3Availability(
+    source: Locale.Language,
+    target: Locale.Language
+) async -> LanguageAvailability.Status {
+    await LanguageAvailability(preferredStrategy: .highFidelity).status(from: source, to: target)
+}
+
+@MainActor
+private func stage3RunDirectionProbe(
+    name: String,
+    direction: TranslationDirection,
+    sources: [String],
+    availability: LanguageAvailability.Status,
+    log: (String) -> Void
+) async {
+    guard availability == .installed else {
+        log("C3 direction=\(name) SKIPPED=language_pack_not_installed")
+        return
+    }
+    for iteration in 0..<3 {
+        TranslationService.clearCache()
+        do {
+            let result = try await TranslationService.translateBlocks(sources, direction: direction)
+            if result.requiresDownload {
+                log("C3 direction=\(name) iteration=\(iteration) REQUIRES_DOWNLOAD=\(result.status)")
+                return
+            }
+            var tokenCount = 0
+            var preservedCount = 0
+            for (index, source) in sources.enumerated() {
+                let translated = result.translatedTexts.indices.contains(index)
+                    ? result.translatedTexts[index]
+                    : "<MISSING_OUTPUT>"
+                let tokens = TranslationTerminology.protectedSpans(in: source).map { String(source[$0]) }
+                let preserved = tokens.filter { translated.contains($0) }.count
+                tokenCount += tokens.count
+                preservedCount += preserved
+                log("C3 direction=\(name) iteration=\(iteration) index=\(index) SOURCE=\(source)")
+                log("C3 TRANSLATION=\(translated)")
+                log("C3 PROTECTED=\(tokens) preserved=\(preserved)/\(tokens.count)")
+            }
+            let ratio = tokenCount == 0 ? 1.0 : Double(preservedCount) / Double(tokenCount)
+            log("C3 direction=\(name) iteration=\(iteration) protected_exact=\(preservedCount)/\(tokenCount) ratio=\(ratio)")
+        } catch {
+            log("C3 direction=\(name) iteration=\(iteration) ERROR=\(error)")
+        }
+    }
+}
+
+private struct Stage3ParallelMeasurement {
+    let translateOnlyMs: Double
+    let sampleOnlyMs: Double
+    let serialSumMs: Double
+    let parallelWallMs: Double
+    let translatedCount: Int
+    let profileCount: Int
+    let requiresDownload: Bool
+}
+
+@MainActor
+private func stage3MeasureParallelRound(
+    image: CGImage,
+    rects: [CGRect],
+    sources: [String]
+) async throws -> Stage3ParallelMeasurement {
+    TranslationService.clearCache()
+    let translationStart = ContinuousClock.now
+    let translation = try await TranslationService.translateBlocks(sources, direction: .englishToChinese)
+    let translateOnlyMs = stage0Ms(translationStart.duration(to: .now))
+    if translation.requiresDownload {
+        return Stage3ParallelMeasurement(
+            translateOnlyMs: translateOnlyMs,
+            sampleOnlyMs: 0,
+            serialSumMs: 0,
+            parallelWallMs: 0,
+            translatedCount: 0,
+            profileCount: 0,
+            requiresDownload: true
+        )
+    }
+
+    let sampleStart = ContinuousClock.now
+    _ = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: image, rects: rects)
+    let sampleOnlyMs = stage0Ms(sampleStart.duration(to: .now))
+
+    TranslationService.clearCache()
+    let parallelStart = ContinuousClock.now
+    async let batchTask = TranslationService.translateBlocks(sources, direction: .englishToChinese)
+    async let profilesTask = TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: image, rects: rects)
+    let batch = try await batchTask
+    if batch.requiresDownload {
+        return Stage3ParallelMeasurement(
+            translateOnlyMs: translateOnlyMs,
+            sampleOnlyMs: sampleOnlyMs,
+            serialSumMs: translateOnlyMs + sampleOnlyMs,
+            parallelWallMs: 0,
+            translatedCount: 0,
+            profileCount: 0,
+            requiresDownload: true
+        )
+    }
+    let profiles = await profilesTask
+    let parallelWallMs = stage0Ms(parallelStart.duration(to: .now))
+    return Stage3ParallelMeasurement(
+        translateOnlyMs: translateOnlyMs,
+        sampleOnlyMs: sampleOnlyMs,
+        serialSumMs: translateOnlyMs + sampleOnlyMs,
+        parallelWallMs: parallelWallMs,
+        translatedCount: batch.translatedTexts.count,
+        profileCount: profiles.count,
+        requiresDownload: false
+    )
+}
+
+@MainActor
+private func stage3RunParallelProbe(
+    availability: LanguageAvailability.Status,
+    log: (String) -> Void
+) async {
+    guard availability == .installed else {
+        log("C3 parallel SKIPPED=language_pack_not_installed")
+        return
+    }
+    guard let fixture = stage0Image(
+        name: "stage3-4K-dense-96",
+        width: 3840,
+        height: 2160,
+        p3: true,
+        painter: { context, _ in
+            let ink = CGColor(srgbRed: 0.06, green: 0.07, blue: 0.09, alpha: 1)
+            for index in 0..<96 {
+                let column = index % 8
+                let row = index / 8
+                stage3DrawDenseText(
+                    context,
+                    "Cell \(index) CaptureStore.swift",
+                    x: CGFloat(40 + column * 470),
+                    y: CGFloat(80 + row * 165),
+                    color: ink
+                )
+            }
+        }
+    ) else {
+        log("C3 parallel ERROR=image_creation_failed")
+        return
+    }
+    let rects = (0..<96).map { index in
+        CGRect(
+            x: 0.01 + Double(index % 8) * 0.122,
+            y: 0.025 + Double(index / 8) * 0.076,
+            width: 0.105,
+            height: 0.055
+        )
+    }
+    let sources = (0..<96).map {
+        "Open Settings panel \($0) and inspect CaptureStore.swift"
+    }
+    do {
+        _ = try await stage3MeasureParallelRound(image: fixture.image, rects: rects, sources: sources)
+        for iteration in 0..<3 {
+            let measurement = try await stage3MeasureParallelRound(image: fixture.image, rects: rects, sources: sources)
+            if measurement.requiresDownload {
+                log("C3 parallel iteration=\(iteration) REQUIRES_DOWNLOAD=true")
+                return
+            }
+            log("C3 parallel fixture=\(fixture.name) iteration=\(iteration) rects=\(rects.count) translate_only_ms=\(measurement.translateOnlyMs) sample_only_ms=\(measurement.sampleOnlyMs) serial_sum_ms=\(measurement.serialSumMs) parallel_wall_ms=\(measurement.parallelWallMs) translated=\(measurement.translatedCount) profiles=\(measurement.profileCount)")
+        }
+    } catch {
+        log("C3 parallel ERROR=\(error)")
+    }
+}
+
+private func stage3DrawDenseText(
+    _ context: CGContext,
+    _ text: String,
+    x: CGFloat,
+    y: CGFloat,
+    color: CGColor
+) {
+    let attributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedSystemFont(ofSize: 14, weight: .regular),
+        .foregroundColor: color
+    ]
+    let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
+    context.textPosition = CGPoint(x: x, y: y)
+    CTLineDraw(line, context)
+}
+
+@MainActor
+func runStage3TranslationProbe() async {
+    var lines: [String] = []
+    func log(_ line: String) {
+        print(line)
+        lines.append(line)
+    }
+    log("Stage3 probe macOS=\(ProcessInfo.processInfo.operatingSystemVersionString)")
+    let en = Locale.Language(identifier: "en-US")
+    let zh = Locale.Language(identifier: "zh-Hans")
+    let enZh = await stage3Availability(source: en, target: zh)
+    let zhEn = await stage3Availability(source: zh, target: en)
+    log("C3 availability_en_zh_highFidelity=\(enZh)")
+    log("C3 availability_zh_en_highFidelity=\(zhEn)")
+    await stage3RunDirectionProbe(
+        name: "en-zh",
+        direction: .englishToChinese,
+        sources: stage3EnglishSources,
+        availability: enZh,
+        log: log
+    )
+    await stage3RunDirectionProbe(
+        name: "zh-en",
+        direction: .chineseToEnglish,
+        sources: stage3ChineseSources,
+        availability: zhEn,
+        log: log
+    )
+    await stage3RunParallelProbe(availability: enZh, log: log)
+
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    let output = root.appendingPathComponent("Build/Stage3TranslationProbe.log")
+    do {
+        try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try lines.joined(separator: "\n").write(to: output, atomically: true, encoding: .utf8)
+        print("Stage3 probe log=\(output.path)")
+    } catch {
+        print("Stage3 probe log write ERROR=\(error)")
+    }
+    NSApp.terminate(nil)
+}
