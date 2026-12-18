@@ -563,6 +563,191 @@ private func stage0RunTerminologyProbe(_ log: (String) -> Void) async {
 }
 
 @MainActor
+private func stage2HighDensityFixtures() -> [Stage0Fixture] {
+    var fixtures = stage0Fixtures()
+    if let retina = stage0Image(name: "retina4KIDESidebar", width: 3840, height: 2160, dark: true, painter: { context, lines in
+        for index in 0..<36 {
+            let column = index % 2
+            let row = index / 2
+            stage0DrawLine(context, lines[index % lines.count], x: CGFloat(40 + column * 1800), y: 2080 - CGFloat(row) * 110, size: 9, color: CGColor(srgbRed: 0.9, green: 0.92, blue: 0.95, alpha: 1))
+        }
+    }) {
+        fixtures.append(retina)
+    }
+    if let denseTable = stage0Image(name: "denseStatusTable", width: 2560, height: 1600, painter: { context, lines in
+        context.setStrokeColor(CGColor(srgbRed: 0.5, green: 0.5, blue: 0.55, alpha: 1))
+        for row in 0..<30 {
+            let y = CGFloat(30 + row * 50)
+            context.stroke(CGRect(x: 20, y: y, width: 2500, height: 1))
+            stage0DrawLine(context, lines[row % lines.count], x: 30, y: y + 8, size: 10, color: CGColor(srgbRed: 0.08, green: 0.08, blue: 0.1, alpha: 1))
+            stage0DrawLine(context, "\(row)", x: 2480, y: y + 8, size: 9, color: CGColor(srgbRed: 0.1, green: 0.1, blue: 0.12, alpha: 1))
+        }
+    }) {
+        fixtures.append(denseTable)
+    }
+    if let badgedWeb = stage0Image(name: "badgedWeb", width: 2560, height: 1440, painter: { context, lines in
+        for index in 0..<32 {
+            let column = index % 2
+            let row = index / 2
+            let y = 1360 - CGFloat(row) * 80
+            stage0DrawLine(context, lines[index % lines.count], x: CGFloat(35 + column * 1250), y: y, size: 10, color: CGColor(srgbRed: 0.06, green: 0.07, blue: 0.1, alpha: 1))
+            stage0DrawLine(context, "\(index)", x: CGFloat(1200 + column * 1250), y: y, size: 8, color: CGColor(srgbRed: 0.1, green: 0.1, blue: 0.12, alpha: 1))
+        }
+    }) {
+        fixtures.append(badgedWeb)
+    }
+    return fixtures
+}
+
+@MainActor
+private func stage2RunA3Probe(_ log: @escaping (String) -> Void) async {
+    var fixtures = stage2HighDensityFixtures()
+    do {
+        let snapshots = try await CaptureService.captureAllDisplays()
+        fixtures.append(contentsOf: snapshots.map {
+            Stage0Fixture(name: "real-display-\($0.displayID)", image: $0.image, expectedTokens: [])
+        })
+    } catch {
+        log("A3 real-screen ERROR=\(error)")
+    }
+    for fixture in fixtures {
+        for method in ["default", "0.006"] {
+            for round in -1..<3 {
+                var request = RecognizeTextRequest()
+                request.recognitionLevel = .accurate
+                request.recognitionLanguages = [Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "en-US")]
+                if method == "0.006" {
+                    request.minimumTextHeightFraction = 0.006
+                }
+                let start = ContinuousClock.now
+                do {
+                    let raw = try await request.perform(on: fixture.image)
+                    let observations = stage0MapObservations(raw)
+                    let elapsed = stage0Ms(start.duration(to: .now))
+                    if round < 0 {
+                        log("A3 fixture=\(fixture.name) method=\(method) warmup_ms=\(elapsed)")
+                        continue
+                    }
+                    let metrics = stage0Metrics(durations: [], text: stage0RecognizedText(observations), observations: observations, expected: fixture.expectedTokens)
+                    let lowConfidence = observations.filter { $0.confidence < 0.5 }.count
+                    let singleCharacters = observations.filter { $0.text.trimmingCharacters(in: .whitespacesAndNewlines).count == 1 }.count
+                    let recall = metrics.recall.map { String($0) } ?? "n/a"
+                    let order = metrics.orderAccuracy.map { String($0) } ?? "n/a"
+                    log("A3 fixture=\(fixture.name) method=\(method) iteration=\(round) duration_ms=\(elapsed) observations=\(observations.count) low_confidence=\(lowConfidence) single_character=\(singleCharacters) recall=\(recall) order=\(order)")
+                } catch {
+                    log("A3 fixture=\(fixture.name) method=\(method) iteration=\(round) ERROR=\(error)")
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private func stage2NativeSkipTranslationOutputs(_ lines: [String]) async throws -> [String] {
+    try await Task.detached {
+        let session = TranslationSession(
+            installedSource: Locale.Language(identifier: "zh-Hans"),
+            target: Locale.Language(identifier: "en-US"),
+            preferredStrategy: .highFidelity
+        )
+        let requests = lines.enumerated().map { index, line in
+            let attributed = TranslationTerminology.attributedSourceForTranslation(line, targetIsChinese: false)
+                ?? AttributedString(line)
+            return TranslationSession.Request(sourceText: attributed, clientIdentifier: String(index))
+        }
+        let responses = try await session.translations(from: requests)
+        return responses.map(\.targetText)
+    }.value
+}
+
+@MainActor
+private func stage2RunC2Probe(_ log: @escaping (String) -> Void) async {
+    let unique = (0..<15).map { "第\($0)项 保存 document\($0) 到 folder\($0)" }
+    let software = [
+        "Open README.md in AirCap",
+        "Run swift test --disable-sandbox",
+        "使用 RenderLayerMask 渲染文本",
+        "保存 CaptureStore.swift 到 Desktop",
+        "打开 https://example.com/a/b",
+        "Upload AirCap.png using UploadTask",
+        "请用 Terminal 执行 git status",
+        "将 OutputAndCloudKit.framework 放入 Build 目录",
+        "点击 Settings 后打开 Privacy & Security",
+        "把 main 分支推送到 origin"
+    ]
+    let lines = unique + software
+    let availability = await LanguageAvailability(preferredStrategy: .highFidelity).status(
+        from: Locale.Language(identifier: "zh-Hans"),
+        to: Locale.Language(identifier: "en-US")
+    )
+    log("C2 availability_zh_en_highFidelity=\(availability)")
+    guard availability == .installed else { return }
+    var path1Durations: [Double] = []
+    var path2Durations: [Double] = []
+    for iteration in 0..<3 {
+        TranslationService.clearCache()
+        let firstStart = ContinuousClock.now
+        var path1: [String] = []
+        do {
+            path1 = try await TranslationService.translateBlocks(lines, direction: .chineseToEnglish).translatedTexts
+        } catch {
+            log("C2 iteration=\(iteration) path1 ERROR=\(error)")
+        }
+        path1Durations.append(stage0Ms(firstStart.duration(to: .now)))
+
+        TranslationService.clearCache()
+        let secondStart = ContinuousClock.now
+        var path2: [String] = []
+        do {
+            path2 = try await stage2NativeSkipTranslationOutputs(lines)
+        } catch {
+            log("C2 iteration=\(iteration) path2 ERROR=\(error)")
+        }
+        path2Durations.append(stage0Ms(secondStart.duration(to: .now)))
+        var tokenCount = 0
+        var preservedCount = 0
+        for (index, line) in lines.enumerated() {
+            let tokens = TranslationTerminology.protectedSpans(in: line).map { String(line[$0]) }
+            let output = path2.indices.contains(index) ? path2[index] : ""
+            let preserved = tokens.filter { output.contains($0) }.count
+            tokenCount += tokens.count
+            preservedCount += preserved
+            log("C2 iteration=\(iteration) index=\(index) SOURCE=\(line)")
+            log("C2 PATH1=\(path1.indices.contains(index) ? path1[index] : "")")
+            log("C2 PATH2=\(output)")
+            log("C2 PROTECTED=\(tokens) preserved=\(preserved)/\(tokens.count)")
+        }
+        let napeInPath1 = path1.contains(where: { $0.contains("Nape of the neck") })
+        let napeInPath2 = path2.contains(where: { $0.contains("Nape of the neck") })
+        let ratio = tokenCount == 0 ? 0 : Double(preservedCount) / Double(tokenCount)
+        log("C2 iteration=\(iteration) path1_ms=\(path1Durations[iteration]) path2_ms=\(path2Durations[iteration]) protected_exact=\(preservedCount)/\(tokenCount) ratio=\(ratio) nape_path1=\(napeInPath1) nape_path2=\(napeInPath2)")
+    }
+    log("C2 path1_ms=\(path1Durations) path2_ms=\(path2Durations)")
+}
+
+@MainActor
+func runStage2TranslationProbe() async {
+    var lines: [String] = []
+    func log(_ line: String) {
+        print(line)
+        lines.append(line)
+    }
+    log("Stage2 probe macOS=\(ProcessInfo.processInfo.operatingSystemVersionString)")
+    await stage2RunA3Probe(log)
+    await stage2RunC2Probe(log)
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    let output = root.appendingPathComponent("Build/Stage2TranslationProbe.log")
+    do {
+        try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try lines.joined(separator: "\n").write(to: output, atomically: true, encoding: .utf8)
+        print("Stage2 probe log=\(output.path)")
+    } catch {
+        print("Stage2 probe log write ERROR=\(error)")
+    }
+    NSApp.terminate(nil)
+}
+
+@MainActor
 func runStage0TranslationProbe() async {
     var lines: [String] = []
     func log(_ line: String) {
