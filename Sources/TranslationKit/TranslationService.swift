@@ -221,6 +221,7 @@ public enum TranslationService {
         var outputs = items
         var segmentsByBlock: [Int: [TranslationTextSegment]] = [:]
         var directSegmentOutputs: [TranslationSegmentLocation: String] = [:]
+        var translationKeysByLocation: [TranslationSegmentLocation: CacheKey] = [:]
         var translatedByKey: [CacheKey: String] = [:]
         var blocksToRefine: Set<Int> = []
         var reqs: [RequestSpec] = []
@@ -247,15 +248,12 @@ public enum TranslationService {
 
             for (segmentIndex, segment) in segments.enumerated() {
                 let canonical = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !canonical.isEmpty else { continue }
-                let needsTranslation = dstIsEn ? segment.containsHan : segment.containsLatin
-                guard needsTranslation else { continue }
-                let location = TranslationSegmentLocation(block: index, segment: segmentIndex)
-
-                if applyTerminology && TranslationTerminology.isEntirelyProtected(segment.text) {
-                    continue
-                }
+                guard !canonical.isEmpty, targetIsChinese ? segment.containsLatin : segment.containsHan else { continue }
+                if applyTerminology && TranslationTerminology.isEntirelyProtected(segment.text) { continue }
                 blocksToRefine.insert(index)
+                let location = TranslationSegmentLocation(block: index, segment: segmentIndex)
+                let key = CacheKey(sourceID: src.minimalIdentifier, targetID: dst.minimalIdentifier, domain: domain, text: canonical)
+                translationKeysByLocation[location] = key
                 if applyTerminology,
                    let hit = TranslationTerminology.resolveGlossary(
                        text: segment.text,
@@ -266,7 +264,6 @@ public enum TranslationService {
                     continue
                 }
 
-                let key = CacheKey(sourceID: src.minimalIdentifier, targetID: dst.minimalIdentifier, domain: domain, text: canonical)
                 if let cached = translationCache.value(forKey: key) {
                     translatedByKey[key] = cached
                     continue
@@ -281,80 +278,56 @@ public enum TranslationService {
             }
         }
 
-        if reqs.isEmpty {
-            return finishTranslationBlocks(
-                outputs: outputs,
-                items: items,
-                segmentsByBlock: segmentsByBlock,
-                directSegmentOutputs: directSegmentOutputs,
-                translatedByKey: translatedByKey,
-                blocksToRefine: blocksToRefine,
-                applyTerminology: applyTerminology,
-                targetIsChinese: targetIsChinese,
-                domain: domain,
-                start: start
-            )
-        }
-
-        if let override = testTranslatorOverride {
-            let reqTexts = reqs.map(\.plainText)
-            let translated: [String]
-            if let timeout = translationTimeoutOverride {
-                translated = try await withTranslationTimeout(timeout) {
-                    try await override(reqTexts, src, dst)
+        if !reqs.isEmpty {
+            if let override = testTranslatorOverride {
+                let reqTexts = reqs.map(\.plainText)
+                let translated: [String]
+                if let timeout = translationTimeoutOverride {
+                    translated = try await withTranslationTimeout(timeout) {
+                        try await override(reqTexts, src, dst)
+                    }
+                } else {
+                    translated = try await override(reqTexts, src, dst)
+                }
+                for (offset, key) in requestKeys.enumerated() {
+                    let value = translated.indices.contains(offset) ? translated[offset] : key.text
+                    translatedByKey[key] = value
+                    _ = translationCache.insert(value, forKey: key, ifGeneration: startGen)
                 }
             } else {
-                translated = try await override(reqTexts, src, dst)
-            }
-            for (offset, key) in requestKeys.enumerated() {
-                let value = translated.indices.contains(offset) ? translated[offset] : key.text
-                translatedByKey[key] = value
-                _ = translationCache.insert(value, forKey: key, ifGeneration: startGen)
-            }
-            return finishTranslationBlocks(
-                outputs: outputs,
-                items: items,
-                segmentsByBlock: segmentsByBlock,
-                directSegmentOutputs: directSegmentOutputs,
-                translatedByKey: translatedByKey,
-                blocksToRefine: blocksToRefine,
-                applyTerminology: applyTerminology,
-                targetIsChinese: targetIsChinese,
-                domain: domain,
-                start: start
-            )
-        }
+                let selection = try await resolvedStrategyAndStatus(source: src, target: dst)
+                switch selection.status {
+                case .installed: break
+                case .supported:
+                    return TranslationBatchResult(translatedTexts: [], status: "系统支持该语言对，但语言包尚未安装，请先下载语言包后重试", elapsed: nil, requiresDownload: true, sourceLanguage: src, targetLanguage: dst)
+                case .unsupported:
+                    throw TranslationServiceError.unavailable("系统不支持该语言对")
+                @unknown default:
+                    throw TranslationServiceError.unavailable("系统返回未知语言可用性状态")
+                }
 
-        let selection = try await resolvedStrategyAndStatus(source: src, target: dst)
-        switch selection.status {
-        case .installed: break
-        case .supported:
-            return TranslationBatchResult(translatedTexts: [], status: "系统支持该语言对，但语言包尚未安装，请先下载语言包后重试", elapsed: nil, requiresDownload: true, sourceLanguage: src, targetLanguage: dst)
-        case .unsupported:
-            throw TranslationServiceError.unavailable("系统不支持该语言对")
-        @unknown default:
-            throw TranslationServiceError.unavailable("系统返回未知语言可用性状态")
-        }
-
-        let responses = try await executeTranslations(
-            reqs: reqs,
-            source: src,
-            target: dst,
-            preferHighFidelity: selection.strategy == .highFidelity
-        )
-        let byID = Dictionary(responses.compactMap { response in
-            response.clientID.map { ($0, response.text) }
-        }, uniquingKeysWith: { $1 })
-        for (offset, key) in requestKeys.enumerated() {
-            let value = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].text : key.text)
-            translatedByKey[key] = value
-            _ = translationCache.insert(value, forKey: key, ifGeneration: startGen)
+                let responses = try await executeTranslations(
+                    reqs: reqs,
+                    source: src,
+                    target: dst,
+                    preferHighFidelity: selection.strategy == .highFidelity
+                )
+                let byID = Dictionary(responses.compactMap { response in
+                    response.clientID.map { ($0, response.text) }
+                }, uniquingKeysWith: { $1 })
+                for (offset, key) in requestKeys.enumerated() {
+                    let value = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].text : key.text)
+                    translatedByKey[key] = value
+                    _ = translationCache.insert(value, forKey: key, ifGeneration: startGen)
+                }
+            }
         }
         return finishTranslationBlocks(
             outputs: outputs,
             items: items,
             segmentsByBlock: segmentsByBlock,
             directSegmentOutputs: directSegmentOutputs,
+            translationKeysByLocation: translationKeysByLocation,
             translatedByKey: translatedByKey,
             blocksToRefine: blocksToRefine,
             applyTerminology: applyTerminology,
@@ -369,6 +342,7 @@ public enum TranslationService {
         items: [String],
         segmentsByBlock: [Int: [TranslationTextSegment]],
         directSegmentOutputs: [TranslationSegmentLocation: String],
+        translationKeysByLocation: [TranslationSegmentLocation: CacheKey],
         translatedByKey: [CacheKey: String],
         blocksToRefine: Set<Int>,
         applyTerminology: Bool,
@@ -376,32 +350,14 @@ public enum TranslationService {
         domain: TranslationDomain,
         start: ContinuousClock.Instant
     ) -> TranslationBatchResult {
-        let targetIsEnglish = !targetIsChinese
-        let sourceID = (targetIsEnglish ? zhHans : enUS).minimalIdentifier
-        let targetID = (targetIsEnglish ? enUS : zhHans).minimalIdentifier
         var outputs = outputs
         for (blockIndex, segments) in segmentsByBlock {
             var joined = ""
             for (segmentIndex, segment) in segments.enumerated() {
                 let location = TranslationSegmentLocation(block: blockIndex, segment: segmentIndex)
-                let canonical = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                let needsTranslation = targetIsEnglish ? segment.containsHan : segment.containsLatin
-                var translated: String?
-                if !canonical.isEmpty && needsTranslation {
-                    if applyTerminology && TranslationTerminology.isEntirelyProtected(segment.text) {
-                        translated = nil
-                    } else if let direct = directSegmentOutputs[location] {
-                        translated = direct
-                    } else {
-                        let key = CacheKey(sourceID: sourceID, targetID: targetID, domain: domain, text: canonical)
-                        translated = translatedByKey[key]
-                    }
-                }
-                if let translated {
-                    joined += preserveEdgeWhitespace(original: segment.text, replacement: translated)
-                } else {
-                    joined += segment.text
-                }
+                let translated = directSegmentOutputs[location]
+                    ?? translationKeysByLocation[location].flatMap { translatedByKey[$0] }
+                joined += translated.map { preserveEdgeWhitespace(original: segment.text, replacement: $0) } ?? segment.text
             }
             outputs[blockIndex] = applyTerminology && blocksToRefine.contains(blockIndex)
                 ? TranslationTerminology.postProcess(
@@ -595,11 +551,6 @@ public enum TranslationService {
         }
     }
 
-    private struct TranslatedPair: Sendable {
-        let clientID: String?
-        let text: String
-    }
-
     private static func makeTranslationSession(
         source: Locale.Language,
         target: Locale.Language,
@@ -651,14 +602,14 @@ public enum TranslationService {
         source: Locale.Language,
         target: Locale.Language,
         preferHighFidelity: Bool
-    ) async throws -> [TranslatedPair] {
+    ) async throws -> [(clientID: String?, text: String)] {
         let timeout = translationTimeoutOverride ?? .seconds(20)
         return try await withTranslationTimeout(timeout) {
             let builtRequests = reqs.map { $0.makeRequest() }
             do {
                 let session = makeTranslationSession(source: source, target: target, preferHighFidelity: preferHighFidelity)
                 let responses = try await translateCancellably(session: session, requests: builtRequests)
-                return responses.map { TranslatedPair(clientID: $0.clientIdentifier, text: $0.targetText) }
+                return responses.map { (clientID: $0.clientIdentifier, text: $0.targetText) }
             } catch {
                 guard !Task.isCancelled, isTransientXPCInterruption(error) else {
                     throw error
@@ -667,7 +618,7 @@ public enum TranslationService {
                 try Task.checkCancellation()
                 let retrySession = makeTranslationSession(source: source, target: target, preferHighFidelity: preferHighFidelity)
                 let responses = try await translateCancellably(session: retrySession, requests: builtRequests)
-                return responses.map { TranslatedPair(clientID: $0.clientIdentifier, text: $0.targetText) }
+                return responses.map { (clientID: $0.clientIdentifier, text: $0.targetText) }
             }
         }
     }

@@ -187,10 +187,11 @@ public enum TextLayoutAnalyzer {
     }
 
     private static let symbolArtifactScalars = Set("&§©®™◊◆◇□■▪▫".unicodeScalars)
+    private static let iconGlyphScalars = symbolArtifactScalars.union("★☆●○◉◎".unicodeScalars)
     private static let fileSuffixes = [".swift", ".md", ".json", ".ts", ".js", ".py", ".sh", ".h", ".m", ".txt", ".yml", ".yaml", ".xml", ".html", ".css"]
 
     private static func isIconGlyphScalar(_ ch: Unicode.Scalar) -> Bool {
-        if symbolArtifactScalars.contains(ch) {
+        if iconGlyphScalars.contains(ch) {
             return true
         }
         switch ch.value {
