@@ -80,6 +80,33 @@ final class BoundedPatchCache: @unchecked Sendable {
     }
 }
 
+private actor StreamingSnapshotGate {
+    typealias Builder = @Sendable ([String], Set<Int>) -> [TranslatedTextBlock]
+    private var texts: [String] = []
+    private var completed: Set<Int> = []
+    private var builder: Builder?
+    private let onProgress: @Sendable ([TranslatedTextBlock]) async -> Void
+
+    init(onProgress: @escaping @Sendable ([TranslatedTextBlock]) async -> Void) {
+        self.onProgress = onProgress
+    }
+
+    func update(texts: [String], completed: Set<Int>) async {
+        self.texts = texts
+        self.completed = completed
+        if let builder {
+            await onProgress(builder(texts, completed))
+        }
+    }
+
+    func activate(builder: @escaping Builder) async {
+        self.builder = builder
+        if !completed.isEmpty {
+            await onProgress(builder(texts, completed))
+        }
+    }
+}
+
 public enum TranslationOverlayRenderer {
     struct LayoutCacheKey: Hashable {
         let imageRect: CGRect
@@ -97,6 +124,7 @@ public enum TranslationOverlayRenderer {
 
     public static func clearLayoutCache() {
         layoutCache.removeAll()
+        streamingLayoutCache.removeAll()
         patchCache.removeAll()
     }
 
@@ -425,8 +453,9 @@ public enum TranslationOverlayRenderer {
         hoveredID: UUID?
     ) {
         let laidOut = layoutBlocks(blocks, in: imageRect)
-        let nonHovered = laidOut.filter { $0.block.id != hoveredID }
-        let hoveredItem = laidOut.first { $0.block.id == hoveredID }
+        let visible = laidOut.filter { !$0.block.isPendingTranslation }
+        let nonHovered = visible.filter { $0.block.id != hoveredID }
+        let hoveredItem = visible.first { $0.block.id == hoveredID }
 
         // Pass 1: Erase ALL original ink regions before any foreground text is drawn
         // so downward-flowing upper blocks are never wiped out by a lower block's surface erasure.
@@ -526,7 +555,9 @@ public enum TranslationOverlayRenderer {
     }
 
     public static func hitTestRendered(at viewPoint: NSPoint, blocks: [TranslatedTextBlock], in imageRect: NSRect) -> RenderedTranslationBlock? {
-        layoutBlocks(blocks, in: imageRect).reversed().first(where: { $0.cardRect.contains(viewPoint) })
+        layoutBlocks(blocks, in: imageRect).reversed().first(where: {
+            !$0.block.isPendingTranslation && $0.cardRect.contains(viewPoint)
+        })
     }
 
     public static func hitTest(at viewPoint: NSPoint, blocks: [TranslatedTextBlock], in imageRect: NSRect) -> TranslatedTextBlock? {
@@ -541,6 +572,47 @@ public enum TranslationOverlayRenderer {
         public let downloadStatus: String
         public let sourceLanguage: Locale.Language?
         public let targetLanguage: Locale.Language?
+    }
+
+    private static func makeTranslatedBlock(
+        source: OCRTextBlock,
+        translated: String,
+        profile: BlockSurfaceProfile,
+        pending: Bool = false
+    ) -> TranslatedTextBlock {
+        TranslatedTextBlock(
+            id: source.id, sourceText: source.sourceText, translatedText: translated,
+            normalizedRect: source.normalizedRect, lineCount: source.lineCount,
+            backgroundRed: profile.startR, backgroundGreen: profile.startG, backgroundBlue: profile.startB,
+            gradientEndRed: profile.endR, gradientEndGreen: profile.endG, gradientEndBlue: profile.endB,
+            gradientIsHorizontal: profile.isHorizontal,
+            isDarkBackground: profile.isComplex ? (patchCache.value(forKey: source.id)?.isDark ?? profile.isDark) : profile.isDark,
+            isComplexBackground: profile.isComplex,
+            columnNormalizedMinX: source.columnNormalizedMinX, columnNormalizedMaxX: source.columnNormalizedMaxX,
+            freeLeftNormalized: profile.freeLeftNormalized, freeRightNormalized: profile.freeRightNormalized,
+            freeBottomNormalized: profile.freeBottomNormalized, hasMeasuredFreeSpace: profile.hasMeasuredFreeSpace,
+            bottomBlockedByPixelBorder: profile.bottomBlockedByPixelBorder, lineRects: source.lineRects,
+            foregroundRed: profile.fgR, foregroundGreen: profile.fgG, foregroundBlue: profile.fgB,
+            isBoldSource: profile.isBoldSource, role: source.role, sourceAlignment: profile.sourceAlignment,
+            tightInkRectNormalized: profile.tightInkRectNormalized, isDisplayP3: profile.isDisplayP3,
+            isPendingTranslation: pending
+        )
+    }
+
+    private static func prepareComplexSurfacePatches(
+        image: CGImage,
+        sources: [OCRTextBlock],
+        profiles: [BlockSurfaceProfile]
+    ) {
+        for index in sources.indices where profiles[index].isComplex {
+            let source = sources[index], profile = profiles[index]
+            _ = cacheSurfacePatch(for: source.id) {
+                makeSurfacePatch(
+                    image: image, normalizedRect: source.normalizedRect, tightRect: profile.tightInkRectNormalized,
+                    red: profile.startR, green: profile.startG, blue: profile.startB, scale: 2.0
+                )
+            }
+        }
     }
 
     public static func translateImageBlocks(
@@ -586,50 +658,12 @@ public enum TranslationOverlayRenderer {
         }
         let profiles = await profilesTask
         try Task.checkCancellation()
-        for index in ocrBlocks.indices where profiles[index].isComplex {
-            let source = ocrBlocks[index], profile = profiles[index]
-            _ = cacheSurfacePatch(for: source.id) {
-                makeSurfacePatch(
-                    image: image, normalizedRect: source.normalizedRect,
-                    tightRect: profile.tightInkRectNormalized, red: profile.startR,
-                    green: profile.startG, blue: profile.startB, scale: 2.0
-                )
-            }
-        }
-        let built: [TranslatedTextBlock] = ocrBlocks.enumerated().map { idx, src in
-            let dst = batch.translatedTexts.indices.contains(idx) ? batch.translatedTexts[idx] : src.sourceText
-            let s = profiles[idx]
-            return TranslatedTextBlock(
-                id: src.id,
-                sourceText: src.sourceText,
-                translatedText: dst,
-                normalizedRect: src.normalizedRect,
-                lineCount: src.lineCount,
-                backgroundRed: s.startR,
-                backgroundGreen: s.startG,
-                backgroundBlue: s.startB,
-                gradientEndRed: s.endR,
-                gradientEndGreen: s.endG,
-                gradientEndBlue: s.endB,
-                gradientIsHorizontal: s.isHorizontal,
-                isDarkBackground: s.isComplex ? (patchCache.value(forKey: src.id)?.isDark ?? s.isDark) : s.isDark,
-                isComplexBackground: s.isComplex,
-                columnNormalizedMinX: src.columnNormalizedMinX,
-                columnNormalizedMaxX: src.columnNormalizedMaxX,
-                freeLeftNormalized: s.freeLeftNormalized,
-                freeRightNormalized: s.freeRightNormalized,
-                freeBottomNormalized: s.freeBottomNormalized,
-                hasMeasuredFreeSpace: s.hasMeasuredFreeSpace,
-                bottomBlockedByPixelBorder: s.bottomBlockedByPixelBorder,
-                lineRects: src.lineRects,
-                foregroundRed: s.fgR,
-                foregroundGreen: s.fgG,
-                foregroundBlue: s.fgB,
-                isBoldSource: s.isBoldSource,
-                role: src.role,
-                sourceAlignment: s.sourceAlignment,
-                tightInkRectNormalized: s.tightInkRectNormalized,
-                isDisplayP3: s.isDisplayP3
+        prepareComplexSurfacePatches(image: image, sources: ocrBlocks, profiles: profiles)
+        let built: [TranslatedTextBlock] = ocrBlocks.enumerated().map { index, source in
+            makeTranslatedBlock(
+                source: source,
+                translated: batch.translatedTexts.indices.contains(index) ? batch.translatedTexts[index] : source.sourceText,
+                profile: profiles[index]
             )
         }
         return ImageTranslationPipelineOutput(
@@ -640,6 +674,64 @@ public enum TranslationOverlayRenderer {
             downloadStatus: "",
             sourceLanguage: nil,
             targetLanguage: nil
+        )
+    }
+
+    @concurrent
+    public static func translateImageBlocksStreaming(
+        image: CGImage,
+        direction: TranslationDirection,
+        onProgress: @Sendable @escaping ([TranslatedTextBlock]) async -> Void
+    ) async throws -> ImageTranslationPipelineOutput {
+        let ocr = try await OCRService.recognize(image: image)
+        try Task.checkCancellation()
+        let rawBlocks = ocr.blocks.isEmpty
+            ? ocr.observations.map { OCRTextBlock(sourceText: $0.text, normalizedRect: $0.normalizedRect, lineCount: 1) }
+            : ocr.blocks
+        let filtered = rawBlocks.filter { OCRTextFormatter.containsTranslatableText($0.sourceText) }
+        let ocrBlocks = filtered.isEmpty ? rawBlocks : filtered
+        let recognizedText = ocrBlocks.map(\.sourceText).joined(separator: "\n\n")
+        guard !ocrBlocks.isEmpty else {
+            return ImageTranslationPipelineOutput(
+                blocks: [], recognizedText: recognizedText, translatedText: "", requiresDownload: false,
+                downloadStatus: "", sourceLanguage: nil, targetLanguage: nil
+            )
+        }
+
+        let gate = StreamingSnapshotGate(onProgress: onProgress)
+        async let translationTask = TranslationService.translateBlocksStreaming(
+            ocrBlocks.map(\.sourceText), direction: direction,
+            onProgress: { texts, completed in await gate.update(texts: texts, completed: completed) }
+        )
+        async let profilesTask = sampleBlockSurfaceProfiles(image: image, rects: ocrBlocks.map(\.normalizedRect))
+        let profiles = await profilesTask
+        try Task.checkCancellation()
+        prepareComplexSurfacePatches(image: image, sources: ocrBlocks, profiles: profiles)
+        await gate.activate { texts, completed in
+            ocrBlocks.indices.map { index in
+                makeTranslatedBlock(
+                    source: ocrBlocks[index],
+                    translated: completed.contains(index) ? texts[index] : ocrBlocks[index].sourceText,
+                    profile: profiles[index],
+                    pending: !completed.contains(index)
+                )
+            }
+        }
+        let batch = try await translationTask
+        try Task.checkCancellation()
+        if batch.requiresDownload {
+            return ImageTranslationPipelineOutput(
+                blocks: [], recognizedText: recognizedText, translatedText: "", requiresDownload: true,
+                downloadStatus: batch.status, sourceLanguage: batch.sourceLanguage, targetLanguage: batch.targetLanguage
+            )
+        }
+        let built = ocrBlocks.indices.map {
+            makeTranslatedBlock(source: ocrBlocks[$0], translated: batch.translatedTexts[$0], profile: profiles[$0])
+        }
+        return ImageTranslationPipelineOutput(
+            blocks: built, recognizedText: recognizedText,
+            translatedText: built.map(\.translatedText).joined(separator: "\n\n"), requiresDownload: false,
+            downloadStatus: "", sourceLanguage: nil, targetLanguage: nil
         )
     }
 
@@ -707,11 +799,14 @@ public final class ImageIntelligenceStore: ObservableObject {
     @Published public var downloadTarget: Locale.Language?
     @Published public var lastCopiedKind: CopiedKind?
 
-    private var lastTranslatedImageFingerprint: CGImageContentFingerprint?
+    internal private(set) var lastTranslatedImageFingerprint: CGImageContentFingerprint?
     private var lastTranslatedDirection: TranslationDirection?
     private var toastTask: Task<Void, Never>?
     private var activeTask: Task<Void, Never>?
     private var activeDownloadTask: Task<Void, Never>?
+    private var latestProgressBlocks: [TranslatedTextBlock]?
+    private var progressFlushTask: Task<Void, Never>?
+    private var hasPublishedProgress = false
     private var runGeneration: UInt64 = 0
     private let downloadCoordinator: TranslationDownloadCoordinator
     internal var translationAfterDownloadHandler: (() async -> Void)?
@@ -726,6 +821,7 @@ public final class ImageIntelligenceStore: ObservableObject {
 
     public func reset() {
         TranslationOverlayRenderer.clearLayoutCache()
+        clearPendingProgress()
         runGeneration &+= 1
         activeTask?.cancel()
         activeTask = nil
@@ -755,9 +851,55 @@ public final class ImageIntelligenceStore: ObservableObject {
         return merged
     }
 
+    internal func receiveStreamingProgress(_ snapshot: [TranslatedTextBlock], generation: UInt64) {
+        guard runGeneration == generation, !Task.isCancelled else { return }
+        if !hasPublishedProgress {
+            blocks = snapshot
+            hasPublishedProgress = true
+            return
+        }
+        latestProgressBlocks = snapshot
+        guard progressFlushTask == nil else { return }
+        progressFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(70))
+            self?.flushStreamingProgress(generation: generation)
+        }
+    }
+
+    private func flushStreamingProgress(generation: UInt64) {
+        guard runGeneration == generation, !Task.isCancelled else { return }
+        if let latestProgressBlocks {
+            blocks = latestProgressBlocks
+        }
+        latestProgressBlocks = nil
+        progressFlushTask = nil
+    }
+
+    internal func finishStreamingProgress(_ finalBlocks: [TranslatedTextBlock]) {
+        progressFlushTask?.cancel()
+        progressFlushTask = nil
+        latestProgressBlocks = nil
+        if blocks != finalBlocks {
+            blocks = finalBlocks
+        }
+        hasPublishedProgress = false
+    }
+
+    private func clearPendingProgress() {
+        progressFlushTask?.cancel()
+        progressFlushTask = nil
+        latestProgressBlocks = nil
+        hasPublishedProgress = false
+        if blocks.contains(where: { $0.isPendingTranslation }) {
+            blocks = []
+            translatedText = ""
+        }
+    }
+
     public func translateImage(_ image: CGImage, force: Bool = false) async {
         let imageFingerprint = CGImageContentFingerprint.forSession(image)
-        if !force, !blocks.isEmpty, lastTranslatedImageFingerprint == imageFingerprint, lastTranslatedDirection == direction {
+        if !force, !blocks.isEmpty, blocks.allSatisfy({ !$0.isPendingTranslation }),
+           lastTranslatedImageFingerprint == imageFingerprint, lastTranslatedDirection == direction {
             showingOriginal = false
             return
         }
@@ -767,6 +909,10 @@ public final class ImageIntelligenceStore: ObservableObject {
             TranslationOverlayRenderer.clearLayoutCache()
         }
         activeTask?.cancel()
+        progressFlushTask?.cancel()
+        progressFlushTask = nil
+        latestProgressBlocks = nil
+        hasPublishedProgress = false
         runGeneration &+= 1
         let gen = runGeneration
         lastTranslatedImageFingerprint = imageFingerprint
@@ -782,10 +928,23 @@ public final class ImageIntelligenceStore: ObservableObject {
             guard let self else { return }
             defer { if self.runGeneration == gen { self.isRunning = false } }
             do {
-                let output = try await TranslationOverlayRenderer.translateImageBlocks(image: image, direction: self.direction)
-                guard self.runGeneration == gen, !Task.isCancelled else { return }
+                let output = try await TranslationOverlayRenderer.translateImageBlocksStreaming(
+                    image: image,
+                    direction: self.direction,
+                    onProgress: { snapshot in
+                        await self.receiveStreamingProgress(snapshot, generation: gen)
+                    }
+                )
+                guard self.runGeneration == gen else { return }
+                if Task.isCancelled {
+                    self.lastTranslatedImageFingerprint = nil
+                    self.clearPendingProgress()
+                    return
+                }
                 self.recognizedText = output.recognizedText
                 if output.requiresDownload {
+                    self.lastTranslatedImageFingerprint = nil
+                    self.clearPendingProgress()
                     self.downloadSource = output.sourceLanguage
                     self.downloadTarget = output.targetLanguage
                     self.errorMessage = output.downloadStatus
@@ -793,17 +952,21 @@ public final class ImageIntelligenceStore: ObservableObject {
                     return
                 }
                 guard !output.blocks.isEmpty else {
+                    self.clearPendingProgress()
                     self.blocks = []
                     self.translatedText = ""
                     self.status = "图中未检测到可翻译的文字"
                     self.errorMessage = "图中未检测到可翻译的文字"
                     return
                 }
-                self.blocks = output.blocks
+                self.finishStreamingProgress(output.blocks)
                 self.translatedText = output.translatedText
                 self.status = "已完成原图离线翻译 · 共 \(output.blocks.count) 段"
             } catch {
-                guard self.runGeneration == gen, !(error is CancellationError) else { return }
+                guard self.runGeneration == gen else { return }
+                self.lastTranslatedImageFingerprint = nil
+                self.clearPendingProgress()
+                guard !(error is CancellationError), !Task.isCancelled else { return }
                 if case TranslationServiceError.unavailable(_, let src, let dst) = error {
                     self.downloadSource = src
                     self.downloadTarget = dst

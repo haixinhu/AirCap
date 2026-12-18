@@ -44,6 +44,7 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Hashable {
     public let role: OCRTextBlockRole
     public let sourceAlignment: TranslationTextAlignment
     public let tightInkRectNormalized: CGRect?
+    public let isPendingTranslation: Bool
 
     public init(
         id: UUID = UUID(), sourceText: String, translatedText: String, normalizedRect: CGRect, lineCount: Int,
@@ -60,7 +61,8 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Hashable {
         role: OCRTextBlockRole = .body,
         sourceAlignment: TranslationTextAlignment = .left,
         tightInkRectNormalized: CGRect? = nil,
-        isDisplayP3: Bool = false
+        isDisplayP3: Bool = false,
+        isPendingTranslation: Bool = false
     ) {
         self.id = id
         self.sourceText = sourceText
@@ -92,6 +94,7 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Hashable {
         self.role = role
         self.sourceAlignment = sourceAlignment
         self.tightInkRectNormalized = tightInkRectNormalized
+        self.isPendingTranslation = isPendingTranslation
     }
 }
 
@@ -106,12 +109,36 @@ public struct RenderedTranslationBlock: @unchecked Sendable {
     public let lineSpacingFactor: CGFloat
     public let needsTailTruncation: Bool
     public let startColor, endColor, textColor: NSColor
+
+    func replacingBlock(_ block: TranslatedTextBlock) -> RenderedTranslationBlock {
+        RenderedTranslationBlock(
+            block: block, cardRect: cardRect, textRect: textRect, lineAppRects: lineAppRects, font: font,
+            isExpanded: isExpanded, isHorizontalGradient: isHorizontalGradient, isFrosted: isFrosted,
+            isTightlyFitted: isTightlyFitted, alignment: alignment, kern: kern, lineSpacingFactor: lineSpacingFactor,
+            needsTailTruncation: !TranslationOverlayRenderer.fitsCompletely(
+                block.translatedText, font: font, maxWidth: textRect.width, maxHeight: textRect.height,
+                kern: kern, lineSpacingFactor: lineSpacingFactor
+            ),
+            startColor: startColor, endColor: endColor, textColor: textColor
+        )
+    }
 }
 
 extension TranslationOverlayRenderer {
+    struct StreamingLayoutCacheKey: Hashable {
+        let imageRect: CGRect
+        let ids: [UUID]
+    }
+    static let streamingLayoutCache = LRUCache<StreamingLayoutCacheKey, [RenderedTranslationBlock]>(capacity: 16)
+
     public static func layoutBlocks(_ blocks: [TranslatedTextBlock], in imageRect: NSRect) -> [RenderedTranslationBlock] {
         guard imageRect.width > 4, imageRect.height > 4, !blocks.isEmpty else {
             return []
+        }
+        let streamingKey = StreamingLayoutCacheKey(imageRect: imageRect, ids: blocks.map(\.id))
+        let streamingStartGen = streamingLayoutCache.generation
+        if let frozen = streamingLayoutCache.value(forKey: streamingKey), frozen.count == blocks.count {
+            return blocks.indices.map { frozen[$0].replacingBlock(blocks[$0]) }
         }
         let startGen = layoutCache.generation
         let key = LayoutCacheKey(imageRect: imageRect, blocks: blocks)
@@ -209,6 +236,9 @@ extension TranslationOverlayRenderer {
             finalItems = resolveCrossBlockCollisions(finalItems, in: imageRect)
         }
         _ = layoutCache.insert(finalItems, forKey: key, ifGeneration: startGen)
+        if blocks.contains(where: { $0.isPendingTranslation }) {
+            _ = streamingLayoutCache.insert(finalItems, forKey: streamingKey, ifGeneration: streamingStartGen)
+        }
         return finalItems
     }
 
@@ -451,7 +481,7 @@ extension TranslationOverlayRenderer {
                 alignment: alignment,
                 lineSpacingFactor: chosenLineSpacing
             )
-            var fitsSingleLineInCorridor = singleCheck.size.width <= innerW && block.lineCount == 1
+            var fitsSingleLineInCorridor = singleCheck.fits && singleCheck.size.width <= innerW && block.lineCount == 1
 
             let targetTopY = min(covered.maxY, prevBottomY - minFlowGap)
             let maxSingleBlockH: CGFloat
@@ -486,7 +516,7 @@ extension TranslationOverlayRenderer {
                     lineSpacingFactor: chosenLineSpacing
                 )
                 let neededH = ceil(multiMeasure.height) + 6.0
-                if neededH > maxSingleBlockH && rawStartSize > minSize {
+                if (neededH > maxSingleBlockH || !singleCheck.fits) && rawStartSize > minSize {
                     let fitted = fitFontSize(
                         text: block.translatedText, rawStartSize: rawStartSize, minSize: minSize,
                         weight: weight, maxWidth: innerW, maxHeight: max(12.0, maxSingleBlockH - 6.0),
@@ -543,6 +573,24 @@ extension TranslationOverlayRenderer {
             }
 
             let cardRect = NSRect(x: cardX, y: cardY, width: desiredCardW, height: desiredCardH)
+            let expanded = cardRect.width > covered.width + 0.5 || cardRect.height > covered.height + 0.5
+            let verticalInset = min(expanded ? 2.0 : 1.0, cardRect.height * 0.2)
+            let finalHeight = max(1.0, cardRect.height - verticalInset * 2)
+            let finalWidth = max(1.0, cardRect.width - 8.0)
+            if needsTailTruncation || !measureAndCheckFit(
+                block.translatedText, font: chosenFont, maxWidth: finalWidth, maxHeight: finalHeight,
+                kern: chosenKern, alignment: alignment, lineSpacingFactor: chosenLineSpacing
+            ).fits {
+                let fitted = fitFontSize(
+                    text: block.translatedText, rawStartSize: chosenFont.pointSize, minSize: minSize,
+                    weight: weight, maxWidth: finalWidth, maxHeight: finalHeight,
+                    kern: chosenKern, alignment: alignment, lineSpacingFactor: chosenLineSpacing
+                )
+                chosenFont = fitted.font
+                needsTailTruncation = !fitted.fits
+            } else {
+                needsTailTruncation = false
+            }
             let expandedHoriz = cardRect.width > covered.width + 1.0
             let effectiveAlignment: NSTextAlignment = (block.lineCount == 1 && block.translatedText.count <= 20 && !expandedHoriz && block.sourceAlignment == .center)
                 ? .center
