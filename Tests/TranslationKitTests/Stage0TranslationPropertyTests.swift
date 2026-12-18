@@ -33,6 +33,7 @@ private struct Stage0TransSplitMix64 {
 struct Stage0TranslationPropertyTests {
     @Test
     func c1ProtectedURLDoesNotEraseSurroundingProse() {
+        #expect(!TranslationTerminology.isEntirelyProtected("see https://example.com/a/b/c/d/e/f"))
         var rng = Stage0TransSplitMix64(seed: 0xC100)
         var failure: String?
         for iteration in 0..<200 {
