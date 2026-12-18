@@ -29,6 +29,7 @@ public struct OCRTextObservation: Sendable, Equatable {
     public let normalizedRect: CGRect
     public let tokens: [OCRTextToken]
     public let confidence: Float
+    internal var mergedSourceCount = 1
 
     public init(text: String, normalizedRect: CGRect, tokens: [OCRTextToken] = [], confidence: Float = 1.0) {
         self.text = text
