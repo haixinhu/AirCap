@@ -669,6 +669,14 @@ public enum TranslationTerminology {
         return slice.unicodeScalars.contains(where: PixelColorSampler.isHanScalar)
     }
 
+    private static let knownExtensions: Set<String> = [
+        "swift", "ts", "tsx", "js", "jsx", "py", "rs", "go", "rb", "java", "kt",
+        "c", "cc", "cpp", "h", "hpp", "m", "mm", "json", "yaml", "yml", "toml",
+        "xml", "html", "css", "scss", "md", "txt", "sh", "zsh", "bash", "sql",
+        "png", "jpg", "jpeg", "webp", "heic", "svg", "pdf", "app", "dmg", "pkg",
+        "framework", "xcworkspace", "xcodeproj", "plist", "env", "lock"
+    ]
+
     private static func shouldProtectToken(_ token: String) -> Bool {
         guard !token.isEmpty else { return false }
         let lower = token.lowercased()
@@ -735,13 +743,6 @@ public enum TranslationTerminology {
             let parts = token.split(separator: ".")
             if parts.count >= 2,
                let ext = parts.last?.lowercased() {
-                let knownExtensions: Set<String> = [
-                    "swift", "ts", "tsx", "js", "jsx", "py", "rs", "go", "rb", "java", "kt",
-                    "c", "cc", "cpp", "h", "hpp", "m", "mm", "json", "yaml", "yml", "toml",
-                    "xml", "html", "css", "scss", "md", "txt", "sh", "zsh", "bash", "sql",
-                    "png", "jpg", "jpeg", "webp", "heic", "svg", "pdf", "app", "dmg", "pkg",
-                    "framework", "xcworkspace", "xcodeproj", "plist", "env", "lock"
-                ]
                 if knownExtensions.contains(ext) {
                     return true
                 }
