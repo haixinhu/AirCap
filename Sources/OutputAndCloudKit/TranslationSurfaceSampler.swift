@@ -31,6 +31,8 @@ public struct BlockSurfaceProfile: Sendable {
 }
 
 extension TranslationOverlayRenderer {
+    @TaskLocal internal static var surfaceProfilesOverride: (@Sendable (CGImage, [CGRect]) async -> [BlockSurfaceProfile])? = nil
+
     private struct DirectSurfaceBuffer {
         let data: CFData
         let ptr: UnsafePointer<UInt8>
@@ -57,7 +59,10 @@ extension TranslationOverlayRenderer {
         image: CGImage,
         rects: [CGRect]
     ) async -> [BlockSurfaceProfile] {
-        sampleSurfaceProfilesSync(image: image, rects: rects)
+        if let surfaceProfilesOverride {
+            return await surfaceProfilesOverride(image, rects)
+        }
+        return sampleSurfaceProfilesSync(image: image, rects: rects)
     }
 
     private static func sampleSurfaceProfilesSync(
@@ -67,9 +72,13 @@ extension TranslationOverlayRenderer {
         guard !rects.isEmpty, image.width > 0, image.height > 0 else {
             return Array(repeating: .defaultLight, count: rects.count)
         }
+        if Task.isCancelled { return Array(repeating: .defaultLight, count: rects.count) }
         if let zeroCopy = directSurfaceBuffer(for: image) {
-            return rects.indices.map { idx in
-                sampleSurfaceProfile(
+            var profiles: [BlockSurfaceProfile] = []
+            profiles.reserveCapacity(rects.count)
+            for idx in rects.indices {
+                if Task.isCancelled { return Array(repeating: .defaultLight, count: rects.count) }
+                profiles.append(sampleSurfaceProfile(
                     inBuffer: zeroCopy.ptr,
                     bytesPerRow: zeroCopy.bytesPerRow,
                     isBGRA: zeroCopy.isBGRA,
@@ -78,8 +87,9 @@ extension TranslationOverlayRenderer {
                     normalizedRect: rects[idx],
                     allRects: rects,
                     index: idx
-                )
+                ))
             }
+            return profiles
         }
         let maxDim = 2048.0
         let scale = min(1.0, maxDim / Double(max(image.width, image.height)))
@@ -99,14 +109,18 @@ extension TranslationOverlayRenderer {
             return Array(repeating: .defaultLight, count: rects.count)
         }
         ctx.interpolationQuality = .none
+        if Task.isCancelled { return Array(repeating: .defaultLight, count: rects.count) }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: bufW, height: bufH))
 
         return bytes.withUnsafeBufferPointer { raw in
             guard let base = raw.baseAddress else {
                 return Array(repeating: .defaultLight, count: rects.count)
             }
-            return rects.indices.map { idx in
-                sampleSurfaceProfile(
+            var profiles: [BlockSurfaceProfile] = []
+            profiles.reserveCapacity(rects.count)
+            for idx in rects.indices {
+                if Task.isCancelled { return Array(repeating: .defaultLight, count: rects.count) }
+                profiles.append(sampleSurfaceProfile(
                     inBuffer: base,
                     bytesPerRow: bufW * 4,
                     isBGRA: false,
@@ -115,8 +129,9 @@ extension TranslationOverlayRenderer {
                     normalizedRect: rects[idx],
                     allRects: rects,
                     index: idx
-                )
+                ))
             }
+            return profiles
         }
     }
 

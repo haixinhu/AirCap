@@ -356,7 +356,12 @@ public enum TranslationOverlayRenderer {
                 targetLanguage: nil
             )
         }
-        let batch = try await TranslationService.translateBlocks(ocrBlocks.map(\.sourceText), direction: direction)
+        async let batchTask = TranslationService.translateBlocks(ocrBlocks.map(\.sourceText), direction: direction)
+        async let profilesTask = sampleBlockSurfaceProfiles(
+            image: image,
+            rects: ocrBlocks.map(\.normalizedRect)
+        )
+        let batch = try await batchTask
         try Task.checkCancellation()
         if batch.requiresDownload {
             return ImageTranslationPipelineOutput(
@@ -369,10 +374,7 @@ public enum TranslationOverlayRenderer {
                 targetLanguage: batch.targetLanguage
             )
         }
-        let profiles = await sampleBlockSurfaceProfiles(
-            image: image,
-            rects: ocrBlocks.map(\.normalizedRect)
-        )
+        let profiles = await profilesTask
         try Task.checkCancellation()
         let built: [TranslatedTextBlock] = ocrBlocks.enumerated().map { idx, src in
             let dst = batch.translatedTexts.indices.contains(idx) ? batch.translatedTexts[idx] : src.sourceText
