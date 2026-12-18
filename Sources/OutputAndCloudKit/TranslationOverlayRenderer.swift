@@ -8,7 +8,10 @@ import TranslationKit
 import VisionIntelKit
 
 public enum TranslationOverlayRenderer {
-    struct LayoutCacheKey: Hashable { let rx, ry, rw, rh, blocksHash, count: Int }
+    struct LayoutCacheKey: Hashable {
+        let imageRect: CGRect
+        let blocks: [TranslatedTextBlock]
+    }
     static let layoutCache = LRUCache<LayoutCacheKey, [RenderedTranslationBlock]>(capacity: 16)
     static let darkInk = NSColor(srgbRed: 0.114, green: 0.114, blue: 0.122, alpha: 1.0)
     static let lightInk = NSColor(srgbRed: 0.96, green: 0.96, blue: 0.97, alpha: 1.0)
