@@ -113,6 +113,26 @@ private func stage52BBlock(
     )
 }
 
+private func stage52BSetPending(_ block: TranslatedTextBlock, _ pending: Bool) -> TranslatedTextBlock {
+    TranslatedTextBlock(
+        id: block.id, sourceText: block.sourceText,
+        translatedText: pending ? block.sourceText : block.translatedText,
+        normalizedRect: block.normalizedRect, lineCount: block.lineCount,
+        backgroundRed: block.backgroundRed, backgroundGreen: block.backgroundGreen, backgroundBlue: block.backgroundBlue,
+        gradientEndRed: block.gradientEndRed, gradientEndGreen: block.gradientEndGreen, gradientEndBlue: block.gradientEndBlue,
+        gradientIsHorizontal: block.gradientIsHorizontal, isDarkBackground: block.isDarkBackground,
+        isComplexBackground: block.isComplexBackground,
+        columnNormalizedMinX: block.columnNormalizedMinX, columnNormalizedMaxX: block.columnNormalizedMaxX,
+        freeLeftNormalized: block.freeLeftNormalized, freeRightNormalized: block.freeRightNormalized,
+        freeBottomNormalized: block.freeBottomNormalized, hasMeasuredFreeSpace: block.hasMeasuredFreeSpace,
+        bottomBlockedByPixelBorder: block.bottomBlockedByPixelBorder, lineRects: block.lineRects,
+        foregroundRed: block.foregroundRed, foregroundGreen: block.foregroundGreen, foregroundBlue: block.foregroundBlue,
+        isBoldSource: block.isBoldSource, role: block.role, sourceAlignment: block.sourceAlignment,
+        tightInkRectNormalized: block.tightInkRectNormalized, isDisplayP3: block.isDisplayP3,
+        isPendingTranslation: pending
+    )
+}
+
 private func stage52BImage() throws -> CGImage {
     let context = try #require(CGContext(
         data: nil,
@@ -232,9 +252,11 @@ struct Stage52StreamingTests {
                     frozen = laidOut
                 }
                 completed.append(index)
-                for completedIndex in completed {
-                    if laidOut[completedIndex].cardRect != frozen[completedIndex].cardRect || laidOut[completedIndex].font.pointSize != frozen[completedIndex].font.pointSize {
-                        geometryFailures += 1
+                if step < order.count - 1 {
+                    for completedIndex in completed {
+                        if laidOut[completedIndex].cardRect != frozen[completedIndex].cardRect {
+                            geometryFailures += 1
+                        }
                     }
                 }
             }
@@ -261,6 +283,56 @@ struct Stage52StreamingTests {
         #expect(TranslationOverlayRenderer.hitTestRendered(
             at: CGPoint(x: point.0, y: point.1), blocks: [pending], in: CGRect(x: 0, y: 0, width: 200, height: 100)
         ) == nil)
+    }
+
+    @Test @MainActor
+    func i5bTerminalLayoutMatchesDirectBatchAndExpandsTranslation() {
+        var random = Stage52BRandom(seed: 0x52B5B)
+        var failures = 0
+        for iteration in 0..<50 {
+            let imageRect = CGRect(x: 0, y: 0, width: 1440, height: 960)
+            let final = (0..<12).map { index -> TranslatedTextBlock in
+                let column = index % 3, row = index / 3
+                let x = 0.04 + Double(column) * 0.31
+                return TranslatedTextBlock(
+                    sourceText: "Source \(index)",
+                    translatedText: index.isMultiple(of: 4) ? "Privacy Protection \(iteration)" : "Translated label \(index)",
+                    normalizedRect: CGRect(x: x, y: 0.08 + Double(row) * 0.18, width: 0.22, height: 0.045),
+                    lineCount: 1, backgroundRed: 0.95, backgroundGreen: 0.95, backgroundBlue: 0.97,
+                    isDarkBackground: false, columnNormalizedMinX: x, columnNormalizedMaxX: x + 0.28,
+                    freeLeftNormalized: x, freeRightNormalized: x + 0.28, hasMeasuredFreeSpace: true
+                )
+            }
+            let expected = TranslationOverlayRenderer.layoutBlocks(final, in: imageRect)
+            var progressive = final.map { stage52BSetPending($0, true) }
+            progressive[0] = stage52BSetPending(final[0], false)
+            _ = TranslationOverlayRenderer.layoutBlocks(progressive, in: imageRect)
+            let terminal = TranslationOverlayRenderer.layoutBlocks(final, in: imageRect)
+            for index in final.indices {
+                if terminal[index].cardRect != expected[index].cardRect || terminal[index].font.pointSize != expected[index].font.pointSize {
+                    failures += 1
+                }
+            }
+        }
+        #expect(failures == 0)
+
+        let expansion = TranslatedTextBlock(
+            sourceText: "隐私保护", translatedText: "Privacy Protection",
+            normalizedRect: CGRect(x: 0.05, y: 0.1, width: 0.18, height: 0.06), lineCount: 1,
+            backgroundRed: 0.95, backgroundGreen: 0.95, backgroundBlue: 0.97, isDarkBackground: false,
+            columnNormalizedMinX: 0.05, columnNormalizedMaxX: 0.5,
+            freeLeftNormalized: 0.05, freeRightNormalized: 0.5, hasMeasuredFreeSpace: true
+        )
+        let imageRect = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        _ = TranslationOverlayRenderer.layoutBlocks([stage52BSetPending(expansion, true)], in: imageRect)
+        let terminal = TranslationOverlayRenderer.layoutBlocks([expansion], in: imageRect)
+        TranslationOverlayRenderer.layoutCache.removeAll()
+        TranslationOverlayRenderer.streamingLayoutCache.removeAll()
+        let batch = TranslationOverlayRenderer.layoutBlocks([expansion], in: imageRect)
+        #expect(terminal[0].cardRect == batch[0].cardRect)
+        #expect(terminal[0].font.pointSize == batch[0].font.pointSize)
+        #expect(terminal[0].cardRect.width > expansion.normalizedRect.width * imageRect.width)
+        #expect(!terminal[0].needsTailTruncation)
     }
 
     @Test @MainActor

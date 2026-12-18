@@ -111,15 +111,27 @@ public struct RenderedTranslationBlock: @unchecked Sendable {
     public let startColor, endColor, textColor: NSColor
 
     func replacingBlock(_ block: TranslatedTextBlock) -> RenderedTranslationBlock {
-        RenderedTranslationBlock(
-            block: block, cardRect: cardRect, textRect: textRect, lineAppRects: lineAppRects, font: font,
+        let originalFits = TranslationOverlayRenderer.measureAndCheckFit(
+            block.translatedText, font: font, maxWidth: textRect.width, maxHeight: textRect.height,
+            kern: kern, alignment: alignment, lineSpacingFactor: lineSpacingFactor
+        ).fits
+        var resolvedFont = font
+        var truncated = !originalFits
+        if !block.isPendingTranslation && !originalFits {
+            let weight: NSFont.Weight = NSFontManager.shared.weight(of: font) >= 7 ? .semibold : .regular
+            let fitted = TranslationOverlayRenderer.fitFontSize(
+                text: block.translatedText, rawStartSize: font.pointSize, minSize: 7.0, weight: weight,
+                maxWidth: textRect.width, maxHeight: textRect.height, kern: kern,
+                alignment: alignment, lineSpacingFactor: lineSpacingFactor
+            )
+            resolvedFont = fitted.font
+            truncated = !fitted.fits
+        }
+        return RenderedTranslationBlock(
+            block: block, cardRect: cardRect, textRect: textRect, lineAppRects: lineAppRects, font: resolvedFont,
             isExpanded: isExpanded, isHorizontalGradient: isHorizontalGradient, isFrosted: isFrosted,
             isTightlyFitted: isTightlyFitted, alignment: alignment, kern: kern, lineSpacingFactor: lineSpacingFactor,
-            needsTailTruncation: !TranslationOverlayRenderer.fitsCompletely(
-                block.translatedText, font: font, maxWidth: textRect.width, maxHeight: textRect.height,
-                kern: kern, lineSpacingFactor: lineSpacingFactor
-            ),
-            startColor: startColor, endColor: endColor, textColor: textColor
+            needsTailTruncation: truncated, startColor: startColor, endColor: endColor, textColor: textColor
         )
     }
 }
@@ -135,9 +147,10 @@ extension TranslationOverlayRenderer {
         guard imageRect.width > 4, imageRect.height > 4, !blocks.isEmpty else {
             return []
         }
+        let isStreaming = blocks.contains(where: { $0.isPendingTranslation })
         let streamingKey = StreamingLayoutCacheKey(imageRect: imageRect, ids: blocks.map(\.id))
-        let streamingStartGen = streamingLayoutCache.generation
-        if let frozen = streamingLayoutCache.value(forKey: streamingKey), frozen.count == blocks.count {
+        let streamingStartGen = isStreaming ? streamingLayoutCache.generation : nil
+        if isStreaming, let frozen = streamingLayoutCache.value(forKey: streamingKey), frozen.count == blocks.count {
             return blocks.indices.map { frozen[$0].replacingBlock(blocks[$0]) }
         }
         let startGen = layoutCache.generation
@@ -236,7 +249,7 @@ extension TranslationOverlayRenderer {
             finalItems = resolveCrossBlockCollisions(finalItems, in: imageRect)
         }
         _ = layoutCache.insert(finalItems, forKey: key, ifGeneration: startGen)
-        if blocks.contains(where: { $0.isPendingTranslation }) {
+        if isStreaming {
             _ = streamingLayoutCache.insert(finalItems, forKey: streamingKey, ifGeneration: streamingStartGen)
         }
         return finalItems
