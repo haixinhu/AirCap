@@ -6,7 +6,10 @@ struct AirCapVerifyApp: App {
     @MainActor
     init() {
         AirCapAppBootstrap.shared.start { arguments in
-            if arguments.contains("--translation-stage35-calibration") {
+            if arguments.contains("--translation-stage50-probe") {
+                Task { await runStage50VisualProbe() }
+                return true
+            } else if arguments.contains("--translation-stage35-calibration") {
                 Task { await runStage35SentinelCalibration() }
                 return true
             } else if arguments.contains("--translation-stage3-probe") {
