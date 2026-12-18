@@ -159,25 +159,13 @@ public struct TranslationBatchResult: Sendable {
     }
 }
 
-public struct TranslationTextSegment: Sendable, Equatable {
-    public let text: String
-    public let containsHan, containsLatin: Bool
-}
-
-private struct TranslationSegmentLocation: Hashable {
-    let block: Int
-    let segment: Int
-}
-
 public enum TranslationService {
     private struct CacheKey: Hashable {
         let sourceID: String
         let targetID: String
-        let domain: TranslationDomain
         let text: String
     }
     private static let enUS = Locale.Language(identifier: "en-US")
-    private static let zhHans = Locale.Language(identifier: "zh-Hans")
     private static let translationCache = LRUCache<CacheKey, String>(capacity: 256)
     @TaskLocal internal static var testTranslatorOverride: (@Sendable ([String], Locale.Language, Locale.Language) async throws -> [String])? = nil
     @TaskLocal internal static var languageAvailabilityOverride: (@Sendable (Locale.Language, Locale.Language) async -> (strategy: TranslationSession.Strategy?, status: LanguageAvailability.Status))? = nil
@@ -197,7 +185,7 @@ public enum TranslationService {
             return TranslationPOCResult(status: batch.status, translatedText: nil, elapsed: nil, requiresDownload: true, sourceLanguage: batch.sourceLanguage, targetLanguage: batch.targetLanguage)
         }
         let status = (PixelColorSampler.containsHan(text) && PixelColorSampler.containsLatin(text))
-            ? "已按原始语言分段翻译中英混排文本，并保留标识符与数字"
+            ? "已整句翻译中英混排文本，并通过系统属性保留受保护内容"
             : "已调用本地语言包完成翻译"
         return TranslationPOCResult(status: status, translatedText: batch.translatedTexts.first ?? text, elapsed: batch.elapsed)
     }
@@ -211,70 +199,41 @@ public enum TranslationService {
         let start = ContinuousClock.now
         let startGen = translationCache.generation
         let (src, dst) = direction.languages(for: combined)
-        let dstIsEn = dst == enUS
-        let targetIsChinese = !dstIsEn
+        let targetIsChinese = dst != enUS
         let applyTerminology = testTranslatorOverride == nil || enableTerminologyWithTestOverride
-        let domain: TranslationDomain = applyTerminology
-            ? TranslationTerminology.detectDomain(blocks: items)
-            : .generalProse
 
         var outputs = items
-        var segmentsByBlock: [Int: [TranslationTextSegment]] = [:]
-        var directSegmentOutputs: [TranslationSegmentLocation: String] = [:]
-        var translationKeysByLocation: [TranslationSegmentLocation: CacheKey] = [:]
+        var translationKeysByIndex: [Int: CacheKey] = [:]
         var translatedByKey: [CacheKey: String] = [:]
-        var blocksToRefine: Set<Int> = []
         var reqs: [RequestSpec] = []
         var requestKeys: [CacheKey] = []
         var requestedKeys: Set<CacheKey> = []
 
         for (index, item) in items.enumerated() where !item.isEmpty {
-            if applyTerminology,
-               let glossaryHit = TranslationTerminology.resolveGlossary(
-                   text: item,
-                   targetIsChinese: targetIsChinese,
-                   domain: domain
-               ) {
-                outputs[index] = glossaryHit
-                continue
+            let attributed: AttributedString?
+            if applyTerminology {
+                switch TranslationTerminology.prepareTranslationSource(item, targetIsChinese: targetIsChinese) {
+                case .skip:
+                    continue
+                case .plain:
+                    attributed = nil
+                case .attributed(let value):
+                    attributed = value
+                }
+            } else {
+                guard targetIsChinese ? PixelColorSampler.containsLatin(item) : PixelColorSampler.containsHan(item) else {
+                    continue
+                }
+                attributed = nil
             }
 
-            let hasHan = PixelColorSampler.containsHan(item)
-            let hasLatin = PixelColorSampler.containsLatin(item)
-            let segments = hasHan && hasLatin
-                ? mixedSegments(in: item)
-                : [TranslationTextSegment(text: item, containsHan: hasHan, containsLatin: hasLatin)]
-            segmentsByBlock[index] = segments
-
-            for (segmentIndex, segment) in segments.enumerated() {
-                let canonical = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !canonical.isEmpty, targetIsChinese ? segment.containsLatin : segment.containsHan else { continue }
-                if applyTerminology && TranslationTerminology.isEntirelyProtected(segment.text) { continue }
-                blocksToRefine.insert(index)
-                let location = TranslationSegmentLocation(block: index, segment: segmentIndex)
-                let key = CacheKey(sourceID: src.minimalIdentifier, targetID: dst.minimalIdentifier, domain: domain, text: canonical)
-                translationKeysByLocation[location] = key
-                if applyTerminology,
-                   let hit = TranslationTerminology.resolveGlossary(
-                       text: segment.text,
-                       targetIsChinese: targetIsChinese,
-                       domain: domain
-                   ) {
-                    directSegmentOutputs[location] = hit
-                    continue
-                }
-
-                if let cached = translationCache.value(forKey: key) {
-                    translatedByKey[key] = cached
-                    continue
-                }
-                if requestedKeys.insert(key).inserted {
-                    let attributed = applyTerminology
-                        ? TranslationTerminology.attributedSourceForTranslation(canonical, targetIsChinese: targetIsChinese)
-                        : nil
-                    requestKeys.append(key)
-                    reqs.append(RequestSpec(plainText: canonical, attributedText: attributed, clientID: String(reqs.count)))
-                }
+            let key = CacheKey(sourceID: src.minimalIdentifier, targetID: dst.minimalIdentifier, text: item)
+            translationKeysByIndex[index] = key
+            if let cached = translationCache.value(forKey: key) {
+                translatedByKey[key] = cached
+            } else if requestedKeys.insert(key).inserted {
+                requestKeys.append(key)
+                reqs.append(RequestSpec(plainText: item, attributedText: attributed, clientID: String(reqs.count)))
             }
         }
 
@@ -322,220 +281,22 @@ public enum TranslationService {
                 }
             }
         }
-        return finishTranslationBlocks(
-            outputs: outputs,
-            items: items,
-            segmentsByBlock: segmentsByBlock,
-            directSegmentOutputs: directSegmentOutputs,
-            translationKeysByLocation: translationKeysByLocation,
-            translatedByKey: translatedByKey,
-            blocksToRefine: blocksToRefine,
-            applyTerminology: applyTerminology,
-            targetIsChinese: targetIsChinese,
-            domain: domain,
-            start: start
-        )
-    }
 
-    private static func finishTranslationBlocks(
-        outputs: [String],
-        items: [String],
-        segmentsByBlock: [Int: [TranslationTextSegment]],
-        directSegmentOutputs: [TranslationSegmentLocation: String],
-        translationKeysByLocation: [TranslationSegmentLocation: CacheKey],
-        translatedByKey: [CacheKey: String],
-        blocksToRefine: Set<Int>,
-        applyTerminology: Bool,
-        targetIsChinese: Bool,
-        domain: TranslationDomain,
-        start: ContinuousClock.Instant
-    ) -> TranslationBatchResult {
-        var outputs = outputs
-        for (blockIndex, segments) in segmentsByBlock {
-            var joined = ""
-            for (segmentIndex, segment) in segments.enumerated() {
-                let location = TranslationSegmentLocation(block: blockIndex, segment: segmentIndex)
-                let translated = directSegmentOutputs[location]
-                    ?? translationKeysByLocation[location].flatMap { translatedByKey[$0] }
-                joined += translated.map { preserveEdgeWhitespace(original: segment.text, replacement: $0) } ?? segment.text
-            }
-            outputs[blockIndex] = applyTerminology && blocksToRefine.contains(blockIndex)
+        for (index, key) in translationKeysByIndex {
+            guard let translated = translatedByKey[key] else { continue }
+            outputs[index] = applyTerminology
                 ? TranslationTerminology.postProcess(
-                    translated: joined,
-                    source: items[blockIndex],
-                    targetIsChinese: targetIsChinese,
-                    domain: domain
+                    translated: translated,
+                    source: items[index],
+                    targetIsChinese: targetIsChinese
                 )
-                : joined
+                : translated
         }
         return TranslationBatchResult(
             translatedTexts: outputs,
-            status: "已完成原图分段离线翻译",
+            status: "已完成原图整句离线翻译",
             elapsed: start.duration(to: .now)
         )
-    }
-
-    @inline(__always)
-    private static func isCJKPunctuationScalar(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.value {
-        case 0x0029, 0x005D, 0x007D, 0x3000...0x303F, 0xFF01...0xFF0F, 0xFF1A...0xFF20, 0xFF3B...0xFF40, 0xFF5B...0xFF65,
-             0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026, 0x00B7:
-            return true
-        default:
-            return false
-        }
-    }
-
-    @inline(__always)
-    private static func isOpeningCJKPunctuationScalar(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.value {
-        case 0x0028, 0x005B, 0x007B, 0x3008, 0x300A, 0x300C, 0x300E, 0x3010, 0x3014, 0x3016, 0x3018, 0x301A,
-             0xFF08, 0xFF3B, 0xFF5B, 0x201C, 0x2018:
-            return true
-        default:
-            return false
-        }
-    }
-
-    @inline(__always)
-    private static func closingBracketValue(for scalar: Unicode.Scalar) -> UInt32? {
-        switch scalar.value {
-        case 0x0028: 0x0029
-        case 0x005B: 0x005D
-        case 0x007B: 0x007D
-        case 0x3008: 0x3009
-        case 0x300A: 0x300B
-        case 0x300C: 0x300D
-        case 0x300E: 0x300F
-        case 0x3010: 0x3011
-        case 0x3014: 0x3015
-        case 0x3016: 0x3017
-        case 0x3018: 0x3019
-        case 0x301A: 0x301B
-        case 0xFF08: 0xFF09
-        case 0xFF3B: 0xFF3D
-        case 0xFF5B: 0xFF5D
-        case 0x2018: 0x2019
-        case 0x201C: 0x201D
-        default: nil
-        }
-    }
-
-    private static func pairedBracketEnds(
-        in scalars: String.UnicodeScalarView
-    ) -> [String.UnicodeScalarIndex: String.UnicodeScalarIndex] {
-        guard scalars.contains(where: isOpeningCJKPunctuationScalar) else { return [:] }
-        var pairs: [String.UnicodeScalarIndex: String.UnicodeScalarIndex] = [:]
-        var stack: [(opening: Unicode.Scalar, index: String.UnicodeScalarIndex)] = []
-        var index = scalars.startIndex
-        while index < scalars.endIndex {
-            let scalar = scalars[index]
-            if isOpeningCJKPunctuationScalar(scalar) {
-                stack.append((scalar, index))
-            } else if let last = stack.last,
-                      let closingValue = closingBracketValue(for: last.opening),
-                      scalar.value == closingValue {
-                stack.removeLast()
-                pairs[last.index] = index
-            }
-            index = scalars.index(after: index)
-        }
-        return pairs
-    }
-
-    private static func atomicBracketLanguages(
-        _ pair: String.UnicodeScalarView.SubSequence, currentHan: Bool?
-    ) -> (han: Bool, latin: Bool)? {
-        let han = pair.contains(where: PixelColorSampler.isHanScalar)
-        let latin = pair.contains(where: PixelColorSampler.isLatinScalar)
-        return han != latin || (currentHan == true && !han && !latin) ? (han, latin) : nil
-    }
-
-    public static func mixedSegments(in text: String) -> [TranslationTextSegment] {
-        let scalars = text.unicodeScalars
-        guard !scalars.isEmpty else { return [] }
-        let pairEnds = pairedBracketEnds(in: scalars)
-        var result: [TranslationTextSegment] = []
-        var segStart = scalars.startIndex
-        var currentHan: Bool?
-        var currentLatin = false
-        var openingRunEnd = scalars.startIndex
-        var openingRunFollowsHan = false
-
-        var idx = scalars.startIndex
-        while idx < scalars.endIndex {
-            let s = scalars[idx]
-            let nextIdx = scalars.index(after: idx)
-            if !pairEnds.isEmpty, let pairEnd = pairEnds[idx],
-               let languages = atomicBracketLanguages(scalars[idx...pairEnd], currentHan: currentHan) {
-                let pairHan = languages.han
-                let pairLatin = languages.latin
-                if pairHan == pairLatin {
-                    idx = scalars.index(after: pairEnd)
-                    openingRunEnd = idx
-                    continue
-                }
-                if let cur = currentHan {
-                    if cur != pairHan {
-                        result.append(TranslationTextSegment(
-                            text: String(scalars[segStart..<idx]),
-                            containsHan: cur,
-                            containsLatin: currentLatin
-                        ))
-                        segStart = idx
-                        currentHan = pairHan
-                        currentLatin = pairLatin
-                    } else {
-                        currentLatin = currentLatin || pairLatin
-                    }
-                } else {
-                    currentHan = pairHan
-                    currentLatin = pairLatin
-                }
-                idx = scalars.index(after: pairEnd)
-                openingRunEnd = idx
-                continue
-            }
-            if idx == openingRunEnd {
-                openingRunFollowsHan = false
-                if isOpeningCJKPunctuationScalar(s) {
-                    var end = nextIdx
-                    while end < scalars.endIndex && isOpeningCJKPunctuationScalar(scalars[end]) {
-                        end = scalars.index(after: end)
-                    }
-                    openingRunEnd = end
-                    openingRunFollowsHan = end < scalars.endIndex && PixelColorSampler.isHanScalar(scalars[end])
-                } else {
-                    openingRunEnd = nextIdx
-                }
-            }
-            let opensBeforeHan = isOpeningCJKPunctuationScalar(s) && openingRunFollowsHan
-            let isHan = PixelColorSampler.isHanScalar(s) || opensBeforeHan
-            if let cur = currentHan {
-                let keepCJKPunctuation = cur && isCJKPunctuationScalar(s)
-                    && (!isOpeningCJKPunctuationScalar(s) || opensBeforeHan)
-                if cur != isHan && !s.properties.isGraphemeExtend && !keepCJKPunctuation {
-                    result.append(TranslationTextSegment(text: String(scalars[segStart..<idx]), containsHan: cur, containsLatin: currentLatin))
-                    segStart = idx
-                    currentLatin = false
-                    currentHan = isHan
-                }
-            } else {
-                currentHan = isHan
-            }
-            if PixelColorSampler.isLatinScalar(s) { currentLatin = true }
-            idx = nextIdx
-        }
-        if let currentHan, segStart < scalars.endIndex {
-            result.append(TranslationTextSegment(text: String(scalars[segStart..<scalars.endIndex]), containsHan: currentHan, containsLatin: currentLatin))
-        }
-        return result
-    }
-
-    private static func preserveEdgeWhitespace(original: String, replacement: String) -> String {
-        let leading = original.prefix(while: { $0.isWhitespace })
-        let trailing = String(original.reversed().prefix(while: { $0.isWhitespace }).reversed())
-        return "\(leading)\(replacement)\(trailing)"
     }
 
     private struct RequestSpec: Sendable {

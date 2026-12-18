@@ -49,30 +49,61 @@ struct Stage0TranslationPropertyTests {
     }
 
     @Test
-    func c2BracketSegmentationConservesTextAndScriptFlags() {
+    func c2PreparedSourcesConserveProtectedTextAndMarkTranslatableRemainder() {
         var rng = Stage0TransSplitMix64(seed: 0xC200)
-        let atoms = ["foo", "bar", "中文", "123", "(", ")", "[", "]", "（", "）", " ", ".", "API"]
-        var failure: String?
+        let tokens = [
+            "CaptureStore.shared",
+            "CaptureStore.swift",
+            "RenderLayerMask",
+            "--disable-sandbox",
+            "https://example.com/a/b"
+        ]
         for iteration in 0..<200 {
-            let input = (0..<rng.int(1...16)).map { _ in rng.pick(atoms) }.joined()
-            let segments = TranslationService.mixedSegments(in: input)
-            let joined = segments.map(\.text).joined()
-            let flagsMatch = segments.allSatisfy {
-                $0.containsHan == PixelColorSampler.containsHan($0.text)
-                    && $0.containsLatin == PixelColorSampler.containsLatin($0.text)
+            let token = rng.pick(tokens)
+            let skipInput = rng.int(0...1) == 0
+                ? "已启用 \(token)"
+                : "\(token) — \(iteration)"
+            guard case .skip = TranslationTerminology.prepareTranslationSource(
+                skipInput,
+                targetIsChinese: true
+            ) else {
+                Issue.record("Expected skip at iteration=\(iteration) input=\(skipInput)")
+                continue
             }
-            if joined != input || !flagsMatch {
-                failure = "iteration=\(iteration) input=\(input) segments=\(segments)"
 
+            let inputs = [
+                ("Open \(token) before exit", true),
+                ("请打开 \(token) 后退出", false)
+            ]
+            for (input, targetIsChinese) in inputs {
+                guard case .attributed(let attributed) = TranslationTerminology.prepareTranslationSource(
+                    input,
+                    targetIsChinese: targetIsChinese
+                ) else {
+                    Issue.record("Expected attributed source at iteration=\(iteration) input=\(input)")
+                    continue
+                }
+                let skipped = attributed.runs.filter { $0.translation.skipsTranslation == true }.map {
+                    String(attributed[$0.range].characters)
+                }
+                #expect(skipped.contains(token), "iteration=\(iteration) input=\(input) skipped=\(skipped)")
             }
         }
-        for input in ["(foo [bar)", "(123)", "版本（2.0）更新", "第（1）章说明", "中文) English"] {
-            let segments = TranslationService.mixedSegments(in: input)
-            #expect(segments.map(\.text).joined() == input)
+
+        for input in ["已启用 CaptureStore.shared", "CaptureStore.swift — 123"] {
+            guard case .skip = TranslationTerminology.prepareTranslationSource(input, targetIsChinese: true) else {
+                Issue.record("Expected character-conserving skip for \(input)")
+                continue
+            }
         }
-        #expect(TranslationService.mixedSegments(in: "(foo [bar)").map(\.text) == ["(foo [bar)"])
-        #expect(TranslationService.mixedSegments(in: "版本（2.0）更新").map(\.text) == ["版本（2.0）更新"])
-        #expect(failure == nil, "\(failure ?? "")")
+        guard case .plain = TranslationTerminology.prepareTranslationSource("Open settings", targetIsChinese: true) else {
+            Issue.record("Expected unprotected English source to remain plain")
+            return
+        }
+        guard case .plain = TranslationTerminology.prepareTranslationSource("打开设置", targetIsChinese: false) else {
+            Issue.record("Expected unprotected Chinese source to remain plain")
+            return
+        }
     }
 
     @Test
@@ -83,19 +114,23 @@ struct Stage0TranslationPropertyTests {
             for iteration in 0..<200 {
                 TranslationService.clearCache()
                 let calls = OSAllocatedUnfairLock(initialState: [[String]]())
-                let inputs = (0..<rng.int(2...6)).map { "Token\($0)-\(iteration) 世界" }
+                let direction: TranslationDirection = iteration % 2 == 0 ? .englishToChinese : .chineseToEnglish
+                let inputs = (0..<rng.int(2...6)).map { _ in
+                    direction == .englishToChinese
+                        ? "Token\(rng.int(0...3))-\(iteration) 世界"
+                        : "第\(rng.int(0...3))项 保存 Token\(iteration)"
+                }
                 let result = try await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
                     calls.withLock { $0.append(texts) }
                     return texts.map { "译:\($0)" }
                 }) {
-                    try await TranslationService.translateBlocks(inputs, direction: .englishToChinese)
+                    try await TranslationService.translateBlocks(inputs, direction: direction)
                 }
-                if result.translatedTexts.count != inputs.count {
-                    failure = "outputConservation iteration=\(iteration) outputs=\(result.translatedTexts.count) inputs=\(inputs)"
-
-                }
-                if iteration == 0 {
-                    print("C7 observed_batch_calls=\(calls.withLock { $0.count }) inputs=\(inputs)")
+                let recorded = calls.withLock { $0 }
+                if result.translatedTexts != inputs.map({ "译:\($0)" })
+                    || recorded.count != 1
+                    || recorded.first?.count != Set(inputs).count {
+                    failure = "batch iteration=\(iteration) direction=\(direction) inputs=\(inputs) outputs=\(result.translatedTexts) calls=\(recorded)"
                 }
             }
             #expect(failure == nil, "\(failure ?? "")")
@@ -103,23 +138,46 @@ struct Stage0TranslationPropertyTests {
             var cacheFailure: String?
             for iteration in 0..<200 {
                 TranslationService.clearCache()
-                let token = "Hello\(iteration)"
+                let canonical = "Hello\(iteration) 世界"
+                let padded = "  \(canonical)  "
                 let requests = OSAllocatedUnfairLock(initialState: [String]())
-                _ = try await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
+                let result = try await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
                     requests.withLock { $0.append(contentsOf: texts) }
                     return texts.map { "译:\($0)" }
                 }) {
-                    _ = try await TranslationService.translateBlocks([token], direction: .englishToChinese)
-                    _ = try await TranslationService.translateBlocks(["\(token) 世界"], direction: .englishToChinese)
+                    try await TranslationService.translateBlocks([padded, canonical], direction: .englishToChinese)
                 }
                 let recorded = requests.withLock { $0 }
-                if recorded != [token] {
-                    cacheFailure = "cache iteration=\(iteration) requests=\(recorded)"
+                if recorded != [canonical] || result.translatedTexts != ["译:\(canonical)", "译:\(canonical)"] {
+                    cacheFailure = "cache iteration=\(iteration) requests=\(recorded) outputs=\(result.translatedTexts)"
+                }
+            }
+            #expect(cacheFailure == nil, "\(cacheFailure ?? "")")
 
+            var skipFailure: String?
+            let protectedTokens = ["CaptureStore.shared", "RenderLayerMask", "AnnotationRenderer.swift"]
+            for iteration in 0..<200 {
+                TranslationService.clearCache()
+                let inputs = [
+                    "已启用 \(rng.pick(protectedTokens))",
+                    "CaptureStore.swift — \(iteration)"
+                ]
+                let requests = OSAllocatedUnfairLock(initialState: [String]())
+                let result = try await TranslationService.$enableTerminologyWithTestOverride.withValue(true) {
+                    try await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
+                        requests.withLock { $0.append(contentsOf: texts) }
+                        return texts.map { "译:\($0)" }
+                    }) {
+                        try await TranslationService.translateBlocks(inputs, direction: .englishToChinese)
+                    }
+                }
+                let recorded = requests.withLock { $0 }
+                if !recorded.isEmpty || result.translatedTexts != inputs {
+                    skipFailure = "skip iteration=\(iteration) inputs=\(inputs) outputs=\(result.translatedTexts) requests=\(recorded)"
                 }
             }
             TranslationService.clearCache()
-            #expect(cacheFailure == nil, "\(cacheFailure ?? "")")
+            #expect(skipFailure == nil, "\(skipFailure ?? "")")
         }
     }
 

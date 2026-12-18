@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import TranslationKit
 
@@ -30,106 +31,6 @@ private struct QualitySplitMix64 {
 @Suite("TranslationQualityAndTerminology")
 struct TranslationQualityTests {
     @Test
-    func domainDetectorDistinguishesSoftwareUIFromGeneralProse() {
-        let ideSidebar = [
-            "Overview",
-            "Review",
-            "Files",
-            "Terminal",
-            "Browser",
-            "Plugins",
-            "Subagents",
-            "Background Tasks",
-            "Artifacts",
-            "Walkthrough",
-            "Implementation Plan",
-            "Learning Proposal"
-        ]
-        #expect(TranslationTerminology.detectDomain(blocks: ideSidebar) == .softwareUI)
-
-        let codeDoc = [
-            "Use AnnotationRenderer.swift to configure RenderLayerMask",
-            "Run swift test --disable-sandbox in Terminal"
-        ]
-        #expect(TranslationTerminology.detectDomain(blocks: codeDoc) == .softwareUI)
-
-        let airportProse = [
-            "The international flight departs from Terminal 3 at Heathrow Airport.",
-            "Passengers are advised to arrive two hours before boarding closes.",
-            "Luggage carts are available near the main entrance hall."
-        ]
-        #expect(TranslationTerminology.detectDomain(blocks: airportProse) == .generalProse)
-    }
-
-    @Test
-    func glossaryProducesIdiomaticSoftwareAndMacOSChineseTranslations() {
-        let expectedPairs: [(String, String)] = [
-            ("Overview", "概览"),
-            ("Review", "审查"),
-            ("Files", "文件"),
-            ("Terminal", "终端"),
-            ("Browser", "浏览器"),
-            ("Plugins", "插件"),
-            ("Subagents", "子代理"),
-            ("Side Issues", "衍生问题"),
-            ("Background Tasks", "后台任务"),
-            ("Artifacts", "产物"),
-            ("Walkthrough", "操作指南"),
-            ("Implementation Plan", "实施计划"),
-            ("Learning Proposal", "学习提案"),
-            ("Build", "构建"),
-            ("Commit", "提交"),
-            ("Branch", "分支"),
-            ("Stage", "暂存"),
-            ("Push", "推送"),
-            ("Pull", "拉取"),
-            ("Run", "运行"),
-            ("Debug", "调试"),
-            ("Memory", "内存"),
-            ("Watch", "监视"),
-            ("Logs", "日志"),
-            ("Console", "控制台"),
-            ("Explorer", "资源管理器"),
-            ("Playground", "演练场"),
-            ("Preferences", "偏好设置"),
-            ("Settings", "设置")
-        ]
-
-        for (source, expected) in expectedPairs {
-            let resolved = TranslationTerminology.resolveGlossary(
-                text: source,
-                targetIsChinese: true,
-                domain: .softwareUI
-            )
-            #expect(resolved == expected, "Expected \(source) -> \(expected), got \(String(describing: resolved))")
-        }
-
-        // Preserves leading bullets and trailing ellipses/colons
-        #expect(
-            TranslationTerminology.resolveGlossary(text: "• Terminal", targetIsChinese: true, domain: .softwareUI)
-                == "• 终端"
-        )
-        #expect(
-            TranslationTerminology.resolveGlossary(text: "Settings...", targetIsChinese: true, domain: .softwareUI)
-                == "设置…"
-        )
-        #expect(
-            TranslationTerminology.resolveGlossary(text: "Overview:", targetIsChinese: true, domain: .softwareUI)
-                == "概览："
-        )
-
-        // Ambiguous software terms do NOT override general non-technical prose context
-        #expect(
-            TranslationTerminology.resolveGlossary(text: "Terminal", targetIsChinese: true, domain: .generalProse)
-                == nil
-        )
-        #expect(
-            TranslationTerminology.resolveGlossary(text: "Branch", targetIsChinese: true, domain: .generalProse)
-                == nil
-        )
-    }
-
-    @Test
     func protectedSpansDetectsURLsFilenamesIdentifiersFlagsAndShortcutsWithoutOverlap() {
         let sentence = "Check https://github.com/haixinhu/AirCap and AnnotationRenderer.swift with RenderLayerMask, .lightHighlighters, --disable-sandbox, #3F3F47, v2.4.1, ⌃⌥⌘T."
         let spans = TranslationTerminology.protectedSpans(in: sentence)
@@ -155,54 +56,40 @@ struct TranslationQualityTests {
     }
 
     @Test
-    func postProcessorStripsSpuriousPunctuationAndRepairsLiteralNMTMistakes() {
+    func postProcessorStripsSpuriousPunctuationAndCleansSpacing() {
         #expect(
             TranslationTerminology.postProcess(
                 translated: "工件；",
                 source: "Artifacts",
-                targetIsChinese: true,
-                domain: .softwareUI
-            ) == "产物"
+                targetIsChinese: true
+            ) == "工件"
         )
         #expect(
             TranslationTerminology.postProcess(
                 translated: "操作指南。",
                 source: "Walkthrough",
-                targetIsChinese: true,
-                domain: .softwareUI
+                targetIsChinese: true
             ) == "操作指南"
         )
         #expect(
             TranslationTerminology.postProcess(
-                translated: "正在运行背景任务。",
-                source: "Running background tasks.",
-                targetIsChinese: true,
-                domain: .softwareUI
-            ) == "正在运行后台任务。"
+                translated: "你好 ，世界。",
+                source: "Hello, world.",
+                targetIsChinese: true
+            ) == "你好，世界。"
         )
         #expect(
             TranslationTerminology.postProcess(
-                translated: "打开终点站查看原木",
-                source: "Open Terminal to inspect logs",
-                targetIsChinese: true,
-                domain: .softwareUI
-            ) == "打开终端查看日志"
+                translated: "Hello  world",
+                source: "你好世界",
+                targetIsChinese: false
+            ) == "Hello world"
         )
-        #expect(
-            TranslationTerminology.postProcess(
-                translated: "人工制品已生成",
-                source: "Artifacts generated",
-                targetIsChinese: true,
-                domain: .softwareUI
-            ) == "产物已生成"
-        )
-        // Must NOT rewrite "终点站" in non-software general prose
         #expect(
             TranslationTerminology.postProcess(
                 translated: "航班从终点站出发。",
                 source: "The flight departs from the terminal.",
-                targetIsChinese: true,
-                domain: .generalProse
+                targetIsChinese: true
             ) == "航班从终点站出发。"
         )
     }
@@ -309,7 +196,7 @@ struct TranslationQualityTests {
     }
 
     @Test
-    func protectedSpansAndDomainDetectionHandleBackticksCJKAdjacencyShortBrandsAndAbbreviations() async throws {
+    func protectedSpansHandleBackticksCJKAdjacencyShortBrandsAndAbbreviations() async throws {
         // Backticks, CJK-adjacent tokens, and short brand identifiers
         let backtickSentence = "Modify `AnnotationRenderer.swift` for iOS and gRPC support."
         let backtickExtracted = TranslationTerminology.protectedSpans(in: backtickSentence).map { String(backtickSentence[$0]) }
@@ -328,34 +215,23 @@ struct TranslationQualityTests {
         let usaExtracted = TranslationTerminology.protectedSpans(in: usaSentence).map { String(usaSentence[$0]) }
         #expect(!usaExtracted.contains("U.S.A"))
 
-        // Generic consumer URLs / YouTube / iPhone prose must NOT flip domain to .softwareUI
-        let consumerProse = [
-            "Watch our vacation vlog on YouTube at https://example.com/vlog",
-            "Shot entirely on iPhone during our trip to Kyoto."
-        ]
-        #expect(TranslationTerminology.detectDomain(blocks: consumerProse) == .generalProse)
-
-        // wordBoundaryContains finds later whole-word match even after a non-boundary prefix match
-        let reviewDoc = ["unreviewable code review checklist"]
-        #expect(TranslationTerminology.detectDomain(blocks: reviewDoc) == .softwareUI)
-
-        // Mixed-language translation with terminology enabled preserves embedded code identifiers verbatim
+        // Protected-only blocks skip translation and conserve every character.
         try await TranslationCacheTestMutex.shared.withLock {
             TranslationService.clearCache()
             defer { TranslationService.clearCache() }
 
+            let inputs = ["已启用 CaptureStore.shared", "CaptureStore.swift — 123"]
+            let requests = OSAllocatedUnfairLock(initialState: [String]())
             let result = try await TranslationService.$enableTerminologyWithTestOverride.withValue(true) {
                 try await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
-                    texts.map { "译:\($0)" }
+                    requests.withLock { $0.append(contentsOf: texts) }
+                    return texts.map { "译:\($0)" }
                 }) {
-                    try await TranslationService.translateBlocks(
-                        ["Overview", "已启用 CaptureStore.shared"],
-                        direction: .englishToChinese
-                    )
+                    try await TranslationService.translateBlocks(inputs, direction: .englishToChinese)
                 }
             }
-            #expect(result.translatedTexts[0] == "概览")
-            #expect(result.translatedTexts[1] == "已启用 CaptureStore.shared")
+            #expect(result.translatedTexts == inputs)
+            #expect(requests.withLock { $0.isEmpty })
         }
     }
 }

@@ -81,7 +81,7 @@ struct TranslationCacheBarrierTests {
                 texts.map { text in
                     switch text {
                     case "准备测试": return "Ready"
-                    case "混排": return "Mixed"
+                    case "混排 Hello": return "Mixed Hello"
                     default: return text
                     }
                 }

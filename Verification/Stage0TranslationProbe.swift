@@ -389,27 +389,18 @@ private func stage0RunBatchProbe(_ log: (String) -> Void) async {
 }
 
 @MainActor
-private func stage0SerialUniqueSegments(_ lines: [String]) async throws -> [String] {
+private func stage0SerialUniqueBlocks(_ lines: [String]) async throws -> [String] {
     try await Task.detached {
         var outputs: [String] = []
         for line in lines {
-            let segments = TranslationService.mixedSegments(in: line)
             let session = TranslationSession(
                 installedSource: Locale.Language(identifier: "zh-Hans"),
                 target: Locale.Language(identifier: "en-US"),
                 preferredStrategy: .highFidelity
             )
-            let requests = segments.enumerated().compactMap { index, segment -> TranslationSession.Request? in
-                guard segment.containsHan, !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-                return TranslationSession.Request(sourceText: segment.text, clientIdentifier: String(index))
-            }
-            let responses = try await session.translations(from: requests)
-            let byID = Dictionary(responses.compactMap { response in
-                response.clientIdentifier.map { ($0, response.targetText) }
-            }, uniquingKeysWith: { $1 })
-            outputs.append(segments.enumerated().map { index, segment in
-                byID[String(index)] ?? segment.text
-            }.joined())
+            let request = TranslationSession.Request(sourceText: line, clientIdentifier: "0")
+            let responses = try await session.translations(from: [request])
+            outputs.append(responses.first?.targetText ?? line)
         }
         return outputs
     }.value
@@ -428,7 +419,7 @@ private func stage0RunControlledBatchProbe(_ log: (String) -> Void) async {
         let serialStart = ContinuousClock.now
         var serialOutputs: [String] = []
         do {
-            serialOutputs = try await stage0SerialUniqueSegments(lines)
+            serialOutputs = try await stage0SerialUniqueBlocks(lines)
         } catch {
             log("B2 serial ERROR=\(error)")
         }
@@ -446,7 +437,7 @@ private func stage0RunControlledBatchProbe(_ log: (String) -> Void) async {
         let equal = serialOutputs == unifiedOutputs
         log("B2 iteration=\(iteration) outputs_equal=\(equal) serial_first=\(serialOutputs.first ?? "") unified_first=\(unifiedOutputs.first ?? "")")
     }
-    log("B2 unique_mixed_lines=15 serial_segment_ms=\(serial) unified_dedup_batch_ms=\(unified)")
+    log("B2 unique_mixed_lines=15 serial_block_ms=\(serial) unified_dedup_batch_ms=\(unified)")
 }
 
 @MainActor
@@ -501,65 +492,9 @@ private func stage0RunPipelineAndP3Probe(_ log: @escaping (String) -> Void) asyn
     }
 }
 
-private func stage0GlossaryEntries() throws -> [(source: String, expected: String)] {
-    let sourceURL = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .appendingPathComponent("Sources/TranslationKit/TranslationTerminology.swift")
-    let source = try String(contentsOf: sourceURL, encoding: .utf8)
-    var entries: [(String, String)] = []
-    for declaration in ["unambiguousEnToZh", "softwareContextEnToZh"] {
-        guard let start = source.range(of: "private static let \(declaration)"),
-              let end = source[start.upperBound...].range(of: "\n    ]") else { continue }
-        let body = source[start.upperBound..<end.lowerBound]
-        for line in body.split(separator: "\n") {
-            let parts = line.split(separator: "\"", omittingEmptySubsequences: false)
-            guard parts.count >= 5 else { continue }
-            let pair = (String(parts[1]), String(parts[3]))
-            if !entries.contains(where: { $0.0 == pair.0 }) {
-                entries.append(pair)
-            }
-        }
-    }
-    return entries
-}
-
 @MainActor
 private func stage0RunTerminologyProbe(_ log: (String) -> Void) async {
-    let availability = await stage0TranslationAvailability()
-    log("D availability_en_zh_highFidelity=\(availability)")
-    guard availability == .installed else { return }
-    do {
-        let entries = try stage0GlossaryEntries()
-        let start = ContinuousClock.now
-        let responses = try await Task.detached {
-            let session = TranslationSession(
-                installedSource: Locale.Language(identifier: "en-US"),
-                target: Locale.Language(identifier: "zh-Hans"),
-                preferredStrategy: .highFidelity
-            )
-            let requests = entries.map { TranslationSession.Request(sourceText: $0.source, clientIdentifier: $0.source) }
-            return try await session.translations(from: requests)
-        }.value
-        let elapsed = stage0Ms(start.duration(to: .now))
-        var exact = 0
-        var mismatches: [String] = []
-        for (entry, response) in zip(entries, responses) {
-            let normalized = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let expected = entry.expected.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if normalized == expected {
-                exact += 1
-            } else {
-                mismatches.append("\(entry.source) => native: \(response.targetText) | glossary: \(entry.expected)")
-            }
-        }
-        log("D terms_total=\(entries.count) exact_match=\(exact) mismatch=\(mismatches.count) exact_ratio=\(Double(exact) / Double(max(1, entries.count))) elapsed_ms=\(elapsed) metric=case-insensitive-exact-string-only")
-        for mismatch in mismatches {
-            log("D mismatch \(mismatch)")
-        }
-    } catch {
-        log("D ERROR=\(error)")
-    }
+    log("D retired=static_glossaries_removed")
 }
 
 @MainActor
