@@ -37,6 +37,13 @@ public struct OCRTextObservation: Sendable, Equatable {
         self.tokens = tokens
         self.confidence = confidence
     }
+
+    public static func == (lhs: OCRTextObservation, rhs: OCRTextObservation) -> Bool {
+        lhs.text == rhs.text
+            && lhs.normalizedRect == rhs.normalizedRect
+            && lhs.tokens == rhs.tokens
+            && lhs.confidence == rhs.confidence
+    }
 }
 
 public struct OCRTextBlock: Identifiable, Sendable, Equatable {

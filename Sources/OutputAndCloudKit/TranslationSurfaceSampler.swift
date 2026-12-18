@@ -96,19 +96,7 @@ extension TranslationOverlayRenderer {
             space: srgb,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            return rects.map { rect in
-                let s = sampleBlockSurfaceProfile(image: image, normalizedRect: rect)
-                return BlockSurfaceProfile(
-                    startR: s.startR, startG: s.startG, startB: s.startB,
-                    endR: s.endR, endG: s.endG, endB: s.endB,
-                    isHorizontal: s.isHorizontal, isDark: s.isDark, isComplex: s.isComplex,
-                    fgR: nil, fgG: nil, fgB: nil, isBoldSource: false,
-                    freeLeftNormalized: 0.0, freeRightNormalized: 1.0, freeBottomNormalized: 1.0,
-                    hasMeasuredFreeSpace: false, bottomBlockedByPixelBorder: false,
-                    sourceAlignment: .left,
-                    tightInkRectNormalized: nil
-                )
-            }
+            return Array(repeating: .defaultLight, count: rects.count)
         }
         ctx.interpolationQuality = .none
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: bufW, height: bufH))
