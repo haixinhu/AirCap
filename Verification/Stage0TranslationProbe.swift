@@ -1,0 +1,519 @@
+import AppKit
+import CaptureKitEngine
+import CoreFoundationKit
+import CoreGraphics
+import Foundation
+import OutputAndCloudKit
+import Translation
+import TranslationKit
+import Vision
+import VisionIntelKit
+
+private struct Stage0Fixture {
+    let name: String
+    let image: CGImage
+    let expectedTokens: [String]
+    let expectedCells: [[String]]?
+
+    init(name: String, image: CGImage, expectedTokens: [String], expectedCells: [[String]]? = nil) {
+        self.name = name
+        self.image = image
+        self.expectedTokens = expectedTokens
+        self.expectedCells = expectedCells
+    }
+}
+
+private struct Stage0RecognitionMetrics {
+    let durationsMs: [Double]
+    let recall: Double?
+    let orderAccuracy: Double?
+    let confidenceMin: Float
+    let confidenceMean: Float
+    let confidenceMax: Float
+    let observationCount: Int
+    let tokenCount: Int
+    let tokenLosslessRatio: Double
+    let tableCount: Int
+    let tableCellAccuracy: Double?
+}
+
+private func stage0Ms(_ duration: Duration) -> Double {
+    Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
+}
+
+private func stage0DrawLine(_ context: CGContext, _ text: String, x: CGFloat, y: CGFloat, size: CGFloat, color: CGColor) {
+    let attributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedSystemFont(ofSize: size, weight: .regular),
+        .foregroundColor: color
+    ]
+    let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
+    context.textPosition = CGPoint(x: x, y: y)
+    CTLineDraw(line, context)
+}
+
+@MainActor
+private func stage0Image(
+    name: String,
+    width: Int,
+    height: Int,
+    dark: Bool = false,
+    p3: Bool = false,
+    tableCells: Bool = false,
+    painter: (CGContext, [String]) -> Void
+) -> Stage0Fixture? {
+    let space = p3 ? CGColorSpace(name: CGColorSpace.displayP3)! : CGColorSpace(name: CGColorSpace.sRGB)!
+    guard let context = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: space,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return nil }
+    context.setFillColor(dark ? CGColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 1) : CGColor(srgbRed: 0.97, green: 0.97, blue: 0.97, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let lines = [
+        "Save file 1 using Swift", "打开 Preferences 窗口", "Run swift test --disable-sandbox",
+        "Branch main 已推送", "Background Tasks 后台任务", "Read https://example.com/a/b/c",
+        "let value = renderPixelBuffer()", "编号 12 个附件", "Version 2.4.1 已发布", "撤销 last edit",
+        "Settings 与 Privacy", "Merge feature branch", "OCR 文本识别", "Copy translated output", "完成 final review"
+    ]
+    painter(context, lines)
+    guard let image = context.makeImage() else { return nil }
+    let expected = ["Save", "Preferences", "swift", "Branch", "Background", "example.com", "renderPixelBuffer", "12", "2.4.1", "Settings", "Merge", "OCR", "Copy", "final"]
+    let cells: [[String]]? = tableCells ? (0..<4).map { row in
+        (0..<4).map { column in
+            let index = row * 4 + column
+            guard lines.indices.contains(index), let first = lines[index].split(separator: " ").first else { return "" }
+            return String(first)
+        }
+    } : nil
+    return Stage0Fixture(name: name, image: image, expectedTokens: expected, expectedCells: cells)
+}
+
+@MainActor
+private func stage0Fixtures() -> [Stage0Fixture] {
+    var result: [Stage0Fixture] = []
+    let ink = CGColor(srgbRed: 0.92, green: 0.94, blue: 0.98, alpha: 1)
+    if let dark = stage0Image(name: "darkIDE12pt", width: 1200, height: 900, dark: true, painter: { context, lines in
+        for (index, line) in lines.enumerated() {
+            stage0DrawLine(context, line, x: 32, y: 860 - CGFloat(index) * 54, size: 12, color: ink)
+        }
+    }) {
+        result.append(dark)
+    }
+    if let columns = stage0Image(name: "twoColumnWeb", width: 1200, height: 900, painter: { context, lines in
+        for (index, line) in lines.enumerated() {
+            let x: CGFloat = index.isMultiple(of: 2) ? 40 : 630
+            let row = index / 2
+            stage0DrawLine(context, line, x: x, y: 850 - CGFloat(row) * 100, size: 15, color: CGColor(srgbRed: 0.05, green: 0.07, blue: 0.1, alpha: 1))
+        }
+    }) {
+        result.append(columns)
+    }
+    if let sidebar = stage0Image(name: "sidebarBadges", width: 1000, height: 800, painter: { context, lines in
+        for (index, line) in lines.enumerated() {
+            let y = 750 - CGFloat(index) * 45
+            stage0DrawLine(context, line, x: 30, y: y, size: 14, color: CGColor(srgbRed: 0.08, green: 0.08, blue: 0.1, alpha: 1))
+            stage0DrawLine(context, "\(index + 1)", x: 900, y: y, size: 12, color: CGColor(srgbRed: 0.2, green: 0.2, blue: 0.22, alpha: 1))
+        }
+    }) {
+        result.append(sidebar)
+    }
+    if let table = stage0Image(name: "table", width: 1000, height: 700, tableCells: true, painter: { context, lines in
+        context.setStrokeColor(CGColor(srgbRed: 0.45, green: 0.45, blue: 0.48, alpha: 1))
+        for row in 0...4 {
+            let y = CGFloat(80 + row * 110)
+            context.stroke(CGRect(x: 30, y: y, width: 900, height: 1))
+        }
+        for column in 0...4 {
+            let x = CGFloat(30 + column * 225)
+            context.stroke(CGRect(x: x, y: 80, width: 1, height: 550))
+        }
+        for (index, line) in lines.prefix(16).enumerated() {
+            let row = index / 4
+            let column = index % 4
+            stage0DrawLine(context, line, x: CGFloat(40 + column * 225), y: CGFloat(560 - row * 110), size: 11, color: CGColor(srgbRed: 0.05, green: 0.05, blue: 0.08, alpha: 1))
+        }
+    }) {
+        result.append(table)
+    }
+    if let p3 = stage0Image(name: "displayP3Gradient", width: 1024, height: 1024, p3: true, painter: { context, lines in
+        guard let gradient = CGGradient(
+            colorsSpace: CGColorSpace(name: CGColorSpace.displayP3)!,
+            colors: [CGColor(srgbRed: 0.1, green: 0.2, blue: 0.9, alpha: 0.8), CGColor(srgbRed: 0.8, green: 0.2, blue: 0.5, alpha: 0.8)] as CFArray,
+            locations: nil
+        ) else { return }
+        context.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 1024, y: 1024), options: [])
+        for (index, line) in lines.enumerated() {
+            stage0DrawLine(context, line, x: 30, y: 970 - CGFloat(index) * 60, size: 14, color: CGColor(srgbRed: 0.98, green: 0.98, blue: 0.98, alpha: 1))
+        }
+    }) {
+        result.append(p3)
+    }
+    if let mixed = stage0Image(name: "mixed15Lines", width: 1400, height: 1000, painter: { context, lines in
+        for (index, line) in lines.enumerated() {
+            stage0DrawLine(context, line, x: 40, y: 940 - CGFloat(index) * 60, size: 17, color: CGColor(srgbRed: 0.04, green: 0.05, blue: 0.08, alpha: 1))
+        }
+    }) {
+        result.append(mixed)
+    }
+    return result
+}
+
+private func stage0MapObservations(_ raw: [RecognizedTextObservation]) -> [OCRTextObservation] {
+    raw.compactMap { item in
+        guard let candidate = item.topCandidates(1).first else { return nil }
+        let rect = item.boundingBox.cgRect
+        let normalized = CGRect(x: rect.minX, y: 1 - rect.maxY, width: rect.width, height: rect.height)
+        let tokens = OCRService.tokenSubranges(in: candidate.string).compactMap { range -> OCRTextToken? in
+            guard let tokenRect = candidate.boundingBox(for: range)?.boundingBox.cgRect else { return nil }
+            return OCRTextToken(
+                text: String(candidate.string[range]),
+                normalizedRect: CGRect(x: tokenRect.minX, y: 1 - tokenRect.maxY, width: tokenRect.width, height: tokenRect.height)
+            )
+        }
+        return OCRTextObservation(text: candidate.string, normalizedRect: normalized, tokens: tokens, confidence: candidate.confidence)
+    }
+}
+
+private func stage0RecognizedText(_ observations: [OCRTextObservation]) -> String {
+    TextLayoutAnalyzer.analyze(observations: observations).orderedPlainText.lowercased()
+}
+
+private func stage0Metrics(
+    durations: [Duration],
+    text: String,
+    observations: [OCRTextObservation],
+    expected: [String],
+    tableCount: Int = 0,
+    tableCellAccuracy: Double? = nil
+) -> Stage0RecognitionMetrics {
+    let expected = expected.map { $0.lowercased() }
+    let recalled = expected.filter { text.contains($0) }.count
+    var cursor = text.startIndex
+    var ordered = 0
+    for token in expected {
+        guard let range = text.range(of: token, range: cursor..<text.endIndex) else { continue }
+        ordered += 1
+        cursor = range.upperBound
+    }
+    let lossless = observations.filter { observation in
+        let source = observation.text.unicodeScalars.filter { !$0.properties.isWhitespace }.map(String.init).joined()
+        let tokens = observation.tokens.map(\.text).joined().unicodeScalars.filter { !$0.properties.isWhitespace }.map(String.init).joined()
+        return source == tokens
+    }.count
+    let confidences = observations.map(\.confidence)
+    return Stage0RecognitionMetrics(
+        durationsMs: durations.map(stage0Ms),
+        recall: expected.isEmpty ? nil : Double(recalled) / Double(expected.count),
+        orderAccuracy: expected.isEmpty ? nil : Double(ordered) / Double(expected.count),
+        confidenceMin: confidences.min() ?? 0,
+        confidenceMean: confidences.isEmpty ? 0 : confidences.reduce(0, +) / Float(confidences.count),
+        confidenceMax: confidences.max() ?? 0,
+        observationCount: observations.count,
+        tokenCount: observations.reduce(0) { $0 + $1.tokens.count },
+        tokenLosslessRatio: observations.isEmpty ? 0 : Double(lossless) / Double(observations.count),
+        tableCount: tableCount,
+        tableCellAccuracy: tableCellAccuracy
+    )
+}
+
+private func stage0DocumentObservations(_ documents: [DocumentObservation], fixture: Stage0Fixture) -> ([OCRTextObservation], Int, Double?) {
+    var raw: [RecognizedTextObservation] = []
+    var tables = 0
+    var cellAccuracy: Double?
+    for document in documents {
+        raw.append(contentsOf: document.document.text.lines)
+        for table in document.document.tables {
+            tables += 1
+            for row in table.rows {
+                for cell in row {
+                    raw.append(contentsOf: cell.content.text.lines)
+                }
+            }
+        }
+        if let expectedCells = fixture.expectedCells, let table = document.document.tables.first {
+            var total = 0
+            var correct = 0
+            for (row, expectedRow) in expectedCells.enumerated() {
+                for (column, expected) in expectedRow.enumerated() where !expected.isEmpty {
+                    total += 1
+                    let actual = table.cell(row: row, col: column)?.content.text.transcript.lowercased() ?? ""
+                    if actual.contains(expected.lowercased()) {
+                        correct += 1
+                    }
+                }
+            }
+            cellAccuracy = total == 0 ? nil : Double(correct) / Double(total)
+        }
+    }
+    var seen = Set<String>()
+    raw = raw.filter { observation in
+        let rect = observation.boundingBox.cgRect
+        let key = "\(observation.uuid)|\(rect)"
+        return seen.insert(key).inserted
+    }
+    return (stage0MapObservations(raw), tables, cellAccuracy)
+}
+
+private func stage0PrintRecognition(_ log: (String) -> Void, fixture: String, method: String, metrics: Stage0RecognitionMetrics) {
+    let durations = metrics.durationsMs.map { String(format: "%.3f", $0) }
+    let recall = metrics.recall.map { String(format: "%.4f", $0) } ?? "n/a"
+    let order = metrics.orderAccuracy.map { String(format: "%.4f", $0) } ?? "n/a"
+    let tokenLossless = String(format: "%.4f", metrics.tokenLosslessRatio)
+    let tableAccuracy = metrics.tableCellAccuracy.map { String($0) } ?? "n/a"
+    let header = "A fixture=\(fixture) method=\(method) durations_ms=\(durations)"
+    let quality = " recall=\(recall) order=\(order) confidence=[min:\(metrics.confidenceMin),mean:\(metrics.confidenceMean),max:\(metrics.confidenceMax)]"
+    let counts = " observations=\(metrics.observationCount) tokens=\(metrics.tokenCount) token_lossless=\(tokenLossless)"
+    log(header + quality + counts + " tables=\(metrics.tableCount) table_cell_accuracy=\(tableAccuracy)")
+}
+
+@MainActor
+private func stage0RunRecognitionProbe(_ log: @escaping (String) -> Void) async {
+    let defaultDocument = RecognizeDocumentsRequest()
+    let defaultText = RecognizeTextRequest()
+    log("A defaults RecognizeDocumentsRequest.minimumTextHeightFraction=\(defaultDocument.textRecognitionOptions.minimumTextHeightFraction) RecognizeTextRequest.minimumTextHeightFraction=\(defaultText.minimumTextHeightFraction)")
+
+    for fixture in stage0Fixtures() {
+        for method in ["text-default", "documents-default", "documents-0.006"] {
+            var durations: [Duration] = []
+            var observations: [OCRTextObservation] = []
+            var tables = 0
+            var cellAccuracy: Double?
+            for _ in 0..<3 {
+                let start = ContinuousClock.now
+                do {
+                    if method == "text-default" {
+                        var request = RecognizeTextRequest()
+                        request.recognitionLevel = .accurate
+                        request.recognitionLanguages = [Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "en-US")]
+                        observations = stage0MapObservations(try await request.perform(on: fixture.image))
+                    } else {
+                        var request = RecognizeDocumentsRequest()
+                        request.textRecognitionOptions.recognitionLanguages = [Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "en-US")]
+                        if method == "documents-0.006" {
+                            request.textRecognitionOptions.minimumTextHeightFraction = 0.006
+                        }
+                        let result = try await request.perform(on: fixture.image)
+                        (observations, tables, cellAccuracy) = stage0DocumentObservations(result, fixture: fixture)
+                    }
+                } catch {
+                    log("A ERROR fixture=\(fixture.name) method=\(method) error=\(error)")
+                }
+                durations.append(start.duration(to: .now))
+            }
+            let text = stage0RecognizedText(observations)
+            let measuredCellAccuracy = method == "text-default" && fixture.expectedCells != nil ? 0.0 : cellAccuracy
+            stage0PrintRecognition(log, fixture: fixture.name, method: method, metrics: stage0Metrics(durations: durations, text: text, observations: observations, expected: fixture.expectedTokens, tableCount: tables, tableCellAccuracy: measuredCellAccuracy))
+        }
+    }
+
+    do {
+        let snapshots = try await CaptureService.captureAllDisplays()
+        for snapshot in snapshots {
+            let fixture = Stage0Fixture(name: "real-display-\(snapshot.displayID)", image: snapshot.image, expectedTokens: [])
+            var durations: [Duration] = []
+            var observations: [OCRTextObservation] = []
+            for _ in 0..<3 {
+                let start = ContinuousClock.now
+                var request = RecognizeTextRequest()
+                request.recognitionLevel = .accurate
+                observations = stage0MapObservations(try await request.perform(on: snapshot.image))
+                durations.append(start.duration(to: .now))
+            }
+            stage0PrintRecognition(log, fixture: fixture.name, method: "text-default-real-only", metrics: stage0Metrics(durations: durations, text: stage0RecognizedText(observations), observations: observations, expected: fixture.expectedTokens))
+        }
+    } catch {
+        log("A real-screen ERROR=\(error)")
+    }
+}
+
+@MainActor
+private func stage0TranslationAvailability() async -> LanguageAvailability.Status {
+    await LanguageAvailability(preferredStrategy: .highFidelity).status(
+        from: Locale.Language(identifier: "en-US"),
+        to: Locale.Language(identifier: "zh-Hans")
+    )
+}
+
+@MainActor
+private func stage0RunBatchProbe(_ log: (String) -> Void) async {
+    let lines = (0..<15).map { "保存 file \($0) using Swift" }
+    let availability = await stage0TranslationAvailability()
+    log("B availability_en_zh_highFidelity=\(availability)")
+    guard availability == .installed else { return }
+    var serial: [Double] = []
+    var batch: [Double] = []
+    var serialSummary = "not-run"
+    var batchSummary = "not-run"
+    for _ in 0..<3 {
+        TranslationService.clearCache()
+        let serialStart = ContinuousClock.now
+        do {
+            let current = try await TranslationService.translateBlocks(lines, direction: .chineseToEnglish)
+            let unchanged = zip(lines, current.translatedTexts).filter { $0 == $1 }.count
+            serialSummary = "count=\(current.translatedTexts.count) unchanged=\(unchanged) first=\(current.translatedTexts.first ?? "")"
+        } catch {
+            log("B serial ERROR=\(error)")
+        }
+        serial.append(stage0Ms(serialStart.duration(to: .now)))
+
+        let batchStart = ContinuousClock.now
+        do {
+            let responses = try await Task.detached {
+                let session = TranslationSession(
+                    installedSource: Locale.Language(identifier: "zh-Hans"),
+                    target: Locale.Language(identifier: "en-US"),
+                    preferredStrategy: .highFidelity
+                )
+                let requests = lines.map { TranslationSession.Request(sourceText: $0, clientIdentifier: $0) }
+                return try await session.translations(from: requests)
+            }.value
+            let unchanged = zip(lines, responses).filter { $0 == $1.targetText }.count
+            batchSummary = "count=\(responses.count) unchanged=\(unchanged) first=\(responses.first?.targetText ?? "")"
+        } catch {
+            log("B batch ERROR=\(error)")
+        }
+        batch.append(stage0Ms(batchStart.duration(to: .now)))
+    }
+    log("B mixed_lines=15 current_serial_ms=\(serial) one_batch_ms=\(batch)")
+    log("B current_summary=\(serialSummary)")
+    log("B batch_summary=\(batchSummary)")
+}
+
+@MainActor
+private func stage0RunPipelineAndP3Probe(_ log: @escaping (String) -> Void) async {
+    guard let fixture = stage0Fixtures().last else { return }
+    let availability = await stage0TranslationAvailability()
+    log("C availability_en_zh_highFidelity=\(availability)")
+    guard availability == .installed else { return }
+    for iteration in 0..<3 {
+        OCRService.clearCache()
+        TranslationService.clearCache()
+        let ocrStart = ContinuousClock.now
+        do {
+            let ocr = try await OCRService.recognize(image: fixture.image)
+            let ocrMs = stage0Ms(ocrStart.duration(to: .now))
+            let blocks = ocr.blocks.map(\.sourceText)
+            let translationStart = ContinuousClock.now
+            let batch = try await TranslationService.translateBlocks(blocks, direction: .englishToChinese)
+            let translationMs = stage0Ms(translationStart.duration(to: .now))
+            let samplingStart = ContinuousClock.now
+            _ = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: fixture.image, rects: ocr.blocks.map(\.normalizedRect))
+            let samplingMs = stage0Ms(samplingStart.duration(to: .now))
+
+            TranslationService.clearCache()
+            let parallelStart = ContinuousClock.now
+            async let profiles = TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: fixture.image, rects: ocr.blocks.map(\.normalizedRect))
+            _ = try await TranslationService.translateBlocks(blocks, direction: .englishToChinese)
+            _ = await profiles
+            let parallelMs = stage0Ms(parallelStart.duration(to: .now))
+            log("C iteration=\(iteration) ocr_ms=\(ocrMs) translation_ms=\(translationMs) sampling_ms=\(samplingMs) serial_translate_plus_sampling_ms=\(translationMs + samplingMs) async_let_wall_ms=\(parallelMs) requiresDownload=\(batch.requiresDownload)")
+        } catch {
+            log("C pipeline ERROR=\(error)")
+        }
+    }
+
+    guard let srgb = stage0Image(name: "sRGB-timing", width: 1024, height: 1024, painter: { context, _ in
+        context.setFillColor(CGColor(srgbRed: 0.2, green: 0.4, blue: 0.8, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 1024, height: 1024))
+    }), let p3 = stage0Image(name: "P3-timing", width: 1024, height: 1024, p3: true, painter: { context, _ in
+        context.setFillColor(CGColor(srgbRed: 0.2, green: 0.4, blue: 0.8, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 1024, height: 1024))
+    }) else { return }
+    let rects = (0..<10).map { CGRect(x: 0.05, y: 0.05 + Double($0) * 0.08, width: 0.4, height: 0.06) }
+    for (name, image) in [("sRGB", srgb.image), ("displayP3", p3.image)] {
+        var durations: [Double] = []
+        for _ in 0..<20 {
+            let start = ContinuousClock.now
+            _ = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: image, rects: rects)
+            durations.append(stage0Ms(start.duration(to: .now)))
+        }
+        log("C zero_copy_probe colorSpace=\(name) bits=\(image.bitsPerComponent)/\(image.bitsPerPixel) bitmapInfo=\(image.bitmapInfo.rawValue) durations_ms=\(durations)")
+    }
+}
+
+private func stage0GlossaryEntries() throws -> [(source: String, expected: String)] {
+    let sourceURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("Sources/TranslationKit/TranslationTerminology.swift")
+    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    var entries: [(String, String)] = []
+    for declaration in ["unambiguousEnToZh", "softwareContextEnToZh"] {
+        guard let start = source.range(of: "private static let \(declaration)"),
+              let end = source[start.upperBound...].range(of: "\n    ]") else { continue }
+        let body = source[start.upperBound..<end.lowerBound]
+        for line in body.split(separator: "\n") {
+            let parts = line.split(separator: "\"", omittingEmptySubsequences: false)
+            guard parts.count >= 5 else { continue }
+            let pair = (String(parts[1]), String(parts[3]))
+            if !entries.contains(where: { $0.0 == pair.0 }) {
+                entries.append(pair)
+            }
+        }
+    }
+    return entries
+}
+
+@MainActor
+private func stage0RunTerminologyProbe(_ log: (String) -> Void) async {
+    let availability = await stage0TranslationAvailability()
+    log("D availability_en_zh_highFidelity=\(availability)")
+    guard availability == .installed else { return }
+    do {
+        let entries = try stage0GlossaryEntries()
+        let start = ContinuousClock.now
+        let responses = try await Task.detached {
+            let session = TranslationSession(
+                installedSource: Locale.Language(identifier: "en-US"),
+                target: Locale.Language(identifier: "zh-Hans"),
+                preferredStrategy: .highFidelity
+            )
+            let requests = entries.map { TranslationSession.Request(sourceText: $0.source, clientIdentifier: $0.source) }
+            return try await session.translations(from: requests)
+        }.value
+        let elapsed = stage0Ms(start.duration(to: .now))
+        var exact = 0
+        var mismatches: [String] = []
+        for (entry, response) in zip(entries, responses) {
+            let normalized = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let expected = entry.expected.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normalized == expected {
+                exact += 1
+            } else {
+                mismatches.append("\(entry.source) => native: \(response.targetText) | glossary: \(entry.expected)")
+            }
+        }
+        log("D terms_total=\(entries.count) exact_match=\(exact) mismatch=\(mismatches.count) exact_ratio=\(Double(exact) / Double(max(1, entries.count))) elapsed_ms=\(elapsed) metric=case-insensitive-exact-string-only")
+        for mismatch in mismatches {
+            log("D mismatch \(mismatch)")
+        }
+    } catch {
+        log("D ERROR=\(error)")
+    }
+}
+
+@MainActor
+func runStage0TranslationProbe() async {
+    var lines: [String] = []
+    func log(_ line: String) {
+        print(line)
+        lines.append(line)
+    }
+    log("Stage0 probe macOS=\(ProcessInfo.processInfo.operatingSystemVersionString)")
+    await stage0RunRecognitionProbe(log)
+    await stage0RunBatchProbe(log)
+    await stage0RunPipelineAndP3Probe(log)
+    await stage0RunTerminologyProbe(log)
+    let output = VerificationPaths.outputURL(filename: "stage0-translation-probe.log")
+    do {
+        try lines.joined(separator: "\n").write(to: output, atomically: true, encoding: .utf8)
+        print("Stage0 probe log=\(output.path)")
+    } catch {
+        print("Stage0 probe log write ERROR=\(error)")
+    }
+    NSApp.terminate(nil)
+}
