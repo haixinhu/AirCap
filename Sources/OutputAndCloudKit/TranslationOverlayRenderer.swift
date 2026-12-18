@@ -5,6 +5,7 @@ import CoreFoundationKit
 import CoreGraphics
 import CoreText
 import Foundation
+import os
 import TranslationKit
 import VisionIntelKit
 
@@ -22,16 +23,21 @@ public enum TranslationOverlayRenderer {
     }
     static let layoutCache = LRUCache<LayoutCacheKey, [RenderedTranslationBlock]>(capacity: 16)
     static let patchCache = LRUCache<UUID, SurfaceBackdropPatch>(capacity: 256)
+    private static let patchCacheBytes = OSAllocatedUnfairLock(initialState: 0)
 
     public static var layoutCacheEntryCount: Int { layoutCache.count }
     public static var surfacePatchCacheEntryCount: Int { patchCache.count }
     public static func surfacePatchCacheRetainedBytes(for blocks: [TranslatedTextBlock]) -> Int {
-        blocks.reduce(0) { $0 + (patchCache.value(forKey: $1.id)?.retainedBytes ?? 0) }
+        _ = blocks
+        return patchCacheBytes.withLock { $0 }
     }
 
     public static func clearLayoutCache() {
         layoutCache.removeAll()
-        patchCache.removeAll()
+        patchCacheBytes.withLock { bytes in
+            patchCache.removeAll()
+            bytes = 0
+        }
     }
 
     private static func makeParagraphStyle(
@@ -303,13 +309,30 @@ public enum TranslationOverlayRenderer {
         return SurfaceBackdropPatch(image: masked, normalizedRect: padded, isDark: isDark, retainedBytes: width * height * 4)
     }
 
+    private static func cacheSurfacePatch(for id: UUID, produce: () -> SurfaceBackdropPatch?) -> SurfaceBackdropPatch? {
+        if let cached = patchCache.value(forKey: id) { return cached }
+        let generation = patchCache.generation
+        guard let created = produce(), created.retainedBytes <= 4_500_000 else { return nil }
+        return patchCacheBytes.withLock { bytes in
+            if let cached = patchCache.value(forKey: id) { return cached }
+            guard generation == patchCache.generation else { return nil }
+            if bytes + created.retainedBytes > 4_500_000 {
+                patchCache.removeAll()
+                bytes = 0
+            }
+            _ = patchCache.insert(created, forKey: id)
+            bytes += created.retainedBytes
+            return created
+        }
+    }
+
     public static func prewarmSurfacePatches(image: CGImage, blocks: [TranslatedTextBlock], scale: CGFloat = 2.0) {
         prepareSurfacePatches(image: image, blocks: blocks, scale: scale)
     }
 
     private static func prepareSurfacePatches(image: CGImage, blocks: [TranslatedTextBlock], scale: CGFloat) {
         for block in blocks where block.isComplexBackground {
-            _ = patchCache.getOrInsert(block.id) {
+            _ = cacheSurfacePatch(for: block.id) {
                 makeSurfacePatch(
                     image: image, normalizedRect: block.normalizedRect, tightRect: block.tightInkRectNormalized,
                     red: block.backgroundRed, green: block.backgroundGreen, blue: block.backgroundBlue, scale: scale
@@ -502,7 +525,7 @@ public enum TranslationOverlayRenderer {
         try Task.checkCancellation()
         for index in ocrBlocks.indices where profiles[index].isComplex {
             let source = ocrBlocks[index], profile = profiles[index]
-            _ = patchCache.getOrInsert(source.id) {
+            _ = cacheSurfacePatch(for: source.id) {
                 makeSurfacePatch(
                     image: image, normalizedRect: source.normalizedRect,
                     tightRect: profile.tightInkRectNormalized, red: profile.startR,

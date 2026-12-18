@@ -238,6 +238,22 @@ struct Stage51RenderingTests {
     }
 
     @Test
+    func patchCacheByteBudgetDropsOversizedContentsBeforeInsertion() throws {
+        TranslationOverlayRenderer.clearLayoutCache()
+        let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let image = try stage51Image(width: 2048, height: 2048, space: space) {
+            $0.setFillColor(CGColor(gray: 0.45, alpha: 1))
+            $0.fill(CGRect(x: 0, y: 0, width: 2048, height: 2048))
+        }
+        let rect = CGRect(x: 0.1, y: 0.1, width: 0.8, height: 0.8)
+        let blocks = (0..<2).map { _ in stage51Block(rect: rect, p3: false, complex: true) }
+        TranslationOverlayRenderer.prewarmSurfacePatches(image: image, blocks: blocks, scale: 1.0)
+        #expect(TranslationOverlayRenderer.surfacePatchCacheEntryCount == 1)
+        #expect(TranslationOverlayRenderer.surfacePatchCacheRetainedBytes(for: blocks) <= 4_500_000)
+        TranslationOverlayRenderer.clearLayoutCache()
+    }
+
+    @Test
     func patchCacheCapacityAndSmallPatchMemoryStayBounded() throws {
         TranslationOverlayRenderer.clearLayoutCache()
         let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
