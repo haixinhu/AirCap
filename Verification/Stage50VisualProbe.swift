@@ -1094,7 +1094,10 @@ private func stage50Run4KMemoryProbe(outputDirectory: URL, log: Stage50Log) {
         }
         stage50DrawText(context, "Settings \(index)", x: CGFloat(45 + column * 475), y: CGFloat(2160 - (80 + row * 170) - 34), size: 28, color: stage50Color(space, 0.05, 0.06, 0.08))
     }
-    guard let base = context.makeImage(), let raster = stage50Raster(image: base) else { return }
+    guard let base = context.makeImage() else { return }
+    let renderStart = ContinuousClock.now
+    guard let raster = stage50Raster(image: base) else { return }
+    let rasterMs = stage50Milliseconds(since: renderStart)
     let blocks = (0..<96).map { index -> TranslatedTextBlock in
         let rect = CGRect(x: 0.012 + Double(index % 8) * 0.123, y: 0.037 + Double(index / 8) * 0.078, width: 0.095, height: 0.032)
         return TranslatedTextBlock(
@@ -1116,8 +1119,12 @@ private func stage50Run4KMemoryProbe(outputDirectory: URL, log: Stage50Log) {
             tightInkRectNormalized: rect
         )
     }
+    let samplingStart = ContinuousClock.now
     let surfaces = blocks.map { stage50SampleSurface(raster: raster, normalizedRect: $0.normalizedRect) }
+    let samplingMs = stage50Milliseconds(since: samplingStart)
+    let layoutStart = ContinuousClock.now
     var layouts = stage50LayoutBlocks(blocks: blocks, surfaces: surfaces, logicalSize: CGSize(width: 1920, height: 1080))
+    let layoutMs = stage50Milliseconds(since: layoutStart)
     let start = ContinuousClock.now
     for index in layouts.indices {
         layouts[index].patch = stage50BuildPatch(raster: raster, cardRect: layouts[index].cardRect, logicalSize: CGSize(width: 1920, height: 1080), surface: layouts[index].surface)
@@ -1125,12 +1132,13 @@ private func stage50Run4KMemoryProbe(outputDirectory: URL, log: Stage50Log) {
     do {
         let output = try stage50RenderPrototype(base: base, layouts: layouts, scale: 2.0)
         let elapsed = stage50Milliseconds(since: start)
+        let renderTotalMs = stage50Milliseconds(since: renderStart)
         let retained = layouts.reduce(0) { $0 + ($1.patch?.retainedBytes ?? 0) }
         let full = layouts.reduce(0) { $0 + ($1.patch?.fullRGBABytes ?? 0) }
         let complex = layouts.filter { $0.patch?.image != nil }.count
         let url = outputDirectory.appendingPathComponent("estimate_4k_96_proto.png")
         let colorOK = try stage50ExportPNG(output, to: url)
-        log.write("A 4K96 fixture=authored_no_ocr blocks=96 complex_patches=\(complex) retained_patch_bytes=\(retained) retained_patch_MB=\(Double(retained) / 1_000_000) retained_patch_MiB=\(Double(retained) / 1_048_576) full_rgba_equivalent_bytes=\(full) full_rgba_equivalent_MB=\(Double(full) / 1_000_000) patch_plus_composite_ms=\(elapsed) p3_verified=\(colorOK) output=\(url.path) memory_basis=RGBA8_plus_8bit_mask_for_complex_and_32_byte_descriptor_for_solid_excludes_layout_objects")
+        log.write("A 4K96 fixture=authored_no_ocr blocks=96 complex_patches=\(complex) retained_patch_bytes=\(retained) retained_patch_MB=\(Double(retained) / 1_000_000) retained_patch_MiB=\(Double(retained) / 1_048_576) full_rgba_equivalent_bytes=\(full) full_rgba_equivalent_MB=\(Double(full) / 1_000_000) rasterize_ms=\(rasterMs) sampling_ms=\(samplingMs) layout_ms=\(layoutMs) patch_plus_composite_ms=\(elapsed) render_total_ms=\(renderTotalMs) p3_verified=\(colorOK) output=\(url.path) memory_basis=RGBA8_plus_8bit_mask_for_complex_and_32_byte_descriptor_for_solid_excludes_layout_objects")
     } catch {
         log.write("A 4K96 ERROR=\(error)")
     }
