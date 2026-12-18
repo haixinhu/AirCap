@@ -486,8 +486,15 @@ public final class ImageIntelligenceStore: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var activeTask: Task<Void, Never>?
     private var runGeneration: UInt64 = 0
+    private let downloadCoordinator: TranslationDownloadCoordinator
 
-    public init() {}
+    public init() {
+        downloadCoordinator = TranslationDownloadCoordinator()
+    }
+
+    internal init(downloadCoordinator: TranslationDownloadCoordinator) {
+        self.downloadCoordinator = downloadCoordinator
+    }
 
     public func reset() {
         runGeneration &+= 1
@@ -587,7 +594,7 @@ public final class ImageIntelligenceStore: ObservableObject {
         isRunning = true
         errorMessage = nil
         status = "正在调用系统界面准备语言包…"
-        let prepared = await TranslationDownloadCoordinator().prepare(source: source, target: target)
+        let prepared = await downloadCoordinator.prepare(source: source, target: target)
         isRunning = false
         guard prepared else {
             errorMessage = "语言包准备未完成，请重试或前往系统设置下载"

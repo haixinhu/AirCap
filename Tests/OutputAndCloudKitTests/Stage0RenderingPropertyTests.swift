@@ -1,7 +1,9 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Testing
 @testable import OutputAndCloudKit
+@testable import TranslationKit
 import VisionIntelKit
 
 private struct Stage0RenderSplitMix64 {
@@ -203,5 +205,45 @@ struct Stage0RenderingPropertyTests {
             }
         }
         #expect(failure == nil, "\(failure ?? "")")
+    }
+
+    @Test @MainActor
+    func storeConcurrentDownloadsShareOneCoordinatorWindow() async throws {
+        let context = CGContext(
+            data: nil,
+            width: 32,
+            height: 32,
+            bitsPerComponent: 8,
+            bytesPerRow: 128,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )
+        let image = try #require(context?.makeImage())
+        let coordinator = TranslationDownloadCoordinator()
+        let store = ImageIntelligenceStore(downloadCoordinator: coordinator)
+        var windowCount = 0
+        var completion: (@Sendable (Bool) -> Void)?
+        coordinator.windowFactory = { _, _, onComplete in
+            windowCount += 1
+            completion = onComplete
+            return NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 160, height: 100),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+        }
+        store.downloadSource = Locale.Language(identifier: "en-US")
+        store.downloadTarget = Locale.Language(identifier: "zh-Hans")
+
+        let first = Task { @MainActor in await store.prepareTranslationDownload(image: image) }
+        await Task.yield()
+        let second = Task { @MainActor in await store.prepareTranslationDownload(image: image) }
+        await Task.yield()
+        #expect(windowCount == 1)
+        completion?(true)
+        await first.value
+        await second.value
+        #expect(windowCount == 1)
     }
 }
