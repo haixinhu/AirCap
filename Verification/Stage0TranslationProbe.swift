@@ -200,8 +200,10 @@ private func stage0Metrics(
         cursor = range.upperBound
     }
     let lossless = observations.filter { observation in
-        let source = observation.text.unicodeScalars.filter { !$0.properties.isWhitespace }.map(String.init).joined()
-        let tokens = observation.tokens.map(\.text).joined().unicodeScalars.filter { !$0.properties.isWhitespace }.map(String.init).joined()
+        let source = OCRService.tokenSubranges(in: observation.text)
+            .map { String(observation.text[$0]) }
+            .joined()
+        let tokens = observation.tokens.map(\.text).joined()
         return source == tokens
     }.count
     let confidences = observations.map(\.confidence)
@@ -277,7 +279,7 @@ private func stage0RunRecognitionProbe(_ log: @escaping (String) -> Void) async 
     log("A defaults RecognizeDocumentsRequest.minimumTextHeightFraction=\(defaultDocument.textRecognitionOptions.minimumTextHeightFraction) RecognizeTextRequest.minimumTextHeightFraction=\(defaultText.minimumTextHeightFraction)")
 
     for fixture in stage0Fixtures() {
-        for method in ["text-default", "documents-default", "documents-0.006"] {
+        for method in ["text-default", "text-0.006", "documents-default", "documents-0.006"] {
             var durations: [Duration] = []
             var observations: [OCRTextObservation] = []
             var tables = 0
@@ -285,10 +287,13 @@ private func stage0RunRecognitionProbe(_ log: @escaping (String) -> Void) async 
             for _ in 0..<3 {
                 let start = ContinuousClock.now
                 do {
-                    if method == "text-default" {
+                    if method == "text-default" || method == "text-0.006" {
                         var request = RecognizeTextRequest()
                         request.recognitionLevel = .accurate
                         request.recognitionLanguages = [Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "en-US")]
+                        if method == "text-0.006" {
+                            request.minimumTextHeightFraction = 0.006
+                        }
                         observations = stage0MapObservations(try await request.perform(on: fixture.image))
                     } else {
                         var request = RecognizeDocumentsRequest()
@@ -305,7 +310,7 @@ private func stage0RunRecognitionProbe(_ log: @escaping (String) -> Void) async 
                 durations.append(start.duration(to: .now))
             }
             let text = stage0RecognizedText(observations)
-            let measuredCellAccuracy = method == "text-default" && fixture.expectedCells != nil ? 0.0 : cellAccuracy
+            let measuredCellAccuracy = method.hasPrefix("text-") && fixture.expectedCells != nil ? 0.0 : cellAccuracy
             stage0PrintRecognition(log, fixture: fixture.name, method: method, metrics: stage0Metrics(durations: durations, text: text, observations: observations, expected: fixture.expectedTokens, tableCount: tables, tableCellAccuracy: measuredCellAccuracy))
         }
     }
@@ -378,9 +383,70 @@ private func stage0RunBatchProbe(_ log: (String) -> Void) async {
         }
         batch.append(stage0Ms(batchStart.duration(to: .now)))
     }
-    log("B mixed_lines=15 current_serial_ms=\(serial) one_batch_ms=\(batch)")
+    log("B mixed_lines=15 current_service_ms=\(serial) one_batch_ms=\(batch)")
     log("B current_summary=\(serialSummary)")
     log("B batch_summary=\(batchSummary)")
+}
+
+@MainActor
+private func stage0SerialUniqueSegments(_ lines: [String]) async throws -> [String] {
+    try await Task.detached {
+        var outputs: [String] = []
+        for line in lines {
+            let segments = TranslationService.mixedSegments(in: line)
+            let session = TranslationSession(
+                installedSource: Locale.Language(identifier: "zh-Hans"),
+                target: Locale.Language(identifier: "en-US"),
+                preferredStrategy: .highFidelity
+            )
+            let requests = segments.enumerated().compactMap { index, segment -> TranslationSession.Request? in
+                guard segment.containsHan, !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                return TranslationSession.Request(sourceText: segment.text, clientIdentifier: String(index))
+            }
+            let responses = try await session.translations(from: requests)
+            let byID = Dictionary(responses.compactMap { response in
+                response.clientIdentifier.map { ($0, response.targetText) }
+            }, uniquingKeysWith: { $1 })
+            outputs.append(segments.enumerated().map { index, segment in
+                byID[String(index)] ?? segment.text
+            }.joined())
+        }
+        return outputs
+    }.value
+}
+
+@MainActor
+private func stage0RunControlledBatchProbe(_ log: (String) -> Void) async {
+    let lines = (0..<15).map { "第\($0)项 保存 document\($0) 到 folder\($0)" }
+    let availability = await stage0TranslationAvailability()
+    log("B2 availability_zh_en_highFidelity=\(availability)")
+    guard availability == .installed else { return }
+    var serial: [Double] = []
+    var unified: [Double] = []
+    for iteration in 0..<3 {
+        TranslationService.clearCache()
+        let serialStart = ContinuousClock.now
+        var serialOutputs: [String] = []
+        do {
+            serialOutputs = try await stage0SerialUniqueSegments(lines)
+        } catch {
+            log("B2 serial ERROR=\(error)")
+        }
+        serial.append(stage0Ms(serialStart.duration(to: .now)))
+
+        TranslationService.clearCache()
+        let unifiedStart = ContinuousClock.now
+        var unifiedOutputs: [String] = []
+        do {
+            unifiedOutputs = try await TranslationService.translateBlocks(lines, direction: .chineseToEnglish).translatedTexts
+        } catch {
+            log("B2 unified ERROR=\(error)")
+        }
+        unified.append(stage0Ms(unifiedStart.duration(to: .now)))
+        let equal = serialOutputs == unifiedOutputs
+        log("B2 iteration=\(iteration) outputs_equal=\(equal) serial_first=\(serialOutputs.first ?? "") unified_first=\(unifiedOutputs.first ?? "")")
+    }
+    log("B2 unique_mixed_lines=15 serial_segment_ms=\(serial) unified_dedup_batch_ms=\(unified)")
 }
 
 @MainActor
@@ -506,6 +572,7 @@ func runStage0TranslationProbe() async {
     log("Stage0 probe macOS=\(ProcessInfo.processInfo.operatingSystemVersionString)")
     await stage0RunRecognitionProbe(log)
     await stage0RunBatchProbe(log)
+    await stage0RunControlledBatchProbe(log)
     await stage0RunPipelineAndP3Probe(log)
     await stage0RunTerminologyProbe(log)
     let output = VerificationPaths.outputURL(filename: "stage0-translation-probe.log")
