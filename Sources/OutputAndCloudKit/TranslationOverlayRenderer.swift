@@ -16,28 +16,88 @@ struct SurfaceBackdropPatch: @unchecked Sendable {
     let retainedBytes: Int
 }
 
+final class BoundedPatchCache: @unchecked Sendable {
+    private struct State {
+        var entries: [UUID: SurfaceBackdropPatch] = [:]
+        var order: [UUID] = []
+        var totalBytes = 0
+        var generation: UInt64 = 0
+    }
+
+    private let maxCount: Int
+    private let maxBytes: Int
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(maxCount: Int, maxBytes: Int) {
+        self.maxCount = maxCount
+        self.maxBytes = maxBytes
+    }
+
+    var count: Int { state.withLock { $0.entries.count } }
+    var totalBytes: Int { state.withLock { $0.totalBytes } }
+    var generation: UInt64 { state.withLock { $0.generation } }
+
+    func value(forKey key: UUID) -> SurfaceBackdropPatch? {
+        state.withLock { state in
+            guard let value = state.entries[key] else { return nil }
+            touch(key, in: &state)
+            return value
+        }
+    }
+
+    func insert(_ value: SurfaceBackdropPatch, forKey key: UUID, ifGeneration expected: UInt64? = nil) -> Bool {
+        state.withLock { state in
+            guard expected == nil || expected == state.generation, value.retainedBytes <= maxBytes else { return false }
+            if let previous = state.entries.removeValue(forKey: key) {
+                state.totalBytes -= previous.retainedBytes
+                state.order.removeAll { $0 == key }
+            }
+            state.entries[key] = value
+            state.order.append(key)
+            state.totalBytes += value.retainedBytes
+            while state.entries.count > maxCount || state.totalBytes > maxBytes, let oldest = state.order.first {
+                state.order.removeFirst()
+                if let removed = state.entries.removeValue(forKey: oldest) {
+                    state.totalBytes -= removed.retainedBytes
+                }
+            }
+            return true
+        }
+    }
+
+    func removeAll() {
+        state.withLock { state in
+            state.entries.removeAll()
+            state.order.removeAll()
+            state.totalBytes = 0
+            state.generation &+= 1
+        }
+    }
+
+    private func touch(_ key: UUID, in state: inout State) {
+        state.order.removeAll { $0 == key }
+        state.order.append(key)
+    }
+}
+
 public enum TranslationOverlayRenderer {
     struct LayoutCacheKey: Hashable {
         let imageRect: CGRect
         let blocks: [TranslatedTextBlock]
     }
     static let layoutCache = LRUCache<LayoutCacheKey, [RenderedTranslationBlock]>(capacity: 16)
-    static let patchCache = LRUCache<UUID, SurfaceBackdropPatch>(capacity: 256)
-    private static let patchCacheBytes = OSAllocatedUnfairLock(initialState: 0)
+    static let patchCache = BoundedPatchCache(maxCount: 256, maxBytes: 4_500_000)
 
     public static var layoutCacheEntryCount: Int { layoutCache.count }
     public static var surfacePatchCacheEntryCount: Int { patchCache.count }
     public static func surfacePatchCacheRetainedBytes(for blocks: [TranslatedTextBlock]) -> Int {
         _ = blocks
-        return patchCacheBytes.withLock { $0 }
+        return patchCache.totalBytes
     }
 
     public static func clearLayoutCache() {
         layoutCache.removeAll()
-        patchCacheBytes.withLock { bytes in
-            patchCache.removeAll()
-            bytes = 0
-        }
+        patchCache.removeAll()
     }
 
     private static func makeParagraphStyle(
@@ -255,16 +315,20 @@ public enum TranslationOverlayRenderer {
         ).integral
         guard let roi = image.cropping(to: cropRect) else { return nil }
         let width = max(1, roi.width / 2), height = max(1, roi.height / 2)
-        let sourceSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.displayP3)!
+        let sourceSpace = image.colorSpace?.model == .rgb
+            ? image.colorSpace!
+            : CGColorSpace(name: CGColorSpace.displayP3)!
         var bytes = [UInt8](repeating: 0, count: width * height * 4)
         var context = CGContext(
             data: &bytes, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
             space: sourceSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         )
+        var renderSpace = sourceSpace
         if context == nil, sourceSpace.name != CGColorSpace.displayP3 {
+            renderSpace = CGColorSpace(name: CGColorSpace.displayP3)!
             context = CGContext(
                 data: &bytes, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                space: CGColorSpace(name: CGColorSpace.displayP3)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                space: renderSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
             )
         }
         guard let context else { return nil }
@@ -272,20 +336,25 @@ public enum TranslationOverlayRenderer {
         context.draw(roi, in: CGRect(x: 0, y: 0, width: width, height: height))
         let radius = max(4, min(16, height / 3))
         guard var blurred = gaussianRGBA(bytes, width: width, height: height, radius: radius) else { return nil }
-        var luminance = 0.0
+        var meanRed = 0.0, meanGreen = 0.0, meanBlue = 0.0
         for offset in stride(from: 0, to: blurred.count, by: 4) {
             for channel in 0..<3 {
                 let background = channel == 0 ? red : channel == 1 ? green : blue
                 blurred[offset + channel] = UInt8((Double(blurred[offset + channel]) * 0.35 + background * 255 * 0.65).rounded())
             }
             blurred[offset + 3] = 255
-            luminance += Double(blurred[offset]) * 0.2126 + Double(blurred[offset + 1]) * 0.7152 + Double(blurred[offset + 2]) * 0.0722
+            meanRed += Double(blurred[offset])
+            meanGreen += Double(blurred[offset + 1])
+            meanBlue += Double(blurred[offset + 2])
         }
-        luminance /= Double(width * height * 255)
+        let normalizer = Double(width * height * 255)
+        meanRed /= normalizer
+        meanGreen /= normalizer
+        meanBlue /= normalizer
         guard let provider = CGDataProvider(data: Data(blurred) as CFData),
               let patchImage = CGImage(
                 width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
-                space: sourceSpace, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                space: renderSpace, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                 provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
               ) else { return nil }
 
@@ -305,25 +374,19 @@ public enum TranslationOverlayRenderer {
             CGImage(maskWidth: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, provider: maskProvider, decode: $0.baseAddress, shouldInterpolate: false)
         }
         guard let mask, let masked = patchImage.masking(mask) else { return nil }
-        let isDark = luminance < 0.68
+        let isDisplayP3 = renderSpace.name == CGColorSpace.displayP3
+        let isDark = !PixelColorSampler.prefersDarkForegroundAPCA(
+            red: meanRed, green: meanGreen, blue: meanBlue, isDisplayP3: isDisplayP3
+        )
         return SurfaceBackdropPatch(image: masked, normalizedRect: padded, isDark: isDark, retainedBytes: width * height * 4)
     }
 
     private static func cacheSurfacePatch(for id: UUID, produce: () -> SurfaceBackdropPatch?) -> SurfaceBackdropPatch? {
         if let cached = patchCache.value(forKey: id) { return cached }
         let generation = patchCache.generation
-        guard let created = produce(), created.retainedBytes <= 4_500_000 else { return nil }
-        return patchCacheBytes.withLock { bytes in
-            if let cached = patchCache.value(forKey: id) { return cached }
-            guard generation == patchCache.generation else { return nil }
-            if bytes + created.retainedBytes > 4_500_000 {
-                patchCache.removeAll()
-                bytes = 0
-            }
-            _ = patchCache.insert(created, forKey: id)
-            bytes += created.retainedBytes
-            return created
-        }
+        guard let created = produce() else { return nil }
+        if patchCache.insert(created, forKey: id, ifGeneration: generation) { return created }
+        return patchCache.value(forKey: id)
     }
 
     public static func prewarmSurfacePatches(image: CGImage, blocks: [TranslatedTextBlock], scale: CGFloat = 2.0) {

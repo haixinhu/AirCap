@@ -275,6 +275,42 @@ public enum PixelColorSampler {
         return darkCR >= lightCR
     }
 
+    public static func apcaContrast(
+        text: (Double, Double, Double),
+        background: (Double, Double, Double),
+        isDisplayP3: Bool = false
+    ) -> Double {
+        let weights = isDisplayP3
+            ? (0.2289829594805780, 0.6917492625852380, 0.0792677779341840)
+            : (0.2126729, 0.7151522, 0.0721750)
+        func luminance(_ color: (Double, Double, Double)) -> Double {
+            let red = pow(min(1, max(0, color.0)), 2.4) * weights.0
+            let green = pow(min(1, max(0, color.1)), 2.4) * weights.1
+            let blue = pow(min(1, max(0, color.2)), 2.4) * weights.2
+            let value = red + green + blue
+            return value < 0.022 ? value + pow(0.022 - value, 1.414) : value
+        }
+        let textY = luminance(text), backgroundY = luminance(background)
+        if backgroundY >= textY {
+            let contrast = (pow(backgroundY, 0.56) - pow(textY, 0.57)) * 1.14
+            return contrast < 0.027 ? 0 : (contrast - 0.027) * 100
+        }
+        let contrast = (pow(backgroundY, 0.65) - pow(textY, 0.62)) * 1.14
+        return contrast > -0.027 ? 0 : (contrast + 0.027) * 100
+    }
+
+    public static func prefersDarkForegroundAPCA(
+        red: Double,
+        green: Double,
+        blue: Double,
+        isDisplayP3: Bool = false
+    ) -> Bool {
+        let background = (red, green, blue)
+        let dark = abs(apcaContrast(text: (0.04, 0.04, 0.05), background: background, isDisplayP3: isDisplayP3))
+        let light = abs(apcaContrast(text: (0.99, 0.99, 0.99), background: background, isDisplayP3: isDisplayP3))
+        return dark >= light
+    }
+
     /// Fast inline Unicode scalar check avoiding per-character regex allocations (>100x faster).
     @inline(__always)
     public static func isHanScalar(_ scalar: Unicode.Scalar) -> Bool {

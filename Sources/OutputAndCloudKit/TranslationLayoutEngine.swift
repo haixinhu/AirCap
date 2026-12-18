@@ -306,6 +306,50 @@ extension TranslationOverlayRenderer {
         return resolved
     }
 
+    static func fitFontSize(
+        text: String,
+        rawStartSize: CGFloat,
+        minSize: CGFloat,
+        weight: NSFont.Weight,
+        maxWidth: CGFloat,
+        maxHeight: CGFloat,
+        kern: CGFloat = 0,
+        alignment: NSTextAlignment = .left,
+        lineSpacingFactor: CGFloat = 0.05,
+        singleLineOnly: Bool = false
+    ) -> (font: NSFont, fits: Bool, iterations: Int) {
+        let lower = max(1.0, minSize), upper = max(lower, rawStartSize)
+        func fits(_ size: CGFloat) -> Bool {
+            let font = NSFont.systemFont(ofSize: size, weight: weight)
+            if singleLineOnly {
+                let check = measureAndCheckFit(
+                    text, font: font, maxWidth: 10_000, maxHeight: maxHeight,
+                    kern: kern, alignment: alignment, lineSpacingFactor: lineSpacingFactor
+                )
+                return check.fits && check.size.width <= maxWidth
+            }
+            return measureAndCheckFit(
+                text, font: font, maxWidth: maxWidth, maxHeight: maxHeight,
+                kern: kern, alignment: alignment, lineSpacingFactor: lineSpacingFactor
+            ).fits
+        }
+        if fits(upper) { return (NSFont.systemFont(ofSize: upper, weight: weight), true, 0) }
+        var low = lower, high = upper, best: CGFloat?
+        var iterations = 0
+        for _ in 0..<7 where high - low > 0.25 {
+            let middle = (low + high) * 0.5
+            iterations += 1
+            if fits(middle) {
+                best = middle
+                low = middle
+            } else {
+                high = middle
+            }
+        }
+        let resolved = best ?? lower
+        return (NSFont.systemFont(ofSize: resolved, weight: weight), fits(resolved), iterations)
+    }
+
     private static func layoutColumnFlow(
         indices: [Int],
         blocks: [TranslatedTextBlock],
@@ -407,7 +451,7 @@ extension TranslationOverlayRenderer {
                 alignment: alignment,
                 lineSpacingFactor: chosenLineSpacing
             )
-            let fitsSingleLineInCorridor = singleCheck.size.width <= innerW && block.lineCount == 1
+            var fitsSingleLineInCorridor = singleCheck.size.width <= innerW && block.lineCount == 1
 
             let targetTopY = min(covered.maxY, prevBottomY - minFlowGap)
             let maxSingleBlockH: CGFloat
@@ -415,6 +459,21 @@ extension TranslationOverlayRenderer {
                 maxSingleBlockH = max(covered.height, targetTopY - pixelBottomCapY)
             } else {
                 maxSingleBlockH = max(covered.height, targetTopY - imageRect.minY - 2.0)
+            }
+
+            if !fitsSingleLineInCorridor,
+               block.lineCount == 1,
+               block.translatedText.unicodeScalars.allSatisfy({ !$0.properties.isWhitespace }) {
+                let singleLineMin = max(9.0, rawStartSize * 0.72)
+                let fitted = fitFontSize(
+                    text: block.translatedText, rawStartSize: rawStartSize, minSize: singleLineMin,
+                    weight: weight, maxWidth: innerW, maxHeight: max(12.0, covered.height * 1.4),
+                    alignment: alignment, lineSpacingFactor: chosenLineSpacing, singleLineOnly: true
+                )
+                if fitted.fits {
+                    chosenFont = fitted.font
+                    fitsSingleLineInCorridor = true
+                }
             }
 
             if !fitsSingleLineInCorridor {
@@ -428,32 +487,20 @@ extension TranslationOverlayRenderer {
                 )
                 let neededH = ceil(multiMeasure.height) + 6.0
                 if neededH > maxSingleBlockH && rawStartSize > minSize {
-                    var lo = minSize
-                    var hi = rawStartSize
-                    var fitFound = false
-                    for _ in 0..<7 where (hi - lo) > 0.25 {
-                        let mid = (lo + hi) * 0.5
-                        let cand = NSFont.systemFont(ofSize: mid, weight: weight)
-                        if fitsCompletely(block.translatedText, font: cand, maxWidth: innerW, maxHeight: max(12.0, maxSingleBlockH - 6.0), kern: 0, lineSpacingFactor: 0.05) {
-                            chosenFont = cand
-                            chosenLineSpacing = 0.05
-                            fitFound = true
-                            lo = mid
-                        } else {
-                            hi = mid
-                        }
-                    }
-                    if !fitFound {
-                        chosenFont = NSFont.systemFont(ofSize: minSize, weight: weight)
+                    let fitted = fitFontSize(
+                        text: block.translatedText, rawStartSize: rawStartSize, minSize: minSize,
+                        weight: weight, maxWidth: innerW, maxHeight: max(12.0, maxSingleBlockH - 6.0),
+                        alignment: alignment, lineSpacingFactor: 0.05
+                    )
+                    chosenFont = fitted.font
+                    chosenLineSpacing = 0.05
+                    if !fitted.fits {
                         chosenLineSpacing = 0.02
                         chosenKern = -0.015 * minSize
                         needsTailTruncation = !fitsCompletely(
-                            block.translatedText,
-                            font: chosenFont,
-                            maxWidth: innerW,
+                            block.translatedText, font: chosenFont, maxWidth: innerW,
                             maxHeight: max(12.0, maxSingleBlockH - 6.0),
-                            kern: chosenKern,
-                            lineSpacingFactor: 0.02
+                            kern: chosenKern, lineSpacingFactor: chosenLineSpacing
                         )
                     }
                 }
@@ -574,11 +621,12 @@ extension TranslationOverlayRenderer {
         let darkInkChoice = if block.isComplexBackground, let patch = TranslationOverlayRenderer.patchCache.value(forKey: block.id) {
             !patch.isDark
         } else {
-            PixelColorSampler.prefersDarkForeground(red: midRGB.0, green: midRGB.1, blue: midRGB.2)
+            PixelColorSampler.prefersDarkForegroundAPCA(red: midRGB.0, green: midRGB.1, blue: midRGB.2, isDisplayP3: block.isDisplayP3)
         }
         let defaultInkRGB: (Double, Double, Double) = darkInkChoice ? (0.04, 0.04, 0.05) : (0.99, 0.99, 0.99)
-        let minContrast = min(wcagContrast(rawStart, defaultInkRGB), wcagContrast(rawEnd, defaultInkRGB))
-        let isFrosted = block.isComplexBackground || minContrast < 4.5
+        let startContrast = abs(PixelColorSampler.apcaContrast(text: defaultInkRGB, background: rawStart, isDisplayP3: block.isDisplayP3))
+        let endContrast = abs(PixelColorSampler.apcaContrast(text: defaultInkRGB, background: rawEnd, isDisplayP3: block.isDisplayP3))
+        let isFrosted = block.isComplexBackground || min(startContrast, endContrast) < 45.0
         let darkForeground = color(0.114, 0.114, 0.122)
         let lightForeground = color(0.96, 0.96, 0.97)
 
@@ -596,10 +644,10 @@ extension TranslationOverlayRenderer {
         let fg: NSColor
         if let fr = block.foregroundRed, let fgVal = block.foregroundGreen, let fb = block.foregroundBlue {
             let fgRGB = (fr, fgVal, fb)
-            let contrast = wcagContrast(midRGB, fgRGB)
-            if contrast >= 2.6 {
+            let contrast = abs(PixelColorSampler.apcaContrast(text: fgRGB, background: midRGB, isDisplayP3: block.isDisplayP3))
+            if contrast >= 45.0 {
                 fg = color(fr, fgVal, fb)
-            } else if contrast >= 1.4 {
+            } else if contrast >= 22.0 {
                 let targetRGB: (Double, Double, Double) = darkInkChoice ? (0.114, 0.114, 0.122) : (0.96, 0.96, 0.97)
                 var chosen = fgRGB
                 for step in 1...8 {
@@ -609,7 +657,8 @@ extension TranslationOverlayRenderer {
                         fgRGB.1 + (targetRGB.1 - fgRGB.1) * t,
                         fgRGB.2 + (targetRGB.2 - fgRGB.2) * t
                     )
-                    if wcagContrast(midRGB, chosen) >= 3.0 { break }
+                    let mixed = abs(PixelColorSampler.apcaContrast(text: chosen, background: midRGB, isDisplayP3: block.isDisplayP3))
+                    if mixed >= 45.0 { break }
                 }
                 fg = color(chosen.0, chosen.1, chosen.2)
             } else {
@@ -629,23 +678,13 @@ extension TranslationOverlayRenderer {
         var spacing = item.lineSpacingFactor
         let preservedWeight: NSFont.Weight = NSFontManager.shared.weight(of: item.font) >= 7 ? .semibold : .regular
         if !fitsCompletely(item.block.translatedText, font: font, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: spacing) && font.pointSize > 7.0 {
-            var lo: CGFloat = 7.0
-            var hi = font.pointSize
-            for _ in 0..<6 where (hi - lo) > 0.2 {
-                let mid = (lo + hi) * 0.5
-                let cand = NSFont.systemFont(ofSize: mid, weight: preservedWeight)
-                if fitsCompletely(item.block.translatedText, font: cand, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: 0.02) {
-                    font = cand
-                    spacing = 0.02
-                    lo = mid
-                } else {
-                    hi = mid
-                }
-            }
-            if !fitsCompletely(item.block.translatedText, font: font, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: 0.02) {
-                font = NSFont.systemFont(ofSize: 7.0, weight: preservedWeight)
-                spacing = 0.02
-            }
+            let fitted = fitFontSize(
+                text: item.block.translatedText, rawStartSize: font.pointSize, minSize: 7.0,
+                weight: preservedWeight, maxWidth: aw, maxHeight: ah, kern: item.kern,
+                alignment: item.alignment, lineSpacingFactor: 0.02
+            )
+            font = fitted.font
+            spacing = 0.02
             tight = true
         }
         let trunc = !fitsCompletely(item.block.translatedText, font: font, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: spacing)
@@ -691,40 +730,16 @@ extension TranslationOverlayRenderer {
         let iy = min(isExpanded ? 2.0 : 1.0, cardRect.height * 0.2)
         let aw = max(1, cardRect.width - leftInset - rightInset)
         let ah = max(1, cardRect.height - iy * 2)
-        var verifiedFont = font
+        let verifiedFont = font
         var verifiedTrunc = needsTailTruncation
-        var measuredHeight: CGFloat = ah
+        let measuredHeight: CGFloat
         if !verifiedTrunc && aw >= 20 && ah >= 14 {
-            while verifiedFont.pointSize > 7.5 {
-                let check = measureAndCheckFit(
-                    block.translatedText,
-                    font: verifiedFont,
-                    maxWidth: aw,
-                    maxHeight: ah,
-                    kern: kern,
-                    alignment: alignment,
-                    lineSpacingFactor: lineSpacingFactor
-                )
-                measuredHeight = check.size.height
-                if check.fits {
-                    break
-                }
-                verifiedFont = NSFont.systemFont(
-                    ofSize: max(7.0, verifiedFont.pointSize - 0.5),
-                    weight: NSFontManager.shared.weight(of: font) >= 7 ? .semibold : .regular
-                )
-            }
-            let finalCheck = measureAndCheckFit(
-                block.translatedText,
-                font: verifiedFont,
-                maxWidth: aw,
-                maxHeight: ah,
-                kern: kern,
-                alignment: alignment,
-                lineSpacingFactor: lineSpacingFactor
+            let check = measureAndCheckFit(
+                block.translatedText, font: verifiedFont, maxWidth: aw, maxHeight: ah,
+                kern: kern, alignment: alignment, lineSpacingFactor: lineSpacingFactor
             )
-            measuredHeight = finalCheck.size.height
-            verifiedTrunc = !finalCheck.fits
+            measuredHeight = check.size.height
+            verifiedTrunc = !check.fits
         } else {
             measuredHeight = measureText(block.translatedText, font: verifiedFont, maxWidth: aw, kern: kern, alignment: alignment, lineSpacingFactor: lineSpacingFactor).height
         }
@@ -779,12 +794,6 @@ extension TranslationOverlayRenderer {
             lineSpacingFactor: lineSpacingFactor, needsTailTruncation: verifiedTrunc,
             startColor: startColor, endColor: endColor, textColor: textColor
         )
-    }
-
-    private static func wcagContrast(_ c1: (Double, Double, Double), _ c2: (Double, Double, Double)) -> Double {
-        let l1 = PixelColorSampler.relativeLuminance(red: c1.0, green: c1.1, blue: c1.2)
-        let l2 = PixelColorSampler.relativeLuminance(red: c2.0, green: c2.1, blue: c2.2)
-        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
     }
 
     private static func estimatedEmHeight(for block: TranslatedTextBlock, baseRect: NSRect, imageRect: NSRect) -> CGFloat {
