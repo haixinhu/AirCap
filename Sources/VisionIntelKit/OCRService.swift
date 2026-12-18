@@ -29,12 +29,20 @@ public struct OCRTextObservation: Sendable, Equatable {
     public let normalizedRect: CGRect
     public let tokens: [OCRTextToken]
     public let confidence: Float
+    internal var mergedSourceCount = 1
 
     public init(text: String, normalizedRect: CGRect, tokens: [OCRTextToken] = [], confidence: Float = 1.0) {
         self.text = text
         self.normalizedRect = normalizedRect
         self.tokens = tokens
         self.confidence = confidence
+    }
+
+    public static func == (lhs: OCRTextObservation, rhs: OCRTextObservation) -> Bool {
+        lhs.text == rhs.text
+            && lhs.normalizedRect == rhs.normalizedRect
+            && lhs.tokens == rhs.tokens
+            && lhs.confidence == rhs.confidence
     }
 }
 
@@ -214,16 +222,13 @@ public actor OCRService {
         defer { PerfMetrics.record("ocr.recognize", elapsed: start.duration(to: .now)) }
 
         var timedOut = false
+        let accurateOverride = Self.accurateRecognizeOverride
         do {
-            let obs = try await withThrowingTaskGroup(of: [OCRTextObservation].self) { group in
-                group.addTask { try await self.performAccurate(image: image) }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(timeoutSeconds))
-                    throw OCRPOCError.timedOut
+            let obs = try await withHardTimeout(.seconds(timeoutSeconds), timeoutError: OCRPOCError.timedOut) {
+                if let accurateOverride {
+                    return try await accurateOverride(image)
                 }
-                let first = try await group.next() ?? []
-                group.cancelAll()
-                return first
+                return try await self.performAccurate(image: image)
             }
             if !obs.isEmpty {
                 let layout = TextLayoutAnalyzer.analyze(observations: obs)

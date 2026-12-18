@@ -71,18 +71,12 @@ public enum TextLayoutAnalyzer {
             return a.bounds.minY < b.bounds.minY
         }
 
-        let countByRect = Dictionary(
-            cleaned.map { (CoalescedKey($0.observation), $0.mergedCount) },
-            uniquingKeysWith: +
-        )
-
         var rawBlocks: [OCRTextBlock] = []
         for column in columns {
             let colBlocks = clusterWithinColumn(
                 column.observations,
                 columnMinX: Double(column.bounds.minX),
-                columnMaxX: Double(column.bounds.maxX),
-                mergedCounts: countByRect
+                columnMaxX: Double(column.bounds.maxX)
             )
             rawBlocks.append(contentsOf: colBlocks)
         }
@@ -124,22 +118,6 @@ public enum TextLayoutAnalyzer {
         return DocumentTextLayout(columns: columns, blocks: classified)
     }
 
-    private struct CoalescedKey: Hashable {
-        let text: String
-        let rx: Int
-        let ry: Int
-        let rw: Int
-        let rh: Int
-
-        init(_ obs: OCRTextObservation) {
-            self.text = obs.text
-            self.rx = Int((obs.normalizedRect.minX * 100_000).rounded())
-            self.ry = Int((obs.normalizedRect.minY * 100_000).rounded())
-            self.rw = Int((obs.normalizedRect.width * 100_000).rounded())
-            self.rh = Int((obs.normalizedRect.height * 100_000).rounded())
-        }
-    }
-
     private static func filterAndCoalesceRows(_ items: [OCRTextObservation]) -> [(observation: OCRTextObservation, mergedCount: Int)] {
         let sanitized = items.compactMap { obs -> OCRTextObservation? in
             guard let iconClean = sanitizeLeadingIconArtifact(obs) else { return nil }
@@ -172,7 +150,7 @@ public enum TextLayoutAnalyzer {
             let denoised = dropIsolatedRowIconNoise(ordered)
             guard !denoised.isEmpty else { continue }
 
-            var merged: [(observation: OCRTextObservation, mergedCount: Int)] = [(denoised[0], 1)]
+            var merged: [(observation: OCRTextObservation, mergedCount: Int)] = [(denoised[0], denoised[0].mergedSourceCount)]
             for next in denoised.dropFirst() {
                 let prevEntry = merged[merged.count - 1]
                 let prev = prevEntry.observation
@@ -186,16 +164,21 @@ public enum TextLayoutAnalyzer {
                     let combinedText = joinRowText(prev.text, next.text)
                     let combinedRect = prev.normalizedRect.union(next.normalizedRect)
                     let combinedTokens = (prev.tokens + next.tokens).sorted { $0.normalizedRect.minX < $1.normalizedRect.minX }
-                    let combinedConf = max(prev.confidence, next.confidence)
-                    let combinedObs = OCRTextObservation(
+                    let nextCount = next.mergedSourceCount
+                    let combinedCount = prevEntry.mergedCount + nextCount
+                    let combinedConf = (
+                        prev.confidence * Float(prevEntry.mergedCount) + next.confidence * Float(nextCount)
+                    ) / Float(combinedCount)
+                    var combinedObs = OCRTextObservation(
                         text: combinedText,
                         normalizedRect: combinedRect,
                         tokens: combinedTokens,
                         confidence: combinedConf
                     )
-                    merged[merged.count - 1] = (combinedObs, prevEntry.mergedCount + 1)
+                    combinedObs.mergedSourceCount = combinedCount
+                    merged[merged.count - 1] = (combinedObs, combinedCount)
                 } else {
-                    merged.append((next, 1))
+                    merged.append((next, next.mergedSourceCount))
                 }
             }
             result.append(contentsOf: merged)
@@ -203,8 +186,12 @@ public enum TextLayoutAnalyzer {
         return result
     }
 
+    private static let symbolArtifactScalars = Set("&§©®™◊◆◇□■▪▫".unicodeScalars)
+    private static let iconGlyphScalars = symbolArtifactScalars.union("★☆●○◉◎".unicodeScalars)
+    private static let fileSuffixes = [".swift", ".md", ".json", ".ts", ".js", ".py", ".sh", ".h", ".m", ".txt", ".yml", ".yaml", ".xml", ".html", ".css"]
+
     private static func isIconGlyphScalar(_ ch: Unicode.Scalar) -> Bool {
-        if "&§©®™◊◆◇□■▪▫★☆●○◉◎".unicodeScalars.contains(ch) {
+        if iconGlyphScalars.contains(ch) {
             return true
         }
         switch ch.value {
@@ -272,21 +259,7 @@ public enum TextLayoutAnalyzer {
                     }
                     return true
                 }
-                var updatedRect = obs.normalizedRect
-                if !filteredTokens.isEmpty, let tokenUnion = boundingBox(of: filteredTokens.map {
-                    OCRTextObservation(text: $0.text, normalizedRect: $0.normalizedRect)
-                }) {
-                    let clampedMinX = max(obs.normalizedRect.minX, min(obs.normalizedRect.maxX - 0.002, tokenUnion.minX))
-                    let clampedMaxX = max(clampedMinX + 0.002, min(obs.normalizedRect.maxX, tokenUnion.maxX))
-                    let clampedMinY = max(obs.normalizedRect.minY, min(obs.normalizedRect.maxY - 0.002, tokenUnion.minY))
-                    let clampedMaxY = max(clampedMinY + 0.002, min(obs.normalizedRect.maxY, tokenUnion.maxY))
-                    updatedRect = CGRect(
-                        x: clampedMinX,
-                        y: clampedMinY,
-                        width: clampedMaxX - clampedMinX,
-                        height: clampedMaxY - clampedMinY
-                    )
-                }
+                let updatedRect = clampedRect(for: filteredTokens, within: obs.normalizedRect)
                 return OCRTextObservation(
                     text: rest,
                     normalizedRect: updatedRect,
@@ -357,21 +330,7 @@ public enum TextLayoutAnalyzer {
         if remainingTokens.last?.text == badgeDigits {
             remainingTokens.removeLast()
         }
-        var updatedRect = obs.normalizedRect
-        if !remainingTokens.isEmpty, let tokenUnion = boundingBox(of: remainingTokens.map {
-            OCRTextObservation(text: $0.text, normalizedRect: $0.normalizedRect)
-        }) {
-            let clampedMinX = max(obs.normalizedRect.minX, min(obs.normalizedRect.maxX - 0.002, tokenUnion.minX))
-            let clampedMaxX = max(clampedMinX + 0.002, min(obs.normalizedRect.maxX, tokenUnion.maxX))
-            let clampedMinY = max(obs.normalizedRect.minY, min(obs.normalizedRect.maxY - 0.002, tokenUnion.minY))
-            let clampedMaxY = max(clampedMinY + 0.002, min(obs.normalizedRect.maxY, tokenUnion.maxY))
-            updatedRect = CGRect(
-                x: clampedMinX,
-                y: clampedMinY,
-                width: clampedMaxX - clampedMinX,
-                height: clampedMaxY - clampedMinY
-            )
-        }
+        let updatedRect = clampedRect(for: remainingTokens, within: obs.normalizedRect)
         return OCRTextObservation(
             text: labelPart,
             normalizedRect: updatedRect,
@@ -501,11 +460,10 @@ public enum TextLayoutAnalyzer {
                 let gap = next.normalizedRect.minX - obs.normalizedRect.maxX
                 let aspect = obs.normalizedRect.width / max(obs.normalizedRect.height, 0.0001)
                 let nextTrimmed = next.text.trimmingCharacters(in: .whitespaces)
-                let isSymbolArtifact = "&§©®™◊◆◇□■▪▫".unicodeScalars.contains(scalar)
+                let isSymbolArtifact = symbolArtifactScalars.contains(scalar)
                 if isSymbolArtifact && gap >= -obs.normalizedRect.height * 0.2 && gap <= obs.normalizedRect.height * 1.4 {
                     return nil
                 }
-                let fileSuffixes = [".swift", ".md", ".json", ".ts", ".js", ".py", ".sh", ".h", ".m", ".txt", ".yml", ".yaml", ".xml", ".html", ".css"]
                 let hasFileSuffix = fileSuffixes.contains(where: { nextTrimmed.lowercased().contains($0) })
                 if obs.confidence < 0.72 && aspect <= 1.35 && gap >= -obs.normalizedRect.height * 0.2 && gap <= obs.normalizedRect.height * 1.4 && hasFileSuffix {
                     return nil
@@ -670,8 +628,7 @@ public enum TextLayoutAnalyzer {
     private static func clusterWithinColumn(
         _ sorted: [OCRTextObservation],
         columnMinX: Double,
-        columnMaxX: Double,
-        mergedCounts: [CoalescedKey: Int]
+        columnMaxX: Double
     ) -> [OCRTextBlock] {
         // Compute intrinsic inter-line vertical gap within this column so 1.2x compact UI
         // and 1.65x prose line-heights both merge cleanly into coherent paragraphs.
@@ -718,7 +675,7 @@ public enum TextLayoutAnalyzer {
             let cur = groups[idx].rect
             if prev.intersects(cur) && cur.minY < prev.maxY {
                 let splitY = (prev.maxY + cur.minY) * 0.5
-                if splitY > prev.minY + 0.002 && cur.maxY > splitY + 0.002 {
+                if splitY > prev.minY && cur.maxY > splitY {
                     groups[idx - 1].rect.size.height = splitY - prev.minY
                     let newCurH = cur.maxY - splitY
                     groups[idx].rect.origin.y = splitY
@@ -729,7 +686,7 @@ public enum TextLayoutAnalyzer {
 
         return groups.map {
             let totalObs = $0.items.reduce(0) { acc, item in
-                acc + (mergedCounts[CoalescedKey(item)] ?? 1)
+                acc + item.mergedSourceCount
             }
             return OCRTextBlock(
                 sourceText: OCRTextFormatter.mergeNewlines($0.items.map(\.text).joined(separator: "\n")),
@@ -965,6 +922,22 @@ public enum TextLayoutAnalyzer {
             }
         }
         return true
+    }
+
+    private static func clampedRect(for tokens: [OCRTextToken], within fallbackRect: CGRect) -> CGRect {
+        guard !tokens.isEmpty, let tokenUnion = boundingBox(of: tokens.map {
+            OCRTextObservation(text: $0.text, normalizedRect: $0.normalizedRect)
+        }) else { return fallbackRect }
+        let clampedMinX = max(fallbackRect.minX, min(fallbackRect.maxX - 0.002, tokenUnion.minX))
+        let clampedMaxX = max(clampedMinX + 0.002, min(fallbackRect.maxX, tokenUnion.maxX))
+        let clampedMinY = max(fallbackRect.minY, min(fallbackRect.maxY - 0.002, tokenUnion.minY))
+        let clampedMaxY = max(clampedMinY + 0.002, min(fallbackRect.maxY, tokenUnion.maxY))
+        return CGRect(
+            x: clampedMinX,
+            y: clampedMinY,
+            width: clampedMaxX - clampedMinX,
+            height: clampedMaxY - clampedMinY
+        )
     }
 
     private static func boundingBox(of items: [OCRTextObservation]) -> CGRect? {

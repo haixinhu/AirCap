@@ -19,7 +19,7 @@ public enum TranslationTextAlignment: String, Sendable, Equatable {
     }
 }
 
-public struct TranslatedTextBlock: Identifiable, Sendable, Equatable {
+public struct TranslatedTextBlock: Identifiable, Sendable, Hashable {
     public let id: UUID
     public let sourceText, translatedText: String
     /// Top-left normalized coordinates in base image space (0...1)
@@ -110,51 +110,8 @@ extension TranslationOverlayRenderer {
         guard imageRect.width > 4, imageRect.height > 4, !blocks.isEmpty else {
             return []
         }
-        var h = Hasher()
-        for b in blocks {
-            h.combine(b.id)
-            h.combine(b.translatedText)
-            h.combine(b.lineCount)
-            h.combine(b.isDarkBackground)
-            h.combine(b.isComplexBackground)
-            h.combine(b.isBoldSource)
-            h.combine(b.gradientIsHorizontal)
-            h.combine(b.hasMeasuredFreeSpace)
-            h.combine(b.bottomBlockedByPixelBorder)
-            h.combine(b.role)
-            h.combine(b.sourceAlignment)
-            for v in [
-                b.normalizedRect.minX, b.normalizedRect.minY, b.normalizedRect.width, b.normalizedRect.height,
-                b.freeLeftNormalized, b.freeRightNormalized, b.freeBottomNormalized
-            ] {
-                h.combine(Int((v * 10_000).rounded()))
-            }
-            for v in [
-                b.backgroundRed, b.backgroundGreen, b.backgroundBlue,
-                b.gradientEndRed, b.gradientEndGreen, b.gradientEndBlue
-            ] {
-                h.combine(Int((v * 255).rounded()))
-            }
-            if let fr = b.foregroundRed, let fg = b.foregroundGreen, let fb = b.foregroundBlue {
-                h.combine(Int((fr * 255).rounded()))
-                h.combine(Int((fg * 255).rounded()))
-                h.combine(Int((fb * 255).rounded()))
-            }
-            if let tr = b.tightInkRectNormalized {
-                for v in [tr.minX, tr.minY, tr.width, tr.height] {
-                    h.combine(Int((v * 10_000).rounded()))
-                }
-            }
-        }
         let startGen = layoutCache.generation
-        let key = LayoutCacheKey(
-            rx: Int((imageRect.minX * 2).rounded()),
-            ry: Int((imageRect.minY * 2).rounded()),
-            rw: Int((imageRect.width * 2).rounded()),
-            rh: Int((imageRect.height * 2).rounded()),
-            blocksHash: h.finalize(),
-            count: blocks.count
-        )
+        let key = LayoutCacheKey(imageRect: imageRect, blocks: blocks)
         if let hit = layoutCache.value(forKey: key) { return hit }
 
         let baseRects = blocks.map { block -> NSRect in
@@ -264,34 +221,42 @@ extension TranslationOverlayRenderer {
             let clamped = clampRect(item.cardRect, to: imageRect)
             return clamped != item.cardRect ? refitBlock(item, inside: clamped) : item
         }
-        let minResultY = items.map(\.cardRect.minY).min() ?? floorY
-        if minResultY >= floorY {
+        let minResultY = result.map(\.cardRect.minY).min() ?? floorY
+        let hasOverlap = result.indices.contains { index in
+            result.indices.dropFirst(index + 1).contains {
+                result[index].cardRect.intersects(result[$0].cardRect)
+            }
+        }
+        guard minResultY < floorY || hasOverlap else {
             return result
         }
 
-        // Fixed-canvas overflow: allocate proportional non-overlapping vertical slices inside [floorY, topY]
-        let topY = min(ceilY, items[0].cardRect.maxY)
+        let topY = min(ceilY, result[0].cardRect.maxY)
         let count = result.count
-        let gap: CGFloat = count > 1 ? min(2.0, max(0.5, (topY - floorY) / CGFloat(count * 4))) : 0
-        let totalAvail = max(CGFloat(count) * 4.0, topY - floorY - gap * CGFloat(max(0, count - 1)))
-        let totalDesired = max(1.0, items.reduce(CGFloat(0)) { $0 + max(8.0, $1.cardRect.height) })
-
+        let available = max(0, topY - floorY)
+        let gap = count > 1 ? min(2.0, available / CGFloat(count * 4)) : 0
+        let usable = max(0, available - gap * CGFloat(count - 1))
+        let minSliceH = min(4.0, usable / CGFloat(count))
+        let extraPool = max(0, usable - minSliceH * CGFloat(count))
+        let desiredExtra = result.map { max(0, $0.cardRect.height - minSliceH) }
+        let desiredTotal = desiredExtra.reduce(0, +)
         var cursorTop = topY
-        for idx in 0..<count {
-            let share = (max(8.0, items[idx].cardRect.height) / totalDesired) * totalAvail
-            let remainingGap = gap * CGFloat(max(0, count - 1 - idx))
-            let minBottom = floorY + remainingGap + CGFloat(max(0, count - 1 - idx)) * 4.0
-            let sliceH = (idx == count - 1)
-                ? max(4.0, cursorTop - floorY)
-                : max(4.0, min(share, cursorTop - minBottom))
-            let sliceRect = clampRect(
-                NSRect(x: result[idx].cardRect.minX, y: cursorTop - sliceH, width: result[idx].cardRect.width, height: sliceH),
-                to: imageRect
+        for index in 0..<count {
+            let share = desiredTotal > 0
+                ? extraPool * desiredExtra[index] / desiredTotal
+                : extraPool / CGFloat(count)
+            let sliceH = minSliceH + share
+            let bottom = cursorTop - sliceH
+            let sliceRect = NSRect(
+                x: result[index].cardRect.minX,
+                y: bottom,
+                width: result[index].cardRect.width,
+                height: sliceH
             )
-            if sliceRect != result[idx].cardRect {
-                result[idx] = refitBlock(result[idx], inside: sliceRect)
+            if sliceRect != result[index].cardRect {
+                result[index] = refitBlock(result[index], inside: sliceRect)
             }
-            cursorTop = sliceRect.minY - gap
+            cursorTop = bottom - gap
         }
         return result
     }

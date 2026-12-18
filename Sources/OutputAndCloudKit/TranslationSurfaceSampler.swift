@@ -31,6 +31,8 @@ public struct BlockSurfaceProfile: Sendable {
 }
 
 extension TranslationOverlayRenderer {
+    @TaskLocal internal static var surfaceProfilesOverride: (@Sendable (CGImage, [CGRect]) async -> [BlockSurfaceProfile])? = nil
+
     private struct DirectSurfaceBuffer {
         let data: CFData
         let ptr: UnsafePointer<UInt8>
@@ -57,12 +59,26 @@ extension TranslationOverlayRenderer {
         image: CGImage,
         rects: [CGRect]
     ) async -> [BlockSurfaceProfile] {
+        if let surfaceProfilesOverride {
+            return await surfaceProfilesOverride(image, rects)
+        }
+        return sampleSurfaceProfilesSync(image: image, rects: rects)
+    }
+
+    private static func sampleSurfaceProfilesSync(
+        image: CGImage,
+        rects: [CGRect]
+    ) -> [BlockSurfaceProfile] {
         guard !rects.isEmpty, image.width > 0, image.height > 0 else {
             return Array(repeating: .defaultLight, count: rects.count)
         }
+        if Task.isCancelled { return Array(repeating: .defaultLight, count: rects.count) }
         if let zeroCopy = directSurfaceBuffer(for: image) {
-            return rects.indices.map { idx in
-                sampleSurfaceProfile(
+            var profiles: [BlockSurfaceProfile] = []
+            profiles.reserveCapacity(rects.count)
+            for idx in rects.indices {
+                if Task.isCancelled { return Array(repeating: .defaultLight, count: rects.count) }
+                profiles.append(sampleSurfaceProfile(
                     inBuffer: zeroCopy.ptr,
                     bytesPerRow: zeroCopy.bytesPerRow,
                     isBGRA: zeroCopy.isBGRA,
@@ -71,8 +87,9 @@ extension TranslationOverlayRenderer {
                     normalizedRect: rects[idx],
                     allRects: rects,
                     index: idx
-                )
+                ))
             }
+            return profiles
         }
         let maxDim = 2048.0
         let scale = min(1.0, maxDim / Double(max(image.width, image.height)))
@@ -89,29 +106,21 @@ extension TranslationOverlayRenderer {
             space: srgb,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            return rects.map { rect in
-                let s = sampleBlockSurfaceProfile(image: image, normalizedRect: rect)
-                return BlockSurfaceProfile(
-                    startR: s.startR, startG: s.startG, startB: s.startB,
-                    endR: s.endR, endG: s.endG, endB: s.endB,
-                    isHorizontal: s.isHorizontal, isDark: s.isDark, isComplex: s.isComplex,
-                    fgR: nil, fgG: nil, fgB: nil, isBoldSource: false,
-                    freeLeftNormalized: 0.0, freeRightNormalized: 1.0, freeBottomNormalized: 1.0,
-                    hasMeasuredFreeSpace: false, bottomBlockedByPixelBorder: false,
-                    sourceAlignment: .left,
-                    tightInkRectNormalized: nil
-                )
-            }
+            return Array(repeating: .defaultLight, count: rects.count)
         }
         ctx.interpolationQuality = .none
+        if Task.isCancelled { return Array(repeating: .defaultLight, count: rects.count) }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: bufW, height: bufH))
 
         return bytes.withUnsafeBufferPointer { raw in
             guard let base = raw.baseAddress else {
                 return Array(repeating: .defaultLight, count: rects.count)
             }
-            return rects.indices.map { idx in
-                sampleSurfaceProfile(
+            var profiles: [BlockSurfaceProfile] = []
+            profiles.reserveCapacity(rects.count)
+            for idx in rects.indices {
+                if Task.isCancelled { return Array(repeating: .defaultLight, count: rects.count) }
+                profiles.append(sampleSurfaceProfile(
                     inBuffer: base,
                     bytesPerRow: bufW * 4,
                     isBGRA: false,
@@ -120,8 +129,9 @@ extension TranslationOverlayRenderer {
                     normalizedRect: rects[idx],
                     allRects: rects,
                     index: idx
-                )
+                ))
             }
+            return profiles
         }
     }
 
@@ -610,51 +620,11 @@ extension TranslationOverlayRenderer {
         endR: Double, endG: Double, endB: Double,
         isHorizontal: Bool, isDark: Bool, isComplex: Bool
     ) {
-        let w = CGFloat(image.width), h = CGFloat(image.height)
-        guard w > 0, h > 0 else { return (0.98, 0.98, 0.98, 0.98, 0.98, 0.98, true, false, false) }
-        let minX = Int((normalizedRect.minX * w).rounded(.down)), maxX = Int((normalizedRect.maxX * w).rounded(.up))
-        let minY = Int((normalizedRect.minY * h).rounded(.down)), maxY = Int((normalizedRect.maxY * h).rounded(.up))
-        let topY = max(0, min(image.height - 1, minY - 4)), botY = max(0, min(image.height - 1, maxY + 4))
-        let leftX = max(0, min(image.width - 1, minX - 4)), rightX = max(0, min(image.width - 1, maxX + 4))
-        let spanX = max(1, maxX - minX), spanY = max(1, maxY - minY)
-
-        func sampleEdge(_ pts: [(Int, Int)]) -> [(Double, Double, Double)] {
-            pts.compactMap { px, py in
-                PixelColorSampler.sample(from: image, pixelX: px, pixelY: py).map { (Double($0.red) / 255, Double($0.green) / 255, Double($0.blue) / 255) }
-            }
-        }
-        func median(_ samples: [(Double, Double, Double)]) -> (r: Double, g: Double, b: Double)? {
-            guard !samples.isEmpty else { return nil }
-            let m = samples.count / 2
-            return (samples.map(\.0).sorted()[m], samples.map(\.1).sorted()[m], samples.map(\.2).sorted()[m])
-        }
-
-        let ys = (0...8).map { max(0, min(image.height - 1, minY + spanY * $0 / 8)) }
-        let xs = (0...8).map { max(0, min(image.width - 1, minX + spanX * $0 / 8)) }
-        let lS = sampleEdge(ys.map { (leftX, $0) }), rS = sampleEdge(ys.map { (rightX, $0) })
-        let tS = sampleEdge(xs.map { ($0, topY) }), bS = sampleEdge(xs.map { ($0, botY) })
-        let allSamples = lS + rS + tS + bS
-        let all = median(allSamples) ?? (0.98, 0.98, 0.98)
-        let left = median(lS) ?? all, right = median(rS) ?? all, top = median(tS) ?? all, bot = median(bS) ?? all
-
-        let hDiff = abs(left.r - right.r) + abs(left.g - right.g) + abs(left.b - right.b)
-        let vDiff = abs(top.r - bot.r) + abs(top.g - bot.g) + abs(top.b - bot.b)
-        let (start, end, horiz): ((r: Double, g: Double, b: Double), (r: Double, g: Double, b: Double), Bool) =
-            (hDiff > 0.03 || vDiff > 0.03) ? (hDiff >= vDiff ? (left, right, true) : (top, bot, false)) : (all, all, true)
-        let isDark = !PixelColorSampler.prefersDarkForeground(red: (start.r + end.r) * 0.5, green: (start.g + end.g) * 0.5, blue: (start.b + end.b) * 0.5)
-
-        let sortedByLum = allSamples.sorted {
-            PixelColorSampler.relativeLuminance(red: $0.0, green: $0.1, blue: $0.2)
-                < PixelColorSampler.relativeLuminance(red: $1.0, green: $1.1, blue: $1.2)
-        }
-        let trim = max(1, sortedByLum.count / 5)
-        let coreSamples = sortedByLum.count > trim * 2 ? Array(sortedByLum[trim..<(sortedByLum.count - trim)]) : sortedByLum
-        let lums = coreSamples.map { PixelColorSampler.relativeLuminance(red: $0.0, green: $0.1, blue: $0.2) }
-        let lumSpread = (lums.max() ?? 0) - (lums.min() ?? 0)
-        let rgbSpread = ((coreSamples.map(\.0).max() ?? 0) - (coreSamples.map(\.0).min() ?? 0))
-            + ((coreSamples.map(\.1).max() ?? 0) - (coreSamples.map(\.1).min() ?? 0))
-            + ((coreSamples.map(\.2).max() ?? 0) - (coreSamples.map(\.2).min() ?? 0))
-        let isComplex = lumSpread > 0.22 || rgbSpread > 0.38
-        return (start.r, start.g, start.b, end.r, end.g, end.b, horiz, isDark, isComplex)
+        let profile = sampleSurfaceProfilesSync(image: image, rects: [normalizedRect])[0]
+        return (
+            profile.startR, profile.startG, profile.startB,
+            profile.endR, profile.endG, profile.endB,
+            profile.isHorizontal, profile.isDark, profile.isComplex
+        )
     }
 }

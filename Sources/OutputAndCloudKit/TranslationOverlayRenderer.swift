@@ -8,7 +8,10 @@ import TranslationKit
 import VisionIntelKit
 
 public enum TranslationOverlayRenderer {
-    struct LayoutCacheKey: Hashable { let rx, ry, rw, rh, blocksHash, count: Int }
+    struct LayoutCacheKey: Hashable {
+        let imageRect: CGRect
+        let blocks: [TranslatedTextBlock]
+    }
     static let layoutCache = LRUCache<LayoutCacheKey, [RenderedTranslationBlock]>(capacity: 16)
     static let darkInk = NSColor(srgbRed: 0.114, green: 0.114, blue: 0.122, alpha: 1.0)
     static let lightInk = NSColor(srgbRed: 0.96, green: 0.96, blue: 0.97, alpha: 1.0)
@@ -353,7 +356,12 @@ public enum TranslationOverlayRenderer {
                 targetLanguage: nil
             )
         }
-        let batch = try await TranslationService.translateBlocks(ocrBlocks.map(\.sourceText), direction: direction)
+        async let batchTask = TranslationService.translateBlocks(ocrBlocks.map(\.sourceText), direction: direction)
+        async let profilesTask = sampleBlockSurfaceProfiles(
+            image: image,
+            rects: ocrBlocks.map(\.normalizedRect)
+        )
+        let batch = try await batchTask
         try Task.checkCancellation()
         if batch.requiresDownload {
             return ImageTranslationPipelineOutput(
@@ -366,10 +374,7 @@ public enum TranslationOverlayRenderer {
                 targetLanguage: batch.targetLanguage
             )
         }
-        let profiles = await sampleBlockSurfaceProfiles(
-            image: image,
-            rects: ocrBlocks.map(\.normalizedRect)
-        )
+        let profiles = await profilesTask
         try Task.checkCancellation()
         let built: [TranslatedTextBlock] = ocrBlocks.enumerated().map { idx, src in
             let dst = batch.translatedTexts.indices.contains(idx) ? batch.translatedTexts[idx] : src.sourceText
@@ -485,9 +490,18 @@ public final class ImageIntelligenceStore: ObservableObject {
     private var lastTranslatedDirection: TranslationDirection?
     private var toastTask: Task<Void, Never>?
     private var activeTask: Task<Void, Never>?
+    private var activeDownloadTask: Task<Void, Never>?
     private var runGeneration: UInt64 = 0
+    private let downloadCoordinator: TranslationDownloadCoordinator
+    internal var translationAfterDownloadHandler: (() async -> Void)?
 
-    public init() {}
+    public init() {
+        downloadCoordinator = TranslationDownloadCoordinator()
+    }
+
+    internal init(downloadCoordinator: TranslationDownloadCoordinator) {
+        self.downloadCoordinator = downloadCoordinator
+    }
 
     public func reset() {
         runGeneration &+= 1
@@ -583,20 +597,34 @@ public final class ImageIntelligenceStore: ObservableObject {
     }
 
     public func prepareTranslationDownload(image: CGImage) async {
-        guard let source = downloadSource, let target = downloadTarget else { return }
-        isRunning = true
-        errorMessage = nil
-        status = "正在调用系统界面准备语言包…"
-        let prepared = await TranslationDownloadCoordinator().prepare(source: source, target: target)
-        isRunning = false
-        guard prepared else {
-            errorMessage = "语言包准备未完成，请重试或前往系统设置下载"
-            status = "翻译未完成"
+        if let activeDownloadTask {
+            await activeDownloadTask.value
             return
         }
-        downloadSource = nil
-        downloadTarget = nil
-        await translateImage(image, force: true)
+        guard let source = downloadSource, let target = downloadTarget else { return }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.activeDownloadTask = nil }
+            self.isRunning = true
+            self.errorMessage = nil
+            self.status = "正在调用系统界面准备语言包…"
+            let prepared = await self.downloadCoordinator.prepare(source: source, target: target)
+            self.isRunning = false
+            guard prepared else {
+                self.errorMessage = "语言包准备未完成，请重试或前往系统设置下载"
+                self.status = "翻译未完成"
+                return
+            }
+            self.downloadSource = nil
+            self.downloadTarget = nil
+            if let translationAfterDownloadHandler = self.translationAfterDownloadHandler {
+                await translationAfterDownloadHandler()
+            } else {
+                await self.translateImage(image, force: true)
+            }
+        }
+        activeDownloadTask = task
+        await task.value
     }
 
     public func copyFullSourceText(from image: CGImage) async {

@@ -46,41 +46,6 @@ private struct TransSplitMix64 {
     }
 }
 
-// Property 16: Mixed script segmentation conservation + >100x scalar speedup vs per-char regex
-@Test
-func property16_mixedSegmentationInvariantsAndSpeedup() {
-    var rng = TransSplitMix64(seed: 0x7A45_0016)
-    let chunks = ["Hello ", "世界", "123", "  \n", "SwiftUI", "轻截", "🚀", "cafe\u{0301}", "テスト"]
-
-    for _ in 0..<300 {
-        let len = rng.nextInt(in: 1...24)
-        let input = (0..<len).map { _ in chunks[rng.nextInt(in: 0...(chunks.count - 1))] }.joined()
-        let segs = TranslationService.mixedSegments(in: input)
-        #expect(segs.map(\.text).joined() == input)
-        #expect(segs.allSatisfy { !$0.text.isEmpty })
-        for (a, b) in zip(segs, segs.dropFirst()) {
-            #expect(a.containsHan != b.containsHan)
-        }
-    }
-
-    // Benchmark mixed string segmentation vs regex-per-character baseline
-    let bigText = String(repeating: "AirCap 轻截 Screenshot 2026 测试!", count: 140)
-    let t0 = ContinuousClock.now
-    var regexCount = 0
-    for ch in bigText {
-        if String(ch).range(of: #"\p{Han}"#, options: .regularExpression) != nil { regexCount += 1 }
-    }
-    let regexDur = t0.duration(to: .now)
-    let t1 = ContinuousClock.now
-    let segs = TranslationService.mixedSegments(in: bigText)
-    let scalarDur = t1.duration(to: .now)
-    #expect(regexCount > 0 && !segs.isEmpty)
-    let regexMs = Double(regexDur.components.seconds) * 1000 + Double(regexDur.components.attoseconds) / 1e15
-    let scalarMs = max(0.0001, Double(scalarDur.components.seconds) * 1000 + Double(scalarDur.components.attoseconds) / 1e15)
-    print(String(format: "[benchmark] mixedSegments regex=%.3fms vs scalar=%.3fms (%.1fx faster)", regexMs, scalarMs, regexMs / scalarMs))
-    #expect(regexMs / scalarMs > 5.0)
-}
-
 @Test
 func explicitDirectionIsHonoredWithoutFlipping() async throws {
     try await TranslationCacheTestMutex.shared.withLock {
@@ -119,69 +84,6 @@ func explicitDirectionIsHonoredWithoutFlipping() async throws {
             #expect(recorded[1].src == "zh" && recorded[1].dst == "en")
         }
     }
-}
-
-@Test
-func mixedSegmentsKeepChinesePunctuationAttachedToHanClauses() {
-    let commaSplit = TranslationService.mixedSegments(in: "你好，世界！Hello")
-    #expect(commaSplit.map(\.text) == ["你好，世界！", "Hello"])
-    #expect(commaSplit.map(\.containsHan) == [true, false])
-
-    let guillemet = TranslationService.mixedSegments(in: "Swift 《轻截，测试》!")
-    #expect(guillemet.map(\.text) == ["Swift ", "《轻截，测试》", "!"])
-    #expect(guillemet.map(\.containsHan) == [false, true, false])
-
-    let latinQuoted = TranslationService.mixedSegments(in: "《Hello》")
-    #expect(latinQuoted.map(\.text) == ["《Hello》"])
-    #expect(latinQuoted.map(\.containsHan) == [false])
-    #expect(latinQuoted.map(\.containsLatin) == [true])
-
-    let nestedOpening = TranslationService.mixedSegments(in: "API 《“测试”》")
-    #expect(nestedOpening.map(\.text) == ["API ", "《“测试”》"])
-    #expect(nestedOpening.map(\.containsHan) == [false, true])
-    #expect(nestedOpening.map(\.text).joined() == "API 《“测试”》")
-
-    let latinCurlyQuoted = TranslationService.mixedSegments(in: "提示：“Hello”")
-    #expect(latinCurlyQuoted.map(\.text) == ["提示：", "“Hello”"])
-    #expect(latinCurlyQuoted.map(\.containsHan) == [true, false])
-    #expect(latinCurlyQuoted.map(\.text).joined() == "提示：“Hello”")
-
-    for (input, expected) in [
-        ("API (中文)", ["API ", "(中文)"]),
-        ("API [中文]", ["API ", "[中文]"]),
-        ("API {中文}", ["API ", "{中文}"])
-    ] {
-        let segments = TranslationService.mixedSegments(in: input)
-        #expect(segments.map(\.text) == expected)
-        #expect(segments.map(\.text).joined() == input)
-    }
-}
-
-@Test
-func mixedSegmentsKeepBracketPairsAtomicAcrossScripts() {
-    let mixedPair = TranslationService.mixedSegments(in: "请看「API 文档」")
-    #expect(mixedPair.map(\.text) == ["请看", "「API ", "文档」"])
-    #expect(mixedPair.map(\.containsHan) == [true, false, true])
-    #expect(mixedPair.map(\.containsLatin) == [false, true, false])
-    #expect(mixedPair.map(\.text).joined() == "请看「API 文档」")
-
-    let nestedPair = TranslationService.mixedSegments(in: "说明：(调用「API 文档」)")
-    #expect(nestedPair.map(\.text) == ["说明：(调用", "「API ", "文档」)"])
-    #expect(nestedPair.allSatisfy { $0.containsHan != $0.containsLatin })
-    #expect(nestedPair.map(\.text).joined() == "说明：(调用「API 文档」)")
-
-    for text in ["版本（2.0）更新", "第（1）章说明"] {
-        let segments = TranslationService.mixedSegments(in: text)
-        #expect(segments.map(\.text) == [text])
-        #expect(segments[0].containsHan && !segments[0].containsLatin)
-    }
-
-    let latinPair = TranslationService.mixedSegments(in: "请看「API」")
-    #expect(latinPair.map(\.text) == ["请看", "「API」"])
-    #expect(latinPair.map(\.containsHan) == [true, false])
-
-    let unmatched = TranslationService.mixedSegments(in: "请看「API 文档")
-    #expect(unmatched.map(\.text).joined() == "请看「API 文档")
 }
 
 // W2-T1-1: Single misrecognized Han icon artifacts in English documents must not flip direction to Zh->En

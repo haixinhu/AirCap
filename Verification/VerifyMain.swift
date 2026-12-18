@@ -6,7 +6,19 @@ struct AirCapVerifyApp: App {
     @MainActor
     init() {
         AirCapAppBootstrap.shared.start { arguments in
-            if arguments.contains("--phaseb-self-test") {
+            if arguments.contains("--translation-stage35-calibration") {
+                Task { await runStage35SentinelCalibration() }
+                return true
+            } else if arguments.contains("--translation-stage3-probe") {
+                Task { await runStage3TranslationProbe() }
+                return true
+            } else if arguments.contains("--translation-stage2-probe") {
+                Task { await runStage2TranslationProbe() }
+                return true
+            } else if arguments.contains("--translation-stage0-probe") {
+                Task { await runStage0TranslationProbe() }
+                return true
+            } else if arguments.contains("--phaseb-self-test") {
                 Task { await CaptureStore.shared.runPhaseBSelfTest() }
                 return true
             } else if arguments.contains("--advanced-editor-self-test") {
