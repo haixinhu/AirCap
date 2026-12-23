@@ -14,17 +14,7 @@ public enum AirCapFeatureFlag: String, CaseIterable, Sendable {
     case securityScopedBookmarks = "security_scoped_bookmarks"
 
     public var defaultValue: Bool {
-        switch self {
-        case .zeroLeakRedactionDefault,
-             .translationSceneV2,
-             .translationPatchInpainting,
-             .translationUnifiedStreaming,
-             .scrollingSlabPieceTable,
-             .scrollingStreamingExport:
-            true
-        default:
-            false
-        }
+        true
     }
 
     public var envKey: String {

@@ -11,28 +11,18 @@ struct FeatureFlagsTests {
         return (defaults, suiteName)
     }
 
-    @Test("Phase 1, 2, and 3 flags default to true and Phase 4 flags default to false")
+    @Test("All Phase 1-4 flags default to true and support kill-switch")
     func allFlagsDefaultValues() {
-        let defaultEnabled: Set<AirCapFeatureFlag> = [
-            .zeroLeakRedactionDefault,
-            .translationSceneV2,
-            .translationPatchInpainting,
-            .translationUnifiedStreaming,
-            .scrollingSlabPieceTable,
-            .scrollingStreamingExport
-        ]
         let flags = FeatureFlags(environment: [:], defaults: nil)
         let snap = flags.snapshot()
         #expect(snap.count == AirCapFeatureFlag.allCases.count)
         for flag in AirCapFeatureFlag.allCases {
-            let expected = defaultEnabled.contains(flag)
-            #expect(flag.defaultValue == expected)
-            #expect(flags.isEnabled(flag) == expected)
-            #expect(snap[flag] == expected)
+            #expect(flag.defaultValue == true)
+            #expect(flags.isEnabled(flag) == true)
+            #expect(snap[flag] == true)
             #expect(flag.envKey == "AIRCAP_FLAG_\(flag.rawValue.uppercased())")
             #expect(flag.defaultsKey == "aircap.flag.\(flag.rawValue)")
-        }
-        for flag in defaultEnabled {
+
             let killSwitch = FeatureFlags(
                 environment: [flag.envKey: "0"],
                 defaults: nil
@@ -91,26 +81,26 @@ struct FeatureFlagsTests {
 
         let flag = AirCapFeatureFlag.sessionScopedCaches
         let flagsDefault = FeatureFlags(environment: [:], defaults: defaults)
-        #expect(flagsDefault.isEnabled(flag) == false)
-
-        defaults.set(true, forKey: flag.defaultsKey)
         #expect(flagsDefault.isEnabled(flag) == true)
 
-        let flagsEnv = FeatureFlags(environment: [flag.envKey: "false"], defaults: defaults)
-        #expect(flagsEnv.isEnabled(flag) == false)
+        defaults.set(false, forKey: flag.defaultsKey)
+        #expect(flagsDefault.isEnabled(flag) == false)
 
-        flagsEnv.setOverride(true, for: flag)
+        let flagsEnv = FeatureFlags(environment: [flag.envKey: "true"], defaults: defaults)
         #expect(flagsEnv.isEnabled(flag) == true)
 
         flagsEnv.setOverride(false, for: flag)
         #expect(flagsEnv.isEnabled(flag) == false)
 
-        flagsEnv.setOverride(nil, for: flag)
-        #expect(flagsEnv.isEnabled(flag) == false)
-
         flagsEnv.setOverride(true, for: flag)
+        #expect(flagsEnv.isEnabled(flag) == true)
+
+        flagsEnv.setOverride(nil, for: flag)
+        #expect(flagsEnv.isEnabled(flag) == true)
+
+        flagsEnv.setOverride(false, for: flag)
         flagsEnv.resetOverrides()
-        #expect(flagsEnv.isEnabled(flag) == false)
+        #expect(flagsEnv.isEnabled(flag) == true)
     }
 
     @Test("Concurrent reads and overrides are safe under TaskGroup")
