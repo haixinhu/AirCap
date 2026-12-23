@@ -28,6 +28,7 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Hashable {
     public let backgroundRed, backgroundGreen, backgroundBlue: Double
     public let gradientEndRed, gradientEndGreen, gradientEndBlue: Double
     public let gradientIsHorizontal, isDarkBackground, isComplexBackground: Bool
+    public let isDisplayP3: Bool
     public let columnNormalizedMinX: Double
     public let columnNormalizedMaxX: Double
     public let freeLeftNormalized: Double
@@ -43,6 +44,7 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Hashable {
     public let role: OCRTextBlockRole
     public let sourceAlignment: TranslationTextAlignment
     public let tightInkRectNormalized: CGRect?
+    public let isPendingTranslation: Bool
 
     public init(
         id: UUID = UUID(), sourceText: String, translatedText: String, normalizedRect: CGRect, lineCount: Int,
@@ -58,7 +60,9 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Hashable {
         isBoldSource: Bool = false,
         role: OCRTextBlockRole = .body,
         sourceAlignment: TranslationTextAlignment = .left,
-        tightInkRectNormalized: CGRect? = nil
+        tightInkRectNormalized: CGRect? = nil,
+        isDisplayP3: Bool = false,
+        isPendingTranslation: Bool = false
     ) {
         self.id = id
         self.sourceText = sourceText
@@ -74,6 +78,7 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Hashable {
         self.gradientIsHorizontal = gradientIsHorizontal
         self.isDarkBackground = isDarkBackground
         self.isComplexBackground = isComplexBackground
+        self.isDisplayP3 = isDisplayP3
         self.columnNormalizedMinX = columnNormalizedMinX
         self.columnNormalizedMaxX = columnNormalizedMaxX
         self.freeLeftNormalized = freeLeftNormalized ?? columnNormalizedMinX
@@ -89,6 +94,7 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Hashable {
         self.role = role
         self.sourceAlignment = sourceAlignment
         self.tightInkRectNormalized = tightInkRectNormalized
+        self.isPendingTranslation = isPendingTranslation
     }
 }
 
@@ -103,12 +109,49 @@ public struct RenderedTranslationBlock: @unchecked Sendable {
     public let lineSpacingFactor: CGFloat
     public let needsTailTruncation: Bool
     public let startColor, endColor, textColor: NSColor
+
+    func replacingBlock(_ block: TranslatedTextBlock) -> RenderedTranslationBlock {
+        let originalFits = TranslationOverlayRenderer.measureAndCheckFit(
+            block.translatedText, font: font, maxWidth: textRect.width, maxHeight: textRect.height,
+            kern: kern, alignment: alignment, lineSpacingFactor: lineSpacingFactor
+        ).fits
+        var resolvedFont = font
+        var truncated = !originalFits
+        if !block.isPendingTranslation && !originalFits {
+            let weight: NSFont.Weight = NSFontManager.shared.weight(of: font) >= 7 ? .semibold : .regular
+            let fitted = TranslationOverlayRenderer.fitFontSize(
+                text: block.translatedText, rawStartSize: font.pointSize, minSize: 7.0, weight: weight,
+                maxWidth: textRect.width, maxHeight: textRect.height, kern: kern,
+                alignment: alignment, lineSpacingFactor: lineSpacingFactor
+            )
+            resolvedFont = fitted.font
+            truncated = !fitted.fits
+        }
+        return RenderedTranslationBlock(
+            block: block, cardRect: cardRect, textRect: textRect, lineAppRects: lineAppRects, font: resolvedFont,
+            isExpanded: isExpanded, isHorizontalGradient: isHorizontalGradient, isFrosted: isFrosted,
+            isTightlyFitted: isTightlyFitted, alignment: alignment, kern: kern, lineSpacingFactor: lineSpacingFactor,
+            needsTailTruncation: truncated, startColor: startColor, endColor: endColor, textColor: textColor
+        )
+    }
 }
 
 extension TranslationOverlayRenderer {
+    struct StreamingLayoutCacheKey: Hashable {
+        let imageRect: CGRect
+        let ids: [UUID]
+    }
+    static let streamingLayoutCache = LRUCache<StreamingLayoutCacheKey, [RenderedTranslationBlock]>(capacity: 16)
+
     public static func layoutBlocks(_ blocks: [TranslatedTextBlock], in imageRect: NSRect) -> [RenderedTranslationBlock] {
         guard imageRect.width > 4, imageRect.height > 4, !blocks.isEmpty else {
             return []
+        }
+        let isStreaming = blocks.contains(where: { $0.isPendingTranslation })
+        let streamingKey = StreamingLayoutCacheKey(imageRect: imageRect, ids: blocks.map(\.id))
+        let streamingStartGen = isStreaming ? streamingLayoutCache.generation : nil
+        if isStreaming, let frozen = streamingLayoutCache.value(forKey: streamingKey), frozen.count == blocks.count {
+            return blocks.indices.map { frozen[$0].replacingBlock(blocks[$0]) }
         }
         let startGen = layoutCache.generation
         let key = LayoutCacheKey(imageRect: imageRect, blocks: blocks)
@@ -206,6 +249,9 @@ extension TranslationOverlayRenderer {
             finalItems = resolveCrossBlockCollisions(finalItems, in: imageRect)
         }
         _ = layoutCache.insert(finalItems, forKey: key, ifGeneration: startGen)
+        if isStreaming {
+            _ = streamingLayoutCache.insert(finalItems, forKey: streamingKey, ifGeneration: streamingStartGen)
+        }
         return finalItems
     }
 
@@ -301,6 +347,50 @@ extension TranslationOverlayRenderer {
             }
         }
         return resolved
+    }
+
+    static func fitFontSize(
+        text: String,
+        rawStartSize: CGFloat,
+        minSize: CGFloat,
+        weight: NSFont.Weight,
+        maxWidth: CGFloat,
+        maxHeight: CGFloat,
+        kern: CGFloat = 0,
+        alignment: NSTextAlignment = .left,
+        lineSpacingFactor: CGFloat = 0.05,
+        singleLineOnly: Bool = false
+    ) -> (font: NSFont, fits: Bool, iterations: Int) {
+        let lower = max(1.0, minSize), upper = max(lower, rawStartSize)
+        func fits(_ size: CGFloat) -> Bool {
+            let font = NSFont.systemFont(ofSize: size, weight: weight)
+            if singleLineOnly {
+                let check = measureAndCheckFit(
+                    text, font: font, maxWidth: 10_000, maxHeight: maxHeight,
+                    kern: kern, alignment: alignment, lineSpacingFactor: lineSpacingFactor
+                )
+                return check.fits && check.size.width <= maxWidth
+            }
+            return measureAndCheckFit(
+                text, font: font, maxWidth: maxWidth, maxHeight: maxHeight,
+                kern: kern, alignment: alignment, lineSpacingFactor: lineSpacingFactor
+            ).fits
+        }
+        if fits(upper) { return (NSFont.systemFont(ofSize: upper, weight: weight), true, 0) }
+        var low = lower, high = upper, best: CGFloat?
+        var iterations = 0
+        for _ in 0..<7 where high - low > 0.25 {
+            let middle = (low + high) * 0.5
+            iterations += 1
+            if fits(middle) {
+                best = middle
+                low = middle
+            } else {
+                high = middle
+            }
+        }
+        let resolved = best ?? lower
+        return (NSFont.systemFont(ofSize: resolved, weight: weight), fits(resolved), iterations)
     }
 
     private static func layoutColumnFlow(
@@ -404,7 +494,7 @@ extension TranslationOverlayRenderer {
                 alignment: alignment,
                 lineSpacingFactor: chosenLineSpacing
             )
-            let fitsSingleLineInCorridor = singleCheck.size.width <= innerW && block.lineCount == 1
+            var fitsSingleLineInCorridor = singleCheck.fits && singleCheck.size.width <= innerW && block.lineCount == 1
 
             let targetTopY = min(covered.maxY, prevBottomY - minFlowGap)
             let maxSingleBlockH: CGFloat
@@ -412,6 +502,21 @@ extension TranslationOverlayRenderer {
                 maxSingleBlockH = max(covered.height, targetTopY - pixelBottomCapY)
             } else {
                 maxSingleBlockH = max(covered.height, targetTopY - imageRect.minY - 2.0)
+            }
+
+            if !fitsSingleLineInCorridor,
+               block.lineCount == 1,
+               block.translatedText.unicodeScalars.allSatisfy({ !$0.properties.isWhitespace }) {
+                let singleLineMin = max(9.0, rawStartSize * 0.72)
+                let fitted = fitFontSize(
+                    text: block.translatedText, rawStartSize: rawStartSize, minSize: singleLineMin,
+                    weight: weight, maxWidth: innerW, maxHeight: max(12.0, covered.height * 1.4),
+                    alignment: alignment, lineSpacingFactor: chosenLineSpacing, singleLineOnly: true
+                )
+                if fitted.fits {
+                    chosenFont = fitted.font
+                    fitsSingleLineInCorridor = true
+                }
             }
 
             if !fitsSingleLineInCorridor {
@@ -424,33 +529,21 @@ extension TranslationOverlayRenderer {
                     lineSpacingFactor: chosenLineSpacing
                 )
                 let neededH = ceil(multiMeasure.height) + 6.0
-                if neededH > maxSingleBlockH && rawStartSize > minSize {
-                    var lo = minSize
-                    var hi = rawStartSize
-                    var fitFound = false
-                    for _ in 0..<7 where (hi - lo) > 0.25 {
-                        let mid = (lo + hi) * 0.5
-                        let cand = NSFont.systemFont(ofSize: mid, weight: weight)
-                        if fitsCompletely(block.translatedText, font: cand, maxWidth: innerW, maxHeight: max(12.0, maxSingleBlockH - 6.0), kern: 0, lineSpacingFactor: 0.05) {
-                            chosenFont = cand
-                            chosenLineSpacing = 0.05
-                            fitFound = true
-                            lo = mid
-                        } else {
-                            hi = mid
-                        }
-                    }
-                    if !fitFound {
-                        chosenFont = NSFont.systemFont(ofSize: minSize, weight: weight)
+                if (neededH > maxSingleBlockH || !singleCheck.fits) && rawStartSize > minSize {
+                    let fitted = fitFontSize(
+                        text: block.translatedText, rawStartSize: rawStartSize, minSize: minSize,
+                        weight: weight, maxWidth: innerW, maxHeight: max(12.0, maxSingleBlockH - 6.0),
+                        alignment: alignment, lineSpacingFactor: 0.05
+                    )
+                    chosenFont = fitted.font
+                    chosenLineSpacing = 0.05
+                    if !fitted.fits {
                         chosenLineSpacing = 0.02
                         chosenKern = -0.015 * minSize
                         needsTailTruncation = !fitsCompletely(
-                            block.translatedText,
-                            font: chosenFont,
-                            maxWidth: innerW,
+                            block.translatedText, font: chosenFont, maxWidth: innerW,
                             maxHeight: max(12.0, maxSingleBlockH - 6.0),
-                            kern: chosenKern,
-                            lineSpacingFactor: 0.02
+                            kern: chosenKern, lineSpacingFactor: chosenLineSpacing
                         )
                     }
                 }
@@ -493,6 +586,24 @@ extension TranslationOverlayRenderer {
             }
 
             let cardRect = NSRect(x: cardX, y: cardY, width: desiredCardW, height: desiredCardH)
+            let expanded = cardRect.width > covered.width + 0.5 || cardRect.height > covered.height + 0.5
+            let verticalInset = min(expanded ? 2.0 : 1.0, cardRect.height * 0.2)
+            let finalHeight = max(1.0, cardRect.height - verticalInset * 2)
+            let finalWidth = max(1.0, cardRect.width - 8.0)
+            if needsTailTruncation || !measureAndCheckFit(
+                block.translatedText, font: chosenFont, maxWidth: finalWidth, maxHeight: finalHeight,
+                kern: chosenKern, alignment: alignment, lineSpacingFactor: chosenLineSpacing
+            ).fits {
+                let fitted = fitFontSize(
+                    text: block.translatedText, rawStartSize: chosenFont.pointSize, minSize: minSize,
+                    weight: weight, maxWidth: finalWidth, maxHeight: finalHeight,
+                    kern: chosenKern, alignment: alignment, lineSpacingFactor: chosenLineSpacing
+                )
+                chosenFont = fitted.font
+                needsTailTruncation = !fitted.fits
+            } else {
+                needsTailTruncation = false
+            }
             let expandedHoriz = cardRect.width > covered.width + 1.0
             let effectiveAlignment: NSTextAlignment = (block.lineCount == 1 && block.translatedText.count <= 20 && !expandedHoriz && block.sourceAlignment == .center)
                 ? .center
@@ -560,54 +671,62 @@ extension TranslationOverlayRenderer {
     }
 
     private static func resolvedSurfaceColors(for block: TranslatedTextBlock) -> (isFrosted: Bool, startColor: NSColor, endColor: NSColor, textColor: NSColor) {
+        func color(_ red: Double, _ green: Double, _ blue: Double) -> NSColor {
+            block.isDisplayP3
+                ? NSColor(displayP3Red: red, green: green, blue: blue, alpha: 1)
+                : NSColor(srgbRed: red, green: green, blue: blue, alpha: 1)
+        }
         let rawStart = (block.backgroundRed, block.backgroundGreen, block.backgroundBlue)
         let rawEnd = (block.gradientEndRed, block.gradientEndGreen, block.gradientEndBlue)
         let midRGB = ((rawStart.0 + rawEnd.0) * 0.5, (rawStart.1 + rawEnd.1) * 0.5, (rawStart.2 + rawEnd.2) * 0.5)
-        let darkInkChoice = PixelColorSampler.prefersDarkForeground(red: midRGB.0, green: midRGB.1, blue: midRGB.2)
+        let darkInkChoice = if block.isComplexBackground, let patch = TranslationOverlayRenderer.patchCache.value(forKey: block.id) {
+            !patch.isDark
+        } else {
+            PixelColorSampler.prefersDarkForegroundAPCA(red: midRGB.0, green: midRGB.1, blue: midRGB.2, isDisplayP3: block.isDisplayP3)
+        }
         let defaultInkRGB: (Double, Double, Double) = darkInkChoice ? (0.04, 0.04, 0.05) : (0.99, 0.99, 0.99)
-        let minContrast = min(wcagContrast(rawStart, defaultInkRGB), wcagContrast(rawEnd, defaultInkRGB))
-        let isFrosted = block.isComplexBackground || minContrast < 4.5
+        let startContrast = abs(PixelColorSampler.apcaContrast(text: defaultInkRGB, background: rawStart, isDisplayP3: block.isDisplayP3))
+        let endContrast = abs(PixelColorSampler.apcaContrast(text: defaultInkRGB, background: rawEnd, isDisplayP3: block.isDisplayP3))
+        let isFrosted = block.isComplexBackground || min(startContrast, endContrast) < 45.0
+        let darkForeground = color(0.114, 0.114, 0.122)
+        let lightForeground = color(0.96, 0.96, 0.97)
 
         if isFrosted {
             if darkInkChoice {
-                let c = NSColor(srgbRed: 0.95 + rawStart.0 * 0.04, green: 0.95 + rawStart.1 * 0.04, blue: 0.96 + rawStart.2 * 0.04, alpha: 1)
-                return (true, c, c, darkInk)
+                let c = color(0.95 + rawStart.0 * 0.04, 0.95 + rawStart.1 * 0.04, 0.96 + rawStart.2 * 0.04)
+                return (true, c, c, darkForeground)
             } else {
-                let c = NSColor(srgbRed: 0.09 + rawStart.0 * 0.07, green: 0.10 + rawStart.1 * 0.07, blue: 0.12 + rawStart.2 * 0.07, alpha: 1)
-                return (true, c, c, lightInk)
+                let c = color(0.09 + rawStart.0 * 0.07, 0.10 + rawStart.1 * 0.07, 0.12 + rawStart.2 * 0.07)
+                return (true, c, c, lightForeground)
             }
         }
-        let startC = NSColor(srgbRed: rawStart.0, green: rawStart.1, blue: rawStart.2, alpha: 1)
-        let endC = NSColor(srgbRed: rawEnd.0, green: rawEnd.1, blue: rawEnd.2, alpha: 1)
+        let startC = color(rawStart.0, rawStart.1, rawStart.2)
+        let endC = color(rawEnd.0, rawEnd.1, rawEnd.2)
         let fg: NSColor
         if let fr = block.foregroundRed, let fgVal = block.foregroundGreen, let fb = block.foregroundBlue {
             let fgRGB = (fr, fgVal, fb)
-            let contrast = wcagContrast(midRGB, fgRGB)
-            if contrast >= 2.6 {
-                // Preserve exact original ink hierarchy (muted gray section headers, soft charcoal body, colored links)
-                fg = NSColor(srgbRed: fr, green: fgVal, blue: fb, alpha: 1)
-            } else if contrast >= 1.4 {
-                // Gently boost contrast along the original ink tone until readable without snapping to pure black
+            let contrast = abs(PixelColorSampler.apcaContrast(text: fgRGB, background: midRGB, isDisplayP3: block.isDisplayP3))
+            if contrast >= 45.0 {
+                fg = color(fr, fgVal, fb)
+            } else if contrast >= 22.0 {
                 let targetRGB: (Double, Double, Double) = darkInkChoice ? (0.114, 0.114, 0.122) : (0.96, 0.96, 0.97)
                 var chosen = fgRGB
                 for step in 1...8 {
                     let t = Double(step) / 8.0
-                    let cand = (
+                    chosen = (
                         fgRGB.0 + (targetRGB.0 - fgRGB.0) * t,
                         fgRGB.1 + (targetRGB.1 - fgRGB.1) * t,
                         fgRGB.2 + (targetRGB.2 - fgRGB.2) * t
                     )
-                    chosen = cand
-                    if wcagContrast(midRGB, cand) >= 3.0 {
-                        break
-                    }
+                    let mixed = abs(PixelColorSampler.apcaContrast(text: chosen, background: midRGB, isDisplayP3: block.isDisplayP3))
+                    if mixed >= 45.0 { break }
                 }
-                fg = NSColor(srgbRed: chosen.0, green: chosen.1, blue: chosen.2, alpha: 1)
+                fg = color(chosen.0, chosen.1, chosen.2)
             } else {
-                fg = darkInkChoice ? darkInk : lightInk
+                fg = darkInkChoice ? darkForeground : lightForeground
             }
         } else {
-            fg = darkInkChoice ? darkInk : lightInk
+            fg = darkInkChoice ? darkForeground : lightForeground
         }
         return (false, startC, endC, fg)
     }
@@ -620,23 +739,13 @@ extension TranslationOverlayRenderer {
         var spacing = item.lineSpacingFactor
         let preservedWeight: NSFont.Weight = NSFontManager.shared.weight(of: item.font) >= 7 ? .semibold : .regular
         if !fitsCompletely(item.block.translatedText, font: font, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: spacing) && font.pointSize > 7.0 {
-            var lo: CGFloat = 7.0
-            var hi = font.pointSize
-            for _ in 0..<6 where (hi - lo) > 0.2 {
-                let mid = (lo + hi) * 0.5
-                let cand = NSFont.systemFont(ofSize: mid, weight: preservedWeight)
-                if fitsCompletely(item.block.translatedText, font: cand, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: 0.02) {
-                    font = cand
-                    spacing = 0.02
-                    lo = mid
-                } else {
-                    hi = mid
-                }
-            }
-            if !fitsCompletely(item.block.translatedText, font: font, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: 0.02) {
-                font = NSFont.systemFont(ofSize: 7.0, weight: preservedWeight)
-                spacing = 0.02
-            }
+            let fitted = fitFontSize(
+                text: item.block.translatedText, rawStartSize: font.pointSize, minSize: 7.0,
+                weight: preservedWeight, maxWidth: aw, maxHeight: ah, kern: item.kern,
+                alignment: item.alignment, lineSpacingFactor: 0.02
+            )
+            font = fitted.font
+            spacing = 0.02
             tight = true
         }
         let trunc = !fitsCompletely(item.block.translatedText, font: font, maxWidth: aw, maxHeight: ah, kern: item.kern, lineSpacingFactor: spacing)
@@ -682,40 +791,16 @@ extension TranslationOverlayRenderer {
         let iy = min(isExpanded ? 2.0 : 1.0, cardRect.height * 0.2)
         let aw = max(1, cardRect.width - leftInset - rightInset)
         let ah = max(1, cardRect.height - iy * 2)
-        var verifiedFont = font
+        let verifiedFont = font
         var verifiedTrunc = needsTailTruncation
-        var measuredHeight: CGFloat = ah
+        let measuredHeight: CGFloat
         if !verifiedTrunc && aw >= 20 && ah >= 14 {
-            while verifiedFont.pointSize > 7.5 {
-                let check = measureAndCheckFit(
-                    block.translatedText,
-                    font: verifiedFont,
-                    maxWidth: aw,
-                    maxHeight: ah,
-                    kern: kern,
-                    alignment: alignment,
-                    lineSpacingFactor: lineSpacingFactor
-                )
-                measuredHeight = check.size.height
-                if check.fits {
-                    break
-                }
-                verifiedFont = NSFont.systemFont(
-                    ofSize: max(7.0, verifiedFont.pointSize - 0.5),
-                    weight: NSFontManager.shared.weight(of: font) >= 7 ? .semibold : .regular
-                )
-            }
-            let finalCheck = measureAndCheckFit(
-                block.translatedText,
-                font: verifiedFont,
-                maxWidth: aw,
-                maxHeight: ah,
-                kern: kern,
-                alignment: alignment,
-                lineSpacingFactor: lineSpacingFactor
+            let check = measureAndCheckFit(
+                block.translatedText, font: verifiedFont, maxWidth: aw, maxHeight: ah,
+                kern: kern, alignment: alignment, lineSpacingFactor: lineSpacingFactor
             )
-            measuredHeight = finalCheck.size.height
-            verifiedTrunc = !finalCheck.fits
+            measuredHeight = check.size.height
+            verifiedTrunc = !check.fits
         } else {
             measuredHeight = measureText(block.translatedText, font: verifiedFont, maxWidth: aw, kern: kern, alignment: alignment, lineSpacingFactor: lineSpacingFactor).height
         }
@@ -770,12 +855,6 @@ extension TranslationOverlayRenderer {
             lineSpacingFactor: lineSpacingFactor, needsTailTruncation: verifiedTrunc,
             startColor: startColor, endColor: endColor, textColor: textColor
         )
-    }
-
-    private static func wcagContrast(_ c1: (Double, Double, Double), _ c2: (Double, Double, Double)) -> Double {
-        let l1 = PixelColorSampler.relativeLuminance(red: c1.0, green: c1.1, blue: c1.2)
-        let l2 = PixelColorSampler.relativeLuminance(red: c2.0, green: c2.1, blue: c2.2)
-        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
     }
 
     private static func estimatedEmHeight(for block: TranslatedTextBlock, baseRect: NSRect, imageRect: NSRect) -> CGFloat {

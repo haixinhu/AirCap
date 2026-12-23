@@ -167,8 +167,18 @@ public enum TranslationStrategyOverride: Sendable {
     }
 }
 
+struct StreamingTranslationRequest: Sendable {
+    let offset: Int
+    let text: String
+}
+
+struct StreamingTranslationEvent: Sendable {
+    let offset: Int
+    let text: String
+}
+
 public enum TranslationService {
-    private struct CacheKey: Hashable {
+    private struct CacheKey: Hashable, Sendable {
         let sourceID: String
         let targetID: String
         let text: String
@@ -179,6 +189,7 @@ public enum TranslationService {
     @TaskLocal internal static var languageAvailabilityOverride: (@Sendable (Locale.Language, Locale.Language) async -> (strategy: TranslationSession.Strategy?, status: LanguageAvailability.Status))? = nil
     @TaskLocal internal static var translationTimeoutOverride: Duration? = nil
     @TaskLocal internal static var enableTerminologyWithTestOverride: Bool = false
+    @TaskLocal internal static var streamingTranslatorOverride: (@Sendable ([StreamingTranslationRequest]) -> AsyncThrowingStream<StreamingTranslationEvent, Error>)? = nil
     @TaskLocal private static var translationStrategyOverride: TranslationStrategyOverride? = nil
 
     nonisolated(nonsending) public static func withTranslationStrategyOverride<T: Sendable>(
@@ -210,31 +221,222 @@ public enum TranslationService {
 
     @concurrent
     public static func translateBlocks(_ texts: [String], direction: TranslationDirection = .automatic) async throws -> TranslationBatchResult {
+        let start = ContinuousClock.now
+        let startGeneration = translationCache.generation
+        let prepared = try prepareBatch(texts, direction: direction)
+        var outputs = prepared.items.indices.map { prepared.available[$0] ?? prepared.items[$0] }
+
+        if !prepared.requests.isEmpty {
+            if let override = testTranslatorOverride {
+                let requestTexts = prepared.requests.map(\.plainText)
+                let translated: [String]
+                if let timeout = translationTimeoutOverride {
+                    translated = try await withTranslationTimeout(timeout) {
+                        try await override(requestTexts, prepared.source, prepared.target)
+                    }
+                } else {
+                    translated = try await override(requestTexts, prepared.source, prepared.target)
+                }
+                for offset in prepared.requests.indices {
+                    let value = translated.indices.contains(offset) ? translated[offset] : prepared.requestKeys[offset].text
+                    applyTranslation(
+                        value, offset: offset, prepared: prepared, outputs: &outputs, startGeneration: startGeneration
+                    )
+                }
+            } else {
+                let selection = try await resolvedStrategyAndStatus(source: prepared.source, target: prepared.target)
+                switch selection.status {
+                case .installed: break
+                case .supported:
+                    return TranslationBatchResult(translatedTexts: [], status: "系统支持该语言对，但语言包尚未安装，请先下载语言包后重试", elapsed: nil, requiresDownload: true, sourceLanguage: prepared.source, targetLanguage: prepared.target)
+                case .unsupported:
+                    throw TranslationServiceError.unavailable("系统不支持该语言对")
+                @unknown default:
+                    throw TranslationServiceError.unavailable("系统返回未知语言可用性状态")
+                }
+                let responses = try await executeTranslations(
+                    reqs: prepared.requests,
+                    source: prepared.source,
+                    target: prepared.target,
+                    preferHighFidelity: selection.strategy == .highFidelity
+                )
+                let byID = Dictionary(responses.compactMap { response in
+                    response.clientID.map { ($0, response.text) }
+                }, uniquingKeysWith: { $1 })
+                for offset in prepared.requests.indices {
+                    let value = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].text : prepared.requestKeys[offset].text)
+                    applyTranslation(
+                        value, offset: offset, prepared: prepared, outputs: &outputs, startGeneration: startGeneration
+                    )
+                }
+            }
+        }
+        return batchResult(prepared: prepared, outputs: outputs, start: start)
+    }
+
+    @concurrent
+    public static func translateBlocksStreaming(
+        _ texts: [String],
+        direction: TranslationDirection = .automatic,
+        onProgress: @Sendable @escaping ([String], Set<Int>) async -> Void
+    ) async throws -> TranslationBatchResult {
+        let start = ContinuousClock.now
+        let startGeneration = translationCache.generation
+        let prepared = try prepareBatch(texts, direction: direction)
+        var outputs = prepared.items
+        var completedIndices = Set<Int>()
+        for index in prepared.items.indices {
+            if let value = prepared.available[index] {
+                outputs[index] = value
+                completedIndices.insert(index)
+            }
+        }
+        if !completedIndices.isEmpty {
+            await onProgress(outputs, completedIndices)
+        }
+        if prepared.requests.isEmpty {
+            return batchResult(prepared: prepared, outputs: outputs, start: start)
+        }
+
+        let selection: (strategy: TranslationSession.Strategy?, status: LanguageAvailability.Status)?
+        if testTranslatorOverride == nil && streamingTranslatorOverride == nil {
+            let resolved = try await resolvedStrategyAndStatus(source: prepared.source, target: prepared.target)
+            switch resolved.status {
+            case .installed: break
+            case .supported:
+                return TranslationBatchResult(translatedTexts: [], status: "系统支持该语言对，但语言包尚未安装，请先下载语言包后重试", elapsed: nil, requiresDownload: true, sourceLanguage: prepared.source, targetLanguage: prepared.target)
+            case .unsupported:
+                throw TranslationServiceError.unavailable("系统不支持该语言对")
+            @unknown default:
+                throw TranslationServiceError.unavailable("系统返回未知语言可用性状态")
+            }
+            selection = resolved
+        } else {
+            selection = nil
+        }
+
+        let state = StreamingProgressState(
+            outputs: outputs,
+            completedIndices: completedIndices,
+            pendingOffsets: Set(prepared.requests.indices)
+        )
+
+        @Sendable func receive(offset: Int, translated: String) async {
+            guard prepared.requests.indices.contains(offset), state.pendingOffsets.contains(offset) else { return }
+            applyTranslation(
+                translated, offset: offset, prepared: prepared, outputs: &state.outputs, startGeneration: startGeneration
+            )
+            state.pendingOffsets.remove(offset)
+            let key = prepared.requestKeys[offset]
+            for index in prepared.indicesByKey[key] ?? [] {
+                state.completedIndices.insert(index)
+            }
+            await onProgress(state.outputs, state.completedIndices)
+        }
+
+        let activeStreamingOverride = streamingTranslatorOverride
+        let activeTestOverride = testTranslatorOverride
+        return try await withTranslationTimeout(translationTimeoutOverride ?? .seconds(20)) {
+            while !state.pendingOffsets.isEmpty {
+                let offsets = state.pendingOffsets.sorted()
+                let requests = offsets.map { prepared.requests[$0].makeRequest() }
+                do {
+                    if let override = activeStreamingOverride {
+                        let events = override(offsets.map { StreamingTranslationRequest(offset: $0, text: prepared.requests[$0].plainText) })
+                        for try await event in events {
+                            try Task.checkCancellation()
+                            await receive(offset: event.offset, translated: event.text)
+                        }
+                    } else if let override = activeTestOverride {
+                        let translated = try await override(offsets.map { prepared.requests[$0].plainText }, prepared.source, prepared.target)
+                        for (position, offset) in offsets.enumerated() {
+                            try Task.checkCancellation()
+                            let value = translated.indices.contains(position) ? translated[position] : prepared.requestKeys[offset].text
+                            await receive(offset: offset, translated: value)
+                        }
+                    } else {
+                        let session = makeTranslationSession(
+                            source: prepared.source,
+                            target: prepared.target,
+                            strategy: selection?.strategy == .highFidelity ? .highFidelity : nil
+                        )
+                        try await withTaskCancellationHandler {
+                            for try await response in session.translate(batch: requests) {
+                                try Task.checkCancellation()
+                                guard let clientID = response.clientIdentifier, let offset = Int(clientID) else { continue }
+                                await receive(offset: offset, translated: response.targetText)
+                            }
+                        } onCancel: {
+                            session.cancel()
+                        }
+                    }
+                } catch {
+                    guard !Task.isCancelled, !state.hasRetried, isTransientXPCInterruption(error) else { throw error }
+                    state.hasRetried = true
+                    try await Task.sleep(for: .milliseconds(180))
+                    try Task.checkCancellation()
+                    continue
+                }
+                try Task.checkCancellation()
+                if !state.pendingOffsets.isEmpty {
+                    for offset in state.pendingOffsets.sorted() {
+                        await receive(offset: offset, translated: prepared.requestKeys[offset].text)
+                    }
+                }
+            }
+            return batchResult(prepared: prepared, outputs: state.outputs, start: start)
+        }
+    }
+
+    private struct PreparedBatch: Sendable {
+        let items: [String]
+        let source: Locale.Language
+        let target: Locale.Language
+        let applyTerminology: Bool
+        let available: [String?]
+        let requests: [RequestSpec]
+        let requestKeys: [CacheKey]
+        let indicesByKey: [CacheKey: [Int]]
+    }
+
+    private final class StreamingProgressState: @unchecked Sendable {
+        var outputs: [String]
+        var completedIndices: Set<Int>
+        var pendingOffsets: Set<Int>
+        var hasRetried = false
+
+        init(outputs: [String], completedIndices: Set<Int>, pendingOffsets: Set<Int>) {
+            self.outputs = outputs
+            self.completedIndices = completedIndices
+            self.pendingOffsets = pendingOffsets
+        }
+    }
+
+    private static func prepareBatch(_ texts: [String], direction: TranslationDirection) throws -> PreparedBatch {
         let items = texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         let combined = items.filter { !$0.isEmpty }.joined(separator: "\n")
         guard !combined.isEmpty else { throw TranslationServiceError.emptyText }
-
-        let start = ContinuousClock.now
-        let startGen = translationCache.generation
-        let (src, dst) = direction.languages(for: combined)
-        let targetIsChinese = dst != enUS
-        let applyTerminology = testTranslatorOverride == nil || enableTerminologyWithTestOverride
-
-        var outputs = items
-        var translationKeysByIndex: [Int: CacheKey] = [:]
-        var translatedByKey: [CacheKey: String] = [:]
-        var failedKeys: Set<CacheKey> = []
-        var reqs: [RequestSpec] = []
+        let (source, target) = direction.languages(for: combined)
+        let targetIsChinese = target != enUS
+        let applyTerminology = (testTranslatorOverride == nil && streamingTranslatorOverride == nil) || enableTerminologyWithTestOverride
+        var available = [String?](repeating: nil, count: items.count)
+        var requests: [RequestSpec] = []
         var requestKeys: [CacheKey] = []
+        var indicesByKey: [CacheKey: [Int]] = [:]
         var requestedKeys: Set<CacheKey> = []
 
-        for (index, item) in items.enumerated() where !item.isEmpty {
+        for (index, item) in items.enumerated() {
+            guard !item.isEmpty else {
+                available[index] = item
+                continue
+            }
             let encodedText: String
             let attributed: AttributedString?
             let placeholders: [ProtectedPlaceholder]
             if applyTerminology {
                 switch TranslationTerminology.prepareTranslationSource(item, targetIsChinese: targetIsChinese) {
                 case .skip:
+                    available[index] = item
                     continue
                 case .plain:
                     encodedText = item
@@ -247,99 +449,32 @@ public enum TranslationService {
                 }
             } else {
                 guard targetIsChinese ? PixelColorSampler.containsLatin(item) : PixelColorSampler.containsHan(item) else {
+                    available[index] = item
                     continue
                 }
                 encodedText = item
                 attributed = nil
                 placeholders = []
             }
-
-            let key = CacheKey(sourceID: src.minimalIdentifier, targetID: dst.minimalIdentifier, text: item)
-            translationKeysByIndex[index] = key
+            let key = CacheKey(sourceID: source.minimalIdentifier, targetID: target.minimalIdentifier, text: item)
+            indicesByKey[key, default: []].append(index)
             if let cached = translationCache.value(forKey: key) {
-                translatedByKey[key] = cached
+                available[index] = applyTerminology
+                    ? TranslationTerminology.postProcess(translated: cached, source: item, targetIsChinese: targetIsChinese)
+                    : cached
             } else if requestedKeys.insert(key).inserted {
                 requestKeys.append(key)
-                reqs.append(RequestSpec(
+                requests.append(RequestSpec(
                     plainText: encodedText,
                     attributedText: attributed,
                     placeholders: placeholders,
-                    clientID: String(reqs.count)
+                    clientID: String(requests.count)
                 ))
             }
         }
-
-        if !reqs.isEmpty {
-            if let override = testTranslatorOverride {
-                let reqTexts = reqs.map(\.plainText)
-                let translated: [String]
-                if let timeout = translationTimeoutOverride {
-                    translated = try await withTranslationTimeout(timeout) {
-                        try await override(reqTexts, src, dst)
-                    }
-                } else {
-                    translated = try await override(reqTexts, src, dst)
-                }
-                for (offset, key) in requestKeys.enumerated() {
-                    let value = translated.indices.contains(offset) ? translated[offset] : key.text
-                    storeTranslation(
-                        value,
-                        request: reqs[offset],
-                        key: key,
-                        translatedByKey: &translatedByKey,
-                        failedKeys: &failedKeys,
-                        startGeneration: startGen
-                    )
-                }
-            } else {
-                let selection = try await resolvedStrategyAndStatus(source: src, target: dst)
-                switch selection.status {
-                case .installed: break
-                case .supported:
-                    return TranslationBatchResult(translatedTexts: [], status: "系统支持该语言对，但语言包尚未安装，请先下载语言包后重试", elapsed: nil, requiresDownload: true, sourceLanguage: src, targetLanguage: dst)
-                case .unsupported:
-                    throw TranslationServiceError.unavailable("系统不支持该语言对")
-                @unknown default:
-                    throw TranslationServiceError.unavailable("系统返回未知语言可用性状态")
-                }
-
-                let responses = try await executeTranslations(
-                    reqs: reqs,
-                    source: src,
-                    target: dst,
-                    preferHighFidelity: selection.strategy == .highFidelity
-                )
-                let byID = Dictionary(responses.compactMap { response in
-                    response.clientID.map { ($0, response.text) }
-                }, uniquingKeysWith: { $1 })
-                for (offset, key) in requestKeys.enumerated() {
-                    let value = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].text : key.text)
-                    storeTranslation(
-                        value,
-                        request: reqs[offset],
-                        key: key,
-                        translatedByKey: &translatedByKey,
-                        failedKeys: &failedKeys,
-                        startGeneration: startGen
-                    )
-                }
-            }
-        }
-
-        for (index, key) in translationKeysByIndex {
-            guard !failedKeys.contains(key), let translated = translatedByKey[key] else { continue }
-            outputs[index] = applyTerminology
-                ? TranslationTerminology.postProcess(
-                    translated: translated,
-                    source: items[index],
-                    targetIsChinese: targetIsChinese
-                )
-                : translated
-        }
-        return TranslationBatchResult(
-            translatedTexts: outputs,
-            status: "已完成原图整句离线翻译",
-            elapsed: start.duration(to: .now)
+        return PreparedBatch(
+            items: items, source: source, target: target, applyTerminology: applyTerminology,
+            available: available, requests: requests, requestKeys: requestKeys, indicesByKey: indicesByKey
         )
     }
 
@@ -357,26 +492,54 @@ public enum TranslationService {
         }
     }
 
-    private static func storeTranslation(
+    private static func restoreAndCache(
         _ translated: String,
         request: RequestSpec,
         key: CacheKey,
-        translatedByKey: inout [CacheKey: String],
-        failedKeys: inout Set<CacheKey>,
         startGeneration: UInt64
-    ) {
+    ) -> String? {
         let restored = request.placeholders.isEmpty
             ? translated
-            : TranslationTerminology.restoreProtectedPlaceholders(
-                in: translated,
-                placeholders: request.placeholders
-            )
-        guard let restored else {
-            failedKeys.insert(key)
-            return
-        }
-        translatedByKey[key] = restored
+            : TranslationTerminology.restoreProtectedPlaceholders(in: translated, placeholders: request.placeholders)
+        guard let restored else { return nil }
         _ = translationCache.insert(restored, forKey: key, ifGeneration: startGeneration)
+        return restored
+    }
+
+    private static func applyTranslation(
+        _ translated: String,
+        offset: Int,
+        prepared: PreparedBatch,
+        outputs: inout [String],
+        startGeneration: UInt64
+    ) {
+        let key = prepared.requestKeys[offset]
+        let restored = restoreAndCache(
+            translated, request: prepared.requests[offset], key: key, startGeneration: startGeneration
+        )
+        for index in prepared.indicesByKey[key] ?? [] {
+            guard let restored else {
+                outputs[index] = prepared.items[index]
+                continue
+            }
+            outputs[index] = prepared.applyTerminology
+                ? TranslationTerminology.postProcess(
+                    translated: restored, source: prepared.items[index], targetIsChinese: prepared.target != enUS
+                )
+                : restored
+        }
+    }
+
+    private static func batchResult(
+        prepared: PreparedBatch,
+        outputs: [String],
+        start: ContinuousClock.Instant
+    ) -> TranslationBatchResult {
+        TranslationBatchResult(
+            translatedTexts: outputs,
+            status: "已完成原图整句离线翻译",
+            elapsed: start.duration(to: .now)
+        )
     }
 
     private static func makeTranslationSession(
