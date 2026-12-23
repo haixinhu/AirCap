@@ -421,8 +421,9 @@ extension TranslationOverlayRenderer {
             } else if !decomp.protectedBoxesNormalized.isEmpty {
                 finalFg = decomp.strokeInkRGB
             }
-            let uniformExteriorBorder = Double(outlierCount) / Double(max(1, allSamples.count)) <= 0.22
-            if isCleanUniformSurface || uniformExteriorBorder {
+            if decomp.hasComplexBackdrop {
+                finalIsComplex = true
+            } else if decomp.isCleanUniformSurface {
                 finalIsComplex = false
             }
         }

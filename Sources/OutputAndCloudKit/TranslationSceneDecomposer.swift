@@ -10,6 +10,7 @@ struct BlockSceneDecomposition: Sendable {
     let measuredContainerMinX: Double?
     let measuredContainerMaxX: Double?
     let isCleanUniformSurface: Bool
+    let hasComplexBackdrop: Bool
 }
 
 enum TranslationSceneDecomposer {
@@ -56,19 +57,9 @@ enum TranslationSceneDecomposer {
                 strokeInkConfidence: 0,
                 measuredContainerMinX: nil,
                 measuredContainerMaxX: nil,
-                isCleanUniformSurface: false
+                isCleanUniformSurface: false,
+                hasComplexBackdrop: false
             )
-        }
-
-        // Exterior ring uniformity check: solid buttons / cards / clean pages stay cleanly un-frosted.
-        let isCleanUniformSurface: Bool
-        if exteriorSamples.count >= 6 {
-            let matching = exteriorSamples.filter {
-                abs($0.0 - midBg.0) + abs($0.1 - midBg.1) + abs($0.2 - midBg.2) <= 0.10
-            }.count
-            isCleanUniformSurface = Double(matching) / Double(exteriorSamples.count) >= 0.72
-        } else {
-            isCleanUniformSurface = false
         }
 
         let roiMinX = max(0, min(width - 1, Int((normalizedRect.minX * CGFloat(width)).rounded(.down))))
@@ -96,6 +87,158 @@ enum TranslationSceneDecomposer {
             let cy = max(0, min(height - 1, y))
             return Double(bytes[cy &* bytesPerRow &+ cx &* 4 &+ alphaOffset]) / 255.0
         }
+
+        @inline(__always)
+        func colorL1(_ a: (Double, Double, Double), _ b: (Double, Double, Double)) -> Double {
+            abs(a.0 - b.0) + abs(a.1 - b.1) + abs(a.2 - b.2)
+        }
+
+        @inline(__always)
+        func lerpColor(_ a: (Double, Double, Double), _ b: (Double, Double, Double), _ t: Double) -> (Double, Double, Double) {
+            (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
+        }
+
+        func medianColor(_ samples: [(Double, Double, Double)]) -> (Double, Double, Double) {
+            let m = samples.count / 2
+            return (samples.map(\.0).sorted()[m], samples.map(\.1).sorted()[m], samples.map(\.2).sorted()[m])
+        }
+
+        func modeColor(_ samples: [(Double, Double, Double)]) -> (Double, Double, Double)? {
+            guard !samples.isEmpty else { return nil }
+            var buckets: [Int: [(Double, Double, Double)]] = [:]
+            for s in samples {
+                let qr = min(63, max(0, Int((s.0 * 63.0).rounded())))
+                let qg = min(63, max(0, Int((s.1 * 63.0).rounded())))
+                let qb = min(63, max(0, Int((s.2 * 63.0).rounded())))
+                let key = (qr << 12) | (qg << 6) | qb
+                buckets[key, default: []].append(s)
+            }
+            guard let best = buckets.values.max(by: { $0.count < $1.count }) else { return medianColor(samples) }
+            return medianColor(best)
+        }
+
+        // Dense unobstructed exterior border strips (immune to sibling overlap and catches stripes/multi-stop gradients).
+        let pad = max(2, Int((4.0 * Double(width) / 1024.0).rounded()))
+        let topY = max(0, min(height - 1, roiMinY - pad))
+        let botY = max(0, min(height - 1, roiMaxY + pad))
+        let leftX = max(0, min(width - 1, roiMinX - pad))
+        let rightX = max(0, min(width - 1, roiMaxX + pad))
+
+        var siblingPxRects: [(x0: Int, x1: Int, y0: Int, y1: Int)] = []
+        siblingPxRects.reserveCapacity(max(0, allRects.count - 1))
+        for (j, sib) in allRects.enumerated() where j != index {
+            let x0 = Int((sib.minX * CGFloat(width)).rounded(.down)) - 2
+            let x1 = Int((sib.maxX * CGFloat(width)).rounded(.up)) + 2
+            let y0 = Int((sib.minY * CGFloat(height)).rounded(.down)) - 2
+            let y1 = Int((sib.maxY * CGFloat(height)).rounded(.up)) + 2
+            siblingPxRects.append((x0, x1, y0, y1))
+        }
+
+        func isObstructed(_ px: Int, _ py: Int) -> Bool {
+            if alpha(px, py) < 0.92 { return true }
+            for r in siblingPxRects {
+                if px >= r.x0 && px <= r.x1 && py >= r.y0 && py <= r.y1 {
+                    return true
+                }
+            }
+            return false
+        }
+
+        let stepX = max(1, min(3, max(1, roiW / 64)))
+        var horizCols: [(x: Int, topColor: (Double, Double, Double), botColor: (Double, Double, Double), topValid: Bool, botValid: Bool)] = []
+        horizCols.reserveCapacity((roiW + stepX - 1) / stepX + 1)
+        var topStrip: [(x: Int, c: (Double, Double, Double))] = []
+        var botStrip: [(x: Int, c: (Double, Double, Double))] = []
+        for x in stride(from: roiMinX, through: roiMaxX, by: stepX) {
+            let topValid = !isObstructed(x, topY)
+            let botValid = !isObstructed(x, botY)
+            let topColor = topValid ? pixel(x, topY) : (0.0, 0.0, 0.0)
+            let botColor = botValid ? pixel(x, botY) : (0.0, 0.0, 0.0)
+            horizCols.append((x, topColor, botColor, topValid, botValid))
+            if topValid { topStrip.append((x, topColor)) }
+            if botValid { botStrip.append((x, botColor)) }
+        }
+
+        let stepY = max(1, min(4, max(1, roiH / 32)))
+        var leftStrip: [(Double, Double, Double)] = []
+        var rightStrip: [(Double, Double, Double)] = []
+        for y in stride(from: roiMinY, through: roiMaxY, by: stepY) {
+            if !isObstructed(leftX, y) { leftStrip.append(pixel(leftX, y)) }
+            if !isObstructed(rightX, y) { rightStrip.append(pixel(rightX, y)) }
+        }
+
+        var unobstructedAll: [(Double, Double, Double)] = []
+        unobstructedAll.reserveCapacity(topStrip.count + botStrip.count + leftStrip.count + rightStrip.count)
+        for s in topStrip { unobstructedAll.append(s.c) }
+        for s in botStrip { unobstructedAll.append(s.c) }
+        unobstructedAll.append(contentsOf: leftStrip)
+        unobstructedAll.append(contentsOf: rightStrip)
+
+        let denseModeBg: (Double, Double, Double)
+        if unobstructedAll.count >= 6 {
+            denseModeBg = modeColor(unobstructedAll) ?? midBg
+        } else {
+            denseModeBg = midBg
+        }
+        let matchingModeCount = unobstructedAll.filter { colorL1($0, denseModeBg) <= 0.12 }.count
+        let matchingModeFraction: Double
+        if !unobstructedAll.isEmpty {
+            matchingModeFraction = Double(matchingModeCount) / Double(unobstructedAll.count)
+        } else if exteriorSamples.count >= 6 {
+            let fallbackMatch = exteriorSamples.filter { colorL1($0, midBg) <= 0.10 }.count
+            matchingModeFraction = Double(fallbackMatch) / Double(exteriorSamples.count)
+        } else {
+            matchingModeFraction = 0.0
+        }
+
+        let sideArrays: [[(Double, Double, Double)]] = [topStrip.map(\.c), botStrip.map(\.c), leftStrip, rightStrip]
+        let cleanSidesCount = sideArrays.filter { side in
+            guard side.count >= 4 else { return false }
+            let sideMatch = side.filter { colorL1($0, denseModeBg) <= 0.12 }.count
+            return Double(sideMatch) / Double(side.count) >= 0.88
+        }.count
+
+        // Detector A: Passing vertical stripes appearing at the same X along both top & bottom borders.
+        var validPairedCols = 0
+        var stripeCols = 0
+        var stripeTransitions = 0
+        var prevIsStripe: Bool?
+        for col in horizCols where col.topValid && col.botValid {
+            validPairedCols += 1
+            let isStripe = colorL1(col.topColor, denseModeBg) > 0.12
+                && colorL1(col.botColor, denseModeBg) > 0.12
+                && colorL1(col.topColor, col.botColor) < 0.18
+            if isStripe { stripeCols += 1 }
+            if let prev = prevIsStripe, prev != isStripe {
+                stripeTransitions += 1
+            }
+            prevIsStripe = isStripe
+        }
+        let hasPassingVerticalStripes = validPairedCols >= 8
+            && stripeCols >= 2
+            && stripeTransitions >= 2
+            && Double(stripeCols) / Double(validPairedCols) < 0.75
+
+        // Detector B: Non-linear / multi-stop RGB gradient or bokeh border variation.
+        func nonLinearResidualFraction(_ strip: [(x: Int, c: (Double, Double, Double))]) -> Double {
+            guard strip.count >= 8 else { return 0.0 }
+            let span = max(1, strip[strip.count - 1].x - strip[0].x)
+            let cFirst = medianColor(Array(strip.prefix(3).map(\.c)))
+            let cLast = medianColor(Array(strip.suffix(3).map(\.c)))
+            let hits = strip.filter { sample in
+                let t = Double(sample.x - strip[0].x) / Double(span)
+                return colorL1(sample.c, lerpColor(cFirst, cLast, t)) > 0.16
+            }.count
+            return Double(hits) / Double(strip.count)
+        }
+        let topNonLin = nonLinearResidualFraction(topStrip)
+        let botNonLin = nonLinearResidualFraction(botStrip)
+        let hasNonLinearBorderVariation = (topNonLin >= 0.16 && botNonLin >= 0.16)
+            || (max(topNonLin, botNonLin) >= 0.24 && matchingModeFraction < 0.72)
+
+        let hasComplexBackdrop = hasPassingVerticalStripes || hasNonLinearBorderVariation
+        let isCleanUniformSurface = !hasComplexBackdrop
+            && (matchingModeFraction >= 0.78 || (cleanSidesCount >= 3 && matchingModeFraction >= 0.65))
 
         let stridePx: Int
         if roiW * roiH > 120_000 {
@@ -137,7 +280,8 @@ enum TranslationSceneDecomposer {
                 strokeInkConfidence: 0,
                 measuredContainerMinX: nil,
                 measuredContainerMaxX: nil,
-                isCleanUniformSurface: isCleanUniformSurface
+                isCleanUniformSurface: isCleanUniformSurface,
+                hasComplexBackdrop: hasComplexBackdrop
             )
         }
 
@@ -488,7 +632,8 @@ enum TranslationSceneDecomposer {
             strokeInkConfidence: strokeInkConfidence,
             measuredContainerMinX: containerMinX,
             measuredContainerMaxX: containerMaxX,
-            isCleanUniformSurface: isCleanUniformSurface
+            isCleanUniformSurface: isCleanUniformSurface,
+            hasComplexBackdrop: hasComplexBackdrop
         )
     }
 }

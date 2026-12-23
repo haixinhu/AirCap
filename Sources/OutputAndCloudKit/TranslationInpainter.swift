@@ -83,6 +83,14 @@ enum TranslationInpainter {
         func luma(_ c: (Double, Double, Double)) -> Double {
             0.2126 * c.0 + 0.7152 * c.1 + 0.0722 * c.2
         }
+        @inline(__always)
+        func colorL1(_ a: (Double, Double, Double), _ b: (Double, Double, Double)) -> Double {
+            abs(a.0 - b.0) + abs(a.1 - b.1) + abs(a.2 - b.2)
+        }
+        @inline(__always)
+        func lerp(_ a: (Double, Double, Double), _ b: (Double, Double, Double), _ t: Double) -> (Double, Double, Double) {
+            (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
+        }
 
         // Estimate dominant stroke polarity (bright strokes on dark/colorful surface vs dark strokes on light surface).
         let bgLum = 0.2126 * bgRGB.r + 0.7152 * bgRGB.g + 0.0722 * bgRGB.b
@@ -130,64 +138,78 @@ enum TranslationInpainter {
             let rowBase = y * width
             let upY = max(0, y - neighborOff)
             let dnY = min(height - 1, y + neighborOff)
+            let t = Double(y) / Double(max(1, height - 1))
             for x in innerMinX..<innerMaxX {
                 let idx = rowBase + x
                 if protectedMask[idx] { continue }
                 let c = rgb(x, y)
                 let topC = colTop[x]
                 let botC = colBot[x]
-                let borderConsistent = (abs(topC.0 - botC.0) + abs(topC.1 - botC.1) + abs(topC.2 - botC.2)) < 0.14
-                let borderMid = ((topC.0 + botC.0) * 0.5, (topC.1 + botC.1) * 0.5, (topC.2 + botC.2) * 0.5)
-                let distToBorderCol = abs(c.0 - borderMid.0) + abs(c.1 - borderMid.1) + abs(c.2 - borderMid.2)
+                let expBg = lerp(topC, botC, t)
+                let colConsistent = colorL1(topC, botC) < 0.28
+                let distExp = colorL1(c, expBg)
 
-                // Never erase a pixel that continues a clean vertical stripe straight through top+bottom borders.
-                if borderConsistent && distToBorderCol < 0.11 {
+                // Protect unchanged continuous vertical stripes and smooth gradients passing straight through the patch.
+                if colConsistent && distExp < 0.08 {
                     continue
                 }
+
+                let lumC = luma(c)
+                let lumDelta = lumC - luma(expBg)
+                let chromaC = max(c.0, max(c.1, c.2)) - min(c.0, min(c.1, c.2))
+                let chromaExp = max(expBg.0, max(expBg.1, expBg.2)) - min(expBg.0, min(expBg.1, expBg.2))
+                let chromaDrop = chromaExp - chromaC
+
+                if colConsistent {
+                    if lightStrokeMode {
+                        if (lumDelta > 0.09 && distExp > 0.14) || (lumDelta > 0.06 && chromaDrop > 0.09 && distExp > 0.13) {
+                            rawStroke[idx] = true
+                        }
+                    } else {
+                        if (lumDelta < -0.09 && distExp > 0.14) || (lumDelta < -0.06 && chromaDrop > 0.09 && distExp > 0.13) {
+                            rawStroke[idx] = true
+                        }
+                    }
+                    continue
+                }
+
+                let borderMid = ((topC.0 + botC.0) * 0.5, (topC.1 + botC.1) * 0.5, (topC.2 + botC.2) * 0.5)
+                let distToBorderCol = colorL1(c, borderMid)
+                let borderConsistent = colorL1(topC, botC) < 0.14
 
                 let leftX = max(0, x - neighborOff)
                 let rightX = min(width - 1, x + neighborOff)
                 let cL = rgb(leftX, y), cR = rgb(rightX, y), cU = rgb(x, upY), cD = rgb(x, dnY)
                 let minNeighborDist = min(
-                    abs(c.0 - cL.0) + abs(c.1 - cL.1) + abs(c.2 - cL.2),
-                    min(
-                        abs(c.0 - cR.0) + abs(c.1 - cR.1) + abs(c.2 - cR.2),
-                        min(
-                            abs(c.0 - cU.0) + abs(c.1 - cU.1) + abs(c.2 - cU.2),
-                            abs(c.0 - cD.0) + abs(c.1 - cD.1) + abs(c.2 - cD.2)
-                        )
-                    )
+                    colorL1(c, cL),
+                    min(colorL1(c, cR), min(colorL1(c, cU), colorL1(c, cD)))
                 )
                 let maxNeighborDist = max(
-                    abs(c.0 - cL.0) + abs(c.1 - cL.1) + abs(c.2 - cL.2),
-                    max(
-                        abs(c.0 - cR.0) + abs(c.1 - cR.1) + abs(c.2 - cR.2),
-                        max(
-                            abs(c.0 - cU.0) + abs(c.1 - cU.1) + abs(c.2 - cU.2),
-                            abs(c.0 - cD.0) + abs(c.1 - cD.1) + abs(c.2 - cD.2)
-                        )
-                    )
+                    colorL1(c, cL),
+                    max(colorL1(c, cR), max(colorL1(c, cU), colorL1(c, cD)))
                 )
 
-                let chroma = max(c.0, max(c.1, c.2)) - min(c.0, min(c.1, c.2))
-                let lum = luma(c)
                 if let tfg = targetFg {
-                    let distFg = abs(c.0 - tfg.r) + abs(c.1 - tfg.g) + abs(c.2 - tfg.b)
+                    let distFg = colorL1(c, tfg)
                     if distFg < 0.56 && (maxNeighborDist > 0.12 || (borderConsistent && distToBorderCol > 0.14)) {
                         rawStroke[idx] = true
                     } else if distFg < 0.76 && minNeighborDist > 0.16 {
                         rawStroke[idx] = true
                     }
                 } else if lightStrokeMode {
-                    if lum >= 0.58 && chroma <= 0.34 && (maxNeighborDist > 0.12 || (borderConsistent && distToBorderCol > 0.14)) {
+                    if lumC >= 0.58 && chromaC <= 0.34 && (maxNeighborDist > 0.12 || (borderConsistent && distToBorderCol > 0.14)) {
                         rawStroke[idx] = true
-                    } else if lum >= 0.48 && chroma <= 0.28 && borderConsistent && distToBorderCol > 0.18 && maxNeighborDist > 0.14 {
+                    } else if lumC >= 0.66 && chromaC <= 0.48 && maxNeighborDist > 0.12 {
+                        rawStroke[idx] = true
+                    } else if lumC >= 0.48 && chromaC <= 0.28 && borderConsistent && distToBorderCol > 0.18 && maxNeighborDist > 0.14 {
                         rawStroke[idx] = true
                     }
                 } else {
-                    if lum <= 0.38 && chroma <= 0.34 && (maxNeighborDist > 0.12 || (borderConsistent && distToBorderCol > 0.14)) {
+                    if lumC <= 0.38 && chromaC <= 0.34 && (maxNeighborDist > 0.12 || (borderConsistent && distToBorderCol > 0.14)) {
                         rawStroke[idx] = true
-                    } else if lum <= 0.46 && chroma <= 0.28 && borderConsistent && distToBorderCol > 0.18 && maxNeighborDist > 0.14 {
+                    } else if lumC <= 0.32 && chromaC <= 0.48 && maxNeighborDist > 0.12 {
+                        rawStroke[idx] = true
+                    } else if lumC <= 0.46 && chromaC <= 0.28 && borderConsistent && distToBorderCol > 0.18 && maxNeighborDist > 0.14 {
                         rawStroke[idx] = true
                     }
                 }
@@ -195,7 +217,7 @@ enum TranslationInpainter {
         }
 
         // Dilate stroke mask adaptively to erase antialiased fringes and faint display-header halos completely.
-        let dilateRadius = downscale < 1.0 ? 2 : max(2, min(4, height / 20))
+        let dilateRadius = downscale < 1.0 ? 2 : max(2, min(4, height / 24))
         var strokeCore = [Bool](repeating: false, count: width * height)
         var horizDil = [Bool](repeating: false, count: width * height)
         for y in innerMinY..<innerMaxY {
@@ -236,7 +258,45 @@ enum TranslationInpainter {
                 filled[off + 3] = 255
             }
 
-            // Step 3: Fast directional patch-based refinement (reconstructs vertical stripes & horizontal edges).
+            // Step 2b: Exact vertical-continuity reconstruction for stripes & smooth radial gradients.
+            var resolvedVertically = [Bool](repeating: false, count: width * height)
+            for x in 1..<(width - 1) {
+                var y = 1
+                while y < height - 1 {
+                    if strokeCore[y * width + x] {
+                        let yStart = y
+                        while y + 1 < height - 1 && strokeCore[(y + 1) * width + x] {
+                            y += 1
+                        }
+                        let yEnd = y
+                        let yUp = yStart - 1
+                        let yDn = yEnd + 1
+                        let idxUp = yUp * width + x
+                        let idxDn = yDn * width + x
+                        if !strokeCore[idxUp] && !strokeCore[idxDn] && !protectedMask[idxUp] && !protectedMask[idxDn] {
+                            let cUp = rgb(x, yUp)
+                            let cDn = rgb(x, yDn)
+                            if colorL1(cUp, cDn) < 0.28 {
+                                let span = Double(yDn - yUp)
+                                for ry in yStart...yEnd {
+                                    let frac = Double(ry - yUp) / span
+                                    let interp = lerp(cUp, cDn, frac)
+                                    let rIdx = ry * width + x
+                                    let rOff = rIdx * 4
+                                    filled[rOff] = UInt8(min(255, max(0, (interp.0 * 255.0).rounded())))
+                                    filled[rOff + 1] = UInt8(min(255, max(0, (interp.1 * 255.0).rounded())))
+                                    filled[rOff + 2] = UInt8(min(255, max(0, (interp.2 * 255.0).rounded())))
+                                    filled[rOff + 3] = 255
+                                    resolvedVertically[rIdx] = true
+                                }
+                            }
+                        }
+                    }
+                    y += 1
+                }
+            }
+
+            // Step 3: Fast directional patch-based refinement (reconstructs remaining complex regions).
             let candidateOffsets: [(Int, Int)] = [
                 (0, -4), (0, 4), (0, -7), (0, 7), (0, -11), (0, 11), (0, -15), (0, 15),
                 (-5, 0), (5, 0), (-9, 0), (9, 0)
@@ -246,7 +306,7 @@ enum TranslationInpainter {
                 let rowBase = y * width
                 for x in 1..<(width - 1) {
                     let idx = rowBase + x
-                    if !strokeCore[idx] { continue }
+                    if !strokeCore[idx] || resolvedVertically[idx] { continue }
                     var bestScore = Int.max
                     var bestR = filled[idx * 4]
                     var bestG = filled[idx * 4 + 1]
@@ -303,13 +363,13 @@ enum TranslationInpainter {
                 }
             }
 
-            // Gentle 3x3 smoothing strictly on masked pixels (never modifies unmasked pixels).
+            // Gentle 3x3 smoothing strictly on masked non-vertical-continuity pixels (never smudges stripes/gradients).
             filled = work
             for y in 1..<(height - 1) {
                 let rowBase = y * width
                 for x in 1..<(width - 1) {
                     let idx = rowBase + x
-                    if !strokeCore[idx] { continue }
+                    if !strokeCore[idx] || resolvedVertically[idx] { continue }
                     var sr = 0, sg = 0, sb = 0, sw = 0
                     for dy in -1...1 {
                         let ny = y + dy

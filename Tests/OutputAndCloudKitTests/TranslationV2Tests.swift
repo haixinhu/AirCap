@@ -339,4 +339,126 @@ struct TranslationV2Tests {
         #expect(streamRes.translatedTexts == batchRes.translatedTexts)
         #expect(progressCount.withLock { $0 } >= 2)
     }
+
+    @Test("Flat white paragraph adjacent to lower sibling stays non-complex and clean uniform surface")
+    func flatWhiteParagraphAdjacentToLowerSiblingIsNotComplex() async throws {
+        defer {
+            FeatureFlags.shared.resetOverrides()
+            TranslationOverlayRenderer.clearLayoutCache()
+        }
+        FeatureFlags.shared.setOverride(true, for: .translationSceneV2)
+
+        let width = 640, height = 320
+        let image = try Self.makeCanvas(width: width, height: height, p3: false) { ctx, cs in
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [1.0, 1.0, 1.0, 1.0])!)
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            let ink = CGColor(colorSpace: cs, components: [0.08, 0.09, 0.11, 1.0])!
+            // Multi-line paragraph in top-down y: 0.10...0.50 -> CGContext y: 160...288
+            for lineIdx in 0..<5 {
+                let yBottomUp = CGFloat(262 - lineIdx * 24)
+                Self.drawText(ctx, "Dense paragraph line \(lineIdx + 1) describing native macOS rendering", x: 48, y: yBottomUp, size: 16, color: ink)
+            }
+            // Adjacent sibling block directly below in top-down y: 0.51...0.85 -> CGContext y: 48...157
+            for lineIdx in 0..<4 {
+                let yBottomUp = CGFloat(130 - lineIdx * 24)
+                Self.drawText(ctx, "Adjacent lower sibling block row \(lineIdx + 1) sitting near border", x: 48, y: yBottomUp, size: 16, color: ink)
+            }
+        }
+        let rects = [
+            CGRect(x: 44.0 / Double(width), y: 0.10, width: 550.0 / Double(width), height: 0.40),
+            CGRect(x: 44.0 / Double(width), y: 0.51, width: 550.0 / Double(width), height: 0.34)
+        ]
+        let profiles = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: image, rects: rects)
+        #expect(profiles.count == 2)
+        #expect(!profiles[0].isComplex, "Expected flat white paragraph to be non-complex")
+        #expect(profiles[0].isCleanUniformSurface, "Expected flat white paragraph to be clean uniform surface")
+    }
+
+    @Test("Vivid gradient with vertical stripes classifies complex and inpaints white text without erasing stripes")
+    func vividGradientWithVerticalStripesTriggersComplexInpaintingWithoutGhosting() async throws {
+        defer {
+            FeatureFlags.shared.resetOverrides()
+            TranslationOverlayRenderer.clearLayoutCache()
+        }
+        FeatureFlags.shared.setOverride(true, for: .translationSceneV2)
+        FeatureFlags.shared.setOverride(true, for: .translationPatchInpainting)
+
+        let width = 720, height = 240
+        let bgOnly = try Self.makeCanvas(width: width, height: height, p3: true) { ctx, cs in
+            let colors = [
+                CGColor(colorSpace: cs, components: [0.92, 0.08, 0.42, 1.0])!,
+                CGColor(colorSpace: cs, components: [0.92, 0.68, 0.06, 1.0])!,
+                CGColor(colorSpace: cs, components: [0.12, 0.35, 0.92, 1.0])!
+            ] as CFArray
+            let locations: [CGFloat] = [0.0, 0.5, 1.0]
+            let grad = CGGradient(colorsSpace: cs, colors: colors, locations: locations)!
+            ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: 0), end: CGPoint(x: width, y: 0), options: [])
+            // 6px vertical translucent white stripes every 72px
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [1.0, 1.0, 1.0, 0.38])!)
+            for x in stride(from: 36, to: width, by: 72) {
+                ctx.fill(CGRect(x: x, y: 0, width: 6, height: height))
+            }
+        }
+        let full = try Self.makeCanvas(width: width, height: height, p3: true) { ctx, cs in
+            ctx.draw(bgOnly, in: CGRect(x: 0, y: 0, width: width, height: height))
+            let white = CGColor(colorSpace: cs, components: [0.99, 0.99, 1.0, 1.0])!
+            Self.drawText(ctx, "Summer Design Conference", x: 32, y: 152, size: 32, color: white, bold: true)
+            Self.drawText(ctx, "Short Title", x: 32, y: 66, size: 22, color: white, bold: true)
+        }
+
+        let wideRect = CGRect(x: 24.0 / Double(width), y: 40.0 / Double(height), width: 470.0 / Double(width), height: 56.0 / Double(height))
+        let shortRect = CGRect(x: 24.0 / Double(width), y: 136.0 / Double(height), width: 180.0 / Double(width), height: 48.0 / Double(height))
+        let profiles = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: full, rects: [wideRect, shortRect])
+        #expect(profiles[0].isComplex, "Expected wide headline block on striped gradient to be complex")
+        #expect(profiles[1].isComplex, "Expected short headline block on striped gradient to be complex")
+
+        let patch = try #require(TranslationInpainter.makeInpaintedSurfacePatch(
+            image: full,
+            normalizedRect: wideRect,
+            tightRect: profiles[0].tightInkRectNormalized ?? wideRect,
+            protectedBoxes: [],
+            bgRGB: (profiles[0].startR, profiles[0].startG, profiles[0].startB),
+            fgRGB: (profiles[0].fgR ?? 0.99, profiles[0].fgG ?? 0.99, profiles[0].fgB ?? 1.0),
+            scale: 1.0
+        ))
+        let rendered = try Self.makeCanvas(width: width, height: height, p3: true) { ctx, _ in
+            ctx.draw(full, in: CGRect(x: 0, y: 0, width: width, height: height))
+            let r = patch.normalizedRect
+            ctx.draw(patch.image, in: CGRect(
+                x: r.minX * CGFloat(width),
+                y: (1.0 - r.maxY) * CGFloat(height),
+                width: r.width * CGFloat(width),
+                height: r.height * CGFloat(height)
+            ))
+        }
+        // Verify vertical stripe columns stay close to bgOnly (max RGB error < 0.12)
+        var maxStripeError = 0.0
+        for sx in stride(from: 38, to: 480, by: 72) {
+            for sy in stride(from: 46, to: 90, by: 4) {
+                let ref = try Self.rgba(bgOnly, x: sx, y: sy)
+                let out = try Self.rgba(rendered, x: sx, y: sy)
+                let err = max(
+                    abs(Int(ref.0) - Int(out.0)),
+                    max(abs(Int(ref.1) - Int(out.1)), abs(Int(ref.2) - Int(out.2)))
+                )
+                let normErr = Double(err) / 255.0
+                if normErr > maxStripeError { maxStripeError = normErr }
+            }
+        }
+        #expect(maxStripeError < 0.12, "Expected vertical stripes preserved under inpainting, max err=\(maxStripeError)")
+
+        // Verify white text strokes were erased (average diff vs bgOnly much smaller than full vs bgOnly)
+        var fullWhiteDiff = 0
+        var outWhiteDiff = 0
+        for sy in 48..<88 {
+            for sx in 32..<460 {
+                let ref = try Self.rgba(bgOnly, x: sx, y: sy)
+                let orig = try Self.rgba(full, x: sx, y: sy)
+                let out = try Self.rgba(rendered, x: sx, y: sy)
+                fullWhiteDiff += abs(Int(orig.0) - Int(ref.0)) + abs(Int(orig.1) - Int(ref.1)) + abs(Int(orig.2) - Int(ref.2))
+                outWhiteDiff += abs(Int(out.0) - Int(ref.0)) + abs(Int(out.1) - Int(ref.1)) + abs(Int(out.2) - Int(ref.2))
+            }
+        }
+        #expect(outWhiteDiff * 4 < fullWhiteDiff, "Expected inpainting to remove >75% of text error vs clean backdrop, got \(outWhiteDiff) vs \(fullWhiteDiff)")
+    }
 }
