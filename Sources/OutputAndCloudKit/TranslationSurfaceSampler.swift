@@ -255,10 +255,40 @@ extension TranslationOverlayRenderer {
 
         let ys = (0...8).map { max(0, min(height - 1, minY + spanY * $0 / 8)) }
         let xs = (0...8).map { max(0, min(width - 1, minX + spanX * $0 / 8)) }
-        let lS = ys.compactMap { alpha(leftX, $0) >= 0.92 ? pixel(leftX, $0) : nil }
-        let rS = ys.compactMap { alpha(rightX, $0) >= 0.92 ? pixel(rightX, $0) : nil }
-        let tS = xs.compactMap { alpha($0, topY) >= 0.92 ? pixel($0, topY) : nil }
-        let bS = xs.compactMap { alpha($0, botY) >= 0.92 ? pixel($0, botY) : nil }
+        let lS: [(Double, Double, Double)]
+        let rS: [(Double, Double, Double)]
+        let tS: [(Double, Double, Double)]
+        let bS: [(Double, Double, Double)]
+        if FeatureFlags.shared.isEnabled(.translationSceneV2) {
+            var siblingPxRects: [(x0: Int, x1: Int, y0: Int, y1: Int)] = []
+            siblingPxRects.reserveCapacity(max(0, allRects.count - 1))
+            for (j, sib) in allRects.enumerated() where j != index {
+                siblingPxRects.append((
+                    Int((sib.minX * w).rounded(.down)) - 2,
+                    Int((sib.maxX * w).rounded(.up)) + 2,
+                    Int((sib.minY * h).rounded(.down)) - 2,
+                    Int((sib.maxY * h).rounded(.up)) + 2
+                ))
+            }
+            func isBorderSampleValid(_ px: Int, _ py: Int) -> Bool {
+                if alpha(px, py) < 0.92 { return false }
+                for r in siblingPxRects {
+                    if px >= r.x0 && px <= r.x1 && py >= r.y0 && py <= r.y1 {
+                        return false
+                    }
+                }
+                return true
+            }
+            lS = ys.compactMap { isBorderSampleValid(leftX, $0) ? pixel(leftX, $0) : nil }
+            rS = ys.compactMap { isBorderSampleValid(rightX, $0) ? pixel(rightX, $0) : nil }
+            tS = xs.compactMap { isBorderSampleValid($0, topY) ? pixel($0, topY) : nil }
+            bS = xs.compactMap { isBorderSampleValid($0, botY) ? pixel($0, botY) : nil }
+        } else {
+            lS = ys.compactMap { alpha(leftX, $0) >= 0.92 ? pixel(leftX, $0) : nil }
+            rS = ys.compactMap { alpha(rightX, $0) >= 0.92 ? pixel(rightX, $0) : nil }
+            tS = xs.compactMap { alpha($0, topY) >= 0.92 ? pixel($0, topY) : nil }
+            bS = xs.compactMap { alpha($0, botY) >= 0.92 ? pixel($0, botY) : nil }
+        }
         let allSamples = lS + rS + tS + bS
         let all = modeColor(trimmed(allSamples)) ?? (1.0, 1.0, 1.0)
         let left = modeColor(trimmed(lS)) ?? all
@@ -378,6 +408,9 @@ extension TranslationOverlayRenderer {
             }
         }
 
+        var finalStart = start
+        var finalEnd = end
+        var finalIsDark = isDark
         var finalFg = fgMedian
         var finalIsComplex = isComplex
         var finalTightRect = tightInkRectNorm
@@ -425,6 +458,11 @@ extension TranslationOverlayRenderer {
                 finalIsComplex = true
             } else if decomp.isCleanUniformSurface {
                 finalIsComplex = false
+                if let cleanBg = decomp.cleanSurfaceRGB, max(hDiff, vDiff) <= 0.36 {
+                    finalStart = cleanBg
+                    finalEnd = cleanBg
+                    finalIsDark = !PixelColorSampler.prefersDarkForeground(red: cleanBg.r, green: cleanBg.g, blue: cleanBg.b)
+                }
             }
         }
 
@@ -471,9 +509,9 @@ extension TranslationOverlayRenderer {
         }
 
         return BlockSurfaceProfile(
-            startR: start.r, startG: start.g, startB: start.b,
-            endR: end.r, endG: end.g, endB: end.b,
-            isHorizontal: horiz, isDark: isDark, isComplex: finalIsComplex,
+            startR: finalStart.r, startG: finalStart.g, startB: finalStart.b,
+            endR: finalEnd.r, endG: finalEnd.g, endB: finalEnd.b,
+            isHorizontal: horiz, isDark: finalIsDark, isComplex: finalIsComplex,
             fgR: finalFg?.r, fgG: finalFg?.g, fgB: finalFg?.b,
             isBoldSource: isBoldSource,
             freeLeftNormalized: freeLeftNorm,

@@ -560,7 +560,7 @@ public enum TranslationOverlayRenderer {
                 x: item.isHorizontalGradient ? item.cardRect.maxX : item.cardRect.midX,
                 y: item.isHorizontalGradient ? item.cardRect.midY : item.cardRect.minY
             )
-            context.drawLinearGradient(gradient, start: start, end: end, options: [])
+            context.drawLinearGradient(gradient, start: start, end: end, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
             context.restoreGState()
             return
         }

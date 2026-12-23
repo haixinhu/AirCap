@@ -11,6 +11,7 @@ struct BlockSceneDecomposition: Sendable {
     let measuredContainerMaxX: Double?
     let isCleanUniformSurface: Bool
     let hasComplexBackdrop: Bool
+    let cleanSurfaceRGB: (r: Double, g: Double, b: Double)?
 }
 
 enum TranslationSceneDecomposer {
@@ -58,7 +59,8 @@ enum TranslationSceneDecomposer {
                 measuredContainerMinX: nil,
                 measuredContainerMaxX: nil,
                 isCleanUniformSurface: false,
-                hasComplexBackdrop: false
+                hasComplexBackdrop: false,
+                cleanSurfaceRGB: nil
             )
         }
 
@@ -216,8 +218,8 @@ enum TranslationSceneDecomposer {
         }
         let hasPassingVerticalStripes = validPairedCols >= 8
             && stripeCols >= 2
-            && stripeTransitions >= 2
             && Double(stripeCols) / Double(validPairedCols) < 0.75
+            && (stripeTransitions >= 4 || (stripeTransitions >= 2 && stripeCols >= 3 && matchingModeFraction < 0.85))
 
         // Detector B: Non-linear / multi-stop RGB gradient or bokeh border variation.
         func nonLinearResidualFraction(_ strip: [(x: Int, c: (Double, Double, Double))]) -> Double {
@@ -234,7 +236,7 @@ enum TranslationSceneDecomposer {
         let topNonLin = nonLinearResidualFraction(topStrip)
         let botNonLin = nonLinearResidualFraction(botStrip)
         let hasNonLinearBorderVariation = (topNonLin >= 0.16 && botNonLin >= 0.16)
-            || (max(topNonLin, botNonLin) >= 0.24 && matchingModeFraction < 0.72)
+            || (max(topNonLin, botNonLin) >= 0.24 && cleanSidesCount < 2 && matchingModeFraction < 0.70)
 
         let hasComplexBackdrop = hasPassingVerticalStripes || hasNonLinearBorderVariation
         let isCleanUniformSurface = !hasComplexBackdrop
@@ -281,7 +283,8 @@ enum TranslationSceneDecomposer {
                 measuredContainerMinX: nil,
                 measuredContainerMaxX: nil,
                 isCleanUniformSurface: isCleanUniformSurface,
-                hasComplexBackdrop: hasComplexBackdrop
+                hasComplexBackdrop: hasComplexBackdrop,
+                cleanSurfaceRGB: isCleanUniformSurface ? denseModeBg : nil
             )
         }
 
@@ -633,7 +636,8 @@ enum TranslationSceneDecomposer {
             measuredContainerMinX: containerMinX,
             measuredContainerMaxX: containerMaxX,
             isCleanUniformSurface: isCleanUniformSurface,
-            hasComplexBackdrop: hasComplexBackdrop
+            hasComplexBackdrop: hasComplexBackdrop,
+            cleanSurfaceRGB: isCleanUniformSurface ? denseModeBg : nil
         )
     }
 }
