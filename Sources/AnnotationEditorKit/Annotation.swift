@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import Security
 
 public struct RGBAColor: Sendable, Equatable {
     public var red, green, blue, alpha: Double
@@ -31,6 +32,24 @@ public enum FreehandStrokeStyle: String, Sendable, Equatable {
 public enum ArrowStyle: String, Sendable, Equatable, CaseIterable {
     case openChevron
     case tapered
+}
+
+public enum BlurStyle: String, Sendable, Equatable, CaseIterable {
+    case solidMask
+    case syntheticMosaic
+    case aestheticBlur
+
+    public var isZeroLeak: Bool {
+        self != .aestheticBlur
+    }
+
+    public var displayName: String {
+        switch self {
+        case .solidMask: "安全遮盖"
+        case .syntheticMosaic: "安全马赛克"
+        case .aestheticBlur: "柔光模糊（非安全）"
+        }
+    }
 }
 
 public enum AnnotationRenderLayer: Int, Sendable, Equatable, Comparable, CaseIterable {
@@ -160,6 +179,18 @@ public struct Annotation: Identifiable, Sendable, Equatable {
     public var freehandStyle: FreehandStrokeStyle
     public var arrowStyle: ArrowStyle
     public var highlightRects: [CGRect]
+    public var blurStyle: BlurStyle
+    public var redactionNonce: UInt64
+
+    public static func generateRedactionNonce() -> UInt64 {
+        var value: UInt64 = 0
+        let status = SecRandomCopyBytes(kSecRandomDefault, MemoryLayout<UInt64>.size, &value)
+        if status != errSecSuccess {
+            var rng = SystemRandomNumberGenerator()
+            value = rng.next()
+        }
+        return value == 0 ? 1 : value
+    }
 
     /// Semantic Z-ordering layer (single source of truth for rendering & hit-testing):
     /// - 0 (`.blur`): Pixel redaction
@@ -195,7 +226,9 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         controlPoint: CGPoint? = nil, extraStrokes: [[CGPoint]] = [],
         freehandStyle: FreehandStrokeStyle = .smooth,
         arrowStyle: ArrowStyle = .openChevron,
-        highlightRects: [CGRect] = []
+        highlightRects: [CGRect] = [],
+        blurStyle: BlurStyle = .aestheticBlur,
+        redactionNonce: UInt64? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -218,6 +251,8 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         self.freehandStyle = freehandStyle
         self.arrowStyle = arrowStyle
         self.highlightRects = highlightRects
+        self.blurStyle = blurStyle
+        self.redactionNonce = redactionNonce ?? (kind == .blur ? Self.generateRedactionNonce() : 0)
     }
 
     public var bounds: CGRect {
@@ -347,7 +382,9 @@ public struct Annotation: Identifiable, Sendable, Equatable {
             extraStrokes: extraStrokes,
             freehandStyle: freehandStyle,
             arrowStyle: arrowStyle,
-            highlightRects: highlightRects
+            highlightRects: highlightRects,
+            blurStyle: blurStyle,
+            redactionNonce: kind == .blur ? Self.generateRedactionNonce() : redactionNonce
         )
     }
 

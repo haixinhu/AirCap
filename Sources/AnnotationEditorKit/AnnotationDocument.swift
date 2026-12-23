@@ -293,8 +293,13 @@ public struct AnnotationDocument: Sendable {
                             blurIntensity: ann.blurIntensity,
                             magnification: ann.magnification,
                             effectShape: ann.effectShape,
+                            isFilled: ann.isFilled,
                             textBackground: ann.textBackground,
-                            freehandStyle: ann.freehandStyle
+                            freehandStyle: ann.freehandStyle,
+                            arrowStyle: ann.arrowStyle,
+                            highlightRects: ann.highlightRects,
+                            blurStyle: ann.blurStyle,
+                            redactionNonce: ann.redactionNonce
                         )
                     }
                 } else {

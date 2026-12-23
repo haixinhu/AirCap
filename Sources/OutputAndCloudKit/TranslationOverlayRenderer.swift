@@ -422,9 +422,26 @@ public enum TranslationOverlayRenderer {
     }
 
     private static func prepareSurfacePatches(image: CGImage, blocks: [TranslatedTextBlock], scale: CGFloat) {
+        let useInpainting = FeatureFlags.shared.isEnabled(.translationPatchInpainting)
         for block in blocks where block.isComplexBackground {
             _ = cacheSurfacePatch(for: block.id) {
-                makeSurfacePatch(
+                if useInpainting {
+                    let fgRGB: (Double, Double, Double)? = if let fr = block.foregroundRed, let fg = block.foregroundGreen, let fb = block.foregroundBlue {
+                        (fr, fg, fb)
+                    } else {
+                        nil
+                    }
+                    return TranslationInpainter.makeInpaintedSurfacePatch(
+                        image: image,
+                        normalizedRect: block.normalizedRect,
+                        tightRect: block.tightInkRectNormalized,
+                        protectedBoxes: block.protectedBoxesNormalized,
+                        bgRGB: (block.backgroundRed, block.backgroundGreen, block.backgroundBlue),
+                        fgRGB: fgRGB,
+                        scale: scale
+                    )
+                }
+                return makeSurfacePatch(
                     image: image, normalizedRect: block.normalizedRect, tightRect: block.tightInkRectNormalized,
                     red: block.backgroundRed, green: block.backgroundGreen, blue: block.backgroundBlue, scale: scale
                 )
@@ -476,6 +493,18 @@ public enum TranslationOverlayRenderer {
     }
 
     private static func eraseBlockSurface(_ item: RenderedTranslationBlock, in imageRect: CGRect, context: CGContext) {
+        let useInpainting = FeatureFlags.shared.isEnabled(.translationPatchInpainting)
+        if useInpainting && item.block.isComplexBackground {
+            if let patch = patchCache.value(forKey: item.block.id) {
+                let rect = patch.normalizedRect
+                context.draw(patch.image, in: CGRect(
+                    x: imageRect.minX + rect.minX * imageRect.width,
+                    y: imageRect.minY + (1 - rect.maxY) * imageRect.height,
+                    width: rect.width * imageRect.width, height: rect.height * imageRect.height
+                ))
+            }
+            return
+        }
         if item.isFrosted, let patch = patchCache.value(forKey: item.block.id) {
             let rect = patch.normalizedRect
             context.draw(patch.image, in: CGRect(
@@ -485,6 +514,28 @@ public enum TranslationOverlayRenderer {
             ))
             return
         }
+        let hasProtected = useInpainting && !item.block.protectedBoxesNormalized.isEmpty
+        if hasProtected {
+            context.saveGState()
+            let clipPath = CGMutablePath()
+            clipPath.addRect(imageRect)
+            for pNorm in item.block.protectedBoxesNormalized {
+                let pApp = CGRect(
+                    x: imageRect.minX + pNorm.minX * imageRect.width,
+                    y: imageRect.minY + (1 - pNorm.maxY) * imageRect.height,
+                    width: pNorm.width * imageRect.width,
+                    height: pNorm.height * imageRect.height
+                )
+                clipPath.addRect(pApp)
+            }
+            context.addPath(clipPath)
+            context.clip(using: .evenOdd)
+        }
+        defer {
+            if hasProtected { context.restoreGState() }
+        }
+
+        let eraseOnlyTightLines = useInpainting && !item.lineAppRects.isEmpty
         let radius = min(item.isFrosted ? 6.0 : 3.0, min(item.cardRect.width, item.cardRect.height) * 0.35)
         let path = CGPath(roundedRect: item.cardRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
         if !item.isFrosted && item.startColor != item.endColor,
@@ -497,7 +548,9 @@ public enum TranslationOverlayRenderer {
             for lineRect in item.lineAppRects {
                 context.addPath(CGPath(roundedRect: lineRect, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil))
             }
-            context.addPath(path)
+            if !eraseOnlyTightLines {
+                context.addPath(path)
+            }
             context.clip()
             let start = CGPoint(
                 x: item.isHorizontalGradient ? item.cardRect.minX : item.cardRect.midX,
@@ -507,7 +560,7 @@ public enum TranslationOverlayRenderer {
                 x: item.isHorizontalGradient ? item.cardRect.maxX : item.cardRect.midX,
                 y: item.isHorizontalGradient ? item.cardRect.midY : item.cardRect.minY
             )
-            context.drawLinearGradient(gradient, start: start, end: end, options: [])
+            context.drawLinearGradient(gradient, start: start, end: end, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
             context.restoreGState()
             return
         }
@@ -516,8 +569,10 @@ public enum TranslationOverlayRenderer {
             context.addPath(CGPath(roundedRect: lineRect, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil))
             context.fillPath()
         }
-        context.addPath(path)
-        context.fillPath()
+        if !eraseOnlyTightLines {
+            context.addPath(path)
+            context.fillPath()
+        }
     }
 
     private static func drawBlockForeground(_ item: RenderedTranslationBlock, hovered: Bool, context: CGContext) {
@@ -550,8 +605,22 @@ public enum TranslationOverlayRenderer {
         )
         let textPath = CGPath(rect: item.textRect, transform: nil)
         let frame = CTFramesetterCreateFrame(setter, CFRange(location: 0, length: 0), textPath, nil)
-        context.textMatrix = .identity
-        CTFrameDraw(frame, context)
+        let applyInpaintHalo = FeatureFlags.shared.isEnabled(.translationPatchInpainting) && item.block.isComplexBackground
+        if applyInpaintHalo {
+            let textComps = item.textColor.cgColor.components ?? []
+            let textLum = textComps.count >= 3 ? (0.2126 * textComps[0] + 0.7152 * textComps[1] + 0.0722 * textComps[2]) : 0.9
+            let haloColor = textLum >= 0.5
+                ? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.58)
+                : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.58)
+            context.saveGState()
+            context.setShadow(offset: CGSize(width: 0, height: -1), blur: 3.5, color: haloColor)
+            context.textMatrix = .identity
+            CTFrameDraw(frame, context)
+            context.restoreGState()
+        } else {
+            context.textMatrix = .identity
+            CTFrameDraw(frame, context)
+        }
     }
 
     public static func hitTestRendered(at viewPoint: NSPoint, blocks: [TranslatedTextBlock], in imageRect: NSRect) -> RenderedTranslationBlock? {
@@ -595,7 +664,12 @@ public enum TranslationOverlayRenderer {
             foregroundRed: profile.fgR, foregroundGreen: profile.fgG, foregroundBlue: profile.fgB,
             isBoldSource: profile.isBoldSource, role: source.role, sourceAlignment: profile.sourceAlignment,
             tightInkRectNormalized: profile.tightInkRectNormalized, isDisplayP3: profile.isDisplayP3,
-            isPendingTranslation: pending
+            isPendingTranslation: pending,
+            protectedBoxesNormalized: profile.protectedBoxesNormalized,
+            measuredContainerMinX: profile.measuredContainerMinX,
+            measuredContainerMaxX: profile.measuredContainerMaxX,
+            isCleanUniformSurface: profile.isCleanUniformSurface,
+            strokeInkConfidence: profile.strokeInkConfidence
         )
     }
 
@@ -604,10 +678,27 @@ public enum TranslationOverlayRenderer {
         sources: [OCRTextBlock],
         profiles: [BlockSurfaceProfile]
     ) {
+        let useInpainting = FeatureFlags.shared.isEnabled(.translationPatchInpainting)
         for index in sources.indices where profiles[index].isComplex {
             let source = sources[index], profile = profiles[index]
             _ = cacheSurfacePatch(for: source.id) {
-                makeSurfacePatch(
+                if useInpainting {
+                    let fgRGB: (Double, Double, Double)? = if let fr = profile.fgR, let fg = profile.fgG, let fb = profile.fgB {
+                        (fr, fg, fb)
+                    } else {
+                        nil
+                    }
+                    return TranslationInpainter.makeInpaintedSurfacePatch(
+                        image: image,
+                        normalizedRect: source.normalizedRect,
+                        tightRect: profile.tightInkRectNormalized,
+                        protectedBoxes: profile.protectedBoxesNormalized,
+                        bgRGB: (profile.startR, profile.startG, profile.startB),
+                        fgRGB: fgRGB,
+                        scale: 2.0
+                    )
+                }
+                return makeSurfacePatch(
                     image: image, normalizedRect: source.normalizedRect, tightRect: profile.tightInkRectNormalized,
                     red: profile.startR, green: profile.startG, blue: profile.startB, scale: 2.0
                 )
@@ -619,6 +710,9 @@ public enum TranslationOverlayRenderer {
         image: CGImage,
         direction: TranslationDirection
     ) async throws -> ImageTranslationPipelineOutput {
+        if FeatureFlags.shared.isEnabled(.translationUnifiedStreaming) {
+            return try await translateImageBlocksStreaming(image: image, direction: direction, onProgress: { _ in })
+        }
         let ocr = try await OCRService.recognize(image: image)
         try Task.checkCancellation()
         let rawBlocks = ocr.blocks.isEmpty
@@ -699,25 +793,56 @@ public enum TranslationOverlayRenderer {
         }
 
         let gate = StreamingSnapshotGate(onProgress: onProgress)
-        async let translationTask = TranslationService.translateBlocksStreaming(
-            ocrBlocks.map(\.sourceText), direction: direction,
-            onProgress: { texts, completed in await gate.update(texts: texts, completed: completed) }
-        )
-        async let profilesTask = sampleBlockSurfaceProfiles(image: image, rects: ocrBlocks.map(\.normalizedRect))
-        let profiles = await profilesTask
-        try Task.checkCancellation()
-        prepareComplexSurfacePatches(image: image, sources: ocrBlocks, profiles: profiles)
-        await gate.activate { texts, completed in
-            ocrBlocks.indices.map { index in
-                makeTranslatedBlock(
-                    source: ocrBlocks[index],
-                    translated: completed.contains(index) ? texts[index] : ocrBlocks[index].sourceText,
-                    profile: profiles[index],
-                    pending: !completed.contains(index)
-                )
-            }
+        enum PipelineBranch: Sendable {
+            case batch(TranslationBatchResult)
+            case profiles([BlockSurfaceProfile])
         }
-        let batch = try await translationTask
+        let sourceTexts = ocrBlocks.map(\.sourceText)
+        let sourceRects = ocrBlocks.map(\.normalizedRect)
+        let (batch, profiles): (TranslationBatchResult, [BlockSurfaceProfile]?) = try await withThrowingTaskGroup(of: PipelineBranch.self) { group in
+            group.addTask {
+                let res = try await TranslationService.translateBlocksStreaming(
+                    sourceTexts, direction: direction,
+                    onProgress: { texts, completed in await gate.update(texts: texts, completed: completed) }
+                )
+                return .batch(res)
+            }
+            group.addTask {
+                let sampled = await sampleBlockSurfaceProfiles(image: image, rects: sourceRects)
+                return .profiles(sampled)
+            }
+            var resolvedBatch: TranslationBatchResult?
+            var resolvedProfiles: [BlockSurfaceProfile]?
+            for try await branch in group {
+                switch branch {
+                case .batch(let b):
+                    if b.requiresDownload {
+                        group.cancelAll()
+                        return (b, nil)
+                    }
+                    resolvedBatch = b
+                case .profiles(let p):
+                    resolvedProfiles = p
+                    if resolvedBatch == nil {
+                        prepareComplexSurfacePatches(image: image, sources: ocrBlocks, profiles: p)
+                        await gate.activate { texts, completed in
+                            ocrBlocks.indices.map { index in
+                                makeTranslatedBlock(
+                                    source: ocrBlocks[index],
+                                    translated: completed.contains(index) ? texts[index] : ocrBlocks[index].sourceText,
+                                    profile: p[index],
+                                    pending: !completed.contains(index)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            guard let finalBatch = resolvedBatch else {
+                throw CancellationError()
+            }
+            return (finalBatch, resolvedProfiles)
+        }
         try Task.checkCancellation()
         if batch.requiresDownload {
             return ImageTranslationPipelineOutput(
@@ -725,8 +850,10 @@ public enum TranslationOverlayRenderer {
                 downloadStatus: batch.status, sourceLanguage: batch.sourceLanguage, targetLanguage: batch.targetLanguage
             )
         }
+        let finalProfiles = profiles ?? Array(repeating: .defaultLight, count: ocrBlocks.count)
+        prepareComplexSurfacePatches(image: image, sources: ocrBlocks, profiles: finalProfiles)
         let built = ocrBlocks.indices.map {
-            makeTranslatedBlock(source: ocrBlocks[$0], translated: batch.translatedTexts[$0], profile: profiles[$0])
+            makeTranslatedBlock(source: ocrBlocks[$0], translated: batch.translatedTexts[$0], profile: finalProfiles[$0])
         }
         return ImageTranslationPipelineOutput(
             blocks: built, recognizedText: recognizedText,

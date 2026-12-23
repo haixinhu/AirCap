@@ -45,6 +45,11 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Hashable {
     public let sourceAlignment: TranslationTextAlignment
     public let tightInkRectNormalized: CGRect?
     public let isPendingTranslation: Bool
+    public let protectedBoxesNormalized: [CGRect]
+    public let measuredContainerMinX: Double?
+    public let measuredContainerMaxX: Double?
+    public let isCleanUniformSurface: Bool
+    public let strokeInkConfidence: Double
 
     public init(
         id: UUID = UUID(), sourceText: String, translatedText: String, normalizedRect: CGRect, lineCount: Int,
@@ -62,7 +67,12 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Hashable {
         sourceAlignment: TranslationTextAlignment = .left,
         tightInkRectNormalized: CGRect? = nil,
         isDisplayP3: Bool = false,
-        isPendingTranslation: Bool = false
+        isPendingTranslation: Bool = false,
+        protectedBoxesNormalized: [CGRect] = [],
+        measuredContainerMinX: Double? = nil,
+        measuredContainerMaxX: Double? = nil,
+        isCleanUniformSurface: Bool = false,
+        strokeInkConfidence: Double = 0.0
     ) {
         self.id = id
         self.sourceText = sourceText
@@ -95,6 +105,11 @@ public struct TranslatedTextBlock: Identifiable, Sendable, Hashable {
         self.sourceAlignment = sourceAlignment
         self.tightInkRectNormalized = tightInkRectNormalized
         self.isPendingTranslation = isPendingTranslation
+        self.protectedBoxesNormalized = protectedBoxesNormalized
+        self.measuredContainerMinX = measuredContainerMinX
+        self.measuredContainerMaxX = measuredContainerMaxX
+        self.isCleanUniformSurface = isCleanUniformSurface
+        self.strokeInkConfidence = strokeInkConfidence
     }
 }
 
@@ -153,9 +168,16 @@ extension TranslationOverlayRenderer {
         if isStreaming, let frozen = streamingLayoutCache.value(forKey: streamingKey), frozen.count == blocks.count {
             return blocks.indices.map { frozen[$0].replacingBlock(blocks[$0]) }
         }
-        let startGen = layoutCache.generation
+        let activeLayoutCache: LRUCache<LayoutCacheKey, [RenderedTranslationBlock]>
+        if FeatureFlags.shared.isEnabled(.sessionScopedCaches),
+           let ctx = CaptureSessionContext.current {
+            activeLayoutCache = ctx.cache(namespace: "translation.layout", capacity: 16)
+        } else {
+            activeLayoutCache = layoutCache
+        }
+        let startGen = activeLayoutCache.generation
         let key = LayoutCacheKey(imageRect: imageRect, blocks: blocks)
-        if let hit = layoutCache.value(forKey: key) { return hit }
+        if let hit = activeLayoutCache.value(forKey: key) { return hit }
 
         let baseRects = blocks.map { block -> NSRect in
             let nr = block.normalizedRect
@@ -248,11 +270,100 @@ extension TranslationOverlayRenderer {
         if finalItems.count > 1 {
             finalItems = resolveCrossBlockCollisions(finalItems, in: imageRect)
         }
-        _ = layoutCache.insert(finalItems, forKey: key, ifGeneration: startGen)
+        if FeatureFlags.shared.isEnabled(.translationSceneV2), finalItems.count > 1 {
+            finalItems = harmonizeCrossColumnSiblings(
+                finalItems,
+                naturalLineHeights: naturalLineHeights,
+                blocks: blocks
+            )
+        }
+        _ = activeLayoutCache.insert(finalItems, forKey: key, ifGeneration: startGen)
         if isStreaming {
             _ = streamingLayoutCache.insert(finalItems, forKey: streamingKey, ifGeneration: streamingStartGen)
         }
         return finalItems
+    }
+
+    private static func harmonizeCrossColumnSiblings(
+        _ items: [RenderedTranslationBlock],
+        naturalLineHeights: [CGFloat],
+        blocks: [TranslatedTextBlock]
+    ) -> [RenderedTranslationBlock] {
+        var result = items
+        let blockEmByID = Dictionary(uniqueKeysWithValues: blocks.indices.map { (blocks[$0].id, naturalLineHeights[$0]) })
+        func bgLuminance(_ b: TranslatedTextBlock) -> Double {
+            let r = (b.backgroundRed + b.gradientEndRed) * 0.5
+            let g = (b.backgroundGreen + b.gradientEndGreen) * 0.5
+            let bl = (b.backgroundBlue + b.gradientEndBlue) * 0.5
+            return PixelColorSampler.relativeLuminance(red: r, green: g, blue: bl)
+        }
+
+        let eligible = result.indices.filter { idx in
+            let b = result[idx].block
+            return b.lineCount == 1 && b.role != .heading && !b.isPendingTranslation
+        }
+        var visited = Set<Int>()
+        for seedIdx in eligible where !visited.contains(seedIdx) {
+            let seedBlock = result[seedIdx].block
+            let seedEm = blockEmByID[seedBlock.id] ?? result[seedIdx].font.pointSize
+            let seedLum = bgLuminance(seedBlock)
+            var group: [Int] = [seedIdx]
+            visited.insert(seedIdx)
+            for candIdx in eligible where !visited.contains(candIdx) {
+                let cb = result[candIdx].block
+                guard cb.role == seedBlock.role else { continue }
+                let cEm = blockEmByID[cb.id] ?? result[candIdx].font.pointSize
+                let lo = min(seedEm, cEm), hi = max(seedEm, cEm)
+                guard lo > 0 && hi / lo <= 1.18 else { continue }
+                guard abs(bgLuminance(cb) - seedLum) <= 0.14 else { continue }
+                group.append(candIdx)
+                visited.insert(candIdx)
+            }
+            guard group.count >= 2 else { continue }
+            let sizes = group.map { result[$0].font.pointSize }.sorted()
+            guard let loSize = sizes.first, let hiSize = sizes.last, hiSize - loSize > 0.25 else { continue }
+            let targetSize: CGFloat
+            if hiSize - loSize <= 6.0 && loSize >= 10.0 {
+                targetSize = loSize
+            } else {
+                targetSize = sizes[sizes.count / 2]
+            }
+            for idx in group {
+                let item = result[idx]
+                guard abs(item.font.pointSize - targetSize) > 0.25 else { continue }
+                let weight: NSFont.Weight = NSFontManager.shared.weight(of: item.font) >= 7 ? .semibold : .regular
+                let candidateFont = NSFont.systemFont(ofSize: targetSize, weight: weight)
+                let check = measureAndCheckFit(
+                    item.block.translatedText,
+                    font: candidateFont,
+                    maxWidth: item.textRect.width,
+                    maxHeight: item.textRect.height,
+                    kern: item.kern,
+                    alignment: item.alignment,
+                    lineSpacingFactor: item.lineSpacingFactor
+                )
+                if check.fits || targetSize < item.font.pointSize {
+                    result[idx] = buildRenderedBlock(
+                        block: item.block,
+                        imageRect: nil,
+                        existingLineRects: item.lineAppRects,
+                        cardRect: item.cardRect,
+                        font: check.fits ? candidateFont : item.font,
+                        isExpanded: item.isExpanded,
+                        isFrosted: item.isFrosted,
+                        isTightlyFitted: item.isTightlyFitted,
+                        alignment: item.alignment,
+                        kern: item.kern,
+                        lineSpacingFactor: item.lineSpacingFactor,
+                        needsTailTruncation: check.fits ? false : item.needsTailTruncation,
+                        startColor: item.startColor,
+                        endColor: item.endColor,
+                        textColor: item.textColor
+                    )
+                }
+            }
+        }
+        return result
     }
 
     private static func packColumnInsideBoundsWithoutOverlap(
@@ -647,7 +758,10 @@ extension TranslationOverlayRenderer {
         let edgePad = min(2.0, imageRect.width * 0.1)
         var minX = max(imageRect.minX + edgePad, imageRect.minX + CGFloat(max(block.columnNormalizedMinX, block.freeLeftNormalized)) * imageRect.width)
         var maxX = min(imageRect.maxX - edgePad, imageRect.minX + CGFloat(min(block.columnNormalizedMaxX, block.freeRightNormalized)) * imageRect.width)
-        if block.columnNormalizedMaxX < 0.99 {
+        let sceneV2 = FeatureFlags.shared.isEnabled(.translationSceneV2)
+        if sceneV2, let cMaxX = block.measuredContainerMaxX {
+            maxX = max(maxX, min(imageRect.maxX - edgePad, imageRect.minX + CGFloat(cMaxX) * imageRect.width))
+        } else if block.columnNormalizedMaxX < 0.99 {
             maxX = min(maxX, imageRect.minX + CGFloat(block.columnNormalizedMaxX) * imageRect.width + 6.0)
         } else if !block.hasMeasuredFreeSpace && block.role != .heading && baseRect.width >= imageRect.width * 0.42 {
             maxX = min(maxX, baseRect.maxX + 36.0)
@@ -662,8 +776,35 @@ extension TranslationOverlayRenderer {
                 }
             }
         }
-        minX = min(minX, baseRect.minX)
-        maxX = max(maxX, min(imageRect.maxX - edgePad, baseRect.maxX + 2.0))
+        if sceneV2, !block.protectedBoxesNormalized.isEmpty {
+            let textAnchor = block.tightInkRectNormalized.map { tr in
+                NSRect(
+                    x: imageRect.minX + tr.minX * imageRect.width,
+                    y: imageRect.minY + (1.0 - tr.maxY) * imageRect.height,
+                    width: max(4.0, tr.width * imageRect.width),
+                    height: max(4.0, tr.height * imageRect.height)
+                )
+            } ?? baseRect
+            for pNorm in block.protectedBoxesNormalized {
+                let pApp = NSRect(
+                    x: imageRect.minX + pNorm.minX * imageRect.width,
+                    y: imageRect.minY + (1.0 - pNorm.maxY) * imageRect.height,
+                    width: pNorm.width * imageRect.width,
+                    height: pNorm.height * imageRect.height
+                )
+                guard pApp.maxY > textAnchor.minY && pApp.minY < textAnchor.maxY else { continue }
+                if pApp.maxX <= textAnchor.minX + 2 {
+                    minX = max(minX, pApp.maxX + 6.0)
+                } else if pApp.minX >= textAnchor.maxX - 2 {
+                    maxX = min(maxX, pApp.minX - 6.0)
+                }
+            }
+            minX = min(minX, textAnchor.minX)
+            maxX = max(maxX, min(imageRect.maxX - edgePad, textAnchor.maxX + 2.0))
+        } else {
+            minX = min(minX, baseRect.minX)
+            maxX = max(maxX, min(imageRect.maxX - edgePad, baseRect.maxX + 2.0))
+        }
         if maxX <= minX {
             maxX = min(imageRect.maxX - edgePad, minX + max(16.0, baseRect.width))
         }
@@ -687,7 +828,13 @@ extension TranslationOverlayRenderer {
         let defaultInkRGB: (Double, Double, Double) = darkInkChoice ? (0.04, 0.04, 0.05) : (0.99, 0.99, 0.99)
         let startContrast = abs(PixelColorSampler.apcaContrast(text: defaultInkRGB, background: rawStart, isDisplayP3: block.isDisplayP3))
         let endContrast = abs(PixelColorSampler.apcaContrast(text: defaultInkRGB, background: rawEnd, isDisplayP3: block.isDisplayP3))
-        let isFrosted = block.isComplexBackground || min(startContrast, endContrast) < 45.0
+        let sceneV2 = FeatureFlags.shared.isEnabled(.translationSceneV2)
+        let isFrosted: Bool
+        if sceneV2 && block.isCleanUniformSurface && !block.isComplexBackground {
+            isFrosted = false
+        } else {
+            isFrosted = block.isComplexBackground || min(startContrast, endContrast) < 45.0
+        }
         let darkForeground = color(0.114, 0.114, 0.122)
         let lightForeground = color(0.96, 0.96, 0.97)
 
@@ -703,6 +850,14 @@ extension TranslationOverlayRenderer {
         let startC = color(rawStart.0, rawStart.1, rawStart.2)
         let endC = color(rawEnd.0, rawEnd.1, rawEnd.2)
         let fg: NSColor
+        if sceneV2 && block.isCleanUniformSurface,
+           let fr = block.foregroundRed, let fgVal = block.foregroundGreen, let fb = block.foregroundBlue {
+            let srcL = PixelColorSampler.relativeLuminance(red: fr, green: fgVal, blue: fb)
+            let bgChroma = max(midRGB.0, max(midRGB.1, midRGB.2)) - min(midRGB.0, min(midRGB.1, midRGB.2))
+            if srcL >= 0.72 && bgChroma >= 0.35 {
+                return (false, startC, endC, lightForeground)
+            }
+        }
         if let fr = block.foregroundRed, let fgVal = block.foregroundGreen, let fb = block.foregroundBlue {
             let fgRGB = (fr, fgVal, fb)
             let contrast = abs(PixelColorSampler.apcaContrast(text: fgRGB, background: midRGB, isDisplayP3: block.isDisplayP3))

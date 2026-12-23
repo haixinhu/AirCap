@@ -190,6 +190,7 @@ public enum TranslationService {
     @TaskLocal internal static var translationTimeoutOverride: Duration? = nil
     @TaskLocal internal static var enableTerminologyWithTestOverride: Bool = false
     @TaskLocal internal static var streamingTranslatorOverride: (@Sendable ([StreamingTranslationRequest]) -> AsyncThrowingStream<StreamingTranslationEvent, Error>)? = nil
+    @TaskLocal public static var backendOverride: (any TranslationBackend)? = nil
     @TaskLocal private static var translationStrategyOverride: TranslationStrategyOverride? = nil
 
     nonisolated(nonsending) public static func withTranslationStrategyOverride<T: Sendable>(
@@ -221,6 +222,9 @@ public enum TranslationService {
 
     @concurrent
     public static func translateBlocks(_ texts: [String], direction: TranslationDirection = .automatic) async throws -> TranslationBatchResult {
+        if backendOverride != nil || FeatureFlags.shared.isEnabled(.translationUnifiedStreaming) {
+            return try await translateBlocksStreaming(texts, direction: direction, onProgress: { _, _ in })
+        }
         let start = ContinuousClock.now
         let startGeneration = translationCache.generation
         let prepared = try prepareBatch(texts, direction: direction)
@@ -298,8 +302,26 @@ public enum TranslationService {
             return batchResult(prepared: prepared, outputs: outputs, start: start)
         }
 
+        let useUnifiedBackend = backendOverride != nil || FeatureFlags.shared.isEnabled(.translationUnifiedStreaming)
+        let activeBackend: (any TranslationBackend)? = (useUnifiedBackend && testTranslatorOverride == nil && streamingTranslatorOverride == nil)
+            ? (backendOverride ?? AppleTranslationBackend())
+            : nil
+
         let selection: (strategy: TranslationSession.Strategy?, status: LanguageAvailability.Status)?
-        if testTranslatorOverride == nil && streamingTranslatorOverride == nil {
+        if let activeBackend, languageAvailabilityOverride == nil {
+            let timeout = translationTimeoutOverride ?? .seconds(10)
+            let avail = try await withTranslationTimeout(timeout) {
+                try await activeBackend.availability(from: prepared.source, to: prepared.target)
+            }
+            switch avail {
+            case .installed(let preferHighFidelity):
+                selection = (preferHighFidelity ? .highFidelity : nil, .installed)
+            case .supported:
+                return TranslationBatchResult(translatedTexts: [], status: "系统支持该语言对，但语言包尚未安装，请先下载语言包后重试", elapsed: nil, requiresDownload: true, sourceLanguage: prepared.source, targetLanguage: prepared.target)
+            case .unsupported:
+                throw TranslationServiceError.unavailable("系统不支持该语言对")
+            }
+        } else if testTranslatorOverride == nil && streamingTranslatorOverride == nil {
             let resolved = try await resolvedStrategyAndStatus(source: prepared.source, target: prepared.target)
             switch resolved.status {
             case .installed: break
@@ -353,6 +375,27 @@ public enum TranslationService {
                             try Task.checkCancellation()
                             let value = translated.indices.contains(position) ? translated[position] : prepared.requestKeys[offset].text
                             await receive(offset: offset, translated: value)
+                        }
+                    } else if let activeBackend {
+                        let backendRequests = offsets.map { offset in
+                            let req = prepared.requests[offset]
+                            return TranslationBackendRequest(
+                                offset: offset,
+                                plainText: req.plainText,
+                                attributedText: req.attributedText,
+                                clientID: req.clientID
+                            )
+                        }
+                        let preferHF = (translationStrategyOverride?.sessionStrategy ?? selection?.strategy) == .highFidelity
+                        let stream = activeBackend.translateStreaming(
+                            requests: backendRequests,
+                            source: prepared.source,
+                            target: prepared.target,
+                            preferHighFidelity: preferHF
+                        )
+                        for try await event in stream {
+                            try Task.checkCancellation()
+                            await receive(offset: event.offset, translated: event.text)
                         }
                     } else {
                         let session = makeTranslationSession(

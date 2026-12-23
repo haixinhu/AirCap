@@ -6,7 +6,16 @@ struct AirCapVerifyApp: App {
     @MainActor
     init() {
         AirCapAppBootstrap.shared.start { arguments in
-            if arguments.contains("--translation-stage50-probe") {
+            if arguments.contains("--perf-benchmark") {
+                Task { await runPerfBenchmark() }
+                return true
+            } else if arguments.contains("--scrolling-memory-audit") {
+                Task { await runScrollingMemoryAuditCLI() }
+                return true
+            } else if arguments.contains("--build-real-corpus") {
+                Task { await runBuildRealCorpus() }
+                return true
+            } else if arguments.contains("--translation-stage50-probe") {
                 Task { await runStage50VisualProbe() }
                 return true
             } else if arguments.contains("--translation-stage35-calibration") {
