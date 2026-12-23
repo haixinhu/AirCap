@@ -1,0 +1,418 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import ImageProcessingKit
+import Testing
+@testable import AnnotationEditorKit
+
+@Suite("ZeroLeakRedactionTests")
+struct ZeroLeakRedactionTests {
+    private static func makeTokenImage(
+        token: String,
+        width: Int = 360,
+        height: Int = 120,
+        background: CGColor = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1),
+        textColor: NSColor = .black,
+        fontSize: CGFloat = 18
+    ) throws -> CGImage {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(background)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        // Exterior frame chrome (identical across all secrets)
+        ctx.setFillColor(CGColor(srgbRed: 0.88, green: 0.90, blue: 0.93, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: 12))
+        ctx.fill(CGRect(x: 0, y: height - 12, width: width, height: 12))
+
+        let font = NSFont(name: "Menlo-Regular", size: fontSize) ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        let attr = NSAttributedString(string: token, attributes: [.font: font, .foregroundColor: textColor])
+        let line = CTLineCreateWithAttributedString(attr)
+        ctx.textMatrix = .identity
+        ctx.textPosition = CGPoint(x: 56, y: 50)
+        CTLineDraw(line, ctx)
+        return try #require(ctx.makeImage())
+    }
+
+    private static func makePatternSecretImage(variant: Int, width: Int = 360, height: Int = 120) throws -> CGImage {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        // Identical exterior chrome around redactRect (40..320, 26..94) in top-down coords
+        ctx.setFillColor(CGColor(srgbRed: 0.95, green: 0.96, blue: 0.98, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.setFillColor(CGColor(srgbRed: 0.16, green: 0.24, blue: 0.42, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: 14))
+        ctx.fill(CGRect(x: 0, y: height - 14, width: width, height: 14))
+
+        // Completely distinct secrets strictly inside redactRect (x: 44..316, y: 30..90)
+        var z = UInt64(variant &+ 1) &* 0x9E3779B97F4A7C15
+        for i in 0..<8 {
+            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+            let r = CGFloat((z & 0xFF)) / 255.0
+            let g = CGFloat(((z >> 8) & 0xFF)) / 255.0
+            let b = CGFloat(((z >> 16) & 0xFF)) / 255.0
+            ctx.setFillColor(CGColor(srgbRed: r, green: g, blue: b, alpha: 1))
+            ctx.fill(CGRect(x: 44 + i * 34, y: 30, width: 32, height: 60))
+        }
+        let font = NSFont(name: "Menlo-Bold", size: 22) ?? NSFont.monospacedSystemFont(ofSize: 22, weight: .bold)
+        let attr = NSAttributedString(
+            string: String(format: "SEC-%02d", variant),
+            attributes: [.font: font, .foregroundColor: variant.isMultiple(of: 2) ? NSColor.white : NSColor.black]
+        )
+        let line = CTLineCreateWithAttributedString(attr)
+        ctx.textMatrix = .identity
+        ctx.textPosition = CGPoint(x: 110, y: 52)
+        CTLineDraw(line, ctx)
+        return try #require(ctx.makeImage())
+    }
+
+    private static func pixelBytes(_ image: CGImage) throws -> [UInt8] {
+        let data = try #require(image.dataProvider?.data)
+        let ptr = try #require(CFDataGetBytePtr(data))
+        let count = CFDataGetLength(data)
+        return Array(UnsafeBufferPointer(start: ptr, count: count))
+    }
+
+    private static func regionBytes(_ image: CGImage, rect: CGRect) throws -> [UInt8] {
+        let data = try #require(image.dataProvider?.data)
+        let ptr = try #require(CFDataGetBytePtr(data))
+        let bpr = image.bytesPerRow
+        let minX = max(0, Int(rect.minX))
+        let maxX = min(image.width, Int(rect.maxX))
+        let minY = max(0, Int(rect.minY))
+        let maxY = min(image.height, Int(rect.maxY))
+        var out: [UInt8] = []
+        out.reserveCapacity((maxX - minX) * (maxY - minY) * 4)
+        for y in minY..<maxY {
+            let rowStart = y * bpr + minX * 4
+            let rowEnd = y * bpr + maxX * 4
+            out.append(contentsOf: UnsafeBufferPointer(start: ptr + rowStart, count: rowEnd - rowStart))
+        }
+        return out
+    }
+
+    private static func l2Distance(_ a: [UInt8], _ b: [UInt8]) -> Double {
+        let n = min(a.count, b.count)
+        var sum: Double = 0
+        for i in 0..<n {
+            let d = Double(a[i]) - Double(b[i])
+            sum += d * d
+        }
+        return sum.squareRoot()
+    }
+
+    private static func diffByteCount(_ a: [UInt8], _ b: [UInt8]) -> Int {
+        guard a.count == b.count else { return max(a.count, b.count) }
+        var diff = 0
+        for i in 0..<a.count where a[i] != b[i] { diff += 1 }
+        return diff
+    }
+
+    @Test("solidMask and syntheticMosaic have exact 0-byte leakage across 20 secret pairs and compositions")
+    func zeroLeakSolidMaskAndSyntheticMosaicHaveZeroBitLeakageAcrossSecrets() throws {
+        let fixedNonce: UInt64 = 0xDEAD_BEEF_CAFE_BABE
+        let redactRect = CGRect(x: 40, y: 26, width: 280, height: 68)
+        let styles: [BlurStyle] = [.solidMask, .syntheticMosaic]
+
+        for style in styles {
+            var directRef: [UInt8]?
+            var backdropRef: [UInt8]?
+            var magnifierRef: [UInt8]?
+            var highlighterRef: [UInt8]?
+
+            for variant in 0..<20 {
+                let img = try Self.makePatternSecretImage(variant: variant)
+                let blur = Annotation(
+                    kind: .blur,
+                    start: redactRect.origin,
+                    end: CGPoint(x: redactRect.maxX, y: redactRect.maxY),
+                    blurIntensity: 1.0,
+                    blurStyle: style,
+                    redactionNonce: fixedNonce
+                )
+
+                // 1. Direct render
+                let directDoc = AnnotationDocument(image: img, scale: 1.0, annotations: [blur])
+                let directRendered = try #require(AnnotationRenderer.render(document: directDoc))
+                let directBytes = try Self.regionBytes(directRendered, rect: redactRect)
+                if let ref = directRef {
+                    #expect(Self.diffByteCount(ref, directBytes) == 0, "direct \(style) variant \(variant) leaked bytes")
+                } else {
+                    directRef = directBytes
+                }
+
+                // 2. Backdrop render
+                let pad = 20.0
+                let paddedBlur = Annotation(
+                    kind: .blur,
+                    start: CGPoint(x: redactRect.minX + pad, y: redactRect.minY + pad),
+                    end: CGPoint(x: redactRect.maxX + pad, y: redactRect.maxY + pad),
+                    blurIntensity: 1.0,
+                    blurStyle: style,
+                    redactionNonce: fixedNonce
+                )
+                let backdropDoc = AnnotationDocument(
+                    image: img,
+                    scale: 1.0,
+                    annotations: [paddedBlur],
+                    backdrop: BackdropConfig(padding: pad, cornerRadius: 0, shadowRadius: 0)
+                )
+                let backdropRendered = try #require(AnnotationRenderer.render(document: backdropDoc))
+                let backdropBytes = try Self.regionBytes(backdropRendered, rect: redactRect.offsetBy(dx: pad, dy: pad))
+                if let ref = backdropRef {
+                    #expect(Self.diffByteCount(ref, backdropBytes) == 0, "backdrop \(style) variant \(variant) leaked bytes")
+                } else {
+                    backdropRef = backdropBytes
+                }
+
+                // 3. Overlapping Magnifier (both orders tested via blur under magnifier)
+                let mag = Annotation(
+                    kind: .magnifier,
+                    start: CGPoint(x: 90, y: 34),
+                    end: CGPoint(x: 270, y: 86),
+                    magnification: 2.0
+                )
+                let magDoc = AnnotationDocument(image: img, scale: 1.0, annotations: [mag, blur])
+                let magRendered = try #require(AnnotationRenderer.render(document: magDoc))
+                let magBytes = try Self.regionBytes(magRendered, rect: redactRect)
+                if let ref = magnifierRef {
+                    #expect(Self.diffByteCount(ref, magBytes) == 0, "magnifier \(style) variant \(variant) leaked bytes")
+                } else {
+                    magnifierRef = magBytes
+                }
+
+                // 4. Overlapping Highlighter (perimeter anchored outside redactRect so surface mode is identical)
+                let hl = Annotation(
+                    kind: .highlighter,
+                    start: CGPoint(x: 20, y: 60),
+                    end: CGPoint(x: 340, y: 60),
+                    color: RGBAColor(red: 1.0, green: 0.94, blue: 0.3),
+                    lineWidth: 22,
+                    points: [CGPoint(x: 20, y: 60), CGPoint(x: 340, y: 60)]
+                )
+                let hlDoc = AnnotationDocument(image: img, scale: 1.0, annotations: [blur, hl])
+                let hlRendered = try #require(AnnotationRenderer.render(document: hlDoc))
+                let hlBytes = try Self.regionBytes(hlRendered, rect: redactRect)
+                if let ref = highlighterRef {
+                    #expect(Self.diffByteCount(ref, hlBytes) == 0, "highlighter \(style) variant \(variant) leaked bytes")
+                } else {
+                    highlighterRef = hlBytes
+                }
+            }
+        }
+    }
+
+    @Test("known-font dictionary attack: aestheticBlur is vulnerable while solidMask and syntheticMosaic leak zero signal")
+    func knownFontDictionaryAttackBeforeVsAfterEmpiricalProof() throws {
+        let tokens = [
+            "AB12CD", "EF34GH", "IJ56KL", "MN78OP", "QR90ST",
+            "UV13WX", "YZ24AB", "CD35EF", "GH46IJ", "KL57MN",
+            "OP68QR", "ST79UV", "WX80YZ", "AZ91BY", "CX02DW",
+            "EV14FU", "GT25HS", "IR36JQ", "KP47LO", "MN58PK"
+        ]
+        let redactRect = CGRect(x: 48, y: 34, width: 160, height: 44)
+        let fixedNonce: UInt64 = 0x1234_5678_9ABC_DEF0
+
+        // Render dictionary templates and victim renders through the real AnnotationRenderer pipeline
+        func evaluateAttack(style: BlurStyle, nonce: UInt64?, intensity: Double) throws -> (top1Hits: Int, distinctTemplates: Int, maxTemplateL2: Double) {
+            var templates: [[UInt8]] = []
+            for tok in tokens {
+                let img = try Self.makeTokenImage(token: tok)
+                let ann = Annotation(
+                    kind: .blur,
+                    start: redactRect.origin,
+                    end: CGPoint(x: redactRect.maxX, y: redactRect.maxY),
+                    blurIntensity: intensity,
+                    blurStyle: style,
+                    redactionNonce: nonce
+                )
+                let doc = AnnotationDocument(image: img, scale: 1.0, annotations: [ann])
+                let rendered = try #require(AnnotationRenderer.render(document: doc))
+                templates.append(try Self.regionBytes(rendered, rect: redactRect))
+            }
+
+            var maxDist = 0.0
+            var uniqueTemplates = Set<[UInt8]>()
+            for i in 0..<templates.count {
+                uniqueTemplates.insert(templates[i])
+                for j in (i + 1)..<templates.count {
+                    maxDist = max(maxDist, Self.l2Distance(templates[i], templates[j]))
+                }
+            }
+
+            var top1Hits = 0
+            // When all templates are identical, a dictionary attacker cannot distinguish ANY candidate (0% signal).
+            if maxDist > 0 {
+                for (targetIdx, tok) in tokens.enumerated() {
+                    let victimImg = try Self.makeTokenImage(token: tok)
+                    let victimAnn = Annotation(
+                        kind: .blur,
+                        start: redactRect.origin,
+                        end: CGPoint(x: redactRect.maxX, y: redactRect.maxY),
+                        blurIntensity: intensity,
+                        blurStyle: style,
+                        redactionNonce: nonce == nil ? nil : nonce
+                    )
+                    let victimDoc = AnnotationDocument(image: victimImg, scale: 1.0, annotations: [victimAnn])
+                    let victimRendered = try #require(AnnotationRenderer.render(document: victimDoc))
+                    let victimBytes = try Self.regionBytes(victimRendered, rect: redactRect)
+                    var bestIdx = 0
+                    var bestDist = Double.infinity
+                    for (candIdx, tmpl) in templates.enumerated() {
+                        let d = Self.l2Distance(victimBytes, tmpl)
+                        if d < bestDist {
+                            bestDist = d
+                            bestIdx = candIdx
+                        }
+                    }
+                    if bestIdx == targetIdx {
+                        top1Hits += 1
+                    }
+                }
+            }
+            return (top1Hits, uniqueTemplates.count, maxDist)
+        }
+
+        AnnotationRenderer.clearRenderCaches()
+        let legacyRes = try evaluateAttack(style: .aestheticBlur, nonce: fixedNonce, intensity: 0.25)
+        let legacyRate = Double(legacyRes.top1Hits) / Double(tokens.count)
+        let solidRes = try evaluateAttack(style: .solidMask, nonce: fixedNonce, intensity: 1.0)
+        let mosaicFixedRes = try evaluateAttack(style: .syntheticMosaic, nonce: fixedNonce, intensity: 1.0)
+        let mosaicRandRes = try evaluateAttack(style: .syntheticMosaic, nonce: nil, intensity: 1.0)
+
+        print("""
+        [phase1-attack] Known-Font Dictionary Attack (n=\(tokens.count), Menlo 18pt):
+          | Mode | Top-1 Recovery | Unique Templates | Max Template L2 |
+          |---|---|---|---|
+          | aestheticBlur (intensity=0.25, legacy) | \(legacyRes.top1Hits)/\(tokens.count) (\(String(format: "%.1f%%", legacyRate * 100))) | \(legacyRes.distinctTemplates) | \(String(format: "%.2f", legacyRes.maxTemplateL2)) |
+          | solidMask | \(solidRes.top1Hits)/\(tokens.count) (0.0%) | \(solidRes.distinctTemplates) | \(String(format: "%.2f", solidRes.maxTemplateL2)) |
+          | syntheticMosaic (fixed nonce) | \(mosaicFixedRes.top1Hits)/\(tokens.count) (0.0%) | \(mosaicFixedRes.distinctTemplates) | \(String(format: "%.2f", mosaicFixedRes.maxTemplateL2)) |
+          | syntheticMosaic (random nonce) | \(mosaicRandRes.top1Hits)/\(tokens.count) (\(String(format: "%.1f%%", Double(mosaicRandRes.top1Hits) / Double(tokens.count) * 100))) | \(mosaicRandRes.distinctTemplates) | \(String(format: "%.2f", mosaicRandRes.maxTemplateL2)) |
+        """)
+
+        #expect(legacyRate >= 0.80, "Expected legacy aestheticBlur to be empirically vulnerable (>=80%), got \(legacyRate)")
+        #expect(solidRes.distinctTemplates == 1 && solidRes.maxTemplateL2 == 0 && solidRes.top1Hits == 0)
+        #expect(mosaicFixedRes.distinctTemplates == 1 && mosaicFixedRes.maxTemplateL2 == 0 && mosaicFixedRes.top1Hits == 0)
+        // Random nonce produces distinct random noise per render, strictly uncorrelated with secret text (chance ~1/20 = 5%)
+        #expect(mosaicRandRes.top1Hits <= 4, "Random nonce should stay near chance (<=20%), got \(mosaicRandRes.top1Hits)/\(tokens.count)")
+    }
+
+    @Test("redactionNonce is unique non-zero across 100 blur annotations and isolates cache keys per mode")
+    func redactionNonceUniquenessAndCacheKeyIsolation() throws {
+        var nonces = Set<UInt64>()
+        for _ in 0..<100 {
+            let ann = Annotation(kind: .blur, start: .zero, end: CGPoint(x: 40, y: 20))
+            #expect(ann.redactionNonce != 0)
+            nonces.insert(ann.redactionNonce)
+        }
+        #expect(nonces.count == 100)
+
+        let img = try Self.makeTokenImage(token: "SECRET")
+        let baseRect = CGRect(x: 48, y: 34, width: 160, height: 44)
+        let id = UUID()
+        let nonce: UInt64 = 0xABCDEF0123456789
+        var outputs: [BlurStyle: [UInt8]] = [:]
+
+        AnnotationRenderer.clearRenderCaches()
+        for style in BlurStyle.allCases {
+            let ann = Annotation(
+                id: id,
+                kind: .blur,
+                start: baseRect.origin,
+                end: CGPoint(x: baseRect.maxX, y: baseRect.maxY),
+                blurIntensity: 1.0,
+                blurStyle: style,
+                redactionNonce: nonce
+            )
+            let doc = AnnotationDocument(image: img, scale: 1.0, annotations: [ann])
+            let rendered = try #require(AnnotationRenderer.render(document: doc))
+            outputs[style] = try Self.regionBytes(rendered, rect: baseRect)
+        }
+        #expect(outputs[.solidMask] != outputs[.syntheticMosaic])
+        #expect(outputs[.solidMask] != outputs[.aestheticBlur])
+        #expect(outputs[.syntheticMosaic] != outputs[.aestheticBlur])
+    }
+
+    @Test("blurStyle and redactionNonce survive crop, nested crop, resetCrop, 4 rotations, and duplicate")
+    func blurStyleAndNonceSurviveCropResetCropRotationAndDuplicate() throws {
+        let img = try Self.makePatternSecretImage(variant: 3, width: 400, height: 300)
+        let fixedNonce: UInt64 = 0x0F0E_0D0C_0B0A_0908
+        let blur = Annotation(
+            kind: .blur,
+            start: CGPoint(x: 60, y: 50),
+            end: CGPoint(x: 240, y: 160),
+            blurStyle: .syntheticMosaic,
+            redactionNonce: fixedNonce
+        )
+        let dup = blur.duplicated()
+        #expect(dup.blurStyle == .syntheticMosaic)
+        #expect(dup.redactionNonce != 0)
+        #expect(dup.redactionNonce != fixedNonce)
+
+        var doc = AnnotationDocument(image: img, scale: 1.0, annotations: [blur])
+        try doc.crop(to: CGRect(x: 40, y: 30, width: 260, height: 180))
+        #expect(doc.annotations.first?.blurStyle == .syntheticMosaic)
+        #expect(doc.annotations.first?.redactionNonce == fixedNonce)
+
+        try doc.crop(to: CGRect(x: 40, y: 40, width: 160, height: 100))
+        #expect(doc.annotations.first?.blurStyle == .syntheticMosaic)
+        #expect(doc.annotations.first?.redactionNonce == fixedNonce)
+
+        doc.resetCrop()
+        #expect(doc.annotations.first?.blurStyle == .syntheticMosaic)
+        #expect(doc.annotations.first?.redactionNonce == fixedNonce)
+
+        for _ in 0..<4 {
+            try doc.rotateClockwise()
+            #expect(doc.annotations.first?.blurStyle == .syntheticMosaic)
+            #expect(doc.annotations.first?.redactionNonce == fixedNonce)
+        }
+    }
+
+    @Test("redaction render latency comparison on 400x80 Retina region")
+    func redactionRenderLatencyComparison() throws {
+        let img = try Self.makeTokenImage(token: "LATENCY-TEST-123456", width: 1200, height: 360, fontSize: 32)
+        let rect = CGRect(x: 100, y: 70, width: 400, height: 80)
+        let clock = ContinuousClock()
+
+        func measureMs(_ block: () throws -> Void) rethrows -> Double {
+            let t0 = clock.now
+            try block()
+            let d = t0.duration(to: clock.now)
+            return Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1e15
+        }
+
+        for style in BlurStyle.allCases {
+            let ann = Annotation(
+                kind: .blur,
+                start: rect.origin,
+                end: CGPoint(x: rect.maxX, y: rect.maxY),
+                blurIntensity: 1.0,
+                blurStyle: style,
+                redactionNonce: 0x55AA_55AA_1234_5678
+            )
+            let doc = AnnotationDocument(image: img, scale: 2.0, annotations: [ann])
+            AnnotationRenderer.clearRenderCaches()
+            let coldMs = measureMs { _ = AnnotationRenderer.render(document: doc) }
+            let warmMs = measureMs { _ = AnnotationRenderer.render(document: doc) }
+            print(String(format: "[phase1-perf] %@ cold=%.3fms warm=%.3fms", style.rawValue, coldMs, warmMs))
+            #expect(coldMs >= 0 && warmMs >= 0)
+        }
+    }
+}

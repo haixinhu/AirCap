@@ -9,6 +9,8 @@ internal enum SharedRenderResources {
     private struct BlurCacheKey: Hashable {
         let imageFingerprint: CGImageContentFingerprint
         let x, y, width, height, quantizedScale, quantizedIntensity: Int
+        let blurStyle: BlurStyle
+        let redactionNonce: UInt64
     }
 
     private struct TileCacheKey: Hashable {
@@ -51,6 +53,8 @@ internal enum SharedRenderResources {
         pixelRect: CGRect,
         scale: Double,
         intensity: Double,
+        blurStyle: BlurStyle,
+        redactionNonce: UInt64,
         produce: () -> CGImage?
     ) -> CGImage? {
         let fp = fingerprint ?? CGImageContentFingerprint.forSession(image)
@@ -59,7 +63,9 @@ internal enum SharedRenderResources {
             x: Int(pixelRect.minX.rounded()), y: Int(pixelRect.minY.rounded()),
             width: Int(pixelRect.width.rounded()), height: Int(pixelRect.height.rounded()),
             quantizedScale: Int((max(1.0, scale) * 10).rounded()),
-            quantizedIntensity: Int((intensity * 40).rounded())
+            quantizedIntensity: Int((intensity * 40).rounded()),
+            blurStyle: blurStyle,
+            redactionNonce: redactionNonce
         )
         return blurCache.getOrInsert(key, produce: produce)
     }
@@ -982,17 +988,205 @@ public enum AnnotationRenderer {
         let pixelRect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
         guard pixelRect.width > 0, pixelRect.height > 0 else { return nil }
         let clampedIntensity = min(2.5, max(0.25, annotation.blurIntensity))
+        let style = annotation.blurStyle
+        let cacheNonce: UInt64 = style == .syntheticMosaic ? annotation.redactionNonce : 0
         guard let outputImage = SharedRenderResources.cachedBlurImage(
             for: document.image,
             fingerprint: imageFingerprint,
             pixelRect: pixelRect,
             scale: scale,
             intensity: clampedIntensity,
+            blurStyle: style,
+            redactionNonce: cacheNonce,
             produce: {
-                makeIrreversibleBlurImage(for: document.image, pixelRect: pixelRect, scale: scale, intensity: clampedIntensity)
+                switch style {
+                case .solidMask:
+                    makeSolidMaskRedactionImage(for: document.image, pixelRect: pixelRect)
+                case .syntheticMosaic:
+                    makeSyntheticMosaicRedactionImage(
+                        for: document.image,
+                        pixelRect: pixelRect,
+                        scale: scale,
+                        intensity: clampedIntensity,
+                        nonce: annotation.redactionNonce
+                    )
+                case .aestheticBlur:
+                    makeIrreversibleBlurImage(for: document.image, pixelRect: pixelRect, scale: scale, intensity: clampedIntensity)
+                }
             }
         ) else { return nil }
         return (pixelRect, outputImage)
+    }
+
+    /// Reads ONLY pixels strictly outside `[floor(minX)-1, ceil(maxX)+1) × [floor(minY)-1, ceil(maxY)+1)`.
+    /// Never crops or samples any interior pixel of the redacted region.
+    private static func sampleExteriorBorderColor(
+        from image: CGImage,
+        excluding pixelRect: CGRect
+    ) -> (r: Double, g: Double, b: Double, luminance: Double) {
+        let imgW = image.width
+        let imgH = image.height
+        let guardMinX = Int(floor(pixelRect.minX)) - 1
+        let guardMinY = Int(floor(pixelRect.minY)) - 1
+        let guardMaxX = Int(ceil(pixelRect.maxX)) + 1
+        let guardMaxY = Int(ceil(pixelRect.maxY)) + 1
+
+        func isStrictlyExterior(_ px: Int, _ py: Int) -> Bool {
+            guard px >= 0, px < imgW, py >= 0, py < imgH else { return false }
+            let insideGuard = px >= guardMinX && px < guardMaxX && py >= guardMinY && py < guardMaxY
+            return !insideGuard
+        }
+
+        let startX = max(0, min(imgW - 1, Int(floor(pixelRect.minX))))
+        let endX = max(startX, min(imgW - 1, Int(ceil(pixelRect.maxX)) - 1))
+        let startY = max(0, min(imgH - 1, Int(floor(pixelRect.minY))))
+        let endY = max(startY, min(imgH - 1, Int(ceil(pixelRect.maxY)) - 1))
+
+        let horizontalSteps = 6
+        let verticalSteps = 6
+        var coords: [(Int, Int)] = []
+        coords.reserveCapacity(48)
+
+        for i in 0..<horizontalSteps {
+            let t = Double(i) / Double(horizontalSteps - 1)
+            let px = Int((Double(startX) + t * Double(endX - startX)).rounded())
+            for offset in [2, 4] {
+                let topY = Int(floor(pixelRect.minY)) - offset
+                let botY = Int(ceil(pixelRect.maxY)) - 1 + offset
+                if isStrictlyExterior(px, topY) { coords.append((px, topY)) }
+                if isStrictlyExterior(px, botY) { coords.append((px, botY)) }
+            }
+        }
+        for i in 0..<verticalSteps {
+            let t = Double(i) / Double(verticalSteps - 1)
+            let py = Int((Double(startY) + t * Double(endY - startY)).rounded())
+            for offset in [2, 4] {
+                let leftX = Int(floor(pixelRect.minX)) - offset
+                let rightX = Int(ceil(pixelRect.maxX)) - 1 + offset
+                if isStrictlyExterior(leftX, py) { coords.append((leftX, py)) }
+                if isStrictlyExterior(rightX, py) { coords.append((rightX, py)) }
+            }
+        }
+
+        var reds: [Double] = []
+        var greens: [Double] = []
+        var blues: [Double] = []
+        reds.reserveCapacity(coords.count)
+        greens.reserveCapacity(coords.count)
+        blues.reserveCapacity(coords.count)
+
+        for (px, py) in coords where isStrictlyExterior(px, py) {
+            if let sample = PixelColorSampler.sample(from: image, pixelX: px, pixelY: py) {
+                reds.append(Double(sample.red) / 255.0)
+                greens.append(Double(sample.green) / 255.0)
+                blues.append(Double(sample.blue) / 255.0)
+            }
+        }
+
+        guard !reds.isEmpty else {
+            return (r: 0.16, g: 0.17, b: 0.20, luminance: 0.024)
+        }
+        func median(_ values: inout [Double]) -> Double {
+            values.sort()
+            let mid = values.count / 2
+            return values.count.isMultiple(of: 2) ? (values[mid - 1] + values[mid]) * 0.5 : values[mid]
+        }
+        let mr = median(&reds)
+        let mg = median(&greens)
+        let mb = median(&blues)
+        let lum = PixelColorSampler.relativeLuminance(red: mr, green: mg, blue: mb)
+        return (r: mr, g: mg, b: mb, luminance: lum)
+    }
+
+    private static func redactionBaseMatteColor(
+        exterior: (r: Double, g: Double, b: Double, luminance: Double)
+    ) -> (r: Double, g: Double, b: Double) {
+        if exterior.luminance >= 0.45 {
+            return (
+                r: 0.82 * 0.11 + 0.18 * exterior.r,
+                g: 0.82 * 0.12 + 0.18 * exterior.g,
+                b: 0.82 * 0.14 + 0.18 * exterior.b
+            )
+        }
+        return (
+            r: 0.80 * 0.24 + 0.20 * exterior.r,
+            g: 0.80 * 0.25 + 0.20 * exterior.g,
+            b: 0.80 * 0.29 + 0.20 * exterior.b
+        )
+    }
+
+    private static func makeSolidMaskRedactionImage(for image: CGImage, pixelRect: CGRect) -> CGImage? {
+        let outW = max(1, Int(pixelRect.width.rounded()))
+        let outH = max(1, Int(pixelRect.height.rounded()))
+        let exterior = sampleExteriorBorderColor(from: image, excluding: pixelRect)
+        let base = redactionBaseMatteColor(exterior: exterior)
+        let colorSpace = resolvedOutputColorSpace(for: image)
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: outW * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.setFillColor(red: base.r, green: base.g, blue: base.b, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
+        return ctx.makeImage()
+    }
+
+    private static func makeSyntheticMosaicRedactionImage(
+        for image: CGImage,
+        pixelRect: CGRect,
+        scale: Double,
+        intensity: Double,
+        nonce: UInt64
+    ) -> CGImage? {
+        let outW = max(1, Int(pixelRect.width.rounded()))
+        let outH = max(1, Int(pixelRect.height.rounded()))
+        let exterior = sampleExteriorBorderColor(from: image, excluding: pixelRect)
+        let base = redactionBaseMatteColor(exterior: exterior)
+        let clampedIntensity = min(2.5, max(0.25, intensity))
+        let t = min(1.0, max(0.0, (clampedIntensity - 0.25) / 1.95))
+        let tilePx = max(6, Int(((6.0 + 14.0 * t) * max(1.0, scale)).rounded()))
+        let colorSpace = resolvedOutputColorSpace(for: image)
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: outW * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        let seed = nonce == 0 ? 1 : nonce
+        let tilesX = (outW + tilePx - 1) / tilePx
+        let tilesY = (outH + tilePx - 1) / tilePx
+        for ty in 0..<tilesY {
+            let py = ty * tilePx
+            let ph = min(tilePx, outH - py)
+            for tx in 0..<tilesX {
+                let px = tx * tilePx
+                let pw = min(tilePx, outW - px)
+                var z = seed
+                    ^ (UInt64(tx) &* 0x9E3779B97F4A7C15)
+                    ^ (UInt64(ty) &* 0xBF58476D1CE4E5B9)
+                z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+                z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+                z = z ^ (z >> 31)
+                let lumaJitter = (Double(z & 0xFFFF) / 65535.0 - 0.5) * 0.14
+                let rJitter = (Double((z >> 16) & 0xFF) / 255.0 - 0.5) * 0.04
+                let gJitter = (Double((z >> 24) & 0xFF) / 255.0 - 0.5) * 0.04
+                let bJitter = (Double((z >> 32) & 0xFF) / 255.0 - 0.5) * 0.04
+                let r = min(1.0, max(0.0, base.r + lumaJitter + rJitter))
+                let g = min(1.0, max(0.0, base.g + lumaJitter + gJitter))
+                let b = min(1.0, max(0.0, base.b + lumaJitter + bJitter))
+                ctx.setFillColor(red: r, green: g, blue: b, alpha: 1.0)
+                ctx.fill(CGRect(x: px, y: py, width: pw, height: ph))
+            }
+        }
+        return ctx.makeImage()
     }
 
     private static func makeIrreversibleBlurImage(for image: CGImage, pixelRect: CGRect, scale: Double, intensity: Double) -> CGImage? {

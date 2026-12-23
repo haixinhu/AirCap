@@ -63,6 +63,7 @@ public final class EditorStore: ObservableObject {
     @Published public var pendingCrop: CGRect?
     @Published public var errorMessage: String?
     @Published public var nextCounterValue = 1
+    @Published public var blurStyle: BlurStyle
     @Published public var blurIntensity = 1.0
     @Published public var magnification = 2.0
     @Published public var magnifierShape: EffectShape = .oval
@@ -94,6 +95,7 @@ public final class EditorStore: ObservableObject {
         history.undoCount
     }
     private var pendingNextCounterValue = 1
+    private var pendingBlurStyle: BlurStyle
     private var pendingMagnifierShape: EffectShape = .oval
     private var pendingSpotlightShape: EffectShape = .roundedRect
     private var pendingShapeFillEnabled = false
@@ -159,6 +161,9 @@ public final class EditorStore: ObservableObject {
 
     public init(document: AnnotationDocument) {
         self.document = document
+        let defaultBlurStyle: BlurStyle = FeatureFlags.shared.isEnabled(.zeroLeakRedactionDefault) ? .solidMask : .aestheticBlur
+        self.blurStyle = defaultBlurStyle
+        self.pendingBlurStyle = defaultBlurStyle
         let sz = document.canvasSize, cap = min(3.0, max(2.0, document.scale * 1.5))
         if sz.height > sz.width * 2.2 {
             self.zoom = min(1.0, max(0.25, 860.0 / max(1.0, sz.width)))
@@ -240,6 +245,7 @@ public final class EditorStore: ObservableObject {
 
     private func restoreToolPresets() {
         nextCounterValue = pendingNextCounterValue
+        blurStyle = pendingBlurStyle
         magnifierShape = pendingMagnifierShape
         spotlightShape = pendingSpotlightShape
         shapeFillEnabled = pendingShapeFillEnabled
@@ -433,6 +439,7 @@ public final class EditorStore: ObservableObject {
         nextCounterValue = 1
         pendingNextCounterValue = 1
         clearSelectionAndRestorePresets(forceRestore: true)
+        pendingBlurStyle = blurStyle
         pendingMagnifierShape = magnifierShape
         pendingSpotlightShape = spotlightShape
         pendingShapeFillEnabled = shapeFillEnabled
@@ -445,6 +452,7 @@ public final class EditorStore: ObservableObject {
 
     public func selectAnnotation(id: UUID?) {
         let prevKind = selectedAnnotation?.kind
+        let wasBlur = prevKind == .blur
         let wasCounter = prevKind == .counter
         let wasMagnifier = prevKind == .magnifier
         let wasSpotlight = prevKind == .spotlight
@@ -460,6 +468,12 @@ public final class EditorStore: ObservableObject {
             blurIntensity = ann.blurIntensity
             magnification = ann.magnification
             spotlightDimOpacity = ann.dimOpacity
+            if ann.kind == .blur {
+                if !wasBlur { pendingBlurStyle = blurStyle }
+                blurStyle = ann.blurStyle
+            } else if wasBlur {
+                blurStyle = pendingBlurStyle
+            }
             if ann.kind.supportsFill {
                 if !wasFillable { pendingShapeFillEnabled = shapeFillEnabled }
                 shapeFillEnabled = ann.isFilled
@@ -649,6 +663,19 @@ public final class EditorStore: ObservableObject {
         }
         mutateSelectedStyle(matching: { $0.kind.supportsFill }) {
             guard $0.isFilled != filled else { return false }; $0.isFilled = filled; return true
+        }
+    }
+
+    public func applyLiveBlurStyle() {
+        let style = blurStyle
+        guard selectedAnnotation?.kind == .blur else {
+            pendingBlurStyle = style
+            return
+        }
+        mutateSelectedStyle(matching: { $0.kind == .blur }) {
+            guard $0.blurStyle != style else { return false }
+            $0.blurStyle = style
+            return true
         }
     }
 
