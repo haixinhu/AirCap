@@ -795,18 +795,19 @@ public enum TextLayoutAnalyzer {
         if FeatureFlags.shared.isEnabled(.translationSceneV2) {
             let prevWords = prevTrimmed.split(whereSeparator: \.isWhitespace).count
             let prevEndsWithCont = prevTrimmed.unicodeScalars.last.map { ",;:-—(".unicodeScalars.contains($0) } ?? false
-            let prevIsShortRow = prevWords <= 5 && (pr.width / max(columnWidth, 0.001) < 0.85) && !prevEndsWithCont
+            let prevAspect = pr.width / max(pr.height, 0.001)
+            let prevIsShortRow = prevWords <= 4 && prevTrimmed.count <= 28 && prevAspect < 12.5 && !prevEndsWithCont
             if vGap > maxH * 1.15 && !prevIsWrappingProse && prevIsShortRow {
                 return false
             }
             let cWords = cTrimmed.split(whereSeparator: \.isWhitespace).count
             let prevStartsUpperOrDigit = prevTrimmed.unicodeScalars.first.map { ("A"..."Z").contains($0) || ("0"..."9").contains($0) } ?? false
             let cStartsUpperOrDigit = cTrimmed.unicodeScalars.first.map { ("A"..."Z").contains($0) || ("0"..."9").contains($0) } ?? false
+            let cAspect = cr.width / max(cr.height, 0.001)
             let isSentenceCaseUIRowPair = prevIsShortRow
-                && cWords <= 4
+                && cWords <= 4 && cTrimmed.count <= 28 && cAspect < 12.5
                 && prevStartsUpperOrDigit && cStartsUpperOrDigit
                 && !prevEndsWithSentenceTerminal && !cEndsWithSentenceTerminal
-                && (cr.width / max(columnWidth, 0.001) < 0.85)
             if isSentenceCaseUIRowPair && vGap >= maxH * 0.95 {
                 return false
             }

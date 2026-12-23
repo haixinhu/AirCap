@@ -60,13 +60,13 @@ enum TranslationSceneDecomposer {
             )
         }
 
-        // Exterior ring uniformity check: solid buttons / cards / table cells stay cleanly un-frosted.
+        // Exterior ring uniformity check: solid buttons / cards / clean pages stay cleanly un-frosted.
         let isCleanUniformSurface: Bool
         if exteriorSamples.count >= 6 {
             let matching = exteriorSamples.filter {
-                abs($0.0 - midBg.0) + abs($0.1 - midBg.1) + abs($0.2 - midBg.2) <= 0.08
+                abs($0.0 - midBg.0) + abs($0.1 - midBg.1) + abs($0.2 - midBg.2) <= 0.10
             }.count
-            isCleanUniformSurface = Double(matching) / Double(exteriorSamples.count) >= 0.85
+            isCleanUniformSurface = Double(matching) / Double(exteriorSamples.count) >= 0.72
         } else {
             isCleanUniformSurface = false
         }
@@ -215,34 +215,59 @@ enum TranslationSceneDecomposer {
         let domG = dominantBase.reduce(0.0) { $0 + $1.sumG } / domCount
         let domB = dominantBase.reduce(0.0) { $0 + $1.sumB } / domCount
 
+        let skipIconDetection = roiH > 120 && Double(roiH) / Double(max(1, roiW)) > 0.25 && components.count > 25
         var textComponents: [Component] = []
         var protectedComponents: [Component] = []
-        for comp in components {
+        for (compIdx, comp) in components.enumerated() {
             let cw = comp.width * stridePx
             let ch = comp.height * stridePx
             let isHairline = (Double(comp.width) >= Double(gridW) * 0.80 && ch <= 3)
                 || (Double(comp.height) >= Double(gridH) * 0.80 && cw <= 3)
+            if isHairline {
+                protectedComponents.append(comp)
+                continue
+            }
+            if skipIconDetection {
+                textComponents.append(comp)
+                continue
+            }
             let mean = comp.meanRGB
             let chroma = max(mean.r, max(mean.g, mean.b)) - min(mean.r, min(mean.g, mean.b))
             let colorDistFromInk = abs(mean.r - domR) + abs(mean.g - domG) + abs(mean.b - domB)
-            let isEdgeComponent = comp.minX <= max(2, gridW / 18) || comp.maxX >= gridW - max(3, gridW / 18)
-            let isIsolatedEdge = isEdgeComponent && textCandidates.contains { other in
+
+            var hasLeftNeighbor = false
+            var hasRightNeighbor = false
+            var minGapToNearestOther = Int.max
+            for (otherIdx, other) in components.enumerated() where otherIdx != compIdx {
+                let vOverlap = min(other.maxY, comp.maxY) - max(other.minY, comp.minY)
+                guard vOverlap >= -1 else { continue }
                 let gapPx: Int
                 if other.minX > comp.maxX {
+                    hasRightNeighbor = true
                     gapPx = (other.minX - comp.maxX) * stridePx
                 } else if comp.minX > other.maxX {
+                    hasLeftNeighbor = true
                     gapPx = (comp.minX - other.maxX) * stridePx
                 } else {
-                    return false
+                    gapPx = 0
                 }
-                return Double(gapPx) >= max(4.0, medH * 0.35)
+                if gapPx < minGapToNearestOther {
+                    minGapToNearestOther = gapPx
+                }
             }
-            let isSolidIcon = comp.fillRatio >= 0.55
-                && cw >= 10 && ch >= 10
-                && comp.aspect >= 0.55 && comp.aspect <= 1.85
-                && (Double(ch) >= medH * 1.25 || (colorDistFromInk >= 0.45 && chroma >= 0.25) || isIsolatedEdge)
+            let isLeadingEdge = comp.minX <= max(2, gridW / 16) && !hasLeftNeighbor
+            let isTrailingEdge = comp.maxX >= gridW - max(3, gridW / 16) && !hasRightNeighbor
+            let isIsolatedAtEdge = (isLeadingEdge || isTrailingEdge)
+                && minGapToNearestOther != Int.max
+                && minGapToNearestOther >= max(6, Int((medH * 0.42).rounded()))
+            let isDistinctFromText = (colorDistFromInk >= 0.45 && chroma >= 0.25) || Double(ch) >= medH * 1.38
+            let isSolidIcon = isIsolatedAtEdge
+                && comp.fillRatio >= 0.66
+                && cw >= 12 && ch >= 12
+                && comp.aspect >= 0.60 && comp.aspect <= 1.65
+                && isDistinctFromText
 
-            if isHairline || isSolidIcon {
+            if isSolidIcon {
                 protectedComponents.append(comp)
             } else {
                 textComponents.append(comp)

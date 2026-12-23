@@ -173,29 +173,29 @@ enum TranslationInpainter {
                 let lum = luma(c)
                 if let tfg = targetFg {
                     let distFg = abs(c.0 - tfg.r) + abs(c.1 - tfg.g) + abs(c.2 - tfg.b)
-                    if distFg < 0.44 && (maxNeighborDist > 0.16 || (borderConsistent && distToBorderCol > 0.18)) {
+                    if distFg < 0.56 && (maxNeighborDist > 0.12 || (borderConsistent && distToBorderCol > 0.14)) {
                         rawStroke[idx] = true
-                    } else if distFg < 0.72 && minNeighborDist > 0.18 {
+                    } else if distFg < 0.76 && minNeighborDist > 0.16 {
                         rawStroke[idx] = true
                     }
                 } else if lightStrokeMode {
-                    if lum >= 0.72 && chroma <= 0.24 && (maxNeighborDist > 0.14 || (borderConsistent && distToBorderCol > 0.18)) {
+                    if lum >= 0.58 && chroma <= 0.34 && (maxNeighborDist > 0.12 || (borderConsistent && distToBorderCol > 0.14)) {
                         rawStroke[idx] = true
-                    } else if lum >= 0.52 && chroma <= 0.22 && borderConsistent && distToBorderCol > 0.22 && maxNeighborDist > 0.18 {
+                    } else if lum >= 0.48 && chroma <= 0.28 && borderConsistent && distToBorderCol > 0.18 && maxNeighborDist > 0.14 {
                         rawStroke[idx] = true
                     }
                 } else {
-                    if lum <= 0.28 && chroma <= 0.24 && (maxNeighborDist > 0.14 || (borderConsistent && distToBorderCol > 0.18)) {
+                    if lum <= 0.38 && chroma <= 0.34 && (maxNeighborDist > 0.12 || (borderConsistent && distToBorderCol > 0.14)) {
                         rawStroke[idx] = true
-                    } else if lum <= 0.44 && chroma <= 0.22 && borderConsistent && distToBorderCol > 0.22 && maxNeighborDist > 0.18 {
+                    } else if lum <= 0.46 && chroma <= 0.28 && borderConsistent && distToBorderCol > 0.18 && maxNeighborDist > 0.14 {
                         rawStroke[idx] = true
                     }
                 }
             }
         }
 
-        // Dilate stroke mask by 2px at 1x (1px when downscaled) to capture antialiasing halos completely.
-        let dilateRadius = downscale < 1.0 ? 1 : 2
+        // Dilate stroke mask adaptively to erase antialiased fringes and faint display-header halos completely.
+        let dilateRadius = downscale < 1.0 ? 2 : max(2, min(4, height / 20))
         var strokeCore = [Bool](repeating: false, count: width * height)
         var horizDil = [Bool](repeating: false, count: width * height)
         for y in innerMinY..<innerMaxY {
@@ -238,9 +238,8 @@ enum TranslationInpainter {
 
             // Step 3: Fast directional patch-based refinement (reconstructs vertical stripes & horizontal edges).
             let candidateOffsets: [(Int, Int)] = [
-                (0, -16), (0, -12), (0, -8), (0, -5), (0, 5), (0, 8), (0, 12), (0, 16),
-                (-2, -12), (2, -12), (-2, 12), (2, 12),
-                (-12, 0), (-8, 0), (-5, 0), (5, 0), (8, 0), (12, 0)
+                (0, -4), (0, 4), (0, -7), (0, 7), (0, -11), (0, 11), (0, -15), (0, 15),
+                (-5, 0), (5, 0), (-9, 0), (9, 0)
             ]
             var work = filled
             for y in 1..<(height - 1) {
@@ -283,10 +282,10 @@ enum TranslationInpainter {
                                 samples += 1
                             }
                         }
-                        if samples >= 1 {
-                            let normalized = score / samples
-                            if normalized < bestScore {
-                                bestScore = normalized
+                        if samples >= 4 {
+                            let weightedScore = score / samples + (abs(ox) + abs(oy)) * 2
+                            if weightedScore < bestScore {
+                                bestScore = weightedScore
                                 let sOff = sIdx * 4
                                 bestR = srcBytes[sOff]
                                 bestG = srcBytes[sOff + 1]
