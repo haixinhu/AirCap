@@ -11,13 +11,15 @@ struct FeatureFlagsTests {
         return (defaults, suiteName)
     }
 
-    @Test("Phase 1 and Phase 2 flags default to true and remaining flags default to false")
+    @Test("Phase 1, 2, and 3 flags default to true and Phase 4 flags default to false")
     func allFlagsDefaultValues() {
         let defaultEnabled: Set<AirCapFeatureFlag> = [
             .zeroLeakRedactionDefault,
             .translationSceneV2,
             .translationPatchInpainting,
-            .translationUnifiedStreaming
+            .translationUnifiedStreaming,
+            .scrollingSlabPieceTable,
+            .scrollingStreamingExport
         ]
         let flags = FeatureFlags(environment: [:], defaults: nil)
         let snap = flags.snapshot()
@@ -87,7 +89,7 @@ struct FeatureFlagsTests {
         let (defaults, suiteName) = makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let flag = AirCapFeatureFlag.scrollingStreamingExport
+        let flag = AirCapFeatureFlag.sessionScopedCaches
         let flagsDefault = FeatureFlags(environment: [:], defaults: defaults)
         #expect(flagsDefault.isEnabled(flag) == false)
 

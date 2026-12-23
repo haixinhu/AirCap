@@ -18,7 +18,9 @@ public enum AirCapFeatureFlag: String, CaseIterable, Sendable {
         case .zeroLeakRedactionDefault,
              .translationSceneV2,
              .translationPatchInpainting,
-             .translationUnifiedStreaming:
+             .translationUnifiedStreaming,
+             .scrollingSlabPieceTable,
+             .scrollingStreamingExport:
             true
         default:
             false
