@@ -371,11 +371,11 @@ struct Stage52StreamingTests {
         ]
         enum TestFailure: Error { case injected }
         let attempts = Stage52BRetryProbe(cutoff: 1, rotation: 0)
-        try await OCRService.$accurateRecognizeOverride.withValue({ _ in observations }) {
-            try await TranslationOverlayRenderer.$surfaceProfilesOverride.withValue({ _, rects in
+        await OCRService.$accurateRecognizeOverride.withValue({ _ in observations }) {
+            await TranslationOverlayRenderer.$surfaceProfilesOverride.withValue({ _, rects in
                 Array(repeating: .defaultLight, count: rects.count)
             }) {
-                try await TranslationService.$testTranslatorOverride.withValue({ _, _, _ in
+                await TranslationService.$testTranslatorOverride.withValue({ _, _, _ in
                     attempts.calls += 1
                     if attempts.calls == 1 { throw TestFailure.injected }
                     return ["已翻译"]

@@ -2,23 +2,70 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP="$ROOT/Build/AirCap.app"
 IDENTITY="${SIGN_IDENTITY:-Apple Development}"
+
 PRODUCT="AirCap"
-if [[ "${1:-}" == "--verify" ]]; then
-    PRODUCT="AirCapVerify"
+APP_NAME="AirCap.app"
+EXECUTABLE_NAME="AirCap"
+DISPLAY_NAME="AirCap"
+IS_VERIFY=0
+
+if [[ "$#" -gt 1 ]]; then
+    printf 'Usage: %s [--verify]\n' "$0" >&2
+    exit 2
+elif [[ "$#" -eq 1 ]]; then
+    if [[ "$1" == "--verify" ]]; then
+        PRODUCT="AirCapVerify"
+        APP_NAME="AirCapVerify.app"
+        EXECUTABLE_NAME="AirCapVerify"
+        DISPLAY_NAME="AirCapVerify"
+        IS_VERIFY=1
+    else
+        printf 'Usage: %s [--verify]\n' "$0" >&2
+        exit 2
+    fi
 fi
+
+APP="$ROOT/Build/$APP_NAME"
 
 cd "$ROOT"
 swift build -c release --product "$PRODUCT"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$ROOT/.build/release/$PRODUCT" "$APP/Contents/MacOS/AirCap"
-cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
-cp "$ROOT/Resources/AppIcons/AppIconDefault.icns" "$APP/Contents/Resources/AppIcon.icns"
-cp "$ROOT/Resources/AppIcons/AppIconDark.icns" "$APP/Contents/Resources/AppIconDark.icns"
-cp "$ROOT/Resources/AppIcons/MenuBarIcon/MenuBarIcon-18.png" "$APP/Contents/Resources/MenuBarIcon.png"
-cp "$ROOT/Resources/AppIcons/MenuBarIcon/MenuBarIcon-36.png" "$APP/Contents/Resources/MenuBarIcon@2x.png"
-cp "$ROOT/Resources/AppIcons/MenuBarIcon/MenuBarIcon-54.png" "$APP/Contents/Resources/MenuBarIcon@3x.png"
-codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
-codesign --verify --verbose=2 "$APP"
+
+mkdir -p "$ROOT/Build"
+STAGE="$(mktemp -d "$ROOT/Build/.build-app-stage.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+STAGE_APP="$STAGE/$APP_NAME"
+
+mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
+cp "$ROOT/.build/release/$PRODUCT" "$STAGE_APP/Contents/MacOS/$EXECUTABLE_NAME"
+cp "$ROOT/Resources/Info.plist" "$STAGE_APP/Contents/Info.plist"
+if [[ "$IS_VERIFY" -eq 1 ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable $EXECUTABLE_NAME" "$STAGE_APP/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleName $DISPLAY_NAME" "$STAGE_APP/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $DISPLAY_NAME" "$STAGE_APP/Contents/Info.plist"
+fi
+cp "$ROOT/Resources/AppIcons/AppIconDefault.icns" "$STAGE_APP/Contents/Resources/AppIcon.icns"
+cp "$ROOT/Resources/AppIcons/AppIconDark.icns" "$STAGE_APP/Contents/Resources/AppIconDark.icns"
+cp "$ROOT/Resources/AppIcons/MenuBarIcon/MenuBarIcon-18.png" "$STAGE_APP/Contents/Resources/MenuBarIcon.png"
+cp "$ROOT/Resources/AppIcons/MenuBarIcon/MenuBarIcon-36.png" "$STAGE_APP/Contents/Resources/MenuBarIcon@2x.png"
+cp "$ROOT/Resources/AppIcons/MenuBarIcon/MenuBarIcon-54.png" "$STAGE_APP/Contents/Resources/MenuBarIcon@3x.png"
+
+codesign --force --options runtime --timestamp --sign "$IDENTITY" "$STAGE_APP"
+codesign --verify --deep --strict --verbose=2 "$STAGE_APP"
+
+if pgrep -x "$EXECUTABLE_NAME" >/dev/null 2>&1; then
+    pkill -x "$EXECUTABLE_NAME" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -x "$EXECUTABLE_NAME" >/dev/null 2>&1 || break
+        sleep 0.2
+    done
+    if pgrep -x "$EXECUTABLE_NAME" >/dev/null 2>&1; then
+        pkill -9 -x "$EXECUTABLE_NAME" 2>/dev/null || true
+        sleep 0.1
+    fi
+fi
+
+rm -rf "$APP"
+mv "$STAGE_APP" "$APP"
+codesign --verify --deep --strict --verbose=2 "$APP"
 printf '%s\n' "$APP"
