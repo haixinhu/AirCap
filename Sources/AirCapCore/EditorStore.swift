@@ -47,6 +47,30 @@ public enum EditorTool: String, CaseIterable, Identifiable {
 }
 
 @MainActor
+public enum EditorOverlayMode: Equatable, Sendable {
+    case none
+    case backdrop
+    case liveText
+    case translation
+}
+
+@Observable
+@MainActor
+public final class EditorOverlayUIState {
+    public internal(set) var overlayMode: EditorOverlayMode = .none
+    public internal(set) var isBackdropPanelActive = false
+    public internal(set) var isLiveTextActive = false
+    public internal(set) var isTranslationActive = false
+    public internal(set) var isEditingTextInput = false
+    public internal(set) var canUndo = false
+    public internal(set) var canRedo = false
+    public internal(set) var zoom = 1.0
+    public internal(set) var renderRevision = 0
+
+    public init() {}
+}
+
+@MainActor
 public final class EditorStore: ObservableObject {
     public enum ActiveMode { case backdrop, liveText, translation }
 
@@ -57,9 +81,15 @@ public final class EditorStore: ObservableObject {
     @Published public var lineWidth = 5.5
     @Published public var text = "文本标注"
     @Published public var textSize = 24.0
-    @Published public var isEditingInlineText = false
-    @Published public var isEditingHexField = false
-    @Published public var zoom = 1.0
+    @Published public var isEditingInlineText = false {
+        didSet { syncOverlayUIState() }
+    }
+    @Published public var isEditingHexField = false {
+        didSet { syncOverlayUIState() }
+    }
+    @Published public var zoom = 1.0 {
+        didSet { syncOverlayUIState() }
+    }
     @Published public var pendingCrop: CGRect?
     @Published public var errorMessage: String?
     @Published public var nextCounterValue = 1
@@ -76,12 +106,23 @@ public final class EditorStore: ObservableObject {
     @Published public var customBackdropColor = Color(.sRGB, red: 0.38, green: 0.48, blue: 0.92, opacity: 1)
     @Published public var backdropPadding = 40.0
     @Published public var counterDiameter = 32.0
-    @Published public var isBackdropPanelActive = false
-    @Published public var isLiveTextActive = false
+    @Published public private(set) var overlayMode: EditorOverlayMode = .none
+    @Published public var isBackdropPanelActive = false {
+        didSet { handleOverlayFlagChanged(for: .backdrop, value: isBackdropPanelActive) }
+    }
+    @Published public var isLiveTextActive = false {
+        didSet { handleOverlayFlagChanged(for: .liveText, value: isLiveTextActive) }
+    }
     @Published public var liveTextSelectedText = ""
     @Published public var isLiveTextAnalyzing = false
-    @Published public var isTranslationActive = false
+    @Published public var isTranslationActive = false {
+        didSet { handleOverlayFlagChanged(for: .translation, value: isTranslationActive) }
+    }
+    public let overlayUIState = EditorOverlayUIState()
     public let translationStore = ImageIntelligenceStore()
+    public private(set) var sessionContext = CaptureSessionContext()
+    private var isSyncingOverlayMode = false
+    private var isInitializedForOverlaySync = false
 
     private var translationObservation: AnyCancellable?
     var onCommitInlineText: (() -> Void)?
@@ -173,11 +214,67 @@ public final class EditorStore: ObservableObject {
         self.nextCounterValue = document.nextCounterNumber()
         let r = BackdropPalette.paddingRange(for: document.baseCanvasSize)
         self.backdropPadding = (r.lowerBound + (r.upperBound - r.lowerBound) * 0.35).rounded()
+        self.isInitializedForOverlaySync = true
+        self.syncOverlayUIState()
         self.translationObservation = Publishers.Merge3(translationStore.$blocks.map { _ in () }, translationStore.$showingOriginal.map { _ in () }, translationStore.$isRunning.map { _ in () })
             .receive(on: RunLoop.main).sink { [weak self] in self?.bumpRevision() }
     }
 
-    func bumpRevision() { renderRevision &+= 1 }
+    public func setOverlayMode(_ mode: EditorOverlayMode) {
+        isSyncingOverlayMode = true
+        defer {
+            isSyncingOverlayMode = false
+            syncOverlayUIState()
+        }
+        overlayMode = mode
+        isBackdropPanelActive = (mode == .backdrop)
+        if mode != .liveText {
+            isLiveTextActive = false
+            liveTextSelectedText = ""
+            isLiveTextAnalyzing = false
+        } else {
+            isLiveTextActive = true
+        }
+        isTranslationActive = (mode == .translation)
+    }
+
+    private func handleOverlayFlagChanged(for target: EditorOverlayMode, value: Bool) {
+        guard isInitializedForOverlaySync, !isSyncingOverlayMode else { return }
+        if FeatureFlags.shared.isEnabled(.observableUIState) {
+            if value {
+                setOverlayMode(target)
+            } else if overlayMode == target {
+                setOverlayMode(.none)
+            } else {
+                syncOverlayUIState()
+            }
+        } else {
+            if value {
+                overlayMode = target
+            } else if overlayMode == target {
+                overlayMode = isTranslationActive ? .translation : (isLiveTextActive ? .liveText : (isBackdropPanelActive ? .backdrop : .none))
+            }
+            syncOverlayUIState()
+        }
+    }
+
+    private func syncOverlayUIState() {
+        guard isInitializedForOverlaySync else { return }
+        overlayUIState.overlayMode = overlayMode
+        overlayUIState.isBackdropPanelActive = isBackdropPanelActive
+        overlayUIState.isLiveTextActive = isLiveTextActive
+        overlayUIState.isTranslationActive = isTranslationActive
+        overlayUIState.isEditingTextInput = isEditingTextInput
+        overlayUIState.canUndo = history.canUndo
+        overlayUIState.canRedo = history.canRedo
+        overlayUIState.zoom = zoom
+        overlayUIState.renderRevision = renderRevision
+    }
+
+    func bumpRevision() {
+        renderRevision &+= 1
+        syncOverlayUIState()
+    }
 
     func updateAutoFit(for viewportSize: CGSize) {
         guard viewportSize.width > 40, viewportSize.height > 40 else { return }
@@ -238,6 +335,16 @@ public final class EditorStore: ObservableObject {
     func cancelPendingInlineTextIfNeeded() { if isEditingInlineText { onCancelInlineText?() } }
 
     private func deactivateModes(except keeper: ActiveMode? = nil) {
+        if FeatureFlags.shared.isEnabled(.observableUIState) {
+            let nextMode: EditorOverlayMode = switch keeper {
+            case .backdrop: .backdrop
+            case .liveText: .liveText
+            case .translation: .translation
+            case nil: .none
+            }
+            setOverlayMode(nextMode)
+            return
+        }
         if keeper != .backdrop { isBackdropPanelActive = false }
         if keeper != .liveText { isLiveTextActive = false; liveTextSelectedText = ""; isLiveTextAnalyzing = false }
         if keeper != .translation { isTranslationActive = false }
@@ -419,8 +526,15 @@ public final class EditorStore: ObservableObject {
             deactivateModes(except: .translation)
             isTranslationActive = true
             let img = document.image
+            let ctx = sessionContext
             Task { [weak self] in
-                await self?.translationStore.translateImage(img)
+                if FeatureFlags.shared.isEnabled(.sessionScopedCaches) {
+                    await CaptureSessionContext.$current.withValue(ctx) {
+                        await self?.translationStore.translateImage(img)
+                    }
+                } else {
+                    await self?.translationStore.translateImage(img)
+                }
             }
         } else {
             isTranslationActive = false
@@ -434,6 +548,10 @@ public final class EditorStore: ObservableObject {
         inlineEditSession = nil
         gestureStart = nil
         document = AnnotationDocument(image: image, scale: scale)
+        if FeatureFlags.shared.isEnabled(.sessionScopedCaches) {
+            sessionContext.purge()
+            sessionContext = CaptureSessionContext()
+        }
         invalidateTextLineCache()
         pendingCrop = nil
         nextCounterValue = 1

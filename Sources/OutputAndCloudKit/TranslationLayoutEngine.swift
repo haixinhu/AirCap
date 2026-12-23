@@ -168,9 +168,16 @@ extension TranslationOverlayRenderer {
         if isStreaming, let frozen = streamingLayoutCache.value(forKey: streamingKey), frozen.count == blocks.count {
             return blocks.indices.map { frozen[$0].replacingBlock(blocks[$0]) }
         }
-        let startGen = layoutCache.generation
+        let activeLayoutCache: LRUCache<LayoutCacheKey, [RenderedTranslationBlock]>
+        if FeatureFlags.shared.isEnabled(.sessionScopedCaches),
+           let ctx = CaptureSessionContext.current {
+            activeLayoutCache = ctx.cache(namespace: "translation.layout", capacity: 16)
+        } else {
+            activeLayoutCache = layoutCache
+        }
+        let startGen = activeLayoutCache.generation
         let key = LayoutCacheKey(imageRect: imageRect, blocks: blocks)
-        if let hit = layoutCache.value(forKey: key) { return hit }
+        if let hit = activeLayoutCache.value(forKey: key) { return hit }
 
         let baseRects = blocks.map { block -> NSRect in
             let nr = block.normalizedRect
@@ -270,7 +277,7 @@ extension TranslationOverlayRenderer {
                 blocks: blocks
             )
         }
-        _ = layoutCache.insert(finalItems, forKey: key, ifGeneration: startGen)
+        _ = activeLayoutCache.insert(finalItems, forKey: key, ifGeneration: startGen)
         if isStreaming {
             _ = streamingLayoutCache.insert(finalItems, forKey: streamingKey, ifGeneration: streamingStartGen)
         }

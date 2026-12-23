@@ -54,6 +54,7 @@ public final class CaptureStore: ObservableObject {
     private var isHotKeysSuspended = false
     var isHotKeysSuspendedForTesting: Bool { isHotKeysSuspended }
     private(set) var hasCompletedCurrentSession = false
+    public private(set) var activeSessionContext: CaptureSessionContext?
 
     var documentRenderHandler: DocumentRenderHandler = { doc in
         try await AnnotationRenderer.renderOffscreen(document: doc)
@@ -492,23 +493,33 @@ public final class CaptureStore: ObservableObject {
             }
             if let url = saveURL {
                 do {
-                    let fm = FileManager.default
-                    if fm.fileExists(atPath: url.path) {
-                        do {
-                            _ = try fm.replaceItemAt(url, withItemAt: tempFileURL)
-                        } catch {
-                            let tmpSibling = url.deletingLastPathComponent()
-                                .appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
-                            defer { try? fm.removeItem(at: tmpSibling) }
-                            try fm.copyItem(at: tempFileURL, to: tmpSibling)
-                            _ = try fm.replaceItemAt(url, withItemAt: tmpSibling)
+                    let writeAction = {
+                        let fm = FileManager.default
+                        if fm.fileExists(atPath: url.path) {
+                            do {
+                                _ = try fm.replaceItemAt(url, withItemAt: tempFileURL)
+                            } catch {
+                                let tmpSibling = url.deletingLastPathComponent()
+                                    .appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+                                defer { try? fm.removeItem(at: tmpSibling) }
+                                try fm.copyItem(at: tempFileURL, to: tmpSibling)
+                                _ = try fm.replaceItemAt(url, withItemAt: tmpSibling)
+                            }
+                        } else {
+                            do {
+                                try fm.moveItem(at: tempFileURL, to: url)
+                            } catch {
+                                try fm.copyItem(at: tempFileURL, to: url)
+                            }
+                        }
+                    }
+                    if FeatureFlags.shared.isEnabled(.securityScopedBookmarks),
+                       let scopedDir = preferences.autoSaveDirectoryURL {
+                        try SecurityScopedBookmarkStore.withScopedAccess(to: scopedDir) { _ in
+                            try writeAction()
                         }
                     } else {
-                        do {
-                            try fm.moveItem(at: tempFileURL, to: url)
-                        } catch {
-                            try fm.copyItem(at: tempFileURL, to: url)
-                        }
+                        try writeAction()
                     }
                     hasCompletedCurrentSession = true
                     status = "已保存超长截图：\(url.lastPathComponent)"
@@ -622,14 +633,27 @@ public final class CaptureStore: ObservableObject {
             let prefs = preferences
             let url: URL
             if prefs.autoSaveEnabled, let dir = prefs.autoSaveDirectoryURL {
-                url = try await ImageOutputService.saveDirectly(
-                    image: out.image,
-                    scale: out.scale,
-                    format: prefs.exportFormat,
-                    quality: prefs.exportQuality,
-                    filenameTemplate: prefs.filenameTemplate,
-                    directory: dir
-                )
+                if FeatureFlags.shared.isEnabled(.securityScopedBookmarks) {
+                    url = try await SecurityScopedBookmarkStore.withScopedAccess(to: dir) { scopedDir in
+                        try await ImageOutputService.saveDirectly(
+                            image: out.image,
+                            scale: out.scale,
+                            format: prefs.exportFormat,
+                            quality: prefs.exportQuality,
+                            filenameTemplate: prefs.filenameTemplate,
+                            directory: scopedDir
+                        )
+                    }
+                } else {
+                    url = try await ImageOutputService.saveDirectly(
+                        image: out.image,
+                        scale: out.scale,
+                        format: prefs.exportFormat,
+                        quality: prefs.exportQuality,
+                        filenameTemplate: prefs.filenameTemplate,
+                        directory: dir
+                    )
+                }
             } else {
                 url = try await ImageOutputService.saveWithPanel(
                     image: out.image,
@@ -713,12 +737,30 @@ public final class CaptureStore: ObservableObject {
     private func present(_ result: CapturedImage, existingEditor: EditorStore? = nil) {
         hasCompletedCurrentSession = false
         captured = result
+        let nextEditor: EditorStore
         if let existingEditor {
             existingEditor.resetZoomToFit()
-            editor = existingEditor
+            nextEditor = existingEditor
         } else {
-            editor = EditorStore(document: AnnotationDocument(image: result.image, scale: result.scale))
+            nextEditor = EditorStore(document: AnnotationDocument(image: result.image, scale: result.scale))
         }
+        if FeatureFlags.shared.isEnabled(.sessionScopedCaches) {
+            if activeSessionContext?.id != nextEditor.sessionContext.id {
+                activeSessionContext?.purge()
+                activeSessionContext = nextEditor.sessionContext
+                nextEditor.sessionContext.registerCleanup {
+                    Task { @MainActor in
+                        AnnotationRenderer.clearRenderCaches()
+                        PixelColorSampler.clearCache()
+                        OCRService.clearCache()
+                        TranslationService.clearCache()
+                        LiveTextService.clearCache()
+                        TranslationOverlayRenderer.clearLayoutCache()
+                    }
+                }
+            }
+        }
+        editor = nextEditor
         canCopyOrSave = true
         status = "\(result.sourceName)：\(result.image.width)×\(result.image.height) px"
     }
@@ -761,7 +803,12 @@ public final class CaptureStore: ObservableObject {
         editor = nil
         captured = nil
         canCopyOrSave = false
-        purgeAllSensitiveCaches()
+        if FeatureFlags.shared.isEnabled(.sessionScopedCaches), let ctx = activeSessionContext {
+            activeSessionContext = nil
+            ctx.purge()
+        } else {
+            purgeAllSensitiveCaches()
+        }
     }
 
     private func handleAllPinnedClosed() {

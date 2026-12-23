@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import CoreFoundationKit
 import Foundation
 import OutputAndCloudKit
 import ServiceManagement
@@ -128,6 +129,7 @@ public final class AppPreferences: ObservableObject {
         static let exportQuality = "aircap.pref.exportQuality"
         static let autoSaveEnabled = "aircap.pref.autoSaveEnabled"
         static let autoSaveDirectoryPath = "aircap.pref.autoSaveDirectoryPath"
+        static let autoSaveDirectoryBookmark = "aircap.pref.autoSaveDirectoryBookmark"
         static let filenameTemplate = "aircap.pref.filenameTemplate"
         static let hotKeys = "aircap.pref.hotKeys"
     }
@@ -135,6 +137,7 @@ public final class AppPreferences: ObservableObject {
     private let defaults: UserDefaults
     private let manageSystemServices: Bool
     private var isInitializing = true
+    private var isUpdatingDirectoryFromBookmark = false
 
     @Published public var hideDockIcon: Bool {
         didSet {
@@ -192,6 +195,11 @@ public final class AppPreferences: ObservableObject {
         didSet {
             guard !isInitializing else { return }
             defaults.set(autoSaveDirectoryPath, forKey: Keys.autoSaveDirectoryPath)
+            if !isUpdatingDirectoryFromBookmark,
+               autoSaveDirectoryPath != oldValue,
+               FeatureFlags.shared.isEnabled(.securityScopedBookmarks) {
+                defaults.removeObject(forKey: Keys.autoSaveDirectoryBookmark)
+            }
         }
     }
 
@@ -264,7 +272,18 @@ public final class AppPreferences: ObservableObject {
             self.exportQuality = min(1.0, max(0.5, storedQ))
         }
         self.autoSaveEnabled = defaults.bool(forKey: Keys.autoSaveEnabled)
-        self.autoSaveDirectoryPath = defaults.string(forKey: Keys.autoSaveDirectoryPath) ?? desktopPath
+        var initialDirPath = defaults.string(forKey: Keys.autoSaveDirectoryPath) ?? desktopPath
+        if FeatureFlags.shared.isEnabled(.securityScopedBookmarks),
+           let bookmarkData = defaults.data(forKey: Keys.autoSaveDirectoryBookmark),
+           let resolved = try? SecurityScopedBookmarkStore.resolveBookmarkData(bookmarkData) {
+            initialDirPath = resolved.url.path
+            defaults.set(initialDirPath, forKey: Keys.autoSaveDirectoryPath)
+            if resolved.isStale,
+               let refreshed = try? SecurityScopedBookmarkStore.createBookmarkData(for: resolved.url) {
+                defaults.set(refreshed, forKey: Keys.autoSaveDirectoryBookmark)
+            }
+        }
+        self.autoSaveDirectoryPath = initialDirPath
         self.filenameTemplate = defaults.string(forKey: Keys.filenameTemplate) ?? "截图 {date} {time}"
 
         if let data = defaults.data(forKey: Keys.hotKeys),
@@ -283,7 +302,36 @@ public final class AppPreferences: ObservableObject {
         self.isInitializing = false
     }
 
+    public var hasPersistedDirectoryBookmark: Bool {
+        defaults.data(forKey: Keys.autoSaveDirectoryBookmark) != nil
+    }
+
+    public func setAutoSaveDirectory(_ url: URL) {
+        let standardized = url.standardizedFileURL
+        isUpdatingDirectoryFromBookmark = true
+        autoSaveDirectoryPath = standardized.path
+        isUpdatingDirectoryFromBookmark = false
+        if FeatureFlags.shared.isEnabled(.securityScopedBookmarks),
+           let data = try? SecurityScopedBookmarkStore.createBookmarkData(for: standardized) {
+            defaults.set(data, forKey: Keys.autoSaveDirectoryBookmark)
+        }
+    }
+
     public var autoSaveDirectoryURL: URL? {
+        if FeatureFlags.shared.isEnabled(.securityScopedBookmarks),
+           let data = defaults.data(forKey: Keys.autoSaveDirectoryBookmark),
+           let resolved = try? SecurityScopedBookmarkStore.resolveBookmarkData(data) {
+            if resolved.isStale,
+               let refreshed = try? SecurityScopedBookmarkStore.createBookmarkData(for: resolved.url) {
+                defaults.set(refreshed, forKey: Keys.autoSaveDirectoryBookmark)
+            }
+            if resolved.url.path != autoSaveDirectoryPath {
+                isUpdatingDirectoryFromBookmark = true
+                autoSaveDirectoryPath = resolved.url.path
+                isUpdatingDirectoryFromBookmark = false
+            }
+            return resolved.url
+        }
         let trimmed = autoSaveDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         return URL(fileURLWithPath: trimmed, isDirectory: true)

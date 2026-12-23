@@ -338,7 +338,7 @@ public struct CaptureExportSettingsView: View {
             panel.directoryURL = url
         }
         if panel.runModal() == .OK, let url = panel.url {
-            preferences.autoSaveDirectoryPath = url.path
+            preferences.setAutoSaveDirectory(url)
         }
     }
 }

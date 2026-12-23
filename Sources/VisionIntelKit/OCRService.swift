@@ -203,10 +203,17 @@ public actor OCRService {
 
     private func performRecognition(image: CGImage, timeoutSeconds: Double) async throws -> OCRPOCResult {
         let start = ContinuousClock.now
-        let startGen = Self.resultCache.generation
+        let activeCache: LRUCache<CGImageContentFingerprint, OCRPOCResult>
+        if FeatureFlags.shared.isEnabled(.sessionScopedCaches),
+           let ctx = CaptureSessionContext.current {
+            activeCache = ctx.cache(namespace: "ocr.result", capacity: 12)
+        } else {
+            activeCache = Self.resultCache
+        }
+        let startGen = activeCache.generation
         let key = try await fingerprint(for: image)
         try Task.checkCancellation()
-        if let key, let cached = Self.resultCache.value(forKey: key) {
+        if let key, let cached = activeCache.value(forKey: key) {
             let result = OCRPOCResult(
                 lines: cached.lines,
                 observations: cached.observations,
@@ -242,7 +249,7 @@ public actor OCRService {
                     accurateTimedOut: false
                 )
                 if let key {
-                    _ = Self.resultCache.insert(res, forKey: key, ifGeneration: startGen)
+                    _ = activeCache.insert(res, forKey: key, ifGeneration: startGen)
                 }
                 return res
             }
@@ -267,7 +274,7 @@ public actor OCRService {
             accurateTimedOut: timedOut
         )
         if let key {
-            _ = Self.resultCache.insert(res, forKey: key, ifGeneration: startGen)
+            _ = activeCache.insert(res, forKey: key, ifGeneration: startGen)
         }
         return res
     }
