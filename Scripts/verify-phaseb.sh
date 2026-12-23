@@ -9,7 +9,9 @@ chmod 0700 "$VERIFY_DIR"
 export AIRCAP_VERIFY_DIR="$VERIFY_DIR"
 trap 'pkill -x AirCapVerify 2>/dev/null || true; rm -rf "$VERIFY_DIR"' EXIT
 
-Scripts/build-app.sh --verify
+if [[ "${AIRCAP_SKIP_VERIFY_BUILD:-0}" != "1" ]]; then
+    Scripts/build-app.sh --verify
+fi
 : > "$VERIFY_DIR/prismshot-phaseb-verification.log"
 open -n -W Build/AirCapVerify.app --args --phaseb-self-test --verify-dir "$VERIFY_DIR"
 RESULT=$(<"$VERIFY_DIR/prismshot-phaseb-verification.log")
