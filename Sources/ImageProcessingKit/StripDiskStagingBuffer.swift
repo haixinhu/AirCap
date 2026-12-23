@@ -1,4 +1,5 @@
 import Accelerate
+import CoreFoundationKit
 import CoreGraphics
 import CryptoKit
 import Darwin
@@ -100,11 +101,31 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         let totalBytes: Int
     }
 
+    struct RowPiece: Sendable {
+        var rowOffset: Int
+        var height: Int
+        var payload: Payload
+    }
+
     private struct StripEntry {
         let id: UUID
-        let height: Int
+        var height: Int
         var contentVersion = 0
-        var payload: Payload
+        var pieces: [RowPiece]
+
+        init(id: UUID, height: Int, contentVersion: Int = 0, payload: Payload) {
+            self.id = id
+            self.height = height
+            self.contentVersion = contentVersion
+            self.pieces = [RowPiece(rowOffset: 0, height: height, payload: payload)]
+        }
+
+        init(id: UUID, height: Int, contentVersion: Int = 0, pieces: [RowPiece]) {
+            self.id = id
+            self.height = height
+            self.contentVersion = contentVersion
+            self.pieces = pieces
+        }
     }
 
     private struct ThumbnailSlice {
@@ -133,7 +154,15 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     struct RowSpan {
         let startY: Int
         let height: Int
+        let rowOffset: Int
         var payload: Payload
+
+        init(startY: Int, height: Int, rowOffset: Int = 0, payload: Payload) {
+            self.startY = startY
+            self.height = height
+            self.rowOffset = rowOffset
+            self.payload = payload
+        }
     }
 
     public struct StripAssemblySnapshot: Sendable {
@@ -282,10 +311,19 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     public var stagingPlaintextBytes: Int {
         lock.withLock { state in
-            state.provisionalQueue.reduce(0) { $0 + $1.rgbaPixels.count }
-                + (state.headStrips + state.tailStrips).reduce(0) {
-                    $0 + (Self.pixelData($1.payload)?.count ?? 0)
+            let provisionalBytes = state.provisionalQueue.reduce(0) { $0 + $1.rgbaPixels.count }
+            var stripBytes = 0
+            for entry in state.headStrips {
+                for piece in entry.pieces where Self.pixelData(piece.payload) != nil {
+                    stripBytes += piece.height * bytesPerRow
                 }
+            }
+            for entry in state.tailStrips {
+                for piece in entry.pieces where Self.pixelData(piece.payload) != nil {
+                    stripBytes += piece.height * bytesPerRow
+                }
+            }
+            return provisionalBytes + stripBytes
         }
     }
 
@@ -300,14 +338,14 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     public var hasSpilledToDisk: Bool { spilledStripCount > 0 }
     public var spilledStripCount: Int {
         lock.withLock { state in
-            let headDisk = state.headStrips.reduce(into: 0) {
-                if case .disk = $1.payload {
-                    $0 += 1
+            let headDisk = state.headStrips.reduce(into: 0) { count, entry in
+                if entry.pieces.contains(where: { if case .disk = $0.payload { return true }; return false }) {
+                    count += 1
                 }
             }
-            let tailDisk = state.tailStrips.reduce(into: 0) {
-                if case .disk = $1.payload {
-                    $0 += 1
+            let tailDisk = state.tailStrips.reduce(into: 0) { count, entry in
+                if entry.pieces.contains(where: { if case .disk = $0.payload { return true }; return false }) {
+                    count += 1
                 }
             }
             return headDisk + tailDisk
@@ -425,7 +463,10 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 state.thumbnailRevision += 1
                 let snapshots = try makeSpillSnapshotsLocked(&state)
                 let lastEntry = isHead ? state.headStrips.last : state.tailStrips.last
-                let isSpilled: Bool = if let lastEntry, case .disk = lastEntry.payload { true } else { false }
+                let isSpilled: Bool = lastEntry?.pieces.contains(where: {
+                    if case .disk = $0.payload { return true }
+                    return false
+                }) ?? false
                 return (StagedStripMetadata(id: id, height: height, isSpilledToDisk: isSpilled), snapshots)
             }
             guard let result else { continue }
@@ -478,6 +519,9 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     private func trimEdgeRows(_ count: Int, fromTop: Bool) throws -> Data? {
         guard count > 0 else { return nil }
+        if FeatureFlags.shared.isEnabled(.scrollingSlabPieceTable) {
+            return try trimEdgeRowsPieceTable(count, fromTop: fromTop)
+        }
         let trimBytes = count * bytesPerRow
         while true {
             let snapshot = try lock.withLock { state in
@@ -504,7 +548,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 )
             }
 
-            let oldData = try readStripData(snapshot.entry.payload)
+            let oldData = try readStripData(snapshot.entry.pieces)
             let removed = fromTop ? Data(oldData.prefix(trimBytes)) : Data(oldData.suffix(trimBytes))
             let remaining = fromTop ? Data(oldData.suffix(oldData.count - trimBytes)) : Data(oldData.prefix(oldData.count - trimBytes))
             let newHeight = snapshot.entry.height - count
@@ -546,9 +590,124 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         }
     }
 
+    private func trimEdgeRowsPieceTable(_ count: Int, fromTop: Bool) throws -> Data? {
+        while true {
+            let snapshot = try lock.withLock { state in
+                try ensureActiveLocked(state)
+                let useHead = fromTop ? !state.headStrips.isEmpty : state.tailStrips.isEmpty
+                guard !(useHead ? state.headStrips.isEmpty : state.tailStrips.isEmpty) else {
+                    throw StripStagingError.stripOutOfRange
+                }
+                let idx = fromTop
+                    ? (useHead ? state.headStrips.count - 1 : 0)
+                    : (useHead ? 0 : state.tailStrips.count - 1)
+                let entry = useHead ? state.headStrips[idx] : state.tailStrips[idx]
+                guard count < entry.height else { throw StripStagingError.stripOutOfRange }
+                let shouldSliceThumb = useHead
+                    ? !state.headThumbnailSlices.isEmpty && (fromTop || state.headThumbnailSlices.count == state.headStrips.count)
+                    : !state.tailThumbnailSlices.isEmpty && (!fromTop || state.tailThumbnailSlices.count == state.tailStrips.count)
+                return (
+                    useHead: useHead,
+                    entry: entry,
+                    shouldSliceThumb: shouldSliceThumb,
+                    revision: state.thumbnailRevision
+                )
+            }
+
+            let sliceStart = fromTop ? 0 : (snapshot.entry.height - count)
+            let removed = try readPiecesRowSlice(snapshot.entry.pieces, startRow: sliceStart, rowCount: count)
+            let newHeight = snapshot.entry.height - count
+            let newPieces = fromTop
+                ? Self.slicingPieces(snapshot.entry.pieces, removingFromTop: count)
+                : Self.slicingPieces(snapshot.entry.pieces, removingFromBottom: count)
+
+            let outcome: (committed: Bool, resumes: [CheckedContinuation<Void, Never>]) = try lock.withLock { state in
+                try ensureActiveLocked(state)
+                guard state.thumbnailRevision == snapshot.revision else { return (false, []) }
+                let entries = snapshot.useHead ? state.headStrips : state.tailStrips
+                guard let idx = entries.firstIndex(where: { $0.id == snapshot.entry.id }),
+                      entries[idx].contentVersion == snapshot.entry.contentVersion else { return (false, []) }
+                let updated = StripEntry(
+                    id: snapshot.entry.id,
+                    height: newHeight,
+                    contentVersion: snapshot.entry.contentVersion + 1,
+                    pieces: newPieces
+                )
+                if snapshot.useHead {
+                    state.headStrips[idx] = updated
+                    if snapshot.shouldSliceThumb {
+                        let tIdx = fromTop ? state.headThumbnailSlices.count - 1 : 0
+                        state.headThumbnailSlices[tIdx] = sliceThumbnail(
+                            state.headThumbnailSlices[tIdx],
+                            fromTop: fromTop,
+                            newSourceHeight: newHeight
+                        )
+                    }
+                } else {
+                    state.tailStrips[idx] = updated
+                    if snapshot.shouldSliceThumb {
+                        let tIdx = fromTop ? 0 : state.tailThumbnailSlices.count - 1
+                        state.tailThumbnailSlices[tIdx] = sliceThumbnail(
+                            state.tailThumbnailSlices[tIdx],
+                            fromTop: fromTop,
+                            newSourceHeight: newHeight
+                        )
+                    }
+                }
+                state.totalHeight -= count
+                state.thumbnailRevision += 1
+                return (true, backpressureWaitersToResumeLocked(&state))
+            }
+            resumeBackpressureWaiters(outcome.resumes)
+            if outcome.committed {
+                return removed
+            }
+        }
+    }
+
     public func appendTailRows(_ rowsData: Data, rowCount: Int) throws {
         guard rowCount > 0, rowsData.count == rowCount * bytesPerRow else {
             throw StripStagingError.invalidDimensions
+        }
+        if FeatureFlags.shared.isEnabled(.scrollingSlabPieceTable) {
+            while true {
+                let snapshot = try lock.withLock { state in
+                    try ensureActiveLocked(state)
+                    guard let last = state.tailStrips.last else { throw StripStagingError.stripOutOfRange }
+                    return (entry: last, scale: state.thumbScale, width: state.thumbWidth, revision: state.thumbnailRevision)
+                }
+                let addedThumb = makeThumbnailSlice(from: rowsData, sourceHeight: rowCount, scale: snapshot.scale, thumbWidth: snapshot.width)
+                let outcome: (committed: Bool, resumes: [CheckedContinuation<Void, Never>]) = try lock.withLock { state in
+                    try ensureActiveLocked(state)
+                    guard state.thumbnailRevision == snapshot.revision,
+                          let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.entry.id }),
+                          state.tailStrips[idx].contentVersion == snapshot.entry.contentVersion else { return (false, []) }
+                    var updatedPieces = state.tailStrips[idx].pieces.map { piece in
+                        var p = piece
+                        p.payload = Self.normalizeTouchedPayload(p.payload)
+                        return p
+                    }
+                    updatedPieces.append(RowPiece(rowOffset: 0, height: rowCount, payload: .memory(rowsData)))
+                    state.tailStrips[idx] = StripEntry(
+                        id: snapshot.entry.id,
+                        height: snapshot.entry.height + rowCount,
+                        contentVersion: snapshot.entry.contentVersion + 1,
+                        pieces: updatedPieces
+                    )
+                    state.totalHeight += rowCount
+                    if let addedThumb {
+                        if let oldThumb = state.tailThumbnailSlices.popLast() {
+                            state.tailThumbnailSlices.append(appendThumbnail(oldThumb, added: addedThumb))
+                        } else {
+                            state.tailThumbnailSlices.append(addedThumb)
+                        }
+                    }
+                    state.thumbnailRevision += 1
+                    return (true, backpressureWaitersToResumeLocked(&state))
+                }
+                resumeBackpressureWaiters(outcome.resumes)
+                if outcome.committed { return }
+            }
         }
         while true {
             let snapshot = try lock.withLock { state in
@@ -556,7 +715,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 guard let last = state.tailStrips.last else { throw StripStagingError.stripOutOfRange }
                 return (entry: last, scale: state.thumbScale, width: state.thumbWidth, revision: state.thumbnailRevision)
             }
-            var merged = try readStripData(snapshot.entry.payload)
+            var merged = try readStripData(snapshot.entry.pieces)
             merged.append(rowsData)
             let newHeight = snapshot.entry.height + rowCount
             let rebuilt = makeThumbnailSlice(from: merged, sourceHeight: newHeight, scale: snapshot.scale, thumbWidth: snapshot.width)
@@ -594,6 +753,9 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     private func blendEdgeRows(with overlapRows: Data, rowCount: Int, atHead: Bool) throws -> Data? {
         guard rowCount > 0, overlapRows.count == rowCount * bytesPerRow else { return nil }
+        if FeatureFlags.shared.isEnabled(.scrollingSlabPieceTable) {
+            return try blendEdgeRowsPieceTable(with: overlapRows, rowCount: rowCount, atHead: atHead)
+        }
         while true {
             let snapshot: (useHead: Bool, entry: StripEntry)? = try lock.withLock { state in
                 try ensureActiveLocked(state)
@@ -606,7 +768,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             }
             guard let snapshot else { return nil }
 
-            var data = try readStripData(snapshot.entry.payload)
+            var data = try readStripData(snapshot.entry.pieces)
             let bandBytes = rowCount * bytesPerRow
             let bandStart = atHead ? 0 : (data.count - bandBytes)
             let original = Data(data[bandStart..<(bandStart + bandBytes)])
@@ -636,18 +798,18 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                     guard let idx = state.headStrips.firstIndex(where: { $0.id == snapshot.entry.id }),
                           idx == state.headStrips.count - 1,
                           state.headStrips[idx].contentVersion == snapshot.entry.contentVersion else { return false }
-                    state.headStrips[idx].payload = .memory(blendedData)
+                    state.headStrips[idx].pieces = [RowPiece(rowOffset: 0, height: snapshot.entry.height, payload: .memory(blendedData))]
                     state.headStrips[idx].contentVersion += 1
                 } else {
                     guard let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.entry.id }),
                           state.tailStrips[idx].contentVersion == snapshot.entry.contentVersion else { return false }
                     if atHead {
                         guard idx == 0 else { return false }
-                        state.tailStrips[0].payload = .memory(blendedData)
+                        state.tailStrips[0].pieces = [RowPiece(rowOffset: 0, height: snapshot.entry.height, payload: .memory(blendedData))]
                         state.tailStrips[0].contentVersion += 1
                     } else {
                         guard idx == state.tailStrips.count - 1 else { return false }
-                        state.tailStrips[idx].payload = .memory(blendedData)
+                        state.tailStrips[idx].pieces = [RowPiece(rowOffset: 0, height: snapshot.entry.height, payload: .memory(blendedData))]
                         state.tailStrips[idx].contentVersion += 1
                     }
                 }
@@ -657,9 +819,99 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         }
     }
 
+    private func blendEdgeRowsPieceTable(with overlapRows: Data, rowCount: Int, atHead: Bool) throws -> Data? {
+        while true {
+            let snapshot: (useHead: Bool, entry: StripEntry)? = try lock.withLock { state in
+                try ensureActiveLocked(state)
+                let useHead = atHead ? !state.headStrips.isEmpty : false
+                let target: StripEntry? = atHead
+                    ? (useHead ? state.headStrips.last : state.tailStrips.first)
+                    : state.tailStrips.last
+                guard let target, target.height >= rowCount else { return nil }
+                return (useHead: useHead, entry: target)
+            }
+            guard let snapshot else { return nil }
+
+            let startRow = atHead ? 0 : (snapshot.entry.height - rowCount)
+            let original = try readPiecesRowSlice(snapshot.entry.pieces, startRow: startRow, rowCount: rowCount)
+            var blended = original
+            blended.withUnsafeMutableBytes { dstRaw in
+                overlapRows.withUnsafeBytes { srcRaw in
+                    let dst = dstRaw.bindMemory(to: UInt8.self)
+                    let src = srcRaw.bindMemory(to: UInt8.self)
+                    for row in 0..<rowCount {
+                        let alpha = atHead
+                            ? Double(rowCount - row) / Double(rowCount + 1)
+                            : Double(row + 1) / Double(rowCount + 1)
+                        let invAlpha = 1.0 - alpha
+                        let rowOff = row * bytesPerRow
+                        for i in 0..<bytesPerRow {
+                            let val = Double(dst[rowOff + i]) * invAlpha + Double(src[rowOff + i]) * alpha
+                            dst[rowOff + i] = UInt8(min(255, max(0, Int(val.rounded()))))
+                        }
+                    }
+                }
+            }
+            let blendedPiece = RowPiece(rowOffset: 0, height: rowCount, payload: .memory(blended))
+            let newPieces: [RowPiece]
+            if atHead {
+                newPieces = [blendedPiece] + Self.slicingPieces(snapshot.entry.pieces, removingFromTop: rowCount)
+            } else {
+                newPieces = Self.slicingPieces(snapshot.entry.pieces, removingFromBottom: rowCount) + [blendedPiece]
+            }
+
+            let outcome: (committed: Bool, resumes: [CheckedContinuation<Void, Never>]) = try lock.withLock { state in
+                try ensureActiveLocked(state)
+                if snapshot.useHead {
+                    guard let idx = state.headStrips.firstIndex(where: { $0.id == snapshot.entry.id }),
+                          idx == state.headStrips.count - 1,
+                          state.headStrips[idx].contentVersion == snapshot.entry.contentVersion else { return (false, []) }
+                    state.headStrips[idx].pieces = newPieces
+                    state.headStrips[idx].contentVersion += 1
+                } else {
+                    guard let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.entry.id }),
+                          state.tailStrips[idx].contentVersion == snapshot.entry.contentVersion else { return (false, []) }
+                    if atHead {
+                        guard idx == 0 else { return (false, []) }
+                    } else {
+                        guard idx == state.tailStrips.count - 1 else { return (false, []) }
+                    }
+                    state.tailStrips[idx].pieces = newPieces
+                    state.tailStrips[idx].contentVersion += 1
+                }
+                return (true, backpressureWaitersToResumeLocked(&state))
+            }
+            resumeBackpressureWaiters(outcome.resumes)
+            if outcome.committed { return original }
+        }
+    }
+
     public func restoreTailRows(_ originalTail: Data, rowCount: Int) throws {
         guard rowCount > 0, originalTail.count == rowCount * bytesPerRow else {
             throw StripStagingError.invalidDimensions
+        }
+        if FeatureFlags.shared.isEnabled(.scrollingSlabPieceTable) {
+            while true {
+                let snapshot = try lock.withLock { state in
+                    try ensureActiveLocked(state)
+                    guard let last = state.tailStrips.last, last.height >= rowCount else {
+                        throw StripStagingError.stripOutOfRange
+                    }
+                    return last
+                }
+                let restoredPieces = Self.slicingPieces(snapshot.pieces, removingFromBottom: rowCount)
+                    + [RowPiece(rowOffset: 0, height: rowCount, payload: .memory(originalTail))]
+                let outcome: (committed: Bool, resumes: [CheckedContinuation<Void, Never>]) = try lock.withLock { state in
+                    try ensureActiveLocked(state)
+                    guard let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.id }),
+                          state.tailStrips[idx].contentVersion == snapshot.contentVersion else { return (false, []) }
+                    state.tailStrips[idx].pieces = restoredPieces
+                    state.tailStrips[idx].contentVersion += 1
+                    return (true, backpressureWaitersToResumeLocked(&state))
+                }
+                resumeBackpressureWaiters(outcome.resumes)
+                if outcome.committed { return }
+            }
         }
         while true {
             let snapshot = try lock.withLock { state in
@@ -669,14 +921,14 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 }
                 return last
             }
-            var data = try readStripData(snapshot.payload)
+            var data = try readStripData(snapshot.pieces)
             data.replaceSubrange((data.count - originalTail.count)..<data.count, with: originalTail)
             let restoredData = data
             let committed = try lock.withLock { state in
                 try ensureActiveLocked(state)
                 guard let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.id }),
                       state.tailStrips[idx].contentVersion == snapshot.contentVersion else { return false }
-                state.tailStrips[idx].payload = .memory(restoredData)
+                state.tailStrips[idx].pieces = [RowPiece(rowOffset: 0, height: snapshot.height, payload: .memory(restoredData))]
                 state.tailStrips[idx].contentVersion += 1
                 return true
             }
@@ -768,8 +1020,17 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 if state.isPurged {
                     return (true, [], 0, nil)
                 }
-                let strips = sealedSpansLocked(state) ?? (Array(state.headStrips.reversed()) + state.tailStrips).map {
-                    RowSpan(startY: 0, height: $0.height, payload: $0.payload)
+                let strips: [RowSpan]
+                if let sealed = sealedSpansLocked(state) {
+                    strips = sealed
+                } else {
+                    var flattened: [RowSpan] = []
+                    for entry in Array(state.headStrips.reversed()) + state.tailStrips {
+                        for piece in entry.pieces {
+                            flattened.append(RowSpan(startY: 0, height: piece.height, rowOffset: piece.rowOffset, payload: piece.payload))
+                        }
+                    }
+                    strips = flattened
                 }
                 let needsDisk = strips.contains {
                     if case .disk = $0.payload { return true }
@@ -830,7 +1091,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                     guard overlapEnd > overlapStart else { continue }
                     try Self.copyPayloadSlice(
                         span.payload,
-                        byteOffset: (overlapStart - span.startY) * bytesPerRow,
+                        byteOffset: (span.rowOffset + (overlapStart - span.startY)) * bytesPerRow,
                         byteCount: (overlapEnd - overlapStart) * bytesPerRow,
                         into: dstBase.advanced(by: (overlapStart - cropStartY) * bytesPerRow),
                         lease: snapshot.lease
@@ -909,33 +1170,42 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             let strips = Array(state.headStrips.reversed()) + state.tailStrips
             let finalHeight = validHeaderH + state.totalHeight + validFooterH
             guard finalHeight > 0 else { throw StripStagingError.imageAssemblyFailed }
-            let payloads = try strips.map { try snapshotPayloadForAssembly($0.payload) }
-            let needsDisk = payloads.contains {
-                if case .disk = $0 { return true }
+            var pieceSpans: [(height: Int, rowOffset: Int, payload: Payload)] = []
+            for entry in strips {
+                for piece in entry.pieces {
+                    pieceSpans.append((piece.height, piece.rowOffset, try snapshotPayloadForAssembly(piece.payload)))
+                }
+            }
+            let needsDisk = pieceSpans.contains {
+                if case .disk = $0.payload { return true }
                 return false
             }
             let lease = needsDisk ? acquireReaderLeaseLocked(&state) : nil
             guard !needsDisk || lease != nil else { throw StripStagingError.diskMapFailed }
 
             var spans: [RowSpan] = []
-            spans.reserveCapacity(strips.count + 2)
+            spans.reserveCapacity(pieceSpans.count + 2)
             var y = 0
             if validHeaderH > 0, let headerRGBA {
-                spans.append(RowSpan(startY: y, height: validHeaderH, payload: .memory(headerRGBA)))
+                spans.append(RowSpan(startY: y, height: validHeaderH, rowOffset: 0, payload: .memory(headerRGBA)))
                 y += validHeaderH
             }
-            for (entry, payload) in zip(strips, payloads) {
-                spans.append(RowSpan(startY: y, height: entry.height, payload: payload))
-                y += entry.height
+            for item in pieceSpans {
+                spans.append(RowSpan(startY: y, height: item.height, rowOffset: item.rowOffset, payload: item.payload))
+                y += item.height
             }
             if validFooterH > 0, let footerRGBA {
-                spans.append(RowSpan(startY: y, height: validFooterH, payload: .memory(footerRGBA)))
+                spans.append(RowSpan(startY: y, height: validFooterH, rowOffset: 0, payload: .memory(footerRGBA)))
             }
-            for idx in state.headStrips.indices where Self.pixelData(state.headStrips[idx].payload) != nil {
-                state.headStrips[idx].payload = .empty
+            for idx in state.headStrips.indices {
+                for pIdx in state.headStrips[idx].pieces.indices where Self.pixelData(state.headStrips[idx].pieces[pIdx].payload) != nil {
+                    state.headStrips[idx].pieces[pIdx].payload = .empty
+                }
             }
-            for idx in state.tailStrips.indices where Self.pixelData(state.tailStrips[idx].payload) != nil {
-                state.tailStrips[idx].payload = .empty
+            for idx in state.tailStrips.indices {
+                for pIdx in state.tailStrips[idx].pieces.indices where Self.pixelData(state.tailStrips[idx].pieces[pIdx].payload) != nil {
+                    state.tailStrips[idx].pieces[pIdx].payload = .empty
+                }
             }
             let snapshot = StripAssemblySnapshot(totalHeight: finalHeight, spans: spans, lease: lease)
             return (snapshot, backpressureWaitersToResumeLocked(&state))
@@ -1000,7 +1270,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 let span = snapshot.spans[idx]
                 try Self.copyPayloadSlice(
                     span.payload,
-                    byteOffset: 0,
+                    byteOffset: span.rowOffset * bytesPerRow,
                     byteCount: span.height * bytesPerRow,
                     into: dstBase.advanced(by: span.startY * bytesPerRow),
                     lease: lease
@@ -1057,7 +1327,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                     guard overlapEnd > overlapStart else { continue }
                     try Self.copyPayloadSlice(
                         span.payload,
-                        byteOffset: (overlapStart - span.startY) * bytesPerRow,
+                        byteOffset: (span.rowOffset + (overlapStart - span.startY)) * bytesPerRow,
                         byteCount: (overlapEnd - overlapStart) * bytesPerRow,
                         into: dstBase.advanced(by: (overlapStart - tileStartY) * bytesPerRow),
                         lease: lease
@@ -1078,6 +1348,60 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             }
         }
         return assembledTiles
+    }
+
+    public func streamRowBands(
+        bandHeight: Int = 256,
+        prependingHeader headerRGBA: Data? = nil,
+        headerHeight: Int = 0,
+        appendingFooter footerRGBA: Data? = nil,
+        footerHeight: Int = 0,
+        consumer: (Int, Int, UnsafeBufferPointer<UInt8>) throws -> Void
+    ) throws {
+        let clampedBandH = max(1, bandHeight)
+        try assemblyLock.withLockUnchecked {
+            var snapshot = try createSnapshot(
+                prependingHeader: headerRGBA,
+                headerHeight: headerHeight,
+                appendingFooter: footerRGBA,
+                footerHeight: footerHeight
+            )
+            let lease = snapshot.lease
+            defer { releaseReaderLease(lease) }
+
+            let allocRows = min(clampedBandH, snapshot.totalHeight)
+            var bandBuffer = [UInt8](repeating: 0, count: allocRows * bytesPerRow)
+            var bandStartY = 0
+            while bandStartY < snapshot.totalHeight {
+                let currentH = min(clampedBandH, snapshot.totalHeight - bandStartY)
+                let bandEndY = bandStartY + currentH
+                try bandBuffer.withUnsafeMutableBytes { outRaw in
+                    guard let dstBase = outRaw.baseAddress else { throw StripStagingError.imageAssemblyFailed }
+                    for idx in snapshot.spans.indices {
+                        let span = snapshot.spans[idx]
+                        let overlapStart = max(bandStartY, span.startY)
+                        let overlapEnd = min(bandEndY, span.startY + span.height)
+                        guard overlapEnd > overlapStart else { continue }
+                        try Self.copyPayloadSlice(
+                            span.payload,
+                            byteOffset: (span.rowOffset + (overlapStart - span.startY)) * bytesPerRow,
+                            byteCount: (overlapEnd - overlapStart) * bytesPerRow,
+                            into: dstBase.advanced(by: (overlapStart - bandStartY) * bytesPerRow),
+                            lease: lease
+                        )
+                        if overlapEnd == span.startY + span.height, Self.pixelData(span.payload) != nil {
+                            snapshot.spans[idx].payload = .empty
+                        }
+                    }
+                }
+                let byteCount = currentH * bytesPerRow
+                try bandBuffer.withUnsafeBufferPointer { rawBuf in
+                    guard let base = rawBuf.baseAddress else { throw StripStagingError.imageAssemblyFailed }
+                    try consumer(bandStartY, currentH, UnsafeBufferPointer(start: base, count: byteCount))
+                }
+                bandStartY = bandEndY
+            }
+        }
     }
 
     public func purge() {
@@ -1149,12 +1473,24 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     private func residentStripBytesLocked(_ state: State) -> Int {
         var bytes = state.provisionalQueue.reduce(0) { $0 + $1.rgbaPixels.count }
-        for entry in state.headStrips + state.tailStrips {
-            switch entry.payload {
-            case .queued(_, let data), .writing(_, let data):
-                bytes += data.count
-            default:
-                break
+        for entry in state.headStrips {
+            for piece in entry.pieces {
+                switch piece.payload {
+                case .queued, .writing:
+                    bytes += piece.height * bytesPerRow
+                default:
+                    break
+                }
+            }
+        }
+        for entry in state.tailStrips {
+            for piece in entry.pieces {
+                switch piece.payload {
+                case .queued, .writing:
+                    bytes += piece.height * bytesPerRow
+                default:
+                    break
+                }
             }
         }
         return bytes
@@ -1236,14 +1572,14 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     }
 
     private func inMemoryHeight(_ state: State) -> Int {
-        let headMem = state.headStrips.reduce(into: 0) {
-            if Self.pixelData($1.payload) != nil {
-                $0 += $1.height
+        let headMem = state.headStrips.reduce(into: 0) { sum, entry in
+            for piece in entry.pieces where Self.pixelData(piece.payload) != nil {
+                sum += piece.height
             }
         }
-        let tailMem = state.tailStrips.reduce(into: 0) {
-            if Self.pixelData($1.payload) != nil {
-                $0 += $1.height
+        let tailMem = state.tailStrips.reduce(into: 0) { sum, entry in
+            for piece in entry.pieces where Self.pixelData(piece.payload) != nil {
+                sum += piece.height
             }
         }
         return headMem + tailMem
@@ -1332,6 +1668,32 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         }
     }
 
+    private static func isPureMemoryEntry(_ entry: StripEntry) -> Bool {
+        !entry.pieces.isEmpty && entry.pieces.allSatisfy {
+            if case .memory = $0.payload { return true }
+            return false
+        }
+    }
+
+    private func materializePureMemoryPixels(_ entry: StripEntry) throws -> Data {
+        guard !entry.pieces.isEmpty else { throw StripStagingError.stripOutOfRange }
+        if entry.pieces.count == 1 {
+            let piece = entry.pieces[0]
+            guard case .memory(let data) = piece.payload else { throw StripStagingError.stripOutOfRange }
+            let startByte = piece.rowOffset * bytesPerRow
+            let endByte = startByte + piece.height * bytesPerRow
+            return (startByte == 0 && endByte == data.count) ? data : Data(data[startByte..<endByte])
+        }
+        var combined = Data(capacity: entry.height * bytesPerRow)
+        for piece in entry.pieces {
+            guard case .memory(let data) = piece.payload else { throw StripStagingError.stripOutOfRange }
+            let startByte = piece.rowOffset * bytesPerRow
+            let endByte = startByte + piece.height * bytesPerRow
+            combined.append(data[startByte..<endByte])
+        }
+        return combined
+    }
+
     private func makeSpillSnapshotsLocked(_ state: inout State) throws -> [SpillSnapshot] {
         guard inMemoryHeight(state) > spillThresholdPixels else { return [] }
         try ensureActiveLocked(state)
@@ -1339,9 +1701,9 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         let keepHead = max(1, maxInMemoryReferenceStrips / 2)
         var snapshots: [SpillSnapshot] = []
 
-        let tailMem = state.tailStrips.indices.filter {
-            if case .memory = state.tailStrips[$0].payload { return true }
-            return false
+        let tailMem = state.tailStrips.indices.filter { idx in
+            let entry = state.tailStrips[idx]
+            return Self.isPureMemoryEntry(entry)
         }
         if tailMem.count > keepTail {
             snapshots.append(contentsOf: try makeSpillSnapshotsLocked(
@@ -1351,9 +1713,9 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             ))
         }
 
-        let headMem = state.headStrips.indices.filter {
-            if case .memory = state.headStrips[$0].payload { return true }
-            return false
+        let headMem = state.headStrips.indices.filter { idx in
+            let entry = state.headStrips[idx]
+            return Self.isPureMemoryEntry(entry)
         }
         if headMem.count > keepHead {
             snapshots.append(contentsOf: try makeSpillSnapshotsLocked(
@@ -1398,7 +1760,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             var totalBytes = 0
             for idx in orderedIndices {
                 let entry = isHead ? state.headStrips[idx] : state.tailStrips[idx]
-                guard case .memory(let data) = entry.payload else { throw StripStagingError.stripOutOfRange }
+                let sliceData = try materializePureMemoryPixels(entry)
                 members.append(SpillMember(
                     identity: StripOCCIdentity(
                         sessionGeneration: generation,
@@ -1406,18 +1768,19 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                         contentVersion: entry.contentVersion
                     ),
                     height: entry.height,
-                    pixels: data
+                    pixels: sliceData
                 ))
                 totalHeight += entry.height
-                totalBytes += data.count
+                totalBytes += sliceData.count
             }
             for idx in run {
                 let entry = isHead ? state.headStrips[idx] : state.tailStrips[idx]
-                guard case .memory(let data) = entry.payload else { throw StripStagingError.stripOutOfRange }
+                let sliceData = try materializePureMemoryPixels(entry)
+                let queuedPiece = RowPiece(rowOffset: 0, height: entry.height, payload: .queued(spillSeq: spillSeq, pixels: sliceData))
                 if isHead {
-                    state.headStrips[idx].payload = .queued(spillSeq: spillSeq, pixels: data)
+                    state.headStrips[idx].pieces = [queuedPiece]
                 } else {
-                    state.tailStrips[idx].payload = .queued(spillSeq: spillSeq, pixels: data)
+                    state.tailStrips[idx].pieces = [queuedPiece]
                 }
             }
             state.activeWriters += 1
@@ -1473,17 +1836,19 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             let members = membersInStorageOrder(snapshot)
             for (idx, member) in zip(indices, members) {
                 let entry = isHead(snapshot) ? state.headStrips[idx] : state.tailStrips[idx]
-                guard case .queued(let spillSeq, _) = entry.payload,
+                guard entry.pieces.count == 1,
+                      case .queued(let spillSeq, _) = entry.pieces[0].payload,
                       spillSeq == snapshot.spillSeq,
                       entry.contentVersion == member.identity.contentVersion else { return false }
             }
             for idx in indices {
                 let entry = isHead(snapshot) ? state.headStrips[idx] : state.tailStrips[idx]
-                guard case .queued(let spillSeq, let data) = entry.payload else { return false }
+                guard entry.pieces.count == 1, case .queued(let spillSeq, let data) = entry.pieces[0].payload else { return false }
+                let writingPiece = RowPiece(rowOffset: 0, height: entry.pieces[0].height, payload: .writing(spillSeq: spillSeq, pixels: data))
                 if isHead(snapshot) {
-                    state.headStrips[idx].payload = .writing(spillSeq: spillSeq, pixels: data)
+                    state.headStrips[idx].pieces = [writingPiece]
                 } else {
-                    state.tailStrips[idx].payload = .writing(spillSeq: spillSeq, pixels: data)
+                    state.tailStrips[idx].pieces = [writingPiece]
                 }
             }
             return true
@@ -1574,15 +1939,18 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             let members = membersInStorageOrder(snapshot)
             for (idx, member) in zip(indices, members) {
                 let entry = isHead(snapshot) ? state.headStrips[idx] : state.tailStrips[idx]
-                guard case .writing(let spillSeq, _) = entry.payload,
+                guard entry.pieces.count == 1,
+                      case .writing(let spillSeq, _) = entry.pieces[0].payload,
                       spillSeq == snapshot.spillSeq,
                       entry.contentVersion == member.identity.contentVersion else { return }
             }
             if indices.count == 1, let idx = indices.first {
+                let entry = isHead(snapshot) ? state.headStrips[idx] : state.tailStrips[idx]
+                let diskPiece = RowPiece(rowOffset: 0, height: entry.height, payload: .disk(span))
                 if isHead(snapshot) {
-                    state.headStrips[idx].payload = .disk(span)
+                    state.headStrips[idx].pieces = [diskPiece]
                 } else {
-                    state.tailStrips[idx].payload = .disk(span)
+                    state.tailStrips[idx].pieces = [diskPiece]
                 }
             } else if let first = indices.first, let last = indices.last {
                 let merged = StripEntry(id: UUID(), height: snapshot.totalHeight, payload: .disk(span))
@@ -1606,12 +1974,18 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             for isHead in [false, true] {
                 var entries = isHead ? state.headStrips : state.tailStrips
                 for idx in entries.indices {
-                    switch entries[idx].payload {
-                    case .queued(_, let data), .writing(_, let data):
-                        entries[idx].payload = .failed(failure, pixels: data)
+                    var mutated = false
+                    for pIdx in entries[idx].pieces.indices {
+                        switch entries[idx].pieces[pIdx].payload {
+                        case .queued(_, let data), .writing(_, let data):
+                            entries[idx].pieces[pIdx].payload = .failed(failure, pixels: data)
+                            mutated = true
+                        case .empty, .memory, .disk, .failed:
+                            break
+                        }
+                    }
+                    if mutated {
                         entries[idx].contentVersion += 1
-                    case .empty, .memory, .disk, .failed:
-                        break
                     }
                 }
                 if isHead {
@@ -1742,22 +2116,133 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         )
     }
 
-    private func readStripData(_ payload: Payload) throws -> Data {
-        if let data = Self.pixelData(payload) { return data }
-        guard case .disk(let span) = payload else { throw StripStagingError.diskMapFailed }
-        let lease = try lock.withLock { state in
-            guard !state.isPurged, let lease = acquireReaderLeaseLocked(&state) else {
-                throw StripStagingError.diskMapFailed
+    private static func normalizeTouchedPayload(_ payload: Payload) -> Payload {
+        switch payload {
+        case .queued(_, let data), .writing(_, let data):
+            .memory(data)
+        default:
+            payload
+        }
+    }
+
+    private static func slicingPieces(_ pieces: [RowPiece], removingFromTop count: Int) -> [RowPiece] {
+        var remaining = count
+        var result: [RowPiece] = []
+        result.reserveCapacity(pieces.count)
+        for var piece in pieces {
+            if remaining <= 0 {
+                piece.payload = normalizeTouchedPayload(piece.payload)
+                result.append(piece)
+            } else if remaining >= piece.height {
+                remaining -= piece.height
+            } else {
+                piece.rowOffset += remaining
+                piece.height -= remaining
+                piece.payload = normalizeTouchedPayload(piece.payload)
+                remaining = 0
+                result.append(piece)
             }
-            return lease
+        }
+        return result
+    }
+
+    private static func slicingPieces(_ pieces: [RowPiece], removingFromBottom count: Int) -> [RowPiece] {
+        var remaining = count
+        var reversed: [RowPiece] = []
+        reversed.reserveCapacity(pieces.count)
+        for var piece in pieces.reversed() {
+            if remaining <= 0 {
+                piece.payload = normalizeTouchedPayload(piece.payload)
+                reversed.append(piece)
+            } else if remaining >= piece.height {
+                remaining -= piece.height
+            } else {
+                piece.height -= remaining
+                piece.payload = normalizeTouchedPayload(piece.payload)
+                remaining = 0
+                reversed.append(piece)
+            }
+        }
+        return reversed.reversed()
+    }
+
+    private func sliceThumbnail(_ slice: ThumbnailSlice, fromTop: Bool, newSourceHeight: Int) -> ThumbnailSlice {
+        let clampedSourceH = max(1, newSourceHeight)
+        let newThumbH = max(1, Int((Double(clampedSourceH) * Double(slice.height) / Double(max(1, slice.sourceHeight))).rounded()))
+        if newThumbH >= slice.height {
+            return ThumbnailSlice(pixels: slice.pixels, width: slice.width, height: slice.height, sourceHeight: clampedSourceH)
+        }
+        let targetBytes = newThumbH * slice.width * 4
+        let sliced = fromTop
+            ? Data(slice.pixels.suffix(targetBytes))
+            : Data(slice.pixels.prefix(targetBytes))
+        return ThumbnailSlice(pixels: sliced, width: slice.width, height: newThumbH, sourceHeight: clampedSourceH)
+    }
+
+    private func appendThumbnail(_ oldSlice: ThumbnailSlice, added: ThumbnailSlice) -> ThumbnailSlice {
+        var combined = Data(capacity: oldSlice.pixels.count + added.pixels.count)
+        combined.append(oldSlice.pixels)
+        combined.append(added.pixels)
+        return ThumbnailSlice(
+            pixels: combined,
+            width: oldSlice.width,
+            height: oldSlice.height + added.height,
+            sourceHeight: oldSlice.sourceHeight + added.sourceHeight
+        )
+    }
+
+    private func readPiecesRowSlice(_ pieces: [RowPiece], startRow: Int, rowCount: Int) throws -> Data {
+        guard startRow >= 0, rowCount >= 0 else { throw StripStagingError.stripOutOfRange }
+        guard rowCount > 0 else { return Data() }
+        let requestEnd = startRow + rowCount
+        var needsDisk = false
+        var cursor = 0
+        for piece in pieces {
+            let pieceEnd = cursor + piece.height
+            if pieceEnd > startRow && cursor < requestEnd {
+                if case .disk = piece.payload { needsDisk = true; break }
+            }
+            cursor = pieceEnd
+        }
+        let lease: ReaderLease?
+        if needsDisk {
+            lease = try lock.withLock { state in
+                guard !state.isPurged, let l = acquireReaderLeaseLocked(&state) else {
+                    throw StripStagingError.diskMapFailed
+                }
+                return l
+            }
+        } else {
+            lease = nil
         }
         defer { releaseReaderLease(lease) }
-        var buffer = Data(count: span.plaintextByteCount)
+
+        var buffer = Data(count: rowCount * bytesPerRow)
         try buffer.withUnsafeMutableBytes { outRaw in
-            guard let dst = outRaw.baseAddress else { throw StripStagingError.diskMapFailed }
-            try Self.copyPayloadSlice(payload, byteOffset: 0, byteCount: span.plaintextByteCount, into: dst, lease: lease)
+            guard let dstBase = outRaw.baseAddress else { throw StripStagingError.diskMapFailed }
+            var pieceStart = 0
+            for piece in pieces {
+                let pieceEnd = pieceStart + piece.height
+                let overlapStart = max(startRow, pieceStart)
+                let overlapEnd = min(requestEnd, pieceEnd)
+                if overlapEnd > overlapStart {
+                    try Self.copyPayloadSlice(
+                        piece.payload,
+                        byteOffset: (piece.rowOffset + (overlapStart - pieceStart)) * bytesPerRow,
+                        byteCount: (overlapEnd - overlapStart) * bytesPerRow,
+                        into: dstBase.advanced(by: (overlapStart - startRow) * bytesPerRow),
+                        lease: lease
+                    )
+                }
+                pieceStart = pieceEnd
+            }
         }
         return buffer
+    }
+
+    private func readStripData(_ pieces: [RowPiece]) throws -> Data {
+        let totalRows = pieces.reduce(0) { $0 + $1.height }
+        return try readPiecesRowSlice(pieces, startRow: 0, rowCount: totalRows)
     }
 
     private static func copyPayloadSlice(

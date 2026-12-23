@@ -1,4 +1,5 @@
 import Accelerate
+import CoreFoundationKit
 import CoreGraphics
 import Foundation
 import os
@@ -25,7 +26,7 @@ public struct ScrollingStitchConfig: Sendable, Equatable {
         minTextureStdDev: Double = 4.5,
         seamFeatherRows: Int = 3,
         spillThresholdPixels: Int = 8192,
-        maxOutputHeightPixels: Int = 32768,
+        maxOutputHeightPixels: Int? = nil,
         recoveryGraceFrames: Int = 2,
         maxAlignedPixelMAD: Double = 12.0,
         allowBidirectional: Bool = true,
@@ -39,7 +40,12 @@ public struct ScrollingStitchConfig: Sendable, Equatable {
         self.minTextureStdDev = max(0.5, minTextureStdDev)
         self.seamFeatherRows = max(0, min(8, seamFeatherRows))
         self.spillThresholdPixels = max(512, spillThresholdPixels)
-        self.maxOutputHeightPixels = max(2048, maxOutputHeightPixels)
+        let resolvedMaxHeight = maxOutputHeightPixels ?? (
+            FeatureFlags.shared.isEnabled(.scrollingStreamingExport)
+                ? ScrollingStitcher.streamingMaxOutputHeightPixels
+                : ScrollingStitcher.legacyMaxOutputHeightPixels
+        )
+        self.maxOutputHeightPixels = max(2048, resolvedMaxHeight)
         self.recoveryGraceFrames = max(0, min(6, recoveryGraceFrames))
         self.maxAlignedPixelMAD = max(4.0, min(30.0, maxAlignedPixelMAD))
         self.allowBidirectional = allowBidirectional
@@ -219,6 +225,19 @@ public final class ScrollingStitcher: @unchecked Sendable {
         let p85AlignedMAD: Double
         let secondPeakZNCC: Double
         let peakZNCCMargin: Double
+        let fullColMeanMAD: Double
+        let secondPeakFullColMeanMAD: Double
+        let inlierFraction: Double
+        let secondPeakInlierFraction: Double
+        let inlierZNCC: Double
+        let inlierCount: Int
+        let inlierFullColMAD: Double
+        let secondPeakInlierZNCC: Double
+        let secondPeakInlierFullColMAD: Double
+        let outlierBandCount: Int
+        let textInlierFraction: Double
+        let secondPeakTextInlierFraction: Double
+        let secondPeakInlierCount: Int
 
         init(
             deltaY: Int,
@@ -230,7 +249,20 @@ public final class ScrollingStitcher: @unchecked Sendable {
             coarseSearchMs: Double,
             p85AlignedMAD: Double = 999,
             secondPeakZNCC: Double = -1,
-            peakZNCCMargin: Double = 1
+            peakZNCCMargin: Double = 1,
+            fullColMeanMAD: Double = 999,
+            secondPeakFullColMeanMAD: Double = 999,
+            inlierFraction: Double = 0,
+            secondPeakInlierFraction: Double = 0,
+            inlierZNCC: Double = -1,
+            inlierCount: Int = 0,
+            inlierFullColMAD: Double = 999,
+            secondPeakInlierZNCC: Double = -1,
+            secondPeakInlierFullColMAD: Double = 999,
+            outlierBandCount: Int = 999,
+            textInlierFraction: Double = 0,
+            secondPeakTextInlierFraction: Double = 0,
+            secondPeakInlierCount: Int = 0
         ) {
             self.deltaY = deltaY
             self.confidence = confidence
@@ -242,6 +274,19 @@ public final class ScrollingStitcher: @unchecked Sendable {
             self.p85AlignedMAD = p85AlignedMAD
             self.secondPeakZNCC = secondPeakZNCC
             self.peakZNCCMargin = peakZNCCMargin
+            self.fullColMeanMAD = fullColMeanMAD
+            self.secondPeakFullColMeanMAD = secondPeakFullColMeanMAD
+            self.inlierFraction = inlierFraction
+            self.secondPeakInlierFraction = secondPeakInlierFraction
+            self.inlierZNCC = inlierZNCC
+            self.inlierCount = inlierCount
+            self.inlierFullColMAD = inlierFullColMAD
+            self.secondPeakInlierZNCC = secondPeakInlierZNCC
+            self.secondPeakInlierFullColMAD = secondPeakInlierFullColMAD
+            self.outlierBandCount = outlierBandCount
+            self.textInlierFraction = textInlierFraction
+            self.secondPeakTextInlierFraction = secondPeakTextInlierFraction
+            self.secondPeakInlierCount = secondPeakInlierCount
         }
     }
 
@@ -249,6 +294,9 @@ public final class ScrollingStitcher: @unchecked Sendable {
         let width, height, insetX, activeWidth: Int
         let vScale2, vScale4, vScaleTotal4, ds2W, ds2H, ds4W, ds4H: Int
     }
+
+    public static let legacyMaxOutputHeightPixels = 32_768
+    public static let streamingMaxOutputHeightPixels = 262_144
 
     private static let maxRecentAnchors = 6
     private static let maxUndoCheckpoints = 4
@@ -274,6 +322,12 @@ public final class ScrollingStitcher: @unchecked Sendable {
     public nonisolated var hasSpilledToDisk: Bool { stateLock.withLock { $0.staging?.hasSpilledToDisk ?? false } }
     public nonisolated var stagingPlaintextBytes: Int { stateLock.withLock { $0.staging?.stagingPlaintextBytes ?? 0 } }
     public nonisolated var telemetry: ScrollingMotionTelemetry { stateLock.withLock { $0.telemetry } }
+    public nonisolated var currentTotalHeight: Int {
+        stateLock.withLock { $0.pendingHeaderHeight + ($0.staging?.totalHeight ?? 0) + $0.pendingFooterHeight }
+    }
+    public nonisolated var currentWidth: Int {
+        stateLock.withLock { $0.width }
+    }
 
     public nonisolated func waitForMemoryCapacity() async {
         let staging = stateLock.withLock { $0.staging }
@@ -396,6 +450,70 @@ public final class ScrollingStitcher: @unchecked Sendable {
             appendingFooter: fData,
             footerHeight: fH
         )
+    }
+
+    public nonisolated func finalizeStreamingPNG(
+        to url: URL,
+        scale: Double? = nil,
+        bandHeight: Int = 256
+    ) throws -> (width: Int, height: Int, byteCount: Int) {
+        let (staging, width, hData, hH, fData, fH) = try stateLock.withLock { state in
+            guard let staging = state.staging else { throw ScrollingStitchError.emptySession }
+            guard !state.isFinalized else { throw ScrollingStitchError.alreadyFinalized }
+            state.isFinalized = true
+            return (staging, state.width, state.pendingHeaderRGBA, state.pendingHeaderHeight, state.pendingFooterRGBA, state.pendingFooterHeight)
+        }
+        defer { cancel() }
+        try staging.seal()
+        let finalHeight = hH + staging.committedHeight + fH
+        let byteCount = try StreamingPNGEncoder.writePNG(
+            to: url,
+            width: width,
+            height: finalHeight,
+            scale: scale ?? config.scale,
+            bandHeight: bandHeight
+        ) { bandH, consumer in
+            try staging.streamRowBands(
+                bandHeight: bandH,
+                prependingHeader: hData,
+                headerHeight: hH,
+                appendingFooter: fData,
+                footerHeight: fH,
+                consumer: consumer
+            )
+        }
+        return (width, finalHeight, byteCount)
+    }
+
+    public nonisolated func finalizeStreamingPNGData(
+        scale: Double? = nil,
+        bandHeight: Int = 256
+    ) throws -> (data: Data, width: Int, height: Int) {
+        let (staging, width, hData, hH, fData, fH) = try stateLock.withLock { state in
+            guard let staging = state.staging else { throw ScrollingStitchError.emptySession }
+            guard !state.isFinalized else { throw ScrollingStitchError.alreadyFinalized }
+            state.isFinalized = true
+            return (staging, state.width, state.pendingHeaderRGBA, state.pendingHeaderHeight, state.pendingFooterRGBA, state.pendingFooterHeight)
+        }
+        defer { cancel() }
+        try staging.seal()
+        let finalHeight = hH + staging.committedHeight + fH
+        let data = try StreamingPNGEncoder.encodePNGData(
+            width: width,
+            height: finalHeight,
+            scale: scale ?? config.scale,
+            bandHeight: bandHeight
+        ) { bandH, consumer in
+            try staging.streamRowBands(
+                bandHeight: bandH,
+                prependingHeader: hData,
+                headerHeight: hH,
+                appendingFooter: fData,
+                footerHeight: fH,
+                consumer: consumer
+            )
+        }
+        return (data, width, finalHeight)
     }
 
     public nonisolated func cancel() {
@@ -645,7 +763,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
             }
 
             // 7. Coarse-to-fine registration + pixel verification
-            let primaryRes = registerAgainstAnchor(anchor: activeAnchor, geom: geom, safeTop: candidateTop, safeBottom: candidateBottom)
+            let primaryRes = registerAgainstAnchor(anchor: activeAnchor, geom: geom, safeTop: candidateTop, safeBottom: candidateBottom, hintDeltaY: snapshot.d1)
 
             if (primaryRes.confidence < config.minConfidence || primaryRes.p60AlignedMAD > config.maxAlignedPixelMAD || primaryRes.isAmbiguousPeriodic),
                (candidateTop > effectivePersistentTop || candidateBottom < effectivePersistentBottom) {
@@ -661,13 +779,32 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 }
             }
 
-            let passedPixelGate = (primaryRes.p60AlignedMAD <= config.maxAlignedPixelMAD && (primaryRes.confidence >= 0.76 || primaryRes.p60AlignedMAD <= 4.0))
+            let useV2 = FeatureFlags.shared.isEnabled(.scrollingSlabPieceTable)
+            let legacyPassedPixelGate = (primaryRes.p60AlignedMAD <= config.maxAlignedPixelMAD && (primaryRes.confidence >= 0.76 || primaryRes.p60AlignedMAD <= 4.0))
                 || (primaryRes.confidence >= 0.97 && primaryRes.p25AlignedMAD <= 4.0)
+            let passedLazySwapGate = useV2
+                && !hadBackpressureDrop
+                && !primaryRes.isAmbiguousPeriodic
+                && primaryRes.inlierFraction >= 0.40
+                && primaryRes.inlierCount >= 64
+                && primaryRes.inlierZNCC >= 0.96
+                && primaryRes.inlierFullColMAD <= 1.2
+                && primaryRes.p25AlignedMAD <= 2.5
+                && primaryRes.outlierBandCount <= 2
+                && primaryRes.textInlierFraction >= 0.45
+                && (primaryRes.secondPeakInlierFullColMAD - primaryRes.inlierFullColMAD >= 0.25
+                    || primaryRes.inlierZNCC - primaryRes.secondPeakInlierZNCC >= 0.01
+                    || primaryRes.textInlierFraction - primaryRes.secondPeakTextInlierFraction >= 0.15
+                    || primaryRes.inlierFraction - primaryRes.secondPeakInlierFraction >= 0.12
+                    || (primaryRes.inlierFullColMAD <= 0.05
+                        && primaryRes.inlierCount >= max(240, Int(Double(primaryRes.secondPeakInlierCount) * 1.5))))
+            let effectiveConfidence = passedLazySwapGate ? max(primaryRes.confidence, primaryRes.inlierZNCC) : primaryRes.confidence
+            let passedPixelGate = legacyPassedPixelGate || passedLazySwapGate
             let wideStepAllowed = abs(primaryRes.deltaY) <= normalMaxStep
-                || (abs(primaryRes.deltaY) <= maxAllowedStep && primaryRes.confidence >= 0.88 && primaryRes.p60AlignedMAD <= 5.0)
+                || (abs(primaryRes.deltaY) <= maxAllowedStep && effectiveConfidence >= 0.88 && (primaryRes.p60AlignedMAD <= 5.0 || passedLazySwapGate))
             let passedBackpressureGate = !hadBackpressureDrop
                 || Self.passesBackpressureDropGate(primaryRes, safeHeight: safeHeight)
-            if !primaryRes.isAmbiguousPeriodic, primaryRes.confidence >= config.minConfidence, passedPixelGate, wideStepAllowed, passedBackpressureGate {
+            if !primaryRes.isAmbiguousPeriodic, effectiveConfidence >= config.minConfidence, passedPixelGate, wideStepAllowed, passedBackpressureGate {
                 if let pred = predictedDeltaY, abs(primaryRes.deltaY) > 2 {
                     stateLock.withLock {
                         $0.telemetry.predictionAttempts += 1
@@ -680,25 +817,25 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 }
                 if !config.allowBidirectional && primaryRes.deltaY < -2 {
                     return stateLock.withLock {
-                        $0.lastConfidence = primaryRes.confidence
+                        $0.lastConfidence = effectiveConfidence
                         $0.consecutiveMissCount = 0
                         if abs(primaryRes.deltaY) < 12 && $0.rollbackStreak == 0 {
                             $0.rollbackStreak = 1
                             $0.isPaused = false
-                            return makeProgress(state: $0, status: .recovering(confidence: primaryRes.confidence, missCount: 1), confidence: primaryRes.confidence)
+                            return makeProgress(state: $0, status: .recovering(confidence: effectiveConfidence, missCount: 1), confidence: effectiveConfidence)
                         }
                         $0.rollbackStreak += 1
                         $0.isPaused = true
-                        return makeProgress(state: $0, status: .rolledBack(deltaY: primaryRes.deltaY), confidence: primaryRes.confidence)
+                        return makeProgress(state: $0, status: .rolledBack(deltaY: primaryRes.deltaY), confidence: effectiveConfidence)
                     }
                 }
                 if abs(primaryRes.deltaY) <= 2 {
                     return stateLock.withLock {
-                        $0.lastConfidence = primaryRes.confidence
+                        $0.lastConfidence = effectiveConfidence
                         $0.consecutiveMissCount = 0
                         $0.rollbackStreak = 0
                         $0.isPaused = false
-                        return makeProgress(state: $0, status: .stationary, confidence: primaryRes.confidence)
+                        return makeProgress(state: $0, status: .stationary, confidence: effectiveConfidence)
                     }
                 }
                 if config.minCommitStridePixels > 0, !snapshot.isProv, abs(primaryRes.deltaY) < config.minCommitStridePixels {
@@ -720,7 +857,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
                         return false
                     }
                     if shouldHoldSubStride {
-                        return stateLock.withLock { makeProgress(state: $0, status: .stationary, confidence: primaryRes.confidence) }
+                        return stateLock.withLock { makeProgress(state: $0, status: .stationary, confidence: effectiveConfidence) }
                     }
                 } else if config.minCommitStridePixels > 0 {
                     stateLock.withLock {
@@ -730,7 +867,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 }
 
                 return try applyMatchedDisplacement(
-                    deltaY: primaryRes.deltaY, confidence: primaryRes.confidence, reuseAlignedResiduals: primaryRes.residualsReadyForDeltaY,
+                    deltaY: primaryRes.deltaY, confidence: effectiveConfidence, reuseAlignedResiduals: primaryRes.residualsReadyForDeltaY,
                     activeAnchor: activeAnchor, recentAnchors: snapshot.recent, capturedMinY: activeMinY, capturedMaxY: activeMaxY,
                     curPtr: ptr, curBPR: bytesPerRow, curIsBGRA: isBGRA, geom: geom,
                     candidateTop: candidateTop, candidateBottom: candidateBottom, opaqueTop: opaqueTop, opaqueBottom: opaqueBottom,
@@ -1427,7 +1564,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
 
     // MARK: - Coarse-to-Fine Registration + Pixel Verification
 
-    private nonisolated func registerAgainstAnchor(anchor: AnchorFrame, geom: FrameGeometry, safeTop: Int, safeBottom: Int) -> RegistrationResult {
+    private nonisolated func registerAgainstAnchor(anchor: AnchorFrame, geom: FrameGeometry, safeTop: Int, safeBottom: Int, hintDeltaY: Int? = nil) -> RegistrationResult {
         ScrollingBaselineProbe.record(.registration, isStart: true)
         defer { ScrollingBaselineProbe.record(.registration, isStart: false) }
         let coarseStart = ContinuousClock.now
@@ -1469,11 +1606,27 @@ public final class ScrollingStitcher: @unchecked Sendable {
             }
         }
 
+        let useV2 = FeatureFlags.shared.isEnabled(.scrollingSlabPieceTable)
+        let sortedCoarse = coarseScores.sorted(by: { $0.score > $1.score })
+        let bestCoarseScore = sortedCoarse.first?.score ?? 0
         var distinctPeaks4: [Int] = []
-        for candidate in coarseScores.sorted(by: { $0.score > $1.score }) {
+        for candidate in sortedCoarse {
+            if distinctPeaks4.count >= 8 {
+                guard useV2,
+                      distinctPeaks4.count < 16,
+                      candidate.score >= 0.80,
+                      candidate.score >= bestCoarseScore - 0.12 else { break }
+            }
             if !distinctPeaks4.contains(where: { abs($0 - candidate.shift4) <= 2 }) {
                 distinctPeaks4.append(candidate.shift4)
-                if distinctPeaks4.count == 8 { break }
+                if distinctPeaks4.count == (useV2 ? 16 : 8) { break }
+            }
+        }
+        if useV2, let hint = hintDeltaY, abs(hint) > 2 {
+            let hint4 = Int((Double(hint) / Double(geom.vScaleTotal4)).rounded())
+            if hint4 >= -maxUp4 && hint4 <= maxDown4 && (safeH4 - abs(hint4)) >= minOverlap4,
+               !distinctPeaks4.contains(where: { abs($0 - hint4) <= 2 }) {
+                distinctPeaks4.append(hint4)
             }
         }
 
@@ -1481,7 +1634,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
         let safeBottom2 = min(geom.ds2H, (safeBottom + geom.vScale2 - 1) / geom.vScale2)
         let safeH2 = safeBottom2 - safeTop2
         let col2Width = max(4, geom.ds2W / 5)
-        let minSep2 = max(4, 10 / geom.vScale2)
+        let minSep2 = useV2 ? max(8, 24 / geom.vScale2) : max(4, 10 / geom.vScale2)
 
         var ds2Candidates: [(shiftDS: Int, score: Double)] = []
         ds2Candidates.reserveCapacity(distinctPeaks4.count * 3)
@@ -1498,11 +1651,12 @@ public final class ScrollingStitcher: @unchecked Sendable {
             }
         }
 
+        let maxPeaks2 = useV2 ? 4 : 3
         var topPeaks2: [(shiftDS: Int, score: Double)] = []
         for cand in ds2Candidates.sorted(by: { $0.score > $1.score }) {
             if !topPeaks2.contains(where: { abs($0.shiftDS - cand.shiftDS) < minSep2 }) {
                 topPeaks2.append(cand)
-                if topPeaks2.count == 3 { break }
+                if topPeaks2.count == maxPeaks2 { break }
             }
         }
 
@@ -1512,12 +1666,25 @@ public final class ScrollingStitcher: @unchecked Sendable {
             return RegistrationResult(deltaY: 0, confidence: 0, p25AlignedMAD: 999, p60AlignedMAD: 999, isAmbiguousPeriodic: false, residualsReadyForDeltaY: false, coarseSearchMs: coarseMs)
         }
 
-        let isAmbiguousAtDS2 = topPeaks2.count >= 2 && (topPeaks2[0].score < 0.90 || topPeaks2[0].score - topPeaks2[1].score <= 0.08)
-        let peaksToRefine = isAmbiguousAtDS2 ? Array(topPeaks2.prefix(2)) : Array(topPeaks2.prefix(1))
+        let topPeakIsExtremeJump = useV2 && abs(topPeaks2[0].shiftDS * geom.vScale2) > Int(Double(safeH) * 0.75)
+        let isAmbiguousAtDS2 = topPeakIsExtremeJump || (topPeaks2.count >= 2 && (topPeaks2[0].score < 0.90 || topPeaks2[0].score - topPeaks2[1].score <= 0.08))
+        var peaksToRefine = isAmbiguousAtDS2 ? Array(topPeaks2.prefix(useV2 ? 4 : 2)) : Array(topPeaks2.prefix(1))
+        if useV2, let hint = hintDeltaY, abs(hint) > 2 {
+            let hint2 = Int((Double(hint) / Double(geom.vScale2)).rounded())
+            if (safeH2 - abs(hint2)) >= max(8, safeH2 / 8),
+               !peaksToRefine.contains(where: { abs($0.shiftDS - hint2) < minSep2 }) {
+                peaksToRefine.append((hint2, -1.0))
+            }
+        }
 
         struct RefinedPeak {
             let deltaY: Int
             let zncc, p25MAD, p60MAD, p85MAD: Double
+            let fullColMeanMAD, inlierFraction, inlierZNCC: Double
+            let inlierCount: Int
+            let inlierFullColMAD: Double
+            let outlierBandCount: Int
+            let textInlierFraction: Double
         }
         var refinedPeaks: [RefinedPeak] = []
         refinedPeaks.reserveCapacity(peaksToRefine.count)
@@ -1538,7 +1705,34 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 computeAlignedRowMADs(prevSamples: anchor.fullResSamples, curSamples: scratch.curFullResSamples, safeTop: safeTop, safeBottom: safeBottom, deltaY: bestDelta, out: &scratch.alignedResiduals)
                 lastComputedResidualsDelta = bestDelta
                 let (p25, p60, p85) = percentileMADs(scratch.alignedResiduals)
-                refinedPeaks.append(RefinedPeak(deltaY: bestDelta, zncc: max(0, min(1, bestScore)), p25MAD: p25, p60MAD: p60, p85MAD: p85))
+                let stats: (fullColMeanMAD: Double, inlierCount: Int, inlierFraction: Double, inlierZNCC: Double, inlierFullColMAD: Double, outlierBandCount: Int, textInlierFraction: Double)
+                if useV2 {
+                    stats = computeFullColMeanMADAndInliers(
+                        prevSamples: anchor.fullResSamples,
+                        curSamples: scratch.curFullResSamples,
+                        safeTop: safeTop,
+                        safeBottom: safeBottom,
+                        deltaY: bestDelta,
+                        p60MAD: p60,
+                        fullResZNCC: max(0, min(1, bestScore))
+                    )
+                } else {
+                    stats = (999, 0, 0, -1, 999, 999, 0)
+                }
+                refinedPeaks.append(RefinedPeak(
+                    deltaY: bestDelta,
+                    zncc: max(0, min(1, bestScore)),
+                    p25MAD: p25,
+                    p60MAD: p60,
+                    p85MAD: p85,
+                    fullColMeanMAD: stats.fullColMeanMAD,
+                    inlierFraction: stats.inlierFraction,
+                    inlierZNCC: stats.inlierZNCC,
+                    inlierCount: stats.inlierCount,
+                    inlierFullColMAD: stats.inlierFullColMAD,
+                    outlierBandCount: stats.outlierBandCount,
+                    textInlierFraction: stats.textInlierFraction
+                ))
             }
         }
 
@@ -1546,13 +1740,49 @@ public final class ScrollingStitcher: @unchecked Sendable {
             return RegistrationResult(deltaY: 0, confidence: 0, p25AlignedMAD: 999, p60AlignedMAD: 999, isAmbiguousPeriodic: false, residualsReadyForDeltaY: false, coarseSearchMs: coarseMs)
         }
 
-        let sortedRefined = refinedPeaks.sorted { lhs, rhs in
-            let lhsValid = lhs.p60MAD <= config.maxAlignedPixelMAD || (lhs.zncc >= 0.97 && lhs.p25MAD <= 4.0)
-            let rhsValid = rhs.p60MAD <= config.maxAlignedPixelMAD || (rhs.zncc >= 0.97 && rhs.p25MAD <= 4.0)
-            if lhsValid != rhsValid { return lhsValid }
-            if abs(lhs.zncc - rhs.zncc) > 0.015 { return lhs.zncc > rhs.zncc }
-            if abs(lhs.p85MAD - rhs.p85MAD) > 1.5 { return lhs.p85MAD < rhs.p85MAD }
-            return lhs.p60MAD < rhs.p60MAD
+        let sortedRefined: [RefinedPeak]
+        if useV2 {
+            let normalMaxStep = Int(Double(safeH) * 0.78)
+            func peakTier(_ p: RefinedPeak) -> Int {
+                let isClean = p.p60MAD <= config.maxAlignedPixelMAD || (p.zncc >= 0.97 && p.p25MAD <= 4.0)
+                if isClean && ((abs(p.deltaY) <= normalMaxStep && p.fullColMeanMAD <= 0.25 && p.zncc >= 0.99) || (p.fullColMeanMAD <= 0.10 && p.zncc >= 0.995)) {
+                    return 4
+                }
+                if p.inlierFraction >= 0.40 && p.inlierCount >= 64 && p.inlierZNCC >= 0.99 && p.inlierFullColMAD <= 0.20 && p.p25MAD <= 2.5 && p.outlierBandCount <= 2 && p.textInlierFraction >= 0.50 {
+                    return 3
+                }
+                if isClean {
+                    return 2
+                }
+                if p.inlierFraction >= 0.40 && p.inlierCount >= 64 && p.inlierZNCC >= 0.96 && p.inlierFullColMAD <= 1.2 && p.p25MAD <= 2.5 && p.outlierBandCount <= 2 && p.textInlierFraction >= 0.45 {
+                    return 1
+                }
+                return 0
+            }
+            sortedRefined = refinedPeaks.sorted { lhs, rhs in
+                let lTier = peakTier(lhs)
+                let rTier = peakTier(rhs)
+                if lTier != rTier { return lTier > rTier }
+                if lTier == 3 || lTier == 1 {
+                    if abs(lhs.inlierFullColMAD - rhs.inlierFullColMAD) > 0.15 { return lhs.inlierFullColMAD < rhs.inlierFullColMAD }
+                    if abs(lhs.inlierZNCC - rhs.inlierZNCC) > 0.005 { return lhs.inlierZNCC > rhs.inlierZNCC }
+                    if lhs.inlierCount != rhs.inlierCount { return lhs.inlierCount > rhs.inlierCount }
+                    return lhs.zncc > rhs.zncc
+                }
+                if abs(lhs.zncc - rhs.zncc) > 0.015 { return lhs.zncc > rhs.zncc }
+                if abs(lhs.p85MAD - rhs.p85MAD) > 1.5 { return lhs.p85MAD < rhs.p85MAD }
+                if abs(lhs.fullColMeanMAD - rhs.fullColMeanMAD) > 0.35 { return lhs.fullColMeanMAD < rhs.fullColMeanMAD }
+                return lhs.p60MAD < rhs.p60MAD
+            }
+        } else {
+            sortedRefined = refinedPeaks.sorted { lhs, rhs in
+                let lhsValid = lhs.p60MAD <= config.maxAlignedPixelMAD || (lhs.zncc >= 0.97 && lhs.p25MAD <= 4.0)
+                let rhsValid = rhs.p60MAD <= config.maxAlignedPixelMAD || (rhs.zncc >= 0.97 && rhs.p25MAD <= 4.0)
+                if lhsValid != rhsValid { return lhsValid }
+                if abs(lhs.zncc - rhs.zncc) > 0.015 { return lhs.zncc > rhs.zncc }
+                if abs(lhs.p85MAD - rhs.p85MAD) > 1.5 { return lhs.p85MAD < rhs.p85MAD }
+                return lhs.p60MAD < rhs.p60MAD
+            }
         }
 
         let best = sortedRefined[0]
@@ -1572,14 +1802,28 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 coarseSearchMs: coarseMs,
                 p85AlignedMAD: peak.p85MAD,
                 secondPeakZNCC: secondZNCC,
-                peakZNCCMargin: margin
+                peakZNCCMargin: margin,
+                fullColMeanMAD: peak.fullColMeanMAD,
+                secondPeakFullColMeanMAD: alternative?.fullColMeanMAD ?? 999,
+                inlierFraction: peak.inlierFraction,
+                secondPeakInlierFraction: alternative?.inlierFraction ?? 0,
+                inlierZNCC: peak.inlierZNCC,
+                inlierCount: peak.inlierCount,
+                inlierFullColMAD: peak.inlierFullColMAD,
+                secondPeakInlierZNCC: alternative?.inlierZNCC ?? -1,
+                secondPeakInlierFullColMAD: alternative?.inlierFullColMAD ?? 999,
+                outlierBandCount: peak.outlierBandCount,
+                textInlierFraction: peak.textInlierFraction,
+                secondPeakTextInlierFraction: alternative?.textInlierFraction ?? 0,
+                secondPeakInlierCount: alternative?.inlierCount ?? 0
             )
         }
 
         if let second,
            abs(best.deltaY - second.deltaY) >= 10,
            best.zncc >= 0.96, second.zncc >= 0.96, best.p85MAD <= 2.5, second.p85MAD <= 2.5,
-           abs(best.zncc - second.zncc) < 0.008, abs(best.p85MAD - second.p85MAD) < 0.6 {
+           abs(best.zncc - second.zncc) < 0.008, abs(best.p85MAD - second.p85MAD) < 0.6,
+           (!useV2 || abs(best.fullColMeanMAD - second.fullColMeanMAD) < 0.35) {
             if abs(best.deltaY) <= 2 { return makeResult(best) }
             if abs(second.deltaY) <= 2 { return makeResult(second) }
             return makeResult(best, isAmbiguous: true)
@@ -1740,6 +1984,121 @@ public final class ScrollingStitcher: @unchecked Sendable {
     }
 
     // MARK: - Translucent Liquid Glass Header/Footer Gate & Pixel MAD
+
+    private nonisolated func computeFullColMeanMADAndInliers(
+        prevSamples: [UInt8],
+        curSamples: [UInt8],
+        safeTop: Int,
+        safeBottom: Int,
+        deltaY: Int,
+        p60MAD: Double,
+        fullResZNCC: Double
+    ) -> (fullColMeanMAD: Double, inlierCount: Int, inlierFraction: Double, inlierZNCC: Double, inlierFullColMAD: Double, outlierBandCount: Int, textInlierFraction: Double) {
+        let overlap = (safeBottom - safeTop) - abs(deltaY)
+        guard overlap > 0, scratch.alignedResiduals.count == overlap else {
+            return (999, 0, 0, -1, 999, 999, 0)
+        }
+        let pRowStart = safeTop + (deltaY >= 0 ? deltaY : 0)
+        let cRowStart = safeTop + (deltaY >= 0 ? 0 : -deltaY)
+
+        var totalDiff = 0
+        var inlierTotalDiff = 0
+        var inlierOffsets: [Int] = []
+        inlierOffsets.reserveCapacity(overlap)
+        var outlierBandCount = 0
+        var inOutlierBand = false
+        var inlierGap = 0
+        var textInlierRows = 0
+        var textOutlierRows = 0
+        prevSamples.withUnsafeBufferPointer { prevPtr in
+            curSamples.withUnsafeBufferPointer { curPtr in
+                guard let pBasePtr = prevPtr.baseAddress, let cBasePtr = curPtr.baseAddress else { return }
+                for rowOffset in 0..<overlap {
+                    let pRow = pBasePtr.advanced(by: (pRowStart + rowOffset) * Self.fullResCols)
+                    let cRow = cBasePtr.advanced(by: (cRowStart + rowOffset) * Self.fullResCols)
+                    var rowDiff = 0
+                    var transitions = 0
+                    for c in 0..<Self.fullResCols {
+                        rowDiff += abs(Int(pRow[c]) - Int(cRow[c]))
+                        if c > 0 && abs(Int(pRow[c]) - Int(pRow[c - 1])) >= 25 {
+                            transitions += 1
+                        }
+                    }
+                    totalDiff += rowDiff
+                    let isExactRow = Double(rowDiff) / Double(Self.fullResCols) <= 1.5
+                    if isExactRow {
+                        inlierOffsets.append(rowOffset)
+                        inlierTotalDiff += rowDiff
+                        if inOutlierBand {
+                            inlierGap += 1
+                            if inlierGap > 16 {
+                                inOutlierBand = false
+                                inlierGap = 0
+                            }
+                        }
+                        if transitions >= 4 { textInlierRows += 1 }
+                    } else {
+                        if !inOutlierBand {
+                            outlierBandCount += 1
+                            inOutlierBand = true
+                        }
+                        inlierGap = 0
+                        if transitions >= 4 { textOutlierRows += 1 }
+                    }
+                }
+            }
+        }
+        let fullColMeanMAD = Double(totalDiff) / Double(max(1, overlap * Self.fullResCols))
+        let inlierCount = inlierOffsets.count
+        let inlierFraction = Double(inlierCount) / Double(max(1, overlap))
+        let inlierFullColMAD = inlierCount == 0 ? 999.0 : Double(inlierTotalDiff) / Double(inlierCount * Self.fullResCols)
+        let textTotal = textInlierRows + textOutlierRows
+        let textInlierFraction = textTotal >= 8 ? Double(textInlierRows) / Double(textTotal) : 1.0
+
+        var inlierZNCC = -1.0
+        if p60MAD <= config.maxAlignedPixelMAD && fullColMeanMAD <= 0.25 && fullResZNCC >= 0.99 {
+            inlierZNCC = fullResZNCC
+        } else if inlierFraction >= 0.38 && inlierCount >= 32 {
+            scratch.ensureFloatCapacity(inlierCount * 6)
+            var colScores: [Double] = []
+            colScores.reserveCapacity(5)
+            prevSamples.withUnsafeBufferPointer { prevPtr in
+                curSamples.withUnsafeBufferPointer { curPtr in
+                    guard let pBasePtr = prevPtr.baseAddress, let cBasePtr = curPtr.baseAddress else { return }
+                    for col in 0..<5 {
+                        let colOffset = col * 12
+                        var idx = 0
+                        scratch.vecA.withUnsafeMutableBufferPointer { vABuf in
+                            scratch.vecB.withUnsafeMutableBufferPointer { vBBuf in
+                                guard let vA = vABuf.baseAddress, let vB = vBBuf.baseAddress else { return }
+                                for rowOffset in inlierOffsets {
+                                    let pRow = pBasePtr.advanced(by: (pRowStart + rowOffset) * Self.fullResCols + colOffset)
+                                    let cRow = cBasePtr.advanced(by: (cRowStart + rowOffset) * Self.fullResCols + colOffset)
+                                    vA[idx] = Float(pRow[0]); vB[idx] = Float(cRow[0])
+                                    vA[idx + 1] = Float(pRow[2]); vB[idx + 1] = Float(cRow[2])
+                                    vA[idx + 2] = Float(pRow[4]); vB[idx + 2] = Float(cRow[4])
+                                    vA[idx + 3] = Float(pRow[6]); vB[idx + 3] = Float(cRow[6])
+                                    vA[idx + 4] = Float(pRow[8]); vB[idx + 4] = Float(cRow[8])
+                                    vA[idx + 5] = Float(pRow[10]); vB[idx + 5] = Float(cRow[10])
+                                    idx += 6
+                                }
+                            }
+                        }
+                        if idx >= 8, let zncc = vectorZNCCScratch(count: idx, minStdDev: 5.0) {
+                            colScores.append(zncc)
+                        }
+                    }
+                }
+            }
+            if colScores.count >= 2 {
+                colScores.sort(by: >)
+                let keep = max(1, Int(ceil(Double(colScores.count) * 0.6)))
+                inlierZNCC = 0.85 * (colScores.prefix(keep).reduce(0, +) / Double(keep))
+                    + 0.15 * (colScores.reduce(0, +) / Double(colScores.count))
+            }
+        }
+        return (fullColMeanMAD, inlierCount, inlierFraction, inlierZNCC, inlierFullColMAD, outlierBandCount, textInlierFraction)
+    }
 
     private nonisolated func computeAlignedRowMADs(prevSamples: [UInt8], curSamples: [UInt8], safeTop: Int, safeBottom: Int, deltaY: Int, out: inout [(curRow: Int, mad: Double)]) {
         out.removeAll(keepingCapacity: true)

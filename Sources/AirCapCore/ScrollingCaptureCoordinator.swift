@@ -11,6 +11,8 @@ public enum ScrollingCaptureOutcome: Sendable {
     case copy(CapturedImage)
     case save(CapturedImage)
     case edit(CapturedImage)
+    case streamedSave(tempFileURL: URL, width: Int, height: Int, scale: Double)
+    case streamedCopy(pngData: Data, width: Int, height: Int, scale: Double)
 }
 
 public struct ScrollingCaptureTarget: Sendable, Equatable {
@@ -675,6 +677,33 @@ public final class ScrollingCaptureCoordinator {
             await self.streamEngine.stop(discardBuffered: false)
             await consumer?.value
             do {
+                let useStreamingExport = FeatureFlags.shared.isEnabled(.scrollingStreamingExport)
+                    && stitcher.currentTotalHeight > ScrollingStitcher.legacyMaxOutputHeightPixels
+                    && (mode == .save || mode == .copy)
+                if useStreamingExport {
+                    let exportScale = target?.scale ?? 2.0
+                    let cont = self.continuation
+                    self.continuation = nil
+                    switch mode {
+                    case .copy:
+                        let streamed = try await Task.detached(priority: .userInitiated) {
+                            try stitcher.finalizeStreamingPNGData(scale: exportScale)
+                        }.value
+                        self.teardownUIAndState(cancelStitcher: false)
+                        cont?.resume(returning: .streamedCopy(pngData: streamed.data, width: streamed.width, height: streamed.height, scale: exportScale))
+                    case .save:
+                        let tempURL = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("aircap-stream-\(UUID().uuidString).png")
+                        let streamed = try await Task.detached(priority: .userInitiated) {
+                            try stitcher.finalizeStreamingPNG(to: tempURL, scale: exportScale)
+                        }.value
+                        self.teardownUIAndState(cancelStitcher: false)
+                        cont?.resume(returning: .streamedSave(tempFileURL: tempURL, width: streamed.width, height: streamed.height, scale: exportScale))
+                    case .edit:
+                        break
+                    }
+                    return
+                }
                 let finalImage = try await Task.detached(priority: .userInitiated) {
                     try stitcher.finalize()
                 }.value

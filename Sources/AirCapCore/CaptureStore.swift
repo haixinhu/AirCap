@@ -456,6 +456,79 @@ public final class CaptureStore: ObservableObject {
         case .edit(let result):
             present(result)
             showMainWindow()
+        case .streamedSave(let tempFileURL, let width, let height, _):
+            defer { try? FileManager.default.removeItem(at: tempFileURL) }
+            let filename = ImageFilenameFormatter.format(
+                template: preferences.filenameTemplate,
+                width: width,
+                height: height,
+                format: .png
+            )
+            let saveURL: URL?
+            if preferences.autoSaveEnabled, let dir = preferences.autoSaveDirectoryURL {
+                let fm = FileManager.default
+                let base = dir.appendingPathComponent(filename)
+                if !fm.fileExists(atPath: base.path) {
+                    saveURL = base
+                } else {
+                    let ext = base.pathExtension
+                    let stem = base.deletingPathExtension().lastPathComponent
+                    var chosen = base
+                    for idx in 2...999 {
+                        let candidate = dir.appendingPathComponent("\(stem)-\(idx).\(ext)")
+                        if !fm.fileExists(atPath: candidate.path) {
+                            chosen = candidate
+                            break
+                        }
+                    }
+                    saveURL = chosen
+                }
+            } else {
+                let panel = NSSavePanel()
+                panel.allowedContentTypes = [.png]
+                panel.nameFieldStringValue = filename
+                panel.directoryURL = preferences.autoSaveDirectoryURL
+                saveURL = panel.runModal() == .OK ? panel.url : nil
+            }
+            if let url = saveURL {
+                do {
+                    let fm = FileManager.default
+                    if fm.fileExists(atPath: url.path) {
+                        do {
+                            _ = try fm.replaceItemAt(url, withItemAt: tempFileURL)
+                        } catch {
+                            let tmpSibling = url.deletingLastPathComponent()
+                                .appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+                            defer { try? fm.removeItem(at: tmpSibling) }
+                            try fm.copyItem(at: tempFileURL, to: tmpSibling)
+                            _ = try fm.replaceItemAt(url, withItemAt: tmpSibling)
+                        }
+                    } else {
+                        do {
+                            try fm.moveItem(at: tempFileURL, to: url)
+                        } catch {
+                            try fm.copyItem(at: tempFileURL, to: url)
+                        }
+                    }
+                    hasCompletedCurrentSession = true
+                    status = "已保存超长截图：\(url.lastPathComponent)"
+                } catch {
+                    status = "保存失败：\(error.localizedDescription)"
+                }
+            } else {
+                status = "已取消保存"
+            }
+            purgeSensitiveCachesIfIdle()
+        case .streamedCopy(let pngData, _, _, _):
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            if pb.setData(pngData, forType: .png) {
+                hasCompletedCurrentSession = true
+                status = "已复制超长截图到剪贴板"
+            } else {
+                status = "复制失败：系统剪贴板拒绝写入"
+            }
+            purgeSensitiveCachesIfIdle()
         }
     }
 

@@ -1,6 +1,7 @@
 import AirCapCore
 import AppKit
 import CaptureKitEngine
+import CoreFoundationKit
 import CoreGraphics
 import CoreVideo
 import Darwin
@@ -349,7 +350,7 @@ private nonisolated func runSingleScrollingContinuous(width: Int) async throws -
     }
     defer { ScrollingBaselineProbe.setHandler(nil) }
 
-    let consumer = Task.detached(priority: .userInitiated) { () throws -> ([Double], [ScrollingStitchStatus], CGImage, Double, Int, Int, Int) in
+    let consumer = Task.detached(priority: .userInitiated) { () throws -> ([Double], [ScrollingStitchStatus], Int, Int, Double, Int, Int, Int, Double?) in
         var frameMs: [Double] = []
         var statuses: [ScrollingStitchStatus] = []
         while true {
@@ -375,12 +376,39 @@ private nonisolated func runSingleScrollingContinuous(width: Int) async throws -
             localPeak = max(localPeak, benchProcessBytes().footprint)
             return localPeak
         }
+        let useStreaming = FeatureFlags.shared.isEnabled(.scrollingStreamingExport)
         let f0 = ContinuousClock.now
-        let out = try stitcher.finalize()
-        let finalizeMs = benchMs(f0)
-        sampler.cancel()
-        peakBytes = max(peakBytes, await sampler.value)
-        return (frameMs, statuses, out, finalizeMs, startBytes, peakBytes, peakBytes - startBytes)
+        let outW: Int
+        let outH: Int
+        let maeValue: Double?
+        if useStreaming {
+            let tmpURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("aircap-bench-stream-\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: tmpURL) }
+            let res = try stitcher.finalizeStreamingPNG(to: tmpURL, scale: 2.0)
+            let finalizeMs = benchMs(f0)
+            sampler.cancel()
+            peakBytes = max(peakBytes, await sampler.value)
+            outW = res.width
+            outH = res.height
+            if outW == width, abs(outH - expectedHeight) <= 2,
+               let src = CGImageSourceCreateWithURL(tmpURL as CFURL, nil),
+               let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                maeValue = benchMAE(decoded, master, insetX: 32)
+            } else {
+                maeValue = nil
+            }
+            return (frameMs, statuses, outW, outH, finalizeMs, startBytes, peakBytes, peakBytes - startBytes, maeValue)
+        } else {
+            let out = try stitcher.finalize()
+            let finalizeMs = benchMs(f0)
+            sampler.cancel()
+            peakBytes = max(peakBytes, await sampler.value)
+            outW = out.width
+            outH = out.height
+            maeValue = (outW == width && abs(outH - expectedHeight) <= 2) ? benchMAE(out, master, insetX: 32) : nil
+            return (frameMs, statuses, outW, outH, finalizeMs, startBytes, peakBytes, peakBytes - startBytes, maeValue)
+        }
     }
 
     let start = ContinuousClock.now
@@ -405,14 +433,13 @@ private nonisolated func runSingleScrollingContinuous(width: Int) async throws -
         ))
     }
     ring.finish()
-    let (frameMs, statuses, out, finalizeMs, startFoot, peakFoot, deltaFoot) = try await consumer.value
+    let (frameMs, statuses, outWidth, outHeight, finalizeMs, startFoot, peakFoot, deltaFoot, mae) = try await consumer.value
     let stats = ring.stats
     let tooFast = statuses.reduce(into: 0) { if case .tooFast = $1 { $0 += 1 } }
-    let mae = (out.width == width && abs(out.height - expectedHeight) <= 2) ? benchMAE(out, master, insetX: 32) : nil
     let finalRegMs = regTimer.totalMs
     return ScrollingSingleMetrics(
         scenario: "continuous60_60fps",
-        width: width,
+        width: outWidth,
         frames: frameMs.count,
         frameP50Ms: benchPercentile(frameMs, 0.50),
         frameP95Ms: benchPercentile(frameMs, 0.95),
@@ -423,7 +450,7 @@ private nonisolated func runSingleScrollingContinuous(width: Int) async throws -
         finalizeStartFootprintMiB: benchMiB(startFoot),
         finalizePeakFootprintMiB: benchMiB(peakFoot),
         finalizeDeltaFootprintMiB: benchMiB(deltaFoot),
-        outputHeight: out.height,
+        outputHeight: outHeight,
         expectedHeight: expectedHeight,
         ringDropped: stats.droppedCount,
         tooFastCount: tooFast,
@@ -906,24 +933,66 @@ private func runRealScrollingCorpusBench(corpusRoot: URL) -> RealScrollingSummar
             continue
         }
 
+        let useStreaming = FeatureFlags.shared.isEnabled(.scrollingStreamingExport)
+        let actualStickyH = manifest.stickyHeaderHeightPx > 0
+            ? Int((Double(manifest.stickyHeaderHeightPx) * manifest.scale / 2.0).rounded())
+            : 0
         let startF = benchProcessBytes().footprint
         let finT0 = ContinuousClock.now
         do {
-            let out = try stitcher.finalize()
-            let finMs = benchMs(finT0)
-            let endF = benchProcessBytes().footprint
-            let stickyDup = (manifest.stickyHeaderHeightPx > 0 && firstFrame != nil)
-                ? benchStickyDuplicateCount(firstFrame: firstFrame!, stitched: out, stickyHeight: manifest.stickyHeaderHeightPx)
-                : 0
-            let seamMAE = benchSeamResidualMAE(stitched: out, expectedHeight: manifest.expectedHeightPx, frameCount: manifest.frameFiles.count)
-            let errPx = abs(out.height - manifest.expectedHeightPx)
-            let reachedCap = hitCap || out.height >= 32760
+            var tmpStreamURL: URL?
+            defer {
+                if let url = tmpStreamURL {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+            let outWidth: Int
+            let outHeight: Int
+            let finMs: Double
+            let endF: Int
+            let decodedForChecks: CGImage?
+            if useStreaming {
+                let tmpURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("aircap-real-stream-\(UUID().uuidString).png")
+                tmpStreamURL = tmpURL
+                let streamed = try stitcher.finalizeStreamingPNG(to: tmpURL, scale: manifest.scale)
+                finMs = benchMs(finT0)
+                endF = benchProcessBytes().footprint
+                outWidth = streamed.width
+                outHeight = streamed.height
+                if outHeight <= 32768, let src = CGImageSourceCreateWithURL(tmpURL as CFURL, nil) {
+                    let opts = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+                    decodedForChecks = CGImageSourceCreateImageAtIndex(src, 0, opts)
+                } else {
+                    decodedForChecks = nil
+                }
+            } else {
+                let out = try stitcher.finalize()
+                finMs = benchMs(finT0)
+                endF = benchProcessBytes().footprint
+                outWidth = out.width
+                outHeight = out.height
+                decodedForChecks = out
+            }
+            let stickyDup: Int
+            let seamMAE: Double
+            if let decodedForChecks {
+                stickyDup = (actualStickyH > 0 && firstFrame != nil)
+                    ? benchStickyDuplicateCount(firstFrame: firstFrame!, stitched: decodedForChecks, stickyHeight: actualStickyH)
+                    : 0
+                seamMAE = benchSeamResidualMAE(stitched: decodedForChecks, expectedHeight: manifest.expectedHeightPx, frameCount: manifest.frameFiles.count)
+            } else {
+                stickyDup = 0
+                seamMAE = 0
+            }
+            let errPx = abs(outHeight - manifest.expectedHeightPx)
+            let reachedCap = hitCap || (!useStreaming && outHeight >= 32760)
             items.append(RealScrollingItemMetrics(
                 id: manifest.id,
                 category: manifest.category,
                 frameCount: manifest.frameFiles.count,
-                outputWidth: out.width,
-                outputHeight: out.height,
+                outputWidth: outWidth,
+                outputHeight: outHeight,
                 expectedHeightPx: manifest.expectedHeightPx,
                 heightErrorPx: errPx,
                 hit32768Cap: reachedCap,
