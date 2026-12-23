@@ -1,4 +1,5 @@
 import AppKit
+import CoreFoundationKit
 import CoreGraphics
 import CoreText
 import Foundation
@@ -689,7 +690,12 @@ private func stage50Triptych(original: CGImage, baseline: CGImage, prototype: CG
     guard let context = stage50Context(width: width, height: height), let space = context.colorSpace else { return nil }
     context.setFillColor(stage50Color(space, 0.055, 0.065, 0.085))
     context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-    let labels = ["原图 / Original", "5.0 旧版 / Legacy", "5.1 生产 / Production"]
+    let labels = ["原图 / Original", "5.0 旧版 / Legacy",
+                  (FeatureFlags.shared.isEnabled(.translationSceneV2)
+                    || FeatureFlags.shared.isEnabled(.translationPatchInpainting)
+                    || FeatureFlags.shared.isEnabled(.translationUnifiedStreaming))
+                    ? "Phase 2 v2"
+                    : "5.1 生产 / Production"]
     let images = [original, baseline, prototype]
     for index in 0..<3 {
         let x = gap + index * (original.width + gap)
@@ -865,7 +871,12 @@ private func stage50Prepare(scene: Stage50Scene) async throws -> Stage50Prepared
             role: source.role,
             sourceAlignment: profile.sourceAlignment,
             tightInkRectNormalized: profile.tightInkRectNormalized,
-            isDisplayP3: profile.isDisplayP3
+            isDisplayP3: profile.isDisplayP3,
+            protectedBoxesNormalized: profile.protectedBoxesNormalized,
+            measuredContainerMinX: profile.measuredContainerMinX,
+            measuredContainerMaxX: profile.measuredContainerMaxX,
+            isCleanUniformSurface: profile.isCleanUniformSurface,
+            strokeInkConfidence: profile.strokeInkConfidence
         )
     }
     return Stage50PreparedCase(
@@ -958,17 +969,10 @@ private func stage50ScorecardMetrics(
     let height = srcRaster.height
 
     // Build union mask of all OCR block rects (+2px padding).
-    // Note: Vision / TranslatedTextBlock normalizedRect is bottom-up normalized [0,1];
-    // flip Y into top-down raster coordinates!
+    // TranslatedTextBlock.normalizedRect is already top-down normalized [0,1].
     var insideOCR = [Bool](repeating: false, count: width * height)
     for block in blocks {
-        let topDownRect = CGRect(
-            x: block.normalizedRect.minX,
-            y: 1.0 - block.normalizedRect.maxY,
-            width: block.normalizedRect.width,
-            height: block.normalizedRect.height
-        )
-        let r = stage50PixelRect(topDownRect, width: width, height: height, padding: 2)
+        let r = stage50PixelRect(block.normalizedRect, width: width, height: height, padding: 2)
         let minY = Int(r.minY)
         let maxY = min(height, Int(r.maxY))
         let minX = Int(r.minX)
@@ -1225,7 +1229,12 @@ private func stage50Run4KMemoryProbe(outputDirectory: URL, log: Stage50Log) asyn
             bottomBlockedByPixelBorder: profile.bottomBlockedByPixelBorder,
             foregroundRed: profile.fgR, foregroundGreen: profile.fgG, foregroundBlue: profile.fgB,
             isBoldSource: profile.isBoldSource, sourceAlignment: profile.sourceAlignment,
-            tightInkRectNormalized: profile.tightInkRectNormalized, isDisplayP3: profile.isDisplayP3
+            tightInkRectNormalized: profile.tightInkRectNormalized, isDisplayP3: profile.isDisplayP3,
+            protectedBoxesNormalized: profile.protectedBoxesNormalized,
+            measuredContainerMinX: profile.measuredContainerMinX,
+            measuredContainerMaxX: profile.measuredContainerMaxX,
+            isCleanUniformSurface: profile.isCleanUniformSurface,
+            strokeInkConfidence: profile.strokeInkConfidence
         )
     }
     let patchStart = ContinuousClock.now

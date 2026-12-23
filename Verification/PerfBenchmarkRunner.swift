@@ -656,7 +656,12 @@ private func runRealTranslationCorpusBench(corpusRoot: URL, outputDir: URL) asyn
                     bottomBlockedByPixelBorder: p.bottomBlockedByPixelBorder, lineRects: src.lineRects,
                     foregroundRed: p.fgR, foregroundGreen: p.fgG, foregroundBlue: p.fgB,
                     isBoldSource: p.isBoldSource, role: src.role, sourceAlignment: p.sourceAlignment,
-                    tightInkRectNormalized: p.tightInkRectNormalized, isDisplayP3: p.isDisplayP3
+                    tightInkRectNormalized: p.tightInkRectNormalized, isDisplayP3: p.isDisplayP3,
+                    protectedBoxesNormalized: p.protectedBoxesNormalized,
+                    measuredContainerMinX: p.measuredContainerMinX,
+                    measuredContainerMaxX: p.measuredContainerMaxX,
+                    isCleanUniformSurface: p.isCleanUniformSurface,
+                    strokeInkConfidence: p.strokeInkConfidence
                 )
             }
             let patchT0 = ContinuousClock.now
@@ -678,10 +683,8 @@ private func runRealTranslationCorpusBench(corpusRoot: URL, outputDir: URL) asyn
                 for b in blocks {
                     let minX = max(0, Int((b.normalizedRect.minX * Double(srcR.width)).rounded(.down)) - 2)
                     let maxX = min(srcR.width, Int((b.normalizedRect.maxX * Double(srcR.width)).rounded(.up)) + 2)
-                    let topY = 1.0 - b.normalizedRect.maxY
-                    let botY = 1.0 - b.normalizedRect.minY
-                    let minY = max(0, Int((topY * Double(srcR.height)).rounded(.down)) - 2)
-                    let maxY = min(srcR.height, Int((botY * Double(srcR.height)).rounded(.up)) + 2)
+                    let minY = max(0, Int((b.normalizedRect.minY * Double(srcR.height)).rounded(.down)) - 2)
+                    let maxY = min(srcR.height, Int((b.normalizedRect.maxY * Double(srcR.height)).rounded(.up)) + 2)
                     guard minX < maxX, minY < maxY else { continue }
                     for y in minY..<maxY {
                         let base = y * srcR.width
@@ -707,10 +710,23 @@ private func runRealTranslationCorpusBench(corpusRoot: URL, outputDir: URL) asyn
             if p3Req { p3Total += 1; if p3Pass { p3OK += 1 } }
 
             // Save rendered preview for visual inspection in Build/Benchmarks/real-translation/
-            let outURL = outputDir.appendingPathComponent(url.deletingPathExtension().lastPathComponent + "_proto.png")
+            let stem = url.deletingPathExtension().lastPathComponent
+            let outURL = outputDir.appendingPathComponent(stem + "_proto.png")
             if let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.png.identifier as CFString, 1, nil) {
                 CGImageDestinationAddImage(dest, rendered, nil)
                 CGImageDestinationFinalize(dest)
+            }
+            if ProcessInfo.processInfo.environment["AIRCAP_SAVE_REAL_VISUALS"] == "1" {
+                let wanted: Set<String> = ["native_settings_dark", "ui_complex_poster_overlay", "web_macos27_light", "code_swift_dark"]
+                if wanted.contains(stem) || items.count < 4 {
+                    let realVisualDir = corpusRoot
+                        .deletingLastPathComponent()
+                        .appendingPathComponent("Stage50VisualProbe/phase2-v2/real", isDirectory: true)
+                    try? FileManager.default.createDirectory(at: realVisualDir, withIntermediateDirectories: true)
+                    let dst = realVisualDir.appendingPathComponent(stem + "_after.png")
+                    try? FileManager.default.removeItem(at: dst)
+                    try? FileManager.default.copyItem(at: outURL, to: dst)
+                }
             }
 
             items.append(RealTranslationItemMetrics(

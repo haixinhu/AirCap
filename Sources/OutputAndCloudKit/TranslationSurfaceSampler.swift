@@ -18,13 +18,23 @@ public struct BlockSurfaceProfile: Sendable {
     public let sourceAlignment: TranslationTextAlignment
     public let tightInkRectNormalized: CGRect?
     public let isDisplayP3: Bool
+    public let protectedBoxesNormalized: [CGRect]
+    public let measuredContainerMinX: Double?
+    public let measuredContainerMaxX: Double?
+    public let isCleanUniformSurface: Bool
+    public let strokeInkConfidence: Double
 
     init(
         startR: Double, startG: Double, startB: Double, endR: Double, endG: Double, endB: Double,
         isHorizontal: Bool, isDark: Bool, isComplex: Bool, fgR: Double?, fgG: Double?, fgB: Double?,
         isBoldSource: Bool, freeLeftNormalized: Double, freeRightNormalized: Double, freeBottomNormalized: Double,
         hasMeasuredFreeSpace: Bool, bottomBlockedByPixelBorder: Bool, sourceAlignment: TranslationTextAlignment,
-        tightInkRectNormalized: CGRect?, isDisplayP3: Bool = false
+        tightInkRectNormalized: CGRect?, isDisplayP3: Bool = false,
+        protectedBoxesNormalized: [CGRect] = [],
+        measuredContainerMinX: Double? = nil,
+        measuredContainerMaxX: Double? = nil,
+        isCleanUniformSurface: Bool = false,
+        strokeInkConfidence: Double = 0.0
     ) {
         self.startR = startR; self.startG = startG; self.startB = startB
         self.endR = endR; self.endG = endG; self.endB = endB
@@ -34,6 +44,11 @@ public struct BlockSurfaceProfile: Sendable {
         self.freeBottomNormalized = freeBottomNormalized; self.hasMeasuredFreeSpace = hasMeasuredFreeSpace
         self.bottomBlockedByPixelBorder = bottomBlockedByPixelBorder; self.sourceAlignment = sourceAlignment
         self.tightInkRectNormalized = tightInkRectNormalized; self.isDisplayP3 = isDisplayP3
+        self.protectedBoxesNormalized = protectedBoxesNormalized
+        self.measuredContainerMinX = measuredContainerMinX
+        self.measuredContainerMaxX = measuredContainerMaxX
+        self.isCleanUniformSurface = isCleanUniformSurface
+        self.strokeInkConfidence = strokeInkConfidence
     }
 
     public static let defaultLight = BlockSurfaceProfile(
@@ -363,18 +378,66 @@ extension TranslationOverlayRenderer {
             }
         }
 
+        var finalFg = fgMedian
+        var finalIsComplex = isComplex
+        var finalTightRect = tightInkRectNorm
+        var protectedBoxes: [CGRect] = []
+        var containerMinX: Double?
+        var containerMaxX: Double?
+        var isCleanUniformSurface = false
+        var strokeInkConfidence = 0.0
+
+        if FeatureFlags.shared.isEnabled(.translationSceneV2) {
+            let decomp = TranslationSceneDecomposer.decompose(
+                bytes: bytes,
+                bytesPerRow: bytesPerRow,
+                isBGRA: isBGRA,
+                alphaOffset: alphaOffset,
+                width: width,
+                height: height,
+                normalizedRect: normalizedRect,
+                allRects: allRects,
+                index: index,
+                midBg: midBg,
+                exteriorSamples: allSamples,
+                isDisplayP3: isDisplayP3
+            )
+            protectedBoxes = decomp.protectedBoxesNormalized
+            containerMinX = decomp.measuredContainerMinX
+            containerMaxX = decomp.measuredContainerMaxX
+            isCleanUniformSurface = decomp.isCleanUniformSurface
+            strokeInkConfidence = decomp.strokeInkConfidence
+            if let decompTight = decomp.tightTextRectNormalized {
+                finalTightRect = decompTight
+                exactBoundsPx = (
+                    minX: max(0, min(width - 1, Int((decompTight.minX * w).rounded(.down)))),
+                    maxX: max(0, min(width - 1, Int((decompTight.maxX * w).rounded(.up)) - 1)),
+                    minY: max(0, min(height - 1, Int((decompTight.minY * h).rounded(.down)))),
+                    maxY: max(0, min(height - 1, Int((decompTight.maxY * h).rounded(.up)) - 1))
+                )
+            }
+            if decomp.strokeInkConfidence >= 0.4, let strokeInk = decomp.strokeInkRGB {
+                finalFg = strokeInk
+            } else if !decomp.protectedBoxesNormalized.isEmpty {
+                finalFg = decomp.strokeInkRGB
+            }
+            if isCleanUniformSurface {
+                finalIsComplex = false
+            }
+        }
+
         let isBoldSource = detectBoldStrokeWeight(
             pixel: pixel,
             bounds: exactBoundsPx,
             bg: midBg,
             peakDist: peakDist,
-            isComplex: isComplex
+            isComplex: finalIsComplex
         )
 
-        let rayMinX = tightInkRectNorm.map { Int(($0.minX * w).rounded(.down)) } ?? minX
-        let rayMaxX = tightInkRectNorm.map { Int(($0.maxX * w).rounded(.up)) } ?? maxX
-        let rayMinY = tightInkRectNorm.map { Int(($0.minY * h).rounded(.down)) } ?? minY
-        let rayMaxY = tightInkRectNorm.map { Int(($0.maxY * h).rounded(.up)) } ?? maxY
+        let rayMinX = finalTightRect.map { Int(($0.minX * w).rounded(.down)) } ?? minX
+        let rayMaxX = finalTightRect.map { Int(($0.maxX * w).rounded(.up)) } ?? maxX
+        let rayMinY = finalTightRect.map { Int(($0.minY * h).rounded(.down)) } ?? minY
+        let rayMaxY = finalTightRect.map { Int(($0.maxY * h).rounded(.up)) } ?? maxY
 
         let corridor = raycastFreeCorridor(
             pixel: pixel,
@@ -389,7 +452,7 @@ extension TranslationOverlayRenderer {
             index: index
         )
         let freeLeftNorm = max(0.0, min(Double(normalizedRect.minX), Double(corridor.leftPx) / Double(width)))
-        let freeRightNorm = min(1.0, max(Double(tightInkRectNorm?.maxX ?? normalizedRect.maxX), Double(corridor.rightPx) / Double(width)))
+        let freeRightNorm = min(1.0, max(Double(finalTightRect?.maxX ?? normalizedRect.maxX), Double(corridor.rightPx) / Double(width)))
         let freeBottomNorm = min(1.0, max(Double(normalizedRect.maxY), Double(corridor.bottomPx) / Double(height)))
 
         let leftSpace = Double(normalizedRect.minX) - freeLeftNorm
@@ -408,8 +471,8 @@ extension TranslationOverlayRenderer {
         return BlockSurfaceProfile(
             startR: start.r, startG: start.g, startB: start.b,
             endR: end.r, endG: end.g, endB: end.b,
-            isHorizontal: horiz, isDark: isDark, isComplex: isComplex,
-            fgR: fgMedian?.r, fgG: fgMedian?.g, fgB: fgMedian?.b,
+            isHorizontal: horiz, isDark: isDark, isComplex: finalIsComplex,
+            fgR: finalFg?.r, fgG: finalFg?.g, fgB: finalFg?.b,
             isBoldSource: isBoldSource,
             freeLeftNormalized: freeLeftNorm,
             freeRightNormalized: freeRightNorm,
@@ -417,8 +480,13 @@ extension TranslationOverlayRenderer {
             hasMeasuredFreeSpace: true,
             bottomBlockedByPixelBorder: corridor.bottomHitPixelBorder,
             sourceAlignment: sourceAlignment,
-            tightInkRectNormalized: tightInkRectNorm,
-            isDisplayP3: isDisplayP3
+            tightInkRectNormalized: finalTightRect,
+            isDisplayP3: isDisplayP3,
+            protectedBoxesNormalized: protectedBoxes,
+            measuredContainerMinX: containerMinX,
+            measuredContainerMaxX: containerMaxX,
+            isCleanUniformSurface: isCleanUniformSurface,
+            strokeInkConfidence: strokeInkConfidence
         )
     }
 
