@@ -11,18 +11,24 @@ struct FeatureFlagsTests {
         return (defaults, suiteName)
     }
 
-    @Test("All flags default to false with empty environment and no defaults")
-    func allFlagsDefaultFalse() {
+    @Test("zeroLeakRedactionDefault defaults to true and remaining flags default to false")
+    func allFlagsDefaultValues() {
         let flags = FeatureFlags(environment: [:], defaults: nil)
         let snap = flags.snapshot()
         #expect(snap.count == AirCapFeatureFlag.allCases.count)
         for flag in AirCapFeatureFlag.allCases {
-            #expect(flag.defaultValue == false)
-            #expect(flags.isEnabled(flag) == false)
-            #expect(snap[flag] == false)
+            let expected = (flag == .zeroLeakRedactionDefault)
+            #expect(flag.defaultValue == expected)
+            #expect(flags.isEnabled(flag) == expected)
+            #expect(snap[flag] == expected)
             #expect(flag.envKey == "AIRCAP_FLAG_\(flag.rawValue.uppercased())")
             #expect(flag.defaultsKey == "aircap.flag.\(flag.rawValue)")
         }
+        let killSwitch = FeatureFlags(
+            environment: [AirCapFeatureFlag.zeroLeakRedactionDefault.envKey: "0"],
+            defaults: nil
+        )
+        #expect(killSwitch.isEnabled(.zeroLeakRedactionDefault) == false)
     }
 
     @Test("Environment parsing handles true/false variants and ignores invalid values")
@@ -117,6 +123,8 @@ struct FeatureFlagsTests {
         }
 
         flags.resetOverrides()
-        #expect(flags.snapshot().values.allSatisfy { $0 == false })
+        for flag in AirCapFeatureFlag.allCases {
+            #expect(flags.isEnabled(flag) == flag.defaultValue)
+        }
     }
 }

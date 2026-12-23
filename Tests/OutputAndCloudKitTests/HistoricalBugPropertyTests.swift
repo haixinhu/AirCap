@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import OutputAndCloudKit
 
-@Suite("HistoricalBugPropertyTests.OutputAndCloudKit")
+@Suite("HistoricalBugPropertyTests.OutputAndCloudKit", .serialized)
 struct OutputAndCloudHistoricalBugPropertyTests {
     // BEGIN_HISTORICAL_TEST:869e26e
     @Test("869e26e: streaming terminal layout matches direct batch without leaking frozen partial layout")

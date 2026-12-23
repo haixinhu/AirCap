@@ -13,4 +13,4 @@ chmod 0700 "$CACHE_ROOT" "$CACHE_ROOT/clang-modcache" "$CACHE_ROOT/swift-modcach
 CLANG_MODULE_CACHE_PATH="$CACHE_ROOT/clang-modcache" \
 SWIFT_MODULECACHE_PATH="$CACHE_ROOT/swift-modcache" \
 TMPDIR="$CACHE_ROOT/tmp" \
-swift test --disable-sandbox --cache-path "$CACHE_ROOT/spm-cache" "$@"
+swift test --disable-sandbox --no-parallel --cache-path "$CACHE_ROOT/spm-cache" "$@"
