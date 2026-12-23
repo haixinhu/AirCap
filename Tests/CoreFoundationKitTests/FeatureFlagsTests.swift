@@ -11,24 +11,32 @@ struct FeatureFlagsTests {
         return (defaults, suiteName)
     }
 
-    @Test("zeroLeakRedactionDefault defaults to true and remaining flags default to false")
+    @Test("Phase 1 and Phase 2 flags default to true and remaining flags default to false")
     func allFlagsDefaultValues() {
+        let defaultEnabled: Set<AirCapFeatureFlag> = [
+            .zeroLeakRedactionDefault,
+            .translationSceneV2,
+            .translationPatchInpainting,
+            .translationUnifiedStreaming
+        ]
         let flags = FeatureFlags(environment: [:], defaults: nil)
         let snap = flags.snapshot()
         #expect(snap.count == AirCapFeatureFlag.allCases.count)
         for flag in AirCapFeatureFlag.allCases {
-            let expected = (flag == .zeroLeakRedactionDefault)
+            let expected = defaultEnabled.contains(flag)
             #expect(flag.defaultValue == expected)
             #expect(flags.isEnabled(flag) == expected)
             #expect(snap[flag] == expected)
             #expect(flag.envKey == "AIRCAP_FLAG_\(flag.rawValue.uppercased())")
             #expect(flag.defaultsKey == "aircap.flag.\(flag.rawValue)")
         }
-        let killSwitch = FeatureFlags(
-            environment: [AirCapFeatureFlag.zeroLeakRedactionDefault.envKey: "0"],
-            defaults: nil
-        )
-        #expect(killSwitch.isEnabled(.zeroLeakRedactionDefault) == false)
+        for flag in defaultEnabled {
+            let killSwitch = FeatureFlags(
+                environment: [flag.envKey: "0"],
+                defaults: nil
+            )
+            #expect(killSwitch.isEnabled(flag) == false)
+        }
     }
 
     @Test("Environment parsing handles true/false variants and ignores invalid values")
@@ -36,31 +44,41 @@ struct FeatureFlagsTests {
         let (defaults, suiteName) = makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
+        let target = AirCapFeatureFlag.scrollingSlabPieceTable
         let trueValues = ["1", "true", "TRUE", "Yes", " oN "]
         for raw in trueValues {
             let flags = FeatureFlags(
-                environment: [AirCapFeatureFlag.translationSceneV2.envKey: raw],
+                environment: [target.envKey: raw],
                 defaults: defaults
             )
-            #expect(flags.isEnabled(.translationSceneV2) == true)
+            #expect(flags.isEnabled(target) == true)
         }
 
         let falseValues = ["0", "false", "FALSE", "nO", " off "]
-        defaults.set(true, forKey: AirCapFeatureFlag.translationSceneV2.defaultsKey)
+        defaults.set(true, forKey: target.defaultsKey)
         for raw in falseValues {
             let flags = FeatureFlags(
-                environment: [AirCapFeatureFlag.translationSceneV2.envKey: raw],
+                environment: [target.envKey: raw],
                 defaults: defaults
             )
-            #expect(flags.isEnabled(.translationSceneV2) == false)
+            #expect(flags.isEnabled(target) == false)
         }
 
+        for invalid in ["", "maybe", "2", "enabled"] {
+            let flags = FeatureFlags(
+                environment: [target.envKey: invalid],
+                defaults: defaults
+            )
+            #expect(flags.isEnabled(target) == true)
+        }
+
+        defaults.set(false, forKey: AirCapFeatureFlag.translationSceneV2.defaultsKey)
         for invalid in ["", "maybe", "2", "enabled"] {
             let flags = FeatureFlags(
                 environment: [AirCapFeatureFlag.translationSceneV2.envKey: invalid],
                 defaults: defaults
             )
-            #expect(flags.isEnabled(.translationSceneV2) == true)
+            #expect(flags.isEnabled(.translationSceneV2) == false)
         }
     }
 

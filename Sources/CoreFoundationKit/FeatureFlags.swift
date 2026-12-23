@@ -15,7 +15,10 @@ public enum AirCapFeatureFlag: String, CaseIterable, Sendable {
 
     public var defaultValue: Bool {
         switch self {
-        case .zeroLeakRedactionDefault:
+        case .zeroLeakRedactionDefault,
+             .translationSceneV2,
+             .translationPatchInpainting,
+             .translationUnifiedStreaming:
             true
         default:
             false
