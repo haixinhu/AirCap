@@ -683,7 +683,7 @@ extension StripDiskStagingBuffer {
     }
 
     func processSpillSnapshot(_ snapshot: SpillSnapshot) {
-        defer { releaseWriterLeaseAsync() }
+        defer { releaseWriterLease() }
         do {
             guard beginWriting(snapshot) else { return }
             let context = try ensureWriterContext(sessionGeneration: snapshot.sessionGeneration)
@@ -697,12 +697,6 @@ extension StripDiskStagingBuffer {
             completeWriting(snapshot, span: span)
         } catch {
             failWriting(snapshot, error: error)
-        }
-    }
-
-    func releaseWriterLeaseAsync() {
-        diskWriterQueue.async {
-            self.releaseWriterLease()
         }
     }
 
