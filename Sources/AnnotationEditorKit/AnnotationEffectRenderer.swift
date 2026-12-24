@@ -33,8 +33,6 @@ extension AnnotationRenderer {
             redactionNonce: cacheNonce,
             produce: {
                 switch style {
-                case .solidMask:
-                    makeSolidMaskRedactionImage(for: document.image, pixelRect: pixelRect)
                 case .syntheticMosaic:
                     makeSyntheticMosaicRedactionImage(
                         for: document.image,
@@ -247,26 +245,6 @@ extension AnnotationRenderer {
             g: 0.80 * 0.25 + 0.20 * exterior.g,
             b: 0.80 * 0.29 + 0.20 * exterior.b
         )
-    }
-
-    static func makeSolidMaskRedactionImage(for image: CGImage, pixelRect: CGRect) -> CGImage? {
-        let outW = max(1, Int(pixelRect.width.rounded()))
-        let outH = max(1, Int(pixelRect.height.rounded()))
-        let exterior = sampleExteriorBorderColor(from: image, excluding: pixelRect)
-        let base = redactionBaseMatteColor(exterior: exterior)
-        let colorSpace = resolvedOutputColorSpace(for: image)
-        guard let ctx = CGContext(
-            data: nil,
-            width: outW,
-            height: outH,
-            bitsPerComponent: 8,
-            bytesPerRow: outW * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        ctx.setFillColor(red: base.r, green: base.g, blue: base.b, alpha: 1.0)
-        ctx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
-        return ctx.makeImage()
     }
 
     static func makeSyntheticMosaicRedactionImage(

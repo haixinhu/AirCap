@@ -85,11 +85,8 @@ struct TranslationV2Tests {
     @Test("Scene decomposer protects colored circle icon and keeps iconDamagePx == 0")
     func connectedComponentIconProtection() async throws {
         defer {
-            FeatureFlags.shared.resetOverrides()
             TranslationOverlayRenderer.clearLayoutCache()
         }
-        FeatureFlags.shared.setOverride(true, for: .translationSceneV2)
-        FeatureFlags.shared.setOverride(true, for: .translationPatchInpainting)
 
         let width = 480, height = 140
         let image = try Self.makeCanvas(width: width, height: height, p3: false) { ctx, cs in
@@ -141,9 +138,6 @@ struct TranslationV2Tests {
 
     @Test("Pitch-histogram layout separates 6 evenly spaced sentence-case IDE rows")
     func pitchHistogramSeparatesIDERows() {
-        defer { FeatureFlags.shared.resetOverrides() }
-        FeatureFlags.shared.setOverride(true, for: .translationSceneV2)
-
         let labels = ["Open Terminal", "Run swift test", "Build succeeded", "Git status", "Inspector", "Debug navigator"]
         let obs = labels.enumerated().map { idx, text in
             OCRTextObservation(
@@ -158,10 +152,8 @@ struct TranslationV2Tests {
     @Test("Display P3 saturated buttons keep light ink polarity and zero unexpected frosted scrims")
     func displayP3SaturatedButtonPolarity() async throws {
         defer {
-            FeatureFlags.shared.resetOverrides()
             TranslationOverlayRenderer.clearLayoutCache()
         }
-        FeatureFlags.shared.setOverride(true, for: .translationSceneV2)
 
         let image = try Self.makeCanvas(width: 720, height: 480, p3: true) { ctx, cs in
             ctx.setFillColor(CGColor(colorSpace: cs, components: [0.96, 0.97, 1.0, 1])!)
@@ -215,10 +207,8 @@ struct TranslationV2Tests {
     @Test("Stroke-mask inpainting preserves unmasked poster background bit-for-bit within byte budget")
     func strokeMaskInpaintingOnComplexStripedPoster() throws {
         defer {
-            FeatureFlags.shared.resetOverrides()
             TranslationOverlayRenderer.clearLayoutCache()
         }
-        FeatureFlags.shared.setOverride(true, for: .translationPatchInpainting)
 
         let width = 480, height = 160
         let bgOnly = try Self.makeCanvas(width: width, height: height, p3: true) { ctx, cs in
@@ -276,10 +266,8 @@ struct TranslationV2Tests {
     @Test("Cross-column sibling harmonization aligns font sizes within 0.5pt")
     func crossColumnSiblingHarmonization() {
         defer {
-            FeatureFlags.shared.resetOverrides()
             TranslationOverlayRenderer.clearLayoutCache()
         }
-        FeatureFlags.shared.setOverride(true, for: .translationSceneV2)
 
         let labels = [
             ("通用", "General", 0.06, 0.22),
@@ -310,10 +298,8 @@ struct TranslationV2Tests {
     @Test("Unified TranslationBackend mock guarantees batch/streaming equivalence and placeholder conservation")
     func unifiedTranslationBackendEquivalence() async throws {
         defer {
-            FeatureFlags.shared.resetOverrides()
             TranslationService.clearCache()
         }
-        FeatureFlags.shared.setOverride(true, for: .translationUnifiedStreaming)
         TranslationService.clearCache()
 
         let mock = MockTranslationBackend(
@@ -343,10 +329,8 @@ struct TranslationV2Tests {
     @Test("Flat white paragraph adjacent to lower sibling stays non-complex and clean uniform surface")
     func flatWhiteParagraphAdjacentToLowerSiblingIsNotComplex() async throws {
         defer {
-            FeatureFlags.shared.resetOverrides()
             TranslationOverlayRenderer.clearLayoutCache()
         }
-        FeatureFlags.shared.setOverride(true, for: .translationSceneV2)
 
         let width = 640, height = 320
         let image = try Self.makeCanvas(width: width, height: height, p3: false) { ctx, cs in
@@ -377,11 +361,8 @@ struct TranslationV2Tests {
     @Test("Vivid gradient with vertical stripes classifies complex and inpaints white text without erasing stripes")
     func vividGradientWithVerticalStripesTriggersComplexInpaintingWithoutGhosting() async throws {
         defer {
-            FeatureFlags.shared.resetOverrides()
             TranslationOverlayRenderer.clearLayoutCache()
         }
-        FeatureFlags.shared.setOverride(true, for: .translationSceneV2)
-        FeatureFlags.shared.setOverride(true, for: .translationPatchInpainting)
 
         let width = 720, height = 240
         let bgOnly = try Self.makeCanvas(width: width, height: height, p3: true) { ctx, cs in

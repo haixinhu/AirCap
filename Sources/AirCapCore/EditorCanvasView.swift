@@ -109,8 +109,10 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     private var frameObserver: NSObjectProtocol?
     private var hasAppliedInitialTallScroll = false
 
+    internal var useDualLayerCanvasOverride: Bool? = nil
+
     private var shouldUseDualLayerCanvas: Bool {
-        FeatureFlags.shared.isEnabled(.dualLayerInteractiveCanvas)
+        useDualLayerCanvasOverride ?? true
     }
 
     private var activeLayerFrame: NSRect {

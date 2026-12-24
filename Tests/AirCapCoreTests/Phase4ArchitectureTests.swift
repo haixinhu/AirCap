@@ -41,8 +41,6 @@ struct Phase4ArchitectureTests {
     @Test("Session-scoped caches isolate OCR across contexts and purge deterministically on session end")
     @MainActor
     func sessionScopedCachesIsolateOCRAndPurgeOnSessionEnd() async throws {
-        defer { FeatureFlags.shared.resetOverrides() }
-        FeatureFlags.shared.setOverride(true, for: .sessionScopedCaches)
         OCRService.clearCache()
 
         let img = try Self.makeSampleImage(width: 320, height: 200, seed: 33)
@@ -91,10 +89,9 @@ struct Phase4ArchitectureTests {
     @Test("Dual-layer canvas eliminates static layer repaints during drag and benchmarks speedup")
     @MainActor
     func dualLayerCanvasEliminatesStaticRepaintsDuringDragAndBenchmarksSpeedup() throws {
-        defer { FeatureFlags.shared.resetOverrides() }
         let image = try Self.makeSampleImage(width: 1600, height: 1000, seed: 88)
 
-        func makeScene() -> (NSWindow, EditorCanvasView, EditorStore) {
+        func makeScene(useDualLayer: Bool) -> (NSWindow, EditorCanvasView, EditorStore) {
             var doc = AnnotationDocument(image: image, scale: 2.0)
             doc.backdrop = BackdropPalette.config(for: .adaptive, image: image, customColor: nil, padding: 48, logicalSize: doc.baseCanvasSize, outerRounded: true)
             for idx in 0..<12 {
@@ -111,6 +108,7 @@ struct Phase4ArchitectureTests {
             let store = EditorStore(document: doc)
             store.zoom = 1.0
             let canvas = EditorCanvasView(frame: NSRect(origin: .zero, size: doc.canvasSize))
+            canvas.useDualLayerCanvasOverride = useDualLayer
             canvas.store = store
             let win = NSWindow(
                 contentRect: NSRect(origin: .zero, size: doc.canvasSize),
@@ -125,8 +123,7 @@ struct Phase4ArchitectureTests {
         }
 
         // Legacy single-layer 60-frame drag
-        FeatureFlags.shared.setOverride(false, for: .dualLayerInteractiveCanvas)
-        let (legacyWin, legacyCanvas, legacyStore) = makeScene()
+        let (legacyWin, legacyCanvas, legacyStore) = makeScene(useDualLayer: false)
         let legacyT0 = ContinuousClock.now
         legacyCanvas.performDualLayerDragBenchmark(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 560, y: 380), steps: 60, tool: .rectangle)
         let legacyElapsed = legacyT0.duration(to: .now)
@@ -135,8 +132,7 @@ struct Phase4ArchitectureTests {
         legacyWin.close()
 
         // Dual-layer 60-frame rectangle drag
-        FeatureFlags.shared.setOverride(true, for: .dualLayerInteractiveCanvas)
-        let (dualWin, dualCanvas, dualStore) = makeScene()
+        let (dualWin, dualCanvas, dualStore) = makeScene(useDualLayer: true)
         let dualT0 = ContinuousClock.now
         dualCanvas.performDualLayerDragBenchmark(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 560, y: 380), steps: 60, tool: .rectangle)
         let dualElapsed = dualT0.duration(to: .now)
@@ -170,9 +166,6 @@ struct Phase4ArchitectureTests {
     @Test("Observable overlay mode enforces mutual exclusion across 500 random transitions and preserves Combine $blocks")
     @MainActor
     func observableUIStateEnforcesMutualExclusionAndPreservesCombineBridge() throws {
-        defer { FeatureFlags.shared.resetOverrides() }
-        FeatureFlags.shared.setOverride(true, for: .observableUIState)
-
         let img = try Self.makeSampleImage(width: 400, height: 300, seed: 51)
         let store = EditorStore(document: AnnotationDocument(image: img, scale: 2.0))
         var rng = Phase4PRNG(seed: 0x4A0B)
@@ -226,9 +219,6 @@ struct Phase4ArchitectureTests {
     @Test("Security-scoped bookmarks persist across fresh AppPreferences, track moved folders, and clear on raw path override")
     @MainActor
     func securityScopedBookmarksPersistAcrossFreshAppPreferencesAndTrackMovedFolder() throws {
-        defer { FeatureFlags.shared.resetOverrides() }
-        FeatureFlags.shared.setOverride(true, for: .securityScopedBookmarks)
-
         let suite = "com.aircap.tests.bookmarks.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defaults.removePersistentDomain(forName: suite)
@@ -263,10 +253,9 @@ struct Phase4ArchitectureTests {
     @Test("Tall-image 60-frame drag benchmark measures viewport repaints and latency")
     @MainActor
     func tallImageDragBenchmarkMeasuresStaticAndOverlayRepaints() throws {
-        defer { FeatureFlags.shared.resetOverrides() }
         let tallImage = try Self.makeSampleImage(width: 1600, height: 12_000, seed: 101)
 
-        func makeTallScene() -> (NSWindow, NSScrollView, EditorCanvasView, EditorStore) {
+        func makeTallScene(useDualLayer: Bool) -> (NSWindow, NSScrollView, EditorCanvasView, EditorStore) {
             var doc = AnnotationDocument(image: tallImage, scale: 2.0)
             for idx in 0..<12 {
                 let x = 80.0 + Double(idx % 4) * 140.0
@@ -282,6 +271,7 @@ struct Phase4ArchitectureTests {
             let store = EditorStore(document: doc)
             store.zoom = 1.0
             let canvas = EditorCanvasView(frame: NSRect(origin: .zero, size: doc.canvasSize))
+            canvas.useDualLayerCanvasOverride = useDualLayer
             canvas.store = store
             let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
             scroll.hasVerticalScroller = true
@@ -302,8 +292,7 @@ struct Phase4ArchitectureTests {
         }
 
         // Baseline single-layer / viewport drag
-        FeatureFlags.shared.setOverride(false, for: .dualLayerInteractiveCanvas)
-        let (legacyWin, _, legacyCanvas, legacyStore) = makeTallScene()
+        let (legacyWin, _, legacyCanvas, legacyStore) = makeTallScene(useDualLayer: false)
         #expect(legacyStore.isTallImage)
         let legacyT0 = ContinuousClock.now
         legacyCanvas.performDualLayerDragBenchmark(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 560, y: 380), steps: 60, tool: .rectangle)
@@ -313,8 +302,7 @@ struct Phase4ArchitectureTests {
         legacyWin.close()
 
         // Dual-layer viewport-aware canvas enabled for tall images too
-        FeatureFlags.shared.setOverride(true, for: .dualLayerInteractiveCanvas)
-        let (dualWin, dualScroll, dualCanvas, dualStore) = makeTallScene()
+        let (dualWin, dualScroll, dualCanvas, dualStore) = makeTallScene(useDualLayer: true)
         #expect(dualStore.isTallImage)
         let initialFrame = try #require(dualCanvas.dualLayerFrameForTesting)
         #expect(initialFrame.height <= 701.0)

@@ -124,11 +124,11 @@ struct ZeroLeakRedactionTests {
         return diff
     }
 
-    @Test("solidMask and syntheticMosaic have exact 0-byte leakage across 20 secret pairs and compositions")
-    func zeroLeakSolidMaskAndSyntheticMosaicHaveZeroBitLeakageAcrossSecrets() throws {
+    @Test("syntheticMosaic has exact 0-byte leakage across 20 secret pairs and compositions")
+    func zeroLeakSyntheticMosaicHasZeroBitLeakageAcrossSecrets() throws {
         let fixedNonce: UInt64 = 0xDEAD_BEEF_CAFE_BABE
         let redactRect = CGRect(x: 40, y: 26, width: 280, height: 68)
-        let styles: [BlurStyle] = [.solidMask, .syntheticMosaic]
+        let styles: [BlurStyle] = [.syntheticMosaic]
 
         for style in styles {
             var directRef: [UInt8]?
@@ -218,7 +218,7 @@ struct ZeroLeakRedactionTests {
         }
     }
 
-    @Test("known-font dictionary attack: aestheticBlur is vulnerable while solidMask and syntheticMosaic leak zero signal")
+    @Test("known-font dictionary attack: aestheticBlur is vulnerable while syntheticMosaic leaks zero signal")
     func knownFontDictionaryAttackBeforeVsAfterEmpiricalProof() throws {
         let tokens = [
             "AB12CD", "EF34GH", "IJ56KL", "MN78OP", "QR90ST",
@@ -292,7 +292,6 @@ struct ZeroLeakRedactionTests {
         AnnotationRenderer.clearRenderCaches()
         let legacyRes = try evaluateAttack(style: .aestheticBlur, nonce: fixedNonce, intensity: 0.25)
         let legacyRate = Double(legacyRes.top1Hits) / Double(tokens.count)
-        let solidRes = try evaluateAttack(style: .solidMask, nonce: fixedNonce, intensity: 1.0)
         let mosaicFixedRes = try evaluateAttack(style: .syntheticMosaic, nonce: fixedNonce, intensity: 1.0)
         let mosaicRandRes = try evaluateAttack(style: .syntheticMosaic, nonce: nil, intensity: 1.0)
 
@@ -301,13 +300,11 @@ struct ZeroLeakRedactionTests {
           | Mode | Top-1 Recovery | Unique Templates | Max Template L2 |
           |---|---|---|---|
           | aestheticBlur (intensity=0.25, legacy) | \(legacyRes.top1Hits)/\(tokens.count) (\(String(format: "%.1f%%", legacyRate * 100))) | \(legacyRes.distinctTemplates) | \(String(format: "%.2f", legacyRes.maxTemplateL2)) |
-          | solidMask | \(solidRes.top1Hits)/\(tokens.count) (0.0%) | \(solidRes.distinctTemplates) | \(String(format: "%.2f", solidRes.maxTemplateL2)) |
           | syntheticMosaic (fixed nonce) | \(mosaicFixedRes.top1Hits)/\(tokens.count) (0.0%) | \(mosaicFixedRes.distinctTemplates) | \(String(format: "%.2f", mosaicFixedRes.maxTemplateL2)) |
           | syntheticMosaic (random nonce) | \(mosaicRandRes.top1Hits)/\(tokens.count) (\(String(format: "%.1f%%", Double(mosaicRandRes.top1Hits) / Double(tokens.count) * 100))) | \(mosaicRandRes.distinctTemplates) | \(String(format: "%.2f", mosaicRandRes.maxTemplateL2)) |
         """)
 
         #expect(legacyRate >= 0.80, "Expected legacy aestheticBlur to be empirically vulnerable (>=80%), got \(legacyRate)")
-        #expect(solidRes.distinctTemplates == 1 && solidRes.maxTemplateL2 == 0 && solidRes.top1Hits == 0)
         #expect(mosaicFixedRes.distinctTemplates == 1 && mosaicFixedRes.maxTemplateL2 == 0 && mosaicFixedRes.top1Hits == 0)
         // Random nonce produces distinct random noise per render, strictly uncorrelated with secret text (chance ~1/20 = 5%)
         #expect(mosaicRandRes.top1Hits <= 4, "Random nonce should stay near chance (<=20%), got \(mosaicRandRes.top1Hits)/\(tokens.count)")
@@ -344,8 +341,6 @@ struct ZeroLeakRedactionTests {
             let rendered = try #require(AnnotationRenderer.render(document: doc))
             outputs[style] = try Self.regionBytes(rendered, rect: baseRect)
         }
-        #expect(outputs[.solidMask] != outputs[.syntheticMosaic])
-        #expect(outputs[.solidMask] != outputs[.aestheticBlur])
         #expect(outputs[.syntheticMosaic] != outputs[.aestheticBlur])
     }
 

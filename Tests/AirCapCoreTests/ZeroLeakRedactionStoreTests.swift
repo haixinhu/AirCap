@@ -24,50 +24,31 @@ struct ZeroLeakRedactionStoreTests {
         return try #require(ctx.makeImage())
     }
 
-    @Test("EditorStore and CanvasInteractionEngine follow zeroLeakRedactionDefault flag")
-    func storeRespectsFeatureFlagForNewAnnotations() throws {
-        defer { FeatureFlags.shared.resetOverrides() }
+    @Test("EditorStore and CanvasInteractionEngine default new blur annotations to syntheticMosaic with non-zero nonce")
+    func storeDefaultsToSyntheticMosaicForNewAnnotations() throws {
         let img = try Self.makeImage()
 
-        FeatureFlags.shared.setOverride(false, for: .zeroLeakRedactionDefault)
-        let offStore = EditorStore(document: AnnotationDocument(image: img, scale: 1.0))
-        #expect(offStore.blurStyle == .aestheticBlur)
-        let engineOff = CanvasInteractionEngine(
+        let store = EditorStore(document: AnnotationDocument(image: img, scale: 1.0))
+        #expect(store.blurStyle == .syntheticMosaic)
+        let engine = CanvasInteractionEngine(
             supportsCropAndEffects: true,
             docToView: { NSPoint(x: $0.x, y: 200 - $0.y) },
             docRectToView: { NSRect(x: $0.minX, y: 200 - $0.maxY, width: $0.width, height: $0.height) },
             zoomProvider: { 1.0 }
         )
-        offStore.selectTool(.blur)
-        engineOff.begin(at: CGPoint(x: 20, y: 20), in: offStore, onStartDraftText: { _ in })
-        engineOff.update(to: CGPoint(x: 100, y: 80), square: false, in: offStore)
-        engineOff.finish(in: offStore, isInlineTextActive: false)
-        #expect(offStore.document.annotations.first?.blurStyle == .aestheticBlur)
-
-        FeatureFlags.shared.setOverride(true, for: .zeroLeakRedactionDefault)
-        let onStore = EditorStore(document: AnnotationDocument(image: img, scale: 1.0))
-        #expect(onStore.blurStyle == .syntheticMosaic)
-        let engineOn = CanvasInteractionEngine(
-            supportsCropAndEffects: true,
-            docToView: { NSPoint(x: $0.x, y: 200 - $0.y) },
-            docRectToView: { NSRect(x: $0.minX, y: 200 - $0.maxY, width: $0.width, height: $0.height) },
-            zoomProvider: { 1.0 }
-        )
-        onStore.selectTool(.blur)
-        engineOn.begin(at: CGPoint(x: 20, y: 20), in: onStore, onStartDraftText: { _ in })
-        engineOn.update(to: CGPoint(x: 100, y: 80), square: false, in: onStore)
-        engineOn.finish(in: onStore, isInlineTextActive: false)
-        #expect(onStore.document.annotations.first?.blurStyle == .syntheticMosaic)
-        #expect(onStore.document.annotations.first?.redactionNonce != 0)
+        store.selectTool(.blur)
+        engine.begin(at: CGPoint(x: 20, y: 20), in: store, onStartDraftText: { _ in })
+        engine.update(to: CGPoint(x: 100, y: 80), square: false, in: store)
+        engine.finish(in: store, isInlineTextActive: false)
+        #expect(store.document.annotations.first?.blurStyle == .syntheticMosaic)
+        #expect(store.document.annotations.first?.redactionNonce != 0)
     }
 
     @Test("applyLiveBlurStyle syncs selection, preserves unselected blurs, and supports undo/redo")
     func selectionSyncAndUndoRedoForBlurStyle() throws {
-        defer { FeatureFlags.shared.resetOverrides() }
-        FeatureFlags.shared.setOverride(true, for: .zeroLeakRedactionDefault)
         let img = try Self.makeImage()
         let store = EditorStore(document: AnnotationDocument(image: img, scale: 1.0))
-        let b1 = Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 80, y: 60), blurStyle: .solidMask)
+        let b1 = Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 80, y: 60), blurStyle: .syntheticMosaic)
         let b2 = Annotation(kind: .blur, start: CGPoint(x: 120, y: 10), end: CGPoint(x: 200, y: 60), blurStyle: .aestheticBlur)
         store.addAnnotation(b1)
         store.addAnnotation(b2)
@@ -78,7 +59,7 @@ struct ZeroLeakRedactionStoreTests {
         store.selectTool(.blur)
         store.blurStyle = .aestheticBlur
         store.applyLiveBlurStyle()
-        #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .solidMask)
+        #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .syntheticMosaic)
         #expect(store.document.annotations.first { $0.id == b2.id }?.blurStyle == .aestheticBlur)
 
         // Selecting b2 syncs UI state; deselecting restores pending preset (.aestheticBlur)
@@ -89,13 +70,13 @@ struct ZeroLeakRedactionStoreTests {
 
         // Mutating selected b1 supports undo & redo cleanly
         store.selectAnnotation(id: b1.id)
-        #expect(store.blurStyle == .solidMask)
-        store.blurStyle = .syntheticMosaic
+        #expect(store.blurStyle == .syntheticMosaic)
+        store.blurStyle = .aestheticBlur
         store.applyLiveBlurStyle()
-        #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .syntheticMosaic)
+        #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .aestheticBlur)
         store.undo()
-        #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .solidMask)
-        store.redo()
         #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .syntheticMosaic)
+        store.redo()
+        #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .aestheticBlur)
     }
 }

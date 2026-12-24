@@ -50,9 +50,6 @@ struct ScrollingV2Tests {
 
     @Test("Piece table mutates spilled slabs with zero re-encryption and exact pixel parity")
     func pieceTableParityAndZeroReencrypt() async throws {
-        defer { FeatureFlags.shared.resetOverrides() }
-        FeatureFlags.shared.setOverride(true, for: .scrollingSlabPieceTable)
-
         let width = 32
         let diskBuf = StripDiskStagingBuffer(
             width: width,
@@ -146,10 +143,6 @@ struct ScrollingV2Tests {
 
     @Test("Streaming 256-row PNG encoder produces bit-exact RGBA pixels and Retina 144 DPI")
     func streamingPNGEncoderBitExactAndDPI() async throws {
-        defer { FeatureFlags.shared.resetOverrides() }
-        FeatureFlags.shared.setOverride(true, for: .scrollingSlabPieceTable)
-        FeatureFlags.shared.setOverride(true, for: .scrollingStreamingExport)
-
         let width = 160
         let viewportH = 300
         let totalH = 1200
@@ -215,9 +208,6 @@ struct ScrollingV2Tests {
 
     @Test("Streaming export lifts maxOutputHeightPixels cap to 262144 and encodes 65536px PNG")
     func streamingExportLiftsCapPast32768() async throws {
-        defer { FeatureFlags.shared.resetOverrides() }
-        FeatureFlags.shared.setOverride(true, for: .scrollingStreamingExport)
-
         let cfg = ScrollingStitchConfig(scale: 2.0)
         #expect(cfg.maxOutputHeightPixels == 262_144)
 
@@ -252,9 +242,6 @@ struct ScrollingV2Tests {
 
     @Test("NSTableView alternating rows disambiguate cleanly while pure periodic stripes still reject")
     func alternatingRowTableDisambiguation() throws {
-        defer { FeatureFlags.shared.resetOverrides() }
-        FeatureFlags.shared.setOverride(true, for: .scrollingSlabPieceTable)
-
         let width = 800
         let totalH = 2560
         let viewportH = 640
@@ -321,9 +308,6 @@ struct ScrollingV2Tests {
 
     @Test("Lazy-image mid-scroll placeholder swap preserves exact height without dropping frames")
     func lazyImageMidScrollSwapRecovery() throws {
-        defer { FeatureFlags.shared.resetOverrides() }
-        FeatureFlags.shared.setOverride(true, for: .scrollingSlabPieceTable)
-
         let width = 800
         let totalH = 2600
         let viewportH = 760

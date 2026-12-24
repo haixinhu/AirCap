@@ -392,39 +392,25 @@ private nonisolated func runSingleScrollingContinuous(width: Int) async throws -
             localPeak = max(localPeak, benchProcessBytes().footprint)
             return localPeak
         }
-        let useStreaming = FeatureFlags.shared.isEnabled(.scrollingStreamingExport)
         let f0 = ContinuousClock.now
-        let outW: Int
-        let outH: Int
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aircap-bench-stream-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+        let res = try stitcher.finalizeStreamingPNG(to: tmpURL, scale: 2.0)
+        let finalizeMs = benchMs(f0)
+        sampler.cancel()
+        peakBytes = max(peakBytes, await sampler.value)
+        let outW = res.width
+        let outH = res.height
         let maeValue: Double?
-        if useStreaming {
-            let tmpURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("aircap-bench-stream-\(UUID().uuidString).png")
-            defer { try? FileManager.default.removeItem(at: tmpURL) }
-            let res = try stitcher.finalizeStreamingPNG(to: tmpURL, scale: 2.0)
-            let finalizeMs = benchMs(f0)
-            sampler.cancel()
-            peakBytes = max(peakBytes, await sampler.value)
-            outW = res.width
-            outH = res.height
-            if outW == width, abs(outH - expectedHeight) <= 2,
-               let src = CGImageSourceCreateWithURL(tmpURL as CFURL, nil),
-               let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil) {
-                maeValue = benchMAE(decoded, master, insetX: 32)
-            } else {
-                maeValue = nil
-            }
-            return (frameMs, statuses, outW, outH, finalizeMs, startBytes, peakBytes, peakBytes - startBytes, maeValue)
+        if outW == width, abs(outH - expectedHeight) <= 2,
+           let src = CGImageSourceCreateWithURL(tmpURL as CFURL, nil),
+           let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+            maeValue = benchMAE(decoded, master, insetX: 32)
         } else {
-            let out = try stitcher.finalize()
-            let finalizeMs = benchMs(f0)
-            sampler.cancel()
-            peakBytes = max(peakBytes, await sampler.value)
-            outW = out.width
-            outH = out.height
-            maeValue = (outW == width && abs(outH - expectedHeight) <= 2) ? benchMAE(out, master, insetX: 32) : nil
-            return (frameMs, statuses, outW, outH, finalizeMs, startBytes, peakBytes, peakBytes - startBytes, maeValue)
+            maeValue = nil
         }
+        return (frameMs, statuses, outW, outH, finalizeMs, startBytes, peakBytes, peakBytes - startBytes, maeValue)
     }
 
     let start = ContinuousClock.now
@@ -979,46 +965,28 @@ private func runRealScrollingCorpusBench(corpusRoot: URL) -> RealScrollingSummar
             continue
         }
 
-        let useStreaming = FeatureFlags.shared.isEnabled(.scrollingStreamingExport)
         let actualStickyH = manifest.stickyHeaderHeightPx > 0
             ? Int((Double(manifest.stickyHeaderHeightPx) * manifest.scale / 2.0).rounded())
             : 0
         let startF = benchProcessBytes().footprint
         let finT0 = ContinuousClock.now
         do {
-            var tmpStreamURL: URL?
+            let tmpURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("aircap-real-stream-\(UUID().uuidString).png")
             defer {
-                if let url = tmpStreamURL {
-                    try? FileManager.default.removeItem(at: url)
-                }
+                try? FileManager.default.removeItem(at: tmpURL)
             }
-            let outWidth: Int
-            let outHeight: Int
-            let finMs: Double
-            let endF: Int
+            let streamed = try stitcher.finalizeStreamingPNG(to: tmpURL, scale: manifest.scale)
+            let finMs = benchMs(finT0)
+            let endF = benchProcessBytes().footprint
+            let outWidth = streamed.width
+            let outHeight = streamed.height
             let decodedForChecks: CGImage?
-            if useStreaming {
-                let tmpURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("aircap-real-stream-\(UUID().uuidString).png")
-                tmpStreamURL = tmpURL
-                let streamed = try stitcher.finalizeStreamingPNG(to: tmpURL, scale: manifest.scale)
-                finMs = benchMs(finT0)
-                endF = benchProcessBytes().footprint
-                outWidth = streamed.width
-                outHeight = streamed.height
-                if outHeight <= 32768, let src = CGImageSourceCreateWithURL(tmpURL as CFURL, nil) {
-                    let opts = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
-                    decodedForChecks = CGImageSourceCreateImageAtIndex(src, 0, opts)
-                } else {
-                    decodedForChecks = nil
-                }
+            if outHeight <= 32768, let src = CGImageSourceCreateWithURL(tmpURL as CFURL, nil) {
+                let opts = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+                decodedForChecks = CGImageSourceCreateImageAtIndex(src, 0, opts)
             } else {
-                let out = try stitcher.finalize()
-                finMs = benchMs(finT0)
-                endF = benchProcessBytes().footprint
-                outWidth = out.width
-                outHeight = out.height
-                decodedForChecks = out
+                decodedForChecks = nil
             }
             let stickyDup: Int
             let seamMAE: Double
@@ -1032,7 +1000,7 @@ private func runRealScrollingCorpusBench(corpusRoot: URL) -> RealScrollingSummar
                 seamMAE = 0
             }
             let errPx = abs(outHeight - manifest.expectedHeightPx)
-            let reachedCap = hitCap || (!useStreaming && outHeight >= 32760)
+            let reachedCap = hitCap
             items.append(RealScrollingItemMetrics(
                 id: manifest.id,
                 category: manifest.category,

@@ -35,7 +35,6 @@ public enum ArrowStyle: String, Sendable, Equatable, CaseIterable {
 }
 
 public enum BlurStyle: String, Sendable, Equatable, CaseIterable {
-    case solidMask
     case syntheticMosaic
     case aestheticBlur
 
@@ -45,7 +44,6 @@ public enum BlurStyle: String, Sendable, Equatable, CaseIterable {
 
     public var displayName: String {
         switch self {
-        case .solidMask: "安全遮盖"
         case .syntheticMosaic: "安全马赛克"
         case .aestheticBlur: "柔光模糊（非安全）"
         }

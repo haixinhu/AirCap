@@ -209,7 +209,7 @@ public final class EditorStore: ObservableObject {
 
     public init(document: AnnotationDocument) {
         self.document = document
-        let defaultBlurStyle: BlurStyle = FeatureFlags.shared.isEnabled(.zeroLeakRedactionDefault) ? .syntheticMosaic : .aestheticBlur
+        let defaultBlurStyle: BlurStyle = .syntheticMosaic
         self.blurStyle = defaultBlurStyle
         self.pendingBlurStyle = defaultBlurStyle
         let sz = document.canvasSize, cap = min(3.0, max(2.0, document.scale * 1.5))

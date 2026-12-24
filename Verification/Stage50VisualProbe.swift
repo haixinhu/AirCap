@@ -690,12 +690,7 @@ private func stage50Triptych(original: CGImage, baseline: CGImage, prototype: CG
     guard let context = stage50Context(width: width, height: height), let space = context.colorSpace else { return nil }
     context.setFillColor(stage50Color(space, 0.055, 0.065, 0.085))
     context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-    let labels = ["原图 / Original", "5.0 旧版 / Legacy",
-                  (FeatureFlags.shared.isEnabled(.translationSceneV2)
-                    || FeatureFlags.shared.isEnabled(.translationPatchInpainting)
-                    || FeatureFlags.shared.isEnabled(.translationUnifiedStreaming))
-                    ? "Phase 2 v2"
-                    : "5.1 生产 / Production"]
+    let labels = ["原图 / Original", "5.0 旧版 / Legacy", "Phase 2 v2"]
     let images = [original, baseline, prototype]
     for index in 0..<3 {
         let x = gap + index * (original.width + gap)
