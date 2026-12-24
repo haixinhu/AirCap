@@ -3,6 +3,7 @@ import AppKit
 import CaptureKitEngine
 import CoreFoundationKit
 import CoreGraphics
+import CoreImage
 import CoreVideo
 import Darwin
 import Foundation
@@ -161,6 +162,24 @@ struct MemoryAuditSummary: Sendable, Codable {
     let fdDelta: Int
 }
 
+struct HDRBenchSummary: Sendable, Codable {
+    let sdrFastPathMedianMs: Double
+    let float16PeakScanMedianMs: Double
+    let float16SinglePixelDetected: Bool
+    let float16DetectedPeak: Float
+    let falseHDRDetectedAsSDR: Bool
+    let pqInspectorMedianMs: Double
+    let pqDetectedPeak: Float
+    let headroomRoundTripPreserved: Bool
+    let metalAvailable: Bool
+    let metalDeviceName: String?
+    let metalLibraryCompileMs: Double
+    let metalPSOColdMs: Double
+    let metalPSOArchiveMs: Double
+    let metalFloat16PassthroughMedianMs: Double?
+    let metalFloat16PeakPreserved: Bool
+}
+
 struct PerfBenchmarkReport: Sendable, Codable {
     let timestamp: String
     let suite: String
@@ -169,6 +188,7 @@ struct PerfBenchmarkReport: Sendable, Codable {
     let realTranslation: RealTranslationSummary?
     let realScrolling: RealScrollingSummary?
     let memoryAudit: MemoryAuditSummary?
+    let hdr: HDRBenchSummary?
 }
 
 private nonisolated func benchMs(_ start: ContinuousClock.Instant) -> Double {
@@ -1157,6 +1177,194 @@ func runScrollingMemoryAudit() async -> MemoryAuditSummary {
     )
 }
 
+private nonisolated func makeBenchFloat16Image(
+    width: Int,
+    height: Int,
+    fill: Float16 = 1.0,
+    peakPixel: (x: Int, y: Int, value: Float16)? = nil
+) -> (image: CGImage, buffer: Data) {
+    let bpr = width * 8
+    var data = Data(count: bpr * height)
+    data.withUnsafeMutableBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        let fp = base.assumingMemoryBound(to: Float16.self)
+        let total = width * height * 4
+        for i in 0..<total {
+            fp[i] = fill
+        }
+        if let peakPixel {
+            let off = (peakPixel.y * width + peakPixel.x) * 4
+            fp[off] = peakPixel.value
+            fp[off + 1] = 1.0
+            fp[off + 2] = 1.0
+            fp[off + 3] = 1.0
+        }
+    }
+    let bitmapInfo = CGBitmapInfo(
+        rawValue: CGImageAlphaInfo.premultipliedLast.rawValue
+            | CGBitmapInfo.floatComponents.rawValue
+            | CGBitmapInfo.byteOrder16Little.rawValue
+    )
+    let img = CGImage(
+        width: width,
+        height: height,
+        bitsPerComponent: 16,
+        bitsPerPixel: 64,
+        bytesPerRow: bpr,
+        space: BitmapContextFactory.extendedLinearDisplayP3,
+        bitmapInfo: bitmapInfo,
+        provider: CGDataProvider(data: data as CFData)!,
+        decode: nil,
+        shouldInterpolate: true,
+        intent: .defaultIntent
+    )!
+    return (img, data)
+}
+
+private nonisolated func runHDRBenchmarkSuite() -> HDRBenchSummary {
+    let w = 3024, h = 1964
+    let sdrP3 = CGColorSpace(name: CGColorSpace.displayP3)!
+    let sdrCtx = CGContext(
+        data: nil,
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bytesPerRow: w * 4,
+        space: sdrP3,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    sdrCtx.setFillColor(CGColor(colorSpace: sdrP3, components: [0.95, 0.96, 0.98, 1.0])!)
+    sdrCtx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    let sdrImg = sdrCtx.makeImage()!
+
+    var sdrTimes: [Double] = []
+    for _ in 0..<15 {
+        let t0 = ContinuousClock.now
+        let meta = HDRImageInspector.inspect(sdrImg)
+        precondition(!meta.isHDR)
+        sdrTimes.append(benchMs(t0))
+    }
+
+    let (flatF16Img, _) = makeBenchFloat16Image(width: w, height: h, fill: 1.0)
+    let flatMeta = HDRImageInspector.inspect(flatF16Img)
+    let falseHDRDetectedAsSDR = !flatMeta.isHDR
+
+    let (peakF16Img, peakF16Data) = makeBenchFloat16Image(
+        width: w,
+        height: h,
+        fill: 1.0,
+        peakPixel: (x: 1511, y: 983, value: 4.0)
+    )
+    _ = HDRImageInspector.inspect(peakF16Img)
+    var f16Times: [Double] = []
+    var lastF16Meta = HDRSurfaceMetadata.sdr
+    for _ in 0..<9 {
+        let t0 = ContinuousClock.now
+        lastF16Meta = HDRImageInspector.inspect(peakF16Img)
+        f16Times.append(benchMs(t0))
+    }
+    let float16SinglePixelDetected = lastF16Meta.isHDR && abs(lastF16Meta.peakLinear - 4.0) < 0.01
+
+    let (pqSrcImg, _) = makeBenchFloat16Image(
+        width: 1440,
+        height: 900,
+        fill: 1.0,
+        peakPixel: (x: 320, y: 240, value: 4.0)
+    )
+    let pqCS = CGColorSpace(name: CGColorSpace.itur_2100_PQ)!
+    let pqCI = CIImage(cgImage: pqSrcImg)
+    let pqCG = MetalRenderContext.shared.ciContext.createCGImage(
+        pqCI,
+        from: pqCI.extent,
+        format: .RGBA16,
+        colorSpace: pqCS
+    )!
+    _ = HDRImageInspector.inspect(pqCG)
+    var pqTimes: [Double] = []
+    var lastPQMeta = HDRSurfaceMetadata.sdr
+    for _ in 0..<5 {
+        let t0 = ContinuousClock.now
+        lastPQMeta = HDRImageInspector.inspect(pqCG)
+        pqTimes.append(benchMs(t0))
+    }
+
+    let hrCtx = BitmapContextFactory.makeContext(width: 64, height: 64, precision: .hdrFloat16)!
+    let hrImg = BitmapContextFactory.makeCGImage(from: hrCtx, headroom: 4.0)!
+    let headroomRoundTripPreserved = abs(hrImg.contentHeadroom - 4.0) < 0.01
+
+    let metal = MetalRenderContext.shared
+    var metalPSOColdMs = 0.0
+    var metalPSOArchiveMs = 0.0
+    var metalPassthroughMs: Double? = nil
+    var metalFloat16PeakPreserved = false
+
+    if metal.isMetalAvailable {
+        _ = metal.computePipeline(named: "aircap_passthrough_half", bypassArchive: true)
+        metalPSOColdMs = metal.currentTelemetry().pipelineCreateMs
+
+        let tArch0 = ContinuousClock.now
+        _ = metal.computePipeline(named: "aircap_passthrough_half", bypassArchive: false)
+        metalPSOArchiveMs = benchMs(tArch0)
+
+        let bpr = w * 8
+        _ = peakF16Data.withUnsafeBytes { raw in
+            metal.runFloat16Passthrough(
+                width: w,
+                height: h,
+                sourceBytes: raw.baseAddress!,
+                sourceBytesPerRow: bpr
+            )
+        }
+        var ptTimes: [Double] = []
+        var preserved = true
+        for _ in 0..<7 {
+            let result = peakF16Data.withUnsafeBytes { raw in
+                metal.runFloat16Passthrough(
+                    width: w,
+                    height: h,
+                    sourceBytes: raw.baseAddress!,
+                    sourceBytesPerRow: bpr
+                )
+            }
+            if let result {
+                ptTimes.append(result.gpuMs)
+                result.data.withUnsafeBytes { outRaw in
+                    let fp = outRaw.baseAddress!.assumingMemoryBound(to: Float16.self)
+                    let off = (983 * w + 1511) * 4
+                    if fp[off] != 4.0 || fp[0] != 1.0 {
+                        preserved = false
+                    }
+                }
+            } else {
+                preserved = false
+            }
+        }
+        if !ptTimes.isEmpty {
+            metalPassthroughMs = benchPercentile(ptTimes, 0.5)
+            metalFloat16PeakPreserved = preserved
+        }
+    }
+
+    let telemetry = metal.currentTelemetry()
+    return HDRBenchSummary(
+        sdrFastPathMedianMs: benchPercentile(sdrTimes, 0.5),
+        float16PeakScanMedianMs: benchPercentile(f16Times, 0.5),
+        float16SinglePixelDetected: float16SinglePixelDetected,
+        float16DetectedPeak: lastF16Meta.peakLinear,
+        falseHDRDetectedAsSDR: falseHDRDetectedAsSDR,
+        pqInspectorMedianMs: benchPercentile(pqTimes, 0.5),
+        pqDetectedPeak: lastPQMeta.peakLinear,
+        headroomRoundTripPreserved: headroomRoundTripPreserved,
+        metalAvailable: metal.isMetalAvailable,
+        metalDeviceName: telemetry.deviceName,
+        metalLibraryCompileMs: telemetry.libraryCompileMs,
+        metalPSOColdMs: metalPSOColdMs,
+        metalPSOArchiveMs: metalPSOArchiveMs,
+        metalFloat16PassthroughMedianMs: metalPassthroughMs,
+        metalFloat16PeakPreserved: metalFloat16PeakPreserved
+    )
+}
+
 @MainActor
 func runPerfBenchmark() async {
     let args = CommandLine.arguments
@@ -1178,6 +1386,7 @@ func runPerfBenchmark() async {
     var realTransSummary: RealTranslationSummary?
     var realScrollSummary: RealScrollingSummary?
     var memSummary: MemoryAuditSummary?
+    var hdrSummary: HDRBenchSummary?
 
     if suite == "all" || suite == "translation" {
         print("\n=== Suite: Translation Scorecard (Synthetic 8 + 4K96) ===")
@@ -1269,6 +1478,35 @@ func runPerfBenchmark() async {
                      mem.modeAGrowthMiB, mem.modeBGrowthMiB, mem.modeCGrowthMiB, mem.fdDelta))
     }
 
+    if suite == "all" || suite == "hdr" {
+        print("\n=== Suite: HDR Step 0 (Contracts, Inspector & Metal Foundation) ===")
+        let h = runHDRBenchmarkSuite()
+        hdrSummary = h
+        print(String(
+            format: "HDRInspector SDR 8-bit fast path (3024x1964): median=%.4f ms",
+            h.sdrFastPathMedianMs
+        ))
+        print(String(
+            format: "HDRInspector Float16 8-core bit-max (3024x1964): median=%.3f ms | singlePixel4x=%@ (peak=%.2f) | falseHDR->SDR=%@",
+            h.float16PeakScanMedianMs, String(h.float16SinglePixelDetected), h.float16DetectedPeak, String(h.falseHDRDetectedAsSDR)
+        ))
+        print(String(
+            format: "HDRInspector PQ16 CIAreaMaximum (1440x900): median=%.3f ms | peak=%.2f",
+            h.pqInspectorMedianMs, h.pqDetectedPeak
+        ))
+        print("BitmapContextFactory headroom 4.0 round-trip: \(h.headroomRoundTripPreserved)")
+        print(String(
+            format: "Metal: avail=%@ device=%@ libCompile=%.2f ms psoCold=%.2f ms psoArchive=%.2f ms passthrough3024x1964=%@ peakPreserved=%@",
+            String(h.metalAvailable),
+            h.metalDeviceName ?? "nil",
+            h.metalLibraryCompileMs,
+            h.metalPSOColdMs,
+            h.metalPSOArchiveMs,
+            h.metalFloat16PassthroughMedianMs.map { String(format: "%.3f ms", $0) } ?? "N/A",
+            String(h.metalFloat16PeakPreserved)
+        ))
+    }
+
     let report = PerfBenchmarkReport(
         timestamp: ISO8601DateFormatter().string(from: Date()),
         suite: suite,
@@ -1276,7 +1514,8 @@ func runPerfBenchmark() async {
         scrolling: scrollSummary,
         realTranslation: realTransSummary,
         realScrolling: realScrollSummary,
-        memoryAudit: memSummary
+        memoryAudit: memSummary,
+        hdr: hdrSummary
     )
     do {
         let encoder = JSONEncoder()

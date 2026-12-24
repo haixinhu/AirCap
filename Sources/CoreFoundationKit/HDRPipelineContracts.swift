@@ -1,0 +1,223 @@
+import CoreGraphics
+import Foundation
+
+public enum HDRFeatureFlags: Sendable {
+    public static let pipelineKey = "AIRCAP_HDR_PIPELINE"
+    public static let captureKey = "AIRCAP_HDR_CAPTURE"
+    public static let renderKey = "AIRCAP_HDR_RENDER"
+    public static let displayKey = "AIRCAP_HDR_DISPLAY"
+    public static let exportKey = "AIRCAP_HDR_EXPORT"
+    public static let metalBackdropKey = "AIRCAP_HDR_METAL_BACKDROP"
+
+    @TaskLocal public static var overrides: [String: Bool] = [:]
+
+    private static func flagValue(_ key: String) -> Bool? {
+        if let overridden = overrides[key] {
+            return overridden
+        }
+        guard let raw = ProcessInfo.processInfo.environment[key]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() else {
+            return nil
+        }
+        switch raw {
+        case "1", "true", "yes":
+            return true
+        case "0", "false", "no":
+            return false
+        default:
+            return nil
+        }
+    }
+
+    public static var pipelineEnabled: Bool { flagValue(pipelineKey) ?? false }
+    public static var captureEnabled: Bool { flagValue(captureKey) ?? pipelineEnabled }
+    public static var renderEnabled: Bool { flagValue(renderKey) ?? pipelineEnabled }
+    public static var displayEnabled: Bool { flagValue(displayKey) ?? pipelineEnabled }
+    public static var exportEnabled: Bool { flagValue(exportKey) ?? pipelineEnabled }
+    public static var metalBackdropEnabled: Bool { flagValue(metalBackdropKey) ?? pipelineEnabled }
+
+    public static func withOverrides<T>(
+        _ values: [String: Bool],
+        operation: () throws -> T
+    ) rethrows -> T {
+        var merged = overrides
+        for (key, value) in values {
+            merged[key] = value
+        }
+        return try $overrides.withValue(merged, operation: operation)
+    }
+
+    nonisolated(nonsending) public static func withOverrides<T: Sendable>(
+        _ values: [String: Bool],
+        operation: nonisolated(nonsending) () async throws -> T
+    ) async rethrows -> T {
+        var merged = overrides
+        for (key, value) in values {
+            merged[key] = value
+        }
+        return try await $overrides.withValue(merged, operation: operation)
+    }
+}
+
+public struct HDRSurfaceMetadata: Sendable, Equatable, Codable {
+    public static let hdrPeakThreshold: Float = 1.02
+
+    public let contentHeadroom: Float
+    public let peakLinear: Float
+    public let bitsPerComponent: Int
+    public let isFloatComponents: Bool
+    public let colorSpaceName: String?
+
+    public init(
+        contentHeadroom: Float,
+        peakLinear: Float,
+        bitsPerComponent: Int,
+        isFloatComponents: Bool,
+        colorSpaceName: String?
+    ) {
+        self.contentHeadroom = contentHeadroom
+        self.peakLinear = peakLinear
+        self.bitsPerComponent = bitsPerComponent
+        self.isFloatComponents = isFloatComponents
+        self.colorSpaceName = colorSpaceName
+    }
+
+    public var isHDR: Bool { peakLinear > Self.hdrPeakThreshold }
+
+    public var peakEV: Double {
+        peakLinear > 1.0 ? log2(Double(peakLinear)) : 0.0
+    }
+
+    public static let sdr = HDRSurfaceMetadata(
+        contentHeadroom: 1.0,
+        peakLinear: 1.0,
+        bitsPerComponent: 8,
+        isFloatComponents: false,
+        colorSpaceName: CGColorSpace.displayP3 as String
+    )
+}
+
+public enum BitmapPixelPrecision: Sendable, Equatable {
+    case sdr8Bit
+    case hdrFloat16
+}
+
+public enum BitmapContextFactory {
+    public static let extendedLinearDisplayP3: CGColorSpace =
+        CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+            ?? CGColorSpace(name: CGColorSpace.displayP3)
+            ?? CGColorSpaceCreateDeviceRGB()
+
+    private static let srgbSpace: CGColorSpace =
+        CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    private static let deviceRGBName = CGColorSpaceCreateDeviceRGB().name as String?
+
+    private static let hdrColorSpaceNames: Set<String> = [
+        CGColorSpace.extendedLinearDisplayP3 as String,
+        CGColorSpace.extendedDisplayP3 as String,
+        CGColorSpace.extendedLinearSRGB as String,
+        CGColorSpace.extendedSRGB as String,
+        CGColorSpace.itur_2100_PQ as String,
+        CGColorSpace.itur_2100_HLG as String
+    ]
+
+    public static func isHDRCandidate(_ image: CGImage) -> Bool {
+        if image.bitsPerComponent >= 10 { return true }
+        if image.bitmapInfo.contains(.floatComponents) { return true }
+        if image.contentHeadroom > 1.01 { return true }
+        if let csName = image.colorSpace?.name as String?, hdrColorSpaceNames.contains(csName) {
+            return true
+        }
+        return false
+    }
+
+    public static func resolvedPrecision(
+        for image: CGImage,
+        metadata: HDRSurfaceMetadata? = nil,
+        forceHDR: Bool = false
+    ) -> BitmapPixelPrecision {
+        guard forceHDR || HDRFeatureFlags.renderEnabled else {
+            return .sdr8Bit
+        }
+        if metadata?.isHDR == true || isHDRCandidate(image) {
+            return .hdrFloat16
+        }
+        return .sdr8Bit
+    }
+
+    public static func makeContext(
+        width: Int,
+        height: Int,
+        precision: BitmapPixelPrecision,
+        colorSpace: CGColorSpace? = nil,
+        alphaInfo: CGImageAlphaInfo = .premultipliedLast
+    ) -> CGContext? {
+        guard width > 0, height > 0 else { return nil }
+        switch precision {
+        case .sdr8Bit:
+            let resolvedSpace: CGColorSpace
+            if let colorSpace,
+               colorSpace.model == .rgb,
+               colorSpace.supportsOutput,
+               (colorSpace.name as String?) != deviceRGBName {
+                resolvedSpace = colorSpace
+            } else {
+                resolvedSpace = srgbSpace
+            }
+            return CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: resolvedSpace,
+                bitmapInfo: alphaInfo.rawValue
+            )
+        case .hdrFloat16:
+            let bitmapInfo = alphaInfo.rawValue
+                | CGBitmapInfo.floatComponents.rawValue
+                | CGBitmapInfo.byteOrder16Little.rawValue
+            return CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 16,
+                bytesPerRow: width * 8,
+                space: extendedLinearDisplayP3,
+                bitmapInfo: bitmapInfo
+            )
+        }
+    }
+
+    public static func attachingHeadroom(_ headroom: Float, to image: CGImage) -> CGImage {
+        guard headroom > 1.001,
+              let provider = image.dataProvider,
+              let cs = image.colorSpace else {
+            return image
+        }
+        return CGImage(
+            headroom: headroom,
+            width: image.width,
+            height: image.height,
+            bitsPerComponent: image.bitsPerComponent,
+            bitsPerPixel: image.bitsPerPixel,
+            bytesPerRow: image.bytesPerRow,
+            space: cs,
+            bitmapInfo: image.bitmapInfo,
+            provider: provider,
+            decode: image.decode,
+            shouldInterpolate: image.shouldInterpolate,
+            intent: image.renderingIntent
+        ) ?? image
+    }
+
+    public static func makeCGImage(from context: CGContext, headroom: Float? = nil) -> CGImage? {
+        guard let raw = context.makeImage() else { return nil }
+        if let headroom, headroom > 1.001 {
+            return attachingHeadroom(headroom, to: raw)
+        }
+        return raw
+    }
+}

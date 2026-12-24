@@ -50,6 +50,12 @@ cp "$ROOT/Resources/AppIcons/MenuBarIcon/MenuBarIcon-18.png" "$STAGE_APP/Content
 cp "$ROOT/Resources/AppIcons/MenuBarIcon/MenuBarIcon-36.png" "$STAGE_APP/Contents/Resources/MenuBarIcon@2x.png"
 cp "$ROOT/Resources/AppIcons/MenuBarIcon/MenuBarIcon-54.png" "$STAGE_APP/Contents/Resources/MenuBarIcon@3x.png"
 
+SHADER_SRC="$ROOT/Shaders/AirCapShaders.metal"
+if [[ -f "$SHADER_SRC" ]] && xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+    xcrun -sdk macosx metal -O2 -c "$SHADER_SRC" -o "$STAGE/AirCapShaders.air"
+    xcrun -sdk macosx metallib "$STAGE/AirCapShaders.air" -o "$STAGE_APP/Contents/Resources/AirCapShaders.metallib"
+fi
+
 codesign --force --options runtime --timestamp --sign "$IDENTITY" "$STAGE_APP"
 codesign --verify --deep --strict --verbose=2 "$STAGE_APP"
 
