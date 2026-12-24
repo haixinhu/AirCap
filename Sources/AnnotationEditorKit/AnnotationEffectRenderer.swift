@@ -160,9 +160,47 @@ extension AnnotationRenderer {
         let startY = max(0, min(imgH - 1, Int(floor(pixelRect.minY))))
         let endY = max(startY, min(imgH - 1, Int(ceil(pixelRect.maxY)) - 1))
 
+        let rawPixelInfo: (ptr: UnsafePointer<UInt8>, bpr: Int, isBGRA: Bool, data: CFData)? = {
+            let csName = image.colorSpace?.name
+            guard image.bitsPerComponent == 8,
+                  image.bitsPerPixel == 32,
+                  csName == CGColorSpace.sRGB || csName == CGColorSpace.displayP3 else {
+                return nil
+            }
+            let order = image.bitmapInfo.intersection(.byteOrderMask)
+            let alpha = image.alphaInfo
+            let isBGRA = (order == .byteOrder32Little) && (alpha == .premultipliedFirst || alpha == .first || alpha == .noneSkipFirst)
+            let isRGBA = (order.isEmpty || order == .byteOrder32Big) && (alpha == .premultipliedLast || alpha == .last || alpha == .noneSkipLast)
+            guard isBGRA || isRGBA,
+                  let data = image.dataProvider?.data,
+                  let ptr = CFDataGetBytePtr(data),
+                  imgH > 0, imgW > 0 else {
+                return nil
+            }
+            let bpr = image.bytesPerRow
+            let needed = (imgH - 1) * bpr + imgW * 4
+            guard CFDataGetLength(data) >= needed else { return nil }
+            return (ptr, bpr, isBGRA, data)
+        }()
+
         func samplePoints(_ coords: [(Int, Int)]) -> [(r: Double, g: Double, b: Double)] {
             var result: [(r: Double, g: Double, b: Double)] = []
             result.reserveCapacity(coords.count)
+            if let raw = rawPixelInfo {
+                let ptr = raw.ptr
+                let bpr = raw.bpr
+                let isBGRA = raw.isBGRA
+                for (px, py) in coords where isStrictlyExterior(px, py) {
+                    let off = py &* bpr &+ px &* 4
+                    if isBGRA {
+                        result.append((Double(ptr[off + 2]) / 255.0, Double(ptr[off + 1]) / 255.0, Double(ptr[off]) / 255.0))
+                    } else {
+                        result.append((Double(ptr[off]) / 255.0, Double(ptr[off + 1]) / 255.0, Double(ptr[off + 2]) / 255.0))
+                    }
+                }
+                _ = raw.data
+                return result
+            }
             for (px, py) in coords where isStrictlyExterior(px, py) {
                 if let sample = PixelColorSampler.sample(from: image, pixelX: px, pixelY: py) {
                     result.append((Double(sample.red) / 255.0, Double(sample.green) / 255.0, Double(sample.blue) / 255.0))
@@ -300,13 +338,11 @@ extension AnnotationRenderer {
         let targetNeutral: Double = isLightSurface ? 0.90 : 0.23
         let exteriorBlend: Double = 0.55
 
+        var tilePixels = [UInt8](repeating: 255, count: tilesX * tilesY * 4)
         for ty in 0..<tilesY {
-            let py = ty * tilePx
-            let ph = min(tilePx, outH - py)
             let v = tilesY > 1 ? Double(ty) / Double(tilesY - 1) : 0.5
+            let rawRow = (tilesY - 1 - ty) * tilesX * 4
             for tx in 0..<tilesX {
-                let px = tx * tilePx
-                let pw = min(tilePx, outW - px)
                 let u = tilesX > 1 ? Double(tx) / Double(tilesX - 1) : 0.5
                 // Bilinear blend from strictly exterior edges (CGContext Y=0 is bottom).
                 let hR = edges.left.r * (1.0 - u) + edges.right.r * u
@@ -328,12 +364,28 @@ extension AnnotationRenderer {
                 let coarse = hashUnit(seed ^ 0x517CC1B727220A95, tx / 2, ty / 2)
                 let jitter = (fine * 0.70 + coarse * 0.30) * 0.11
 
-                let r = min(1.0, max(0.0, baseR + jitter))
-                let g = min(1.0, max(0.0, baseG + jitter))
-                let b = min(1.0, max(0.0, baseB + jitter))
-                ctx.setFillColor(red: r, green: g, blue: b, alpha: 1.0)
-                ctx.fill(CGRect(x: px, y: py, width: pw, height: ph))
+                let off = rawRow + tx * 4
+                tilePixels[off] = UInt8(min(255.0, max(0.0, ((baseR + jitter) * 255.0).rounded())))
+                tilePixels[off + 1] = UInt8(min(255.0, max(0.0, ((baseG + jitter) * 255.0).rounded())))
+                tilePixels[off + 2] = UInt8(min(255.0, max(0.0, ((baseB + jitter) * 255.0).rounded())))
             }
+        }
+        if let tileProvider = CGDataProvider(data: Data(tilePixels) as CFData),
+           let tileImage = CGImage(
+               width: tilesX,
+               height: tilesY,
+               bitsPerComponent: 8,
+               bitsPerPixel: 32,
+               bytesPerRow: tilesX * 4,
+               space: colorSpace,
+               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+               provider: tileProvider,
+               decode: nil,
+               shouldInterpolate: false,
+               intent: .defaultIntent
+           ) {
+            ctx.interpolationQuality = .none
+            ctx.draw(tileImage, in: CGRect(x: 0, y: 0, width: tilesX * tilePx, height: tilesY * tilePx))
         }
         ctx.restoreGState()
 
