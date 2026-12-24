@@ -113,20 +113,9 @@ struct AnnotationAttributesBar: View {
 
             case .blur:
                 FloatingToolbarButton(
-                    symbol: "rectangle.inset.filled",
-                    help: "安全遮盖（零像素泄露 · 推荐）",
-                    isSelected: store.blurStyle == .solidMask,
-                    width: 28,
-                    height: 26,
-                    iconSize: 12.5
-                ) {
-                    store.blurStyle = .solidMask
-                    store.applyLiveBlurStyle()
-                }
-                FloatingToolbarButton(
                     symbol: "square.grid.2x2.fill",
-                    help: "安全马赛克（零像素泄露）",
-                    isSelected: store.blurStyle == .syntheticMosaic,
+                    help: "安全马赛克（零像素泄露 · 推荐）",
+                    isSelected: store.blurStyle != .aestheticBlur,
                     width: 28,
                     height: 26,
                     iconSize: 12.5
@@ -145,24 +134,22 @@ struct AnnotationAttributesBar: View {
                     store.blurStyle = .aestheticBlur
                     store.applyLiveBlurStyle()
                 }
-                if store.blurStyle != .solidMask {
-                    FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-                    LiquidGlassCompactSlider(
-                        value: $store.blurIntensity,
-                        range: 0.25...2.2,
-                        symbol: store.blurStyle == .syntheticMosaic ? "square.grid.2x2" : "drop.halffull",
-                        sliderWidth: compact ? 86 : 104,
-                        help: store.blurStyle == .syntheticMosaic ? "马赛克粒度" : "模糊强度（仅美观）",
-                        readoutText: "\(Int(((store.blurIntensity - 0.25) / 1.95 * 99 + 1).rounded()))%"
-                    ) {
-                        store.applyLiveBlurIntensity(isEditing: $0)
-                    }
+                FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                LiquidGlassCompactSlider(
+                    value: $store.blurIntensity,
+                    range: 0.25...2.2,
+                    symbol: store.blurStyle == .aestheticBlur ? "drop.halffull" : "square.grid.2x2",
+                    sliderWidth: compact ? 86 : 104,
+                    help: store.blurStyle == .aestheticBlur ? "模糊强度（仅美观）" : "马赛克粒度",
+                    readoutText: "\(Int(((store.blurIntensity - 0.25) / 1.95 * 99 + 1).rounded()))%"
+                ) {
+                    store.applyLiveBlurIntensity(isEditing: $0)
                 }
                 if store.blurStyle == .aestheticBlur {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.orange)
-                        .help("柔光模糊仅用于视觉美化，无法抵御已知字体像素反推；脱敏请使用安全遮盖或安全马赛克")
+                        .help("柔光模糊仅用于视觉美化，无法抵御已知字体像素反推；脱敏请使用安全马赛克")
                 }
 
             case .magnifier:

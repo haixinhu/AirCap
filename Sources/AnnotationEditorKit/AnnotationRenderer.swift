@@ -1098,6 +1098,107 @@ public enum AnnotationRenderer {
         return (r: mr, g: mg, b: mb, luminance: lum)
     }
 
+    private struct ExteriorEdgeColors {
+        let top: (r: Double, g: Double, b: Double)
+        let bottom: (r: Double, g: Double, b: Double)
+        let left: (r: Double, g: Double, b: Double)
+        let right: (r: Double, g: Double, b: Double)
+        let median: (r: Double, g: Double, b: Double)
+        let luminance: Double
+    }
+
+    private static func sampleExteriorEdgeColors(
+        from image: CGImage,
+        excluding pixelRect: CGRect
+    ) -> ExteriorEdgeColors {
+        let imgW = image.width
+        let imgH = image.height
+        let guardMinX = Int(floor(pixelRect.minX)) - 1
+        let guardMinY = Int(floor(pixelRect.minY)) - 1
+        let guardMaxX = Int(ceil(pixelRect.maxX)) + 1
+        let guardMaxY = Int(ceil(pixelRect.maxY)) + 1
+
+        func isStrictlyExterior(_ px: Int, _ py: Int) -> Bool {
+            guard px >= 0, px < imgW, py >= 0, py < imgH else { return false }
+            let insideGuard = px >= guardMinX && px < guardMaxX && py >= guardMinY && py < guardMaxY
+            return !insideGuard
+        }
+
+        let startX = max(0, min(imgW - 1, Int(floor(pixelRect.minX))))
+        let endX = max(startX, min(imgW - 1, Int(ceil(pixelRect.maxX)) - 1))
+        let startY = max(0, min(imgH - 1, Int(floor(pixelRect.minY))))
+        let endY = max(startY, min(imgH - 1, Int(ceil(pixelRect.maxY)) - 1))
+
+        func samplePoints(_ coords: [(Int, Int)]) -> [(r: Double, g: Double, b: Double)] {
+            var result: [(r: Double, g: Double, b: Double)] = []
+            result.reserveCapacity(coords.count)
+            for (px, py) in coords where isStrictlyExterior(px, py) {
+                if let sample = PixelColorSampler.sample(from: image, pixelX: px, pixelY: py) {
+                    result.append((Double(sample.red) / 255.0, Double(sample.green) / 255.0, Double(sample.blue) / 255.0))
+                }
+            }
+            return result
+        }
+
+        func medianColor(_ list: [(r: Double, g: Double, b: Double)]) -> (r: Double, g: Double, b: Double)? {
+            guard !list.isEmpty else { return nil }
+            func med(_ values: inout [Double]) -> Double {
+                values.sort()
+                let mid = values.count / 2
+                return values.count.isMultiple(of: 2) ? (values[mid - 1] + values[mid]) * 0.5 : values[mid]
+            }
+            var rs = list.map(\.r)
+            var gs = list.map(\.g)
+            var bs = list.map(\.b)
+            return (med(&rs), med(&gs), med(&bs))
+        }
+
+        let horizontalSteps = 6
+        let verticalSteps = 6
+        var topCoords: [(Int, Int)] = []
+        var botCoords: [(Int, Int)] = []
+        var leftCoords: [(Int, Int)] = []
+        var rightCoords: [(Int, Int)] = []
+        topCoords.reserveCapacity(horizontalSteps * 2)
+        botCoords.reserveCapacity(horizontalSteps * 2)
+        leftCoords.reserveCapacity(verticalSteps * 2)
+        rightCoords.reserveCapacity(verticalSteps * 2)
+
+        for i in 0..<horizontalSteps {
+            let t = Double(i) / Double(horizontalSteps - 1)
+            let px = Int((Double(startX) + t * Double(endX - startX)).rounded())
+            for offset in [2, 4] {
+                topCoords.append((px, Int(floor(pixelRect.minY)) - offset))
+                botCoords.append((px, Int(ceil(pixelRect.maxY)) - 1 + offset))
+            }
+        }
+        for i in 0..<verticalSteps {
+            let t = Double(i) / Double(verticalSteps - 1)
+            let py = Int((Double(startY) + t * Double(endY - startY)).rounded())
+            for offset in [2, 4] {
+                leftCoords.append((Int(floor(pixelRect.minX)) - offset, py))
+                rightCoords.append((Int(ceil(pixelRect.maxX)) - 1 + offset, py))
+            }
+        }
+
+        let topSamples = samplePoints(topCoords)
+        let botSamples = samplePoints(botCoords)
+        let leftSamples = samplePoints(leftCoords)
+        let rightSamples = samplePoints(rightCoords)
+        let allSamples = topSamples + botSamples + leftSamples + rightSamples
+        let fallback = (r: 0.16, g: 0.17, b: 0.20)
+        let med = medianColor(allSamples) ?? fallback
+        let lum = PixelColorSampler.relativeLuminance(red: med.r, green: med.g, blue: med.b)
+        return ExteriorEdgeColors(
+            top: medianColor(topSamples) ?? med,
+            bottom: medianColor(botSamples) ?? med,
+            left: medianColor(leftSamples) ?? med,
+            right: medianColor(rightSamples) ?? med,
+            median: med,
+            luminance: lum
+        )
+    }
+
     private static func redactionBaseMatteColor(
         exterior: (r: Double, g: Double, b: Double, luminance: Double)
     ) -> (r: Double, g: Double, b: Double) {
@@ -1144,11 +1245,11 @@ public enum AnnotationRenderer {
     ) -> CGImage? {
         let outW = max(1, Int(pixelRect.width.rounded()))
         let outH = max(1, Int(pixelRect.height.rounded()))
-        let exterior = sampleExteriorBorderColor(from: image, excluding: pixelRect)
-        let base = redactionBaseMatteColor(exterior: exterior)
+        let edges = sampleExteriorEdgeColors(from: image, excluding: pixelRect)
+        let isLightSurface = edges.luminance >= 0.45
         let clampedIntensity = min(2.5, max(0.25, intensity))
         let t = min(1.0, max(0.0, (clampedIntensity - 0.25) / 1.95))
-        let tilePx = max(6, Int(((6.0 + 14.0 * t) * max(1.0, scale)).rounded()))
+        let tilePx = max(6, Int(((6.0 + 12.0 * t) * max(1.0, scale)).rounded()))
         let colorSpace = resolvedOutputColorSpace(for: image)
         guard let ctx = CGContext(
             data: nil,
@@ -1160,31 +1261,86 @@ public enum AnnotationRenderer {
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
 
+        func hashUnit(_ seed: UInt64, _ x: Int, _ y: Int) -> Double {
+            var z = seed
+                ^ (UInt64(x) &* 0x9E3779B97F4A7C15)
+                ^ (UInt64(y) &* 0xBF58476D1CE4E5B9)
+            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+            z = z ^ (z >> 31)
+            return Double(z & 0xFFFF) / 65535.0 - 0.5
+        }
+
+        // Paint entire backing rect with smooth exterior background so even rounded corners leak 0 bytes.
+        ctx.setFillColor(red: edges.median.r, green: edges.median.g, blue: edges.median.b, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
+
+        let fullRect = CGRect(x: 0, y: 0, width: outW, height: outH)
+        let cr = min(4.0 * max(1.0, scale), min(Double(outW), Double(outH)) * 0.25)
+        let clipPath = CGPath(roundedRect: fullRect, cornerWidth: cr, cornerHeight: cr, transform: nil)
+        ctx.saveGState()
+        ctx.addPath(clipPath)
+        ctx.clip()
+
         let seed = nonce == 0 ? 1 : nonce
         let tilesX = (outW + tilePx - 1) / tilePx
         let tilesY = (outH + tilePx - 1) / tilePx
+        // Refined CleanShot X-style contextual monochromatic mosaic (never harsh charcoal or RGB snow).
+        let targetNeutral: Double = isLightSurface ? 0.90 : 0.23
+        let exteriorBlend: Double = 0.55
+
         for ty in 0..<tilesY {
             let py = ty * tilePx
             let ph = min(tilePx, outH - py)
+            let v = tilesY > 1 ? Double(ty) / Double(tilesY - 1) : 0.5
             for tx in 0..<tilesX {
                 let px = tx * tilePx
                 let pw = min(tilePx, outW - px)
-                var z = seed
-                    ^ (UInt64(tx) &* 0x9E3779B97F4A7C15)
-                    ^ (UInt64(ty) &* 0xBF58476D1CE4E5B9)
-                z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
-                z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
-                z = z ^ (z >> 31)
-                let lumaJitter = (Double(z & 0xFFFF) / 65535.0 - 0.5) * 0.14
-                let rJitter = (Double((z >> 16) & 0xFF) / 255.0 - 0.5) * 0.04
-                let gJitter = (Double((z >> 24) & 0xFF) / 255.0 - 0.5) * 0.04
-                let bJitter = (Double((z >> 32) & 0xFF) / 255.0 - 0.5) * 0.04
-                let r = min(1.0, max(0.0, base.r + lumaJitter + rJitter))
-                let g = min(1.0, max(0.0, base.g + lumaJitter + gJitter))
-                let b = min(1.0, max(0.0, base.b + lumaJitter + bJitter))
+                let u = tilesX > 1 ? Double(tx) / Double(tilesX - 1) : 0.5
+                // Bilinear blend from strictly exterior edges (CGContext Y=0 is bottom).
+                let hR = edges.left.r * (1.0 - u) + edges.right.r * u
+                let hG = edges.left.g * (1.0 - u) + edges.right.g * u
+                let hB = edges.left.b * (1.0 - u) + edges.right.b * u
+                let vR = edges.bottom.r * (1.0 - v) + edges.top.r * v
+                let vG = edges.bottom.g * (1.0 - v) + edges.top.g * v
+                let vB = edges.bottom.b * (1.0 - v) + edges.top.b * v
+                let extR = (hR + vR) * 0.5
+                let extG = (hG + vG) * 0.5
+                let extB = (hB + vB) * 0.5
+
+                let baseR = extR * exteriorBlend + targetNeutral * (1.0 - exteriorBlend)
+                let baseG = extG * exteriorBlend + targetNeutral * (1.0 - exteriorBlend)
+                let baseB = extB * exteriorBlend + targetNeutral * (1.0 - exteriorBlend)
+
+                // Coherent monochromatic luminance variation (70% fine + 30% coarse 2x2 neighborhood).
+                let fine = hashUnit(seed, tx, ty)
+                let coarse = hashUnit(seed ^ 0x517CC1B727220A95, tx / 2, ty / 2)
+                let jitter = (fine * 0.70 + coarse * 0.30) * 0.11
+
+                let r = min(1.0, max(0.0, baseR + jitter))
+                let g = min(1.0, max(0.0, baseG + jitter))
+                let b = min(1.0, max(0.0, baseB + jitter))
                 ctx.setFillColor(red: r, green: g, blue: b, alpha: 1.0)
                 ctx.fill(CGRect(x: px, y: py, width: pw, height: ph))
             }
+        }
+        ctx.restoreGState()
+
+        // Hairline inner contour for crisp integration on light and dark surfaces.
+        let lineW = max(0.5, 0.5 * max(1.0, scale))
+        let insetRect = fullRect.insetBy(dx: lineW * 0.5, dy: lineW * 0.5)
+        if insetRect.width > 2, insetRect.height > 2 {
+            let innerCR = max(0, cr - lineW * 0.5)
+            ctx.saveGState()
+            ctx.addPath(CGPath(roundedRect: insetRect, cornerWidth: innerCR, cornerHeight: innerCR, transform: nil))
+            ctx.setStrokeColor(
+                isLightSurface
+                    ? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.06)
+                    : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.08)
+            )
+            ctx.setLineWidth(lineW)
+            ctx.strokePath()
+            ctx.restoreGState()
         }
         return ctx.makeImage()
     }

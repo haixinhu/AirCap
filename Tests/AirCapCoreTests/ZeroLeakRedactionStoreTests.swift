@@ -46,7 +46,7 @@ struct ZeroLeakRedactionStoreTests {
 
         FeatureFlags.shared.setOverride(true, for: .zeroLeakRedactionDefault)
         let onStore = EditorStore(document: AnnotationDocument(image: img, scale: 1.0))
-        #expect(onStore.blurStyle == .solidMask)
+        #expect(onStore.blurStyle == .syntheticMosaic)
         let engineOn = CanvasInteractionEngine(
             supportsCropAndEffects: true,
             docToView: { NSPoint(x: $0.x, y: 200 - $0.y) },
@@ -57,7 +57,7 @@ struct ZeroLeakRedactionStoreTests {
         engineOn.begin(at: CGPoint(x: 20, y: 20), in: onStore, onStartDraftText: { _ in })
         engineOn.update(to: CGPoint(x: 100, y: 80), square: false, in: onStore)
         engineOn.finish(in: onStore, isInlineTextActive: false)
-        #expect(onStore.document.annotations.first?.blurStyle == .solidMask)
+        #expect(onStore.document.annotations.first?.blurStyle == .syntheticMosaic)
         #expect(onStore.document.annotations.first?.redactionNonce != 0)
     }
 
@@ -72,20 +72,20 @@ struct ZeroLeakRedactionStoreTests {
         store.addAnnotation(b1)
         store.addAnnotation(b2)
         store.selectAnnotation(id: nil)
-        #expect(store.blurStyle == .solidMask)
+        #expect(store.blurStyle == .syntheticMosaic)
 
         // Changing tool preset without selection does not mutate b1 or b2
         store.selectTool(.blur)
-        store.blurStyle = .syntheticMosaic
+        store.blurStyle = .aestheticBlur
         store.applyLiveBlurStyle()
         #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .solidMask)
         #expect(store.document.annotations.first { $0.id == b2.id }?.blurStyle == .aestheticBlur)
 
-        // Selecting b2 syncs UI state; deselecting restores pending preset (.syntheticMosaic)
+        // Selecting b2 syncs UI state; deselecting restores pending preset (.aestheticBlur)
         store.selectAnnotation(id: b2.id)
         #expect(store.blurStyle == .aestheticBlur)
         store.selectAnnotation(id: nil)
-        #expect(store.blurStyle == .syntheticMosaic)
+        #expect(store.blurStyle == .aestheticBlur)
 
         // Mutating selected b1 supports undo & redo cleanly
         store.selectAnnotation(id: b1.id)
