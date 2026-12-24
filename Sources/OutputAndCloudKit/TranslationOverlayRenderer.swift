@@ -225,7 +225,8 @@ public enum TranslationOverlayRenderer {
         maxHeight: CGFloat,
         kern: CGFloat = 0,
         alignment: NSTextAlignment = .left,
-        lineSpacingFactor: CGFloat = 0.08
+        lineSpacingFactor: CGFloat = 0.08,
+        maxAllowedWidth: CGFloat? = nil
     ) -> (size: NSSize, fits: Bool) {
         let setter = framesetter(
             text: text,
@@ -242,11 +243,18 @@ public enum TranslationOverlayRenderer {
             CGSize(width: max(1, maxWidth), height: .greatestFiniteMagnitude),
             nil
         )
+        let suggested = NSSize(width: ceil(size.width), height: ceil(size.height))
+        if suggested.height > maxHeight + 0.5 {
+            return (suggested, false)
+        }
+        if let maxAllowedWidth, suggested.width > maxAllowedWidth + 0.5 {
+            return (suggested, false)
+        }
         let rect = CGRect(x: 0, y: 0, width: max(1, maxWidth), height: max(1, maxHeight))
         let frame = CTFramesetterCreateFrame(setter, CFRange(location: 0, length: 0), CGPath(rect: rect, transform: nil), nil)
         let visible = CTFrameGetVisibleStringRange(frame)
         let fits = visible.location + visible.length >= (text as NSString).length
-        return (NSSize(width: ceil(size.width), height: ceil(size.height)), fits)
+        return (suggested, fits)
     }
 
     static func measureText(
@@ -293,37 +301,91 @@ public enum TranslationOverlayRenderer {
         ).fits
     }
 
-    private static func cacheSurfacePatch(for id: UUID, produce: () -> SurfaceBackdropPatch?) -> SurfaceBackdropPatch? {
-        if let cached = patchCache.value(forKey: id) { return cached }
-        let generation = patchCache.generation
-        guard let created = produce() else { return nil }
-        if patchCache.insert(created, forKey: id, ifGeneration: generation) { return created }
-        return patchCache.value(forKey: id)
-    }
-
     public static func prewarmSurfacePatches(image: CGImage, blocks: [TranslatedTextBlock], scale: CGFloat = 2.0) {
         prepareSurfacePatches(image: image, blocks: blocks, scale: scale)
     }
 
-    private static func prepareSurfacePatches(image: CGImage, blocks: [TranslatedTextBlock], scale: CGFloat) {
-        for block in blocks where block.isComplexBackground {
-            _ = cacheSurfacePatch(for: block.id) {
-                let fgRGB: (Double, Double, Double)? = if let fr = block.foregroundRed, let fg = block.foregroundGreen, let fb = block.foregroundBlue {
-                    (fr, fg, fb)
-                } else {
-                    nil
-                }
-                return TranslationInpainter.makeInpaintedSurfacePatch(
-                    image: image,
-                    normalizedRect: block.normalizedRect,
-                    tightRect: block.tightInkRectNormalized,
-                    protectedBoxes: block.protectedBoxesNormalized,
-                    bgRGB: (block.backgroundRed, block.backgroundGreen, block.backgroundBlue),
-                    fgRGB: fgRGB,
-                    scale: scale
-                )
+    private struct PatchJob: @unchecked Sendable {
+        let id: UUID
+        let normalizedRect: CGRect
+        let tightRect: CGRect?
+        let protectedBoxes: [CGRect]
+        let bgRGB: (Double, Double, Double)
+        let fgRGB: (Double, Double, Double)?
+    }
+
+    private struct PatchImageBox: @unchecked Sendable {
+        let image: CGImage
+    }
+
+    private struct PatchResultBox: @unchecked Sendable {
+        let ptr: UnsafeMutablePointer<SurfaceBackdropPatch?>
+    }
+
+    private static func buildMissingInpaintedPatches(image: CGImage, jobs: [PatchJob], scale: CGFloat) {
+        let pending = jobs.filter { patchCache.value(forKey: $0.id) == nil }
+        guard !pending.isEmpty else { return }
+        let generation = patchCache.generation
+        if pending.count == 1 {
+            let job = pending[0]
+            guard let created = TranslationInpainter.makeInpaintedSurfacePatch(
+                image: image,
+                normalizedRect: job.normalizedRect,
+                tightRect: job.tightRect,
+                protectedBoxes: job.protectedBoxes,
+                bgRGB: job.bgRGB,
+                fgRGB: job.fgRGB,
+                scale: scale
+            ) else { return }
+            _ = patchCache.insert(created, forKey: job.id, ifGeneration: generation)
+            return
+        }
+        let count = pending.count
+        let outPtr = UnsafeMutablePointer<SurfaceBackdropPatch?>.allocate(capacity: count)
+        outPtr.initialize(repeating: nil, count: count)
+        defer {
+            outPtr.deinitialize(count: count)
+            outPtr.deallocate()
+        }
+        let imageBox = PatchImageBox(image: image)
+        let outBox = PatchResultBox(ptr: outPtr)
+        DispatchQueue.concurrentPerform(iterations: count) { idx in
+            let job = pending[idx]
+            outBox.ptr[idx] = TranslationInpainter.makeInpaintedSurfacePatch(
+                image: imageBox.image,
+                normalizedRect: job.normalizedRect,
+                tightRect: job.tightRect,
+                protectedBoxes: job.protectedBoxes,
+                bgRGB: job.bgRGB,
+                fgRGB: job.fgRGB,
+                scale: scale
+            )
+        }
+        for idx in 0..<count {
+            if let patch = outPtr[idx] {
+                _ = patchCache.insert(patch, forKey: pending[idx].id, ifGeneration: generation)
             }
         }
+    }
+
+    private static func prepareSurfacePatches(image: CGImage, blocks: [TranslatedTextBlock], scale: CGFloat) {
+        let jobs: [PatchJob] = blocks.compactMap { block in
+            guard block.isComplexBackground else { return nil }
+            let fgRGB: (Double, Double, Double)? = if let fr = block.foregroundRed, let fg = block.foregroundGreen, let fb = block.foregroundBlue {
+                (fr, fg, fb)
+            } else {
+                nil
+            }
+            return PatchJob(
+                id: block.id,
+                normalizedRect: block.normalizedRect,
+                tightRect: block.tightInkRectNormalized,
+                protectedBoxes: block.protectedBoxesNormalized,
+                bgRGB: (block.backgroundRed, block.backgroundGreen, block.backgroundBlue),
+                fgRGB: fgRGB
+            )
+        }
+        buildMissingInpaintedPatches(image: image, jobs: jobs, scale: scale)
     }
 
     public static func draw(
@@ -553,25 +615,24 @@ public enum TranslationOverlayRenderer {
         sources: [OCRTextBlock],
         profiles: [BlockSurfaceProfile]
     ) {
-        for index in sources.indices where profiles[index].isComplex {
+        let jobs: [PatchJob] = sources.indices.compactMap { index in
+            guard profiles[index].isComplex else { return nil }
             let source = sources[index], profile = profiles[index]
-            _ = cacheSurfacePatch(for: source.id) {
-                let fgRGB: (Double, Double, Double)? = if let fr = profile.fgR, let fg = profile.fgG, let fb = profile.fgB {
-                    (fr, fg, fb)
-                } else {
-                    nil
-                }
-                return TranslationInpainter.makeInpaintedSurfacePatch(
-                    image: image,
-                    normalizedRect: source.normalizedRect,
-                    tightRect: profile.tightInkRectNormalized,
-                    protectedBoxes: profile.protectedBoxesNormalized,
-                    bgRGB: (profile.startR, profile.startG, profile.startB),
-                    fgRGB: fgRGB,
-                    scale: 2.0
-                )
+            let fgRGB: (Double, Double, Double)? = if let fr = profile.fgR, let fg = profile.fgG, let fb = profile.fgB {
+                (fr, fg, fb)
+            } else {
+                nil
             }
+            return PatchJob(
+                id: source.id,
+                normalizedRect: source.normalizedRect,
+                tightRect: profile.tightInkRectNormalized,
+                protectedBoxes: profile.protectedBoxesNormalized,
+                bgRGB: (profile.startR, profile.startG, profile.startB),
+                fgRGB: fgRGB
+            )
         }
+        buildMissingInpaintedPatches(image: image, jobs: jobs, scale: 2.0)
     }
 
     public static func translateImageBlocks(

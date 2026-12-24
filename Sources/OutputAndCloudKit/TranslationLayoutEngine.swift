@@ -477,7 +477,8 @@ extension TranslationOverlayRenderer {
             if singleLineOnly {
                 let check = measureAndCheckFit(
                     text, font: font, maxWidth: 10_000, maxHeight: maxHeight,
-                    kern: kern, alignment: alignment, lineSpacingFactor: lineSpacingFactor
+                    kern: kern, alignment: alignment, lineSpacingFactor: lineSpacingFactor,
+                    maxAllowedWidth: maxWidth
                 )
                 return check.fits && check.size.width <= maxWidth
             }
