@@ -129,12 +129,32 @@ public enum TranslationOverlayRenderer {
         patchCache.removeAll()
     }
 
+    private struct ParagraphStyleKey: Hashable {
+        let fontSizeQuarterPt: Int
+        let alignmentRaw: Int
+        let lineSpacingMillis: Int
+        let tailTruncate: Bool
+    }
+    private struct CachedParagraphStyle: @unchecked Sendable {
+        let value: CTParagraphStyle
+    }
+    private static let paragraphStyleCache = OSAllocatedUnfairLock<[ParagraphStyleKey: CachedParagraphStyle]>(initialState: [:])
+
     private static func makeParagraphStyle(
         fontSize: CGFloat,
         alignment: NSTextAlignment = .left,
         lineSpacingFactor: CGFloat = 0.08,
         tailTruncate: Bool = false
     ) -> CTParagraphStyle {
+        let key = ParagraphStyleKey(
+            fontSizeQuarterPt: Int((fontSize * 4.0).rounded()),
+            alignmentRaw: alignment.rawValue,
+            lineSpacingMillis: Int((max(0.0, min(1.8, fontSize * lineSpacingFactor)) * 1000.0).rounded()),
+            tailTruncate: tailTruncate
+        )
+        if let hit = paragraphStyleCache.withLock({ $0[key] }) {
+            return hit.value
+        }
         var lineBreakMode = tailTruncate ? CTLineBreakMode.byTruncatingTail : CTLineBreakMode.byWordWrapping
         var lineSpacing = max(0.0, min(1.8, fontSize * lineSpacingFactor))
         var textAlignment: CTTextAlignment = switch alignment {
@@ -144,7 +164,7 @@ public enum TranslationOverlayRenderer {
         case .natural: .natural
         default: .left
         }
-        return withUnsafePointer(to: &lineBreakMode) { lineBreakPointer in
+        let style = withUnsafePointer(to: &lineBreakMode) { lineBreakPointer in
             withUnsafePointer(to: &lineSpacing) { lineSpacingPointer in
                 withUnsafePointer(to: &textAlignment) { alignmentPointer in
                     let settings = [
@@ -173,6 +193,14 @@ public enum TranslationOverlayRenderer {
                 }
             }
         }
+        let wrapped = CachedParagraphStyle(value: style)
+        paragraphStyleCache.withLock { cache in
+            if cache.count >= 256 {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[key] = wrapped
+        }
+        return style
     }
 
     private static func attributedText(
@@ -230,6 +258,29 @@ public enum TranslationOverlayRenderer {
         lineSpacingFactor: CGFloat = 0.08,
         maxAllowedWidth: CGFloat? = nil
     ) -> (size: NSSize, fits: Bool) {
+        if maxWidth >= 9000, !text.contains("\n") {
+            let line = CTLineCreateWithAttributedString(attributedText(
+                text,
+                font: font,
+                color: .black,
+                kern: kern,
+                alignment: alignment,
+                lineSpacingFactor: lineSpacingFactor,
+                tailTruncate: false
+            ))
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            let width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+            let suggested = NSSize(width: ceil(CGFloat(width)), height: ceil(ascent + descent + leading))
+            if suggested.height > maxHeight + 0.5 {
+                return (suggested, false)
+            }
+            if let maxAllowedWidth, suggested.width > maxAllowedWidth + 0.5 {
+                return (suggested, false)
+            }
+            return (suggested, true)
+        }
         let setter = framesetter(
             text: text,
             font: font,
@@ -751,6 +802,86 @@ public enum TranslationOverlayRenderer {
         let outputPxH = base.height
         guard outputPxW > 0, outputPxH > 0 else { throw ImageOutputError.compositionFailed }
         let sourceSpace = base.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        prepareSurfacePatches(image: base, blocks: blocks, scale: effectiveScale)
+
+        let order = base.bitmapInfo.intersection(.byteOrderMask)
+        let isMatchingRGBA = base.bitsPerComponent == 8
+            && base.bitsPerPixel == 32
+            && base.alphaInfo == .premultipliedLast
+            && (order.isEmpty || order == .byteOrder32Big)
+            && (base.colorSpace?.model == .rgb && base.colorSpace?.supportsOutput == true)
+        if isMatchingRGBA,
+           let srcData = base.dataProvider?.data,
+           let srcPtr = CFDataGetBytePtr(srcData) {
+            let srcBPR = base.bytesPerRow
+            let dstBPR = outputPxW * 4
+            let minNeeded = (outputPxH - 1) * srcBPR + dstBPR
+            if srcBPR >= dstBPR && CFDataGetLength(srcData) >= minNeeded {
+                let totalBytes = dstBPR * outputPxH
+                let buf = UnsafeMutableRawPointer.allocate(byteCount: totalBytes, alignment: 64)
+                if srcBPR == dstBPR {
+                    memcpy(buf, srcPtr, totalBytes)
+                } else {
+                    for row in 0..<outputPxH {
+                        memcpy(buf.advanced(by: row * dstBPR), srcPtr.advanced(by: row * srcBPR), dstBPR)
+                    }
+                }
+                let drewIntoBuffer: Bool = {
+                    guard let fastContext = CGContext(
+                        data: buf,
+                        width: outputPxW,
+                        height: outputPxH,
+                        bitsPerComponent: 8,
+                        bytesPerRow: dstBPR,
+                        space: sourceSpace,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                    ) else {
+                        return false
+                    }
+                    if baseLogicalTarget.width > 4, baseLogicalTarget.height > 4 {
+                        fastContext.saveGState()
+                        fastContext.scaleBy(x: effectiveScale, y: effectiveScale)
+                        draw(
+                            blocks: blocks,
+                            in: baseLogicalTarget,
+                            context: fastContext,
+                            hoveredID: nil
+                        )
+                        fastContext.restoreGState()
+                    }
+                    return true
+                }()
+                if drewIntoBuffer {
+                    guard let provider = CGDataProvider(
+                        dataInfo: buf,
+                        data: buf,
+                        size: totalBytes,
+                        releaseData: { info, _, _ in info?.deallocate() }
+                    ) else {
+                        buf.deallocate()
+                        throw ImageOutputError.compositionFailed
+                    }
+                    guard let output = CGImage(
+                        width: outputPxW,
+                        height: outputPxH,
+                        bitsPerComponent: 8,
+                        bitsPerPixel: 32,
+                        bytesPerRow: dstBPR,
+                        space: sourceSpace,
+                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                        provider: provider,
+                        decode: nil,
+                        shouldInterpolate: true,
+                        intent: .defaultIntent
+                    ) else {
+                        throw ImageOutputError.compositionFailed
+                    }
+                    return output
+                }
+                buf.deallocate()
+            }
+        }
+
         var context = CGContext(
             data: nil, width: outputPxW, height: outputPxH, bitsPerComponent: 8, bytesPerRow: outputPxW * 4,
             space: sourceSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
@@ -762,7 +893,6 @@ public enum TranslationOverlayRenderer {
             )
         }
         guard let context else { throw ImageOutputError.compositionFailed }
-        prepareSurfacePatches(image: base, blocks: blocks, scale: effectiveScale)
         context.draw(base, in: CGRect(x: 0, y: 0, width: outputPxW, height: outputPxH))
 
         if baseLogicalTarget.width > 4, baseLogicalTarget.height > 4 {

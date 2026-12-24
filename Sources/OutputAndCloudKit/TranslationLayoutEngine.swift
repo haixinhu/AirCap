@@ -212,56 +212,101 @@ extension TranslationOverlayRenderer {
         var resultSlots = [RenderedTranslationBlock?](repeating: nil, count: blocks.count)
         let allowedFloorY: CGFloat = imageRect.minY + min(2.0, imageRect.height * 0.1)
 
-        for group in columnGroups {
-            let sortedIndices = group.indices.sorted { baseRects[$0].maxY > baseRects[$1].maxY }
+        struct ColumnWorkResult: @unchecked Sendable {
+            let ptr: UnsafeMutablePointer<([Int], [RenderedTranslationBlock])?>
+        }
+        struct ColumnWorkInput: @unchecked Sendable {
+            let groups: [(minX: Double, maxX: Double, indices: [Int])]
+            let blocks: [TranslatedTextBlock]
+            let baseRects: [NSRect]
+            let naturalLineHeights: [CGFloat]
+            let medianBodyLineH: CGFloat
+            let allowedFloorY: CGFloat
+            let imageRect: NSRect
+        }
+
+        @Sendable func runColumn(_ group: (minX: Double, maxX: Double, indices: [Int]), input: ColumnWorkInput) -> ([Int], [RenderedTranslationBlock]) {
+            let sortedIndices = group.indices.sorted { input.baseRects[$0].maxY > input.baseRects[$1].maxY }
             var laidOutGroup = layoutColumnFlow(
                 indices: sortedIndices,
-                blocks: blocks,
-                baseRects: baseRects,
-                naturalLineHeights: naturalLineHeights,
-                medianBodyLineH: medianBodyLineH,
+                blocks: input.blocks,
+                baseRects: input.baseRects,
+                naturalLineHeights: input.naturalLineHeights,
+                medianBodyLineH: input.medianBodyLineH,
                 bodyScale: 1.0,
-                imageRect: imageRect
+                imageRect: input.imageRect
             )
-            let minGroupY = laidOutGroup.map(\.cardRect.minY).min() ?? imageRect.minY
-            if minGroupY < allowedFloorY {
+            let minGroupY = laidOutGroup.map(\.cardRect.minY).min() ?? input.imageRect.minY
+            if minGroupY < input.allowedFloorY {
                 var lo: CGFloat = 0.48
                 var hi: CGFloat = 1.0
                 for _ in 0..<6 where (hi - lo) > 0.03 {
                     let mid = (lo + hi) * 0.5
                     let cand = layoutColumnFlow(
                         indices: sortedIndices,
-                        blocks: blocks,
-                        baseRects: baseRects,
-                        naturalLineHeights: naturalLineHeights,
-                        medianBodyLineH: medianBodyLineH,
+                        blocks: input.blocks,
+                        baseRects: input.baseRects,
+                        naturalLineHeights: input.naturalLineHeights,
+                        medianBodyLineH: input.medianBodyLineH,
                         bodyScale: mid,
-                        imageRect: imageRect
+                        imageRect: input.imageRect
                     )
-                    if (cand.map(\.cardRect.minY).min() ?? imageRect.minY) >= allowedFloorY {
+                    if (cand.map(\.cardRect.minY).min() ?? input.imageRect.minY) >= input.allowedFloorY {
                         laidOutGroup = cand
                         lo = mid
                     } else {
                         hi = mid
                     }
                 }
-                if (laidOutGroup.map(\.cardRect.minY).min() ?? imageRect.minY) < allowedFloorY {
+                if (laidOutGroup.map(\.cardRect.minY).min() ?? input.imageRect.minY) < input.allowedFloorY {
                     laidOutGroup = layoutColumnFlow(
                         indices: sortedIndices,
-                        blocks: blocks,
-                        baseRects: baseRects,
-                        naturalLineHeights: naturalLineHeights,
-                        medianBodyLineH: medianBodyLineH,
+                        blocks: input.blocks,
+                        baseRects: input.baseRects,
+                        naturalLineHeights: input.naturalLineHeights,
+                        medianBodyLineH: input.medianBodyLineH,
                         bodyScale: lo,
-                        imageRect: imageRect
+                        imageRect: input.imageRect
                     )
                 }
             }
+            laidOutGroup = packColumnInsideBoundsWithoutOverlap(laidOutGroup, in: input.imageRect)
+            return (sortedIndices, laidOutGroup)
+        }
 
-            laidOutGroup = packColumnInsideBoundsWithoutOverlap(laidOutGroup, in: imageRect)
-
-            for (pos, blockIdx) in sortedIndices.enumerated() {
-                resultSlots[blockIdx] = laidOutGroup[pos]
+        let workInput = ColumnWorkInput(
+            groups: columnGroups,
+            blocks: blocks,
+            baseRects: baseRects,
+            naturalLineHeights: naturalLineHeights,
+            medianBodyLineH: medianBodyLineH,
+            allowedFloorY: allowedFloorY,
+            imageRect: imageRect
+        )
+        if columnGroups.count >= 2 && blocks.count >= 16 {
+            let groupCount = columnGroups.count
+            let outPtr = UnsafeMutablePointer<([Int], [RenderedTranslationBlock])?>.allocate(capacity: groupCount)
+            outPtr.initialize(repeating: nil, count: groupCount)
+            defer {
+                outPtr.deinitialize(count: groupCount)
+                outPtr.deallocate()
+            }
+            let outBox = ColumnWorkResult(ptr: outPtr)
+            DispatchQueue.concurrentPerform(iterations: groupCount) { gIdx in
+                outBox.ptr[gIdx] = runColumn(workInput.groups[gIdx], input: workInput)
+            }
+            for gIdx in 0..<groupCount {
+                guard let (sortedIndices, laidOutGroup) = outPtr[gIdx] else { continue }
+                for (pos, blockIdx) in sortedIndices.enumerated() {
+                    resultSlots[blockIdx] = laidOutGroup[pos]
+                }
+            }
+        } else {
+            for group in columnGroups {
+                let (sortedIndices, laidOutGroup) = runColumn(group, input: workInput)
+                for (pos, blockIdx) in sortedIndices.enumerated() {
+                    resultSlots[blockIdx] = laidOutGroup[pos]
+                }
             }
         }
 
@@ -587,7 +632,8 @@ extension TranslationOverlayRenderer {
             let padX: CGFloat = 3.0
             let innerW = max(8.0, availW - padX * 2)
 
-            var chosenFont = NSFont.systemFont(ofSize: rawStartSize, weight: weight)
+            let startFont = NSFont.systemFont(ofSize: rawStartSize, weight: weight)
+            var chosenFont = startFont
             var chosenLineSpacing: CGFloat = 0.08
             var chosenKern: CGFloat = 0
             var needsTailTruncation = false
@@ -660,7 +706,10 @@ extension TranslationOverlayRenderer {
                 }
             }
 
-            let measured = measureText(block.translatedText, font: chosenFont, maxWidth: innerW, kern: chosenKern, alignment: alignment, lineSpacingFactor: chosenLineSpacing)
+            let reusedSingleLine = fitsSingleLineInCorridor && chosenFont === startFont
+            let measured = reusedSingleLine
+                ? singleCheck.size
+                : measureText(block.translatedText, font: chosenFont, maxWidth: innerW, kern: chosenKern, alignment: alignment, lineSpacingFactor: chosenLineSpacing)
             let desiredCardW = max(covered.width, min(availW, ceil(measured.width) + padX * 2 + 2.0))
             let rawCardH = max(covered.height, ceil(measured.height) + 4.0)
             let desiredCardH = block.bottomBlockedByPixelBorder ? min(rawCardH, maxSingleBlockH) : rawCardH
@@ -701,7 +750,13 @@ extension TranslationOverlayRenderer {
             let verticalInset = min(expanded ? 2.0 : 1.0, cardRect.height * 0.2)
             let finalHeight = max(1.0, cardRect.height - verticalInset * 2)
             let finalWidth = max(1.0, cardRect.width - 8.0)
-            if needsTailTruncation || !measureAndCheckFit(
+            let skipFinalMeasure = reusedSingleLine
+                && !needsTailTruncation
+                && finalWidth >= singleCheck.size.width
+                && finalHeight >= singleCheck.size.height
+            if skipFinalMeasure {
+                needsTailTruncation = false
+            } else if needsTailTruncation || !measureAndCheckFit(
                 block.translatedText, font: chosenFont, maxWidth: finalWidth, maxHeight: finalHeight,
                 kern: chosenKern, alignment: alignment, lineSpacingFactor: chosenLineSpacing
             ).fits {
