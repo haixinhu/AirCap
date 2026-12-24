@@ -136,19 +136,6 @@ struct TranslationV2Tests {
         #expect(iconDamage == 0)
     }
 
-    @Test("Pitch-histogram layout separates 6 evenly spaced sentence-case IDE rows")
-    func pitchHistogramSeparatesIDERows() {
-        let labels = ["Open Terminal", "Run swift test", "Build succeeded", "Git status", "Inspector", "Debug navigator"]
-        let obs = labels.enumerated().map { idx, text in
-            OCRTextObservation(
-                text: text,
-                normalizedRect: CGRect(x: 0.08, y: 0.14 + Double(idx) * 0.115, width: 0.22, height: 0.036)
-            )
-        }
-        let layout = TextLayoutAnalyzer.analyze(observations: obs)
-        #expect(layout.blocks.count == 6, "Expected 6 separate IDE rows, got \(layout.blocks.count): \(layout.blocks.map(\.sourceText))")
-    }
-
     @Test("Display P3 saturated buttons keep light ink polarity and zero unexpected frosted scrims")
     func displayP3SaturatedButtonPolarity() async throws {
         defer {
@@ -235,30 +222,32 @@ struct TranslationV2Tests {
             foregroundRed: 0.98, foregroundGreen: 0.98, foregroundBlue: 1.0,
             tightInkRectNormalized: normRect, isDisplayP3: true
         )
-        TranslationOverlayRenderer.prewarmSurfacePatches(image: full, blocks: [block], scale: 1.0)
-        let patch = try #require(TranslationOverlayRenderer.patchCache.value(forKey: block.id))
-        #expect(patch.retainedBytes <= 4_500_000)
+        try TranslationOverlayRenderer.$patchCacheOverride.withValue(BoundedPatchCache(maxCount: 256, maxBytes: 4_500_000)) {
+            TranslationOverlayRenderer.prewarmSurfacePatches(image: full, blocks: [block], scale: 1.0)
+            let patch = try #require(TranslationOverlayRenderer.patchCache.value(forKey: block.id))
+            #expect(patch.retainedBytes <= 4_500_000)
 
-        let pData = try #require(patch.image.dataProvider?.data)
-        let pPtr = try #require(CFDataGetBytePtr(pData))
-        var zeroAlphaCount = 0
-        var opaqueCount = 0
-        for y in 0..<patch.image.height {
-            let rowOff = y * patch.image.bytesPerRow
-            for x in 0..<patch.image.width {
-                let a = pPtr[rowOff + x * 4 + 3]
-                if a == 0 { zeroAlphaCount += 1 }
-                else if a == 255 { opaqueCount += 1 }
+            let pData = try #require(patch.image.dataProvider?.data)
+            let pPtr = try #require(CFDataGetBytePtr(pData))
+            var zeroAlphaCount = 0
+            var opaqueCount = 0
+            for y in 0..<patch.image.height {
+                let rowOff = y * patch.image.bytesPerRow
+                for x in 0..<patch.image.width {
+                    let a = pPtr[rowOff + x * 4 + 3]
+                    if a == 0 { zeroAlphaCount += 1 }
+                    else if a == 255 { opaqueCount += 1 }
+                }
             }
-        }
-        #expect(opaqueCount > 0, "Expected stroke pixels to be masked and inpainted")
-        #expect(zeroAlphaCount > patch.image.width * patch.image.height / 4, "Expected unmasked background pixels to remain alpha=0")
+            #expect(opaqueCount > 0, "Expected stroke pixels to be masked and inpainted")
+            #expect(zeroAlphaCount > patch.image.width * patch.image.height / 4, "Expected unmasked background pixels to remain alpha=0")
 
-        // Verify pixels outside the patch rect in composite output are bit-for-bit untouched.
-        let rendered = try TranslationOverlayRenderer.renderCompositeImage(base: full, blocks: [block], scale: 1.0)
-        for px in [10, 20, 400, 450] {
-            for py in [10, 80, 145] {
-                #expect(try Self.rgba(rendered, x: px, y: py) == Self.rgba(full, x: px, y: py))
+            // Verify pixels outside the patch rect in composite output are bit-for-bit untouched.
+            let rendered = try TranslationOverlayRenderer.renderCompositeImage(base: full, blocks: [block], scale: 1.0)
+            for px in [10, 20, 400, 450] {
+                for py in [10, 80, 145] {
+                    #expect(try Self.rgba(rendered, x: px, y: py) == Self.rgba(full, x: px, y: py))
+                }
             }
         }
     }

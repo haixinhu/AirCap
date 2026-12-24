@@ -112,7 +112,9 @@ public enum TranslationOverlayRenderer {
         let blocks: [TranslatedTextBlock]
     }
     static let layoutCache = LRUCache<LayoutCacheKey, [RenderedTranslationBlock]>(capacity: 16)
-    static let patchCache = BoundedPatchCache(maxCount: 256, maxBytes: 4_500_000)
+    private static let defaultPatchCache = BoundedPatchCache(maxCount: 256, maxBytes: 4_500_000)
+    @TaskLocal internal static var patchCacheOverride: BoundedPatchCache?
+    static var patchCache: BoundedPatchCache { patchCacheOverride ?? defaultPatchCache }
 
     public static var layoutCacheEntryCount: Int { layoutCache.count }
     public static var surfacePatchCacheEntryCount: Int { patchCache.count }

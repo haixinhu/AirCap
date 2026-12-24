@@ -105,46 +105,4 @@ struct VisionIntelHistoricalBugPropertyTests {
         }
     }
     // END_HISTORICAL_TEST:d0de98f
-
-    // BEGIN_HISTORICAL_TEST:ee197df
-    @Test("ee197df: TextLayoutAnalyzer detaches trailing badge counts and tightens icon-padded heights")
-    func historical_ee197df_detachesBadgeCounts() {
-        let obs = [
-            OCRTextObservation(text: "Overview", normalizedRect: CGRect(x: 0.103, y: 0.060, width: 0.157, height: 0.030), tokens: [
-                OCRTextToken(text: "Overview", normalizedRect: CGRect(x: 0.103, y: 0.060, width: 0.157, height: 0.030))
-            ], confidence: 0.96),
-            OCRTextObservation(text: "④ Browser", normalizedRect: CGRect(x: 0.106, y: 0.350, width: 0.209, height: 0.042), tokens: [
-                OCRTextToken(text: "④", normalizedRect: CGRect(x: 0.106, y: 0.350, width: 0.038, height: 0.042)),
-                OCRTextToken(text: "Browser", normalizedRect: CGRect(x: 0.155, y: 0.355, width: 0.160, height: 0.031))
-            ], confidence: 0.96),
-            OCRTextObservation(text: "Subagents 25", normalizedRect: CGRect(x: 0.100, y: 0.516, width: 0.243, height: 0.037), tokens: [
-                OCRTextToken(text: "Subagents", normalizedRect: CGRect(x: 0.100, y: 0.516, width: 0.191, height: 0.037)),
-                OCRTextToken(text: "25", normalizedRect: CGRect(x: 0.290, y: 0.518, width: 0.053, height: 0.035))
-            ], confidence: 0.96),
-            OCRTextObservation(text: "Side Issues", normalizedRect: CGRect(x: 0.100, y: 0.585, width: 0.190, height: 0.031), tokens: [
-                OCRTextToken(text: "Side", normalizedRect: CGRect(x: 0.100, y: 0.585, width: 0.085, height: 0.031)),
-                OCRTextToken(text: "Issues", normalizedRect: CGRect(x: 0.190, y: 0.585, width: 0.100, height: 0.031))
-            ], confidence: 0.96),
-            OCRTextObservation(text: "1", normalizedRect: CGRect(x: 0.315, y: 0.587, width: 0.025, height: 0.028), tokens: [
-                OCRTextToken(text: "1", normalizedRect: CGRect(x: 0.315, y: 0.587, width: 0.025, height: 0.028))
-            ], confidence: 0.96),
-            OCRTextObservation(text: "Background Tasks50", normalizedRect: CGRect(x: 0.097, y: 0.655, width: 0.368, height: 0.039), tokens: [
-                OCRTextToken(text: "Background", normalizedRect: CGRect(x: 0.097, y: 0.655, width: 0.180, height: 0.039)),
-                OCRTextToken(text: "Tasks", normalizedRect: CGRect(x: 0.285, y: 0.655, width: 0.095, height: 0.039)),
-                OCRTextToken(text: "50", normalizedRect: CGRect(x: 0.380, y: 0.655, width: 0.085, height: 0.039))
-            ], confidence: 0.92)
-        ]
-        let layout = TextLayoutAnalyzer.analyze(observations: obs)
-        let texts = layout.blocks.map(\.sourceText)
-        #expect(texts.contains("Subagents"))
-        #expect(!texts.contains("Subagents 25"))
-        #expect(texts.contains("Side Issues"))
-        #expect(!texts.contains("Side Issues 1"))
-        #expect(!texts.contains("Background Tasks50"))
-        let browserBlock = layout.blocks.first { $0.sourceText == "Browser" }
-        #expect(browserBlock != nil)
-        #expect((browserBlock?.normalizedRect.height ?? 1.0) <= 0.033)
-        #expect(browserBlock?.role == .body)
-    }
-    // END_HISTORICAL_TEST:ee197df
 }

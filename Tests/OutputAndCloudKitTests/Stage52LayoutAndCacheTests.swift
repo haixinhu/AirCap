@@ -256,14 +256,16 @@ struct Stage52LayoutAndCacheTests {
             intent: .defaultIntent
         ))
 
-        for image in [grayImage, cmykImage] {
+        try TranslationOverlayRenderer.$patchCacheOverride.withValue(BoundedPatchCache(maxCount: 256, maxBytes: 4_500_000)) {
+            for image in [grayImage, cmykImage] {
+                TranslationOverlayRenderer.clearLayoutCache()
+                let block = stage52ComplexBlock(id: UUID(), gray: 0.65)
+                TranslationOverlayRenderer.prewarmSurfacePatches(image: image, blocks: [block], scale: 1.0)
+                let patch = try #require(TranslationOverlayRenderer.patchCache.value(forKey: block.id))
+                #expect(patch.image.colorSpace?.name == CGColorSpace.displayP3)
+                #expect(patch.isDark == false)
+            }
             TranslationOverlayRenderer.clearLayoutCache()
-            let block = stage52ComplexBlock(id: UUID(), gray: 0.65)
-            TranslationOverlayRenderer.prewarmSurfacePatches(image: image, blocks: [block], scale: 1.0)
-            let patch = try #require(TranslationOverlayRenderer.patchCache.value(forKey: block.id))
-            #expect(patch.image.colorSpace?.name == CGColorSpace.displayP3)
-            #expect(patch.isDark == false)
         }
-        TranslationOverlayRenderer.clearLayoutCache()
     }
 }
