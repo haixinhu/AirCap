@@ -58,23 +58,25 @@ public enum PixelColorSampler {
     private final class SRGBTile: @unchecked Sendable {
         let width: Int
         let height: Int
-        let pixels: [UInt8]
+        let ptr: UnsafeMutablePointer<UInt8>
+        let byteCount: Int
 
-        init(width: Int, height: Int, pixels: [UInt8]) {
+        init(width: Int, height: Int) {
             self.width = width
             self.height = height
-            self.pixels = pixels
+            self.byteCount = width * height * 4
+            self.ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: self.byteCount)
         }
-    }
 
-    private struct FastTileKey: Hashable {
-        let image: ObjectIdentifier
-        let x: Int
-        let y: Int
+        deinit {
+            ptr.deallocate()
+        }
     }
 
     private struct CacheState {
         struct RecentTile {
+            let tileX: Int
+            let tileY: Int
             let key: TileKey
             let image: CGImage
             let buffer: SRGBTile
@@ -82,8 +84,8 @@ public enum PixelColorSampler {
 
         var entries: [TileKey: SRGBTile] = [:]
         var order: [TileKey] = []
-        var recent: [FastTileKey: RecentTile] = [:]
-        var recentOrder: [FastTileKey] = []
+        var fastSlots = [RecentTile?](repeating: nil, count: 16)
+        var fastCount = 0
         var generation: UInt64 = 0
     }
 
@@ -94,15 +96,20 @@ public enum PixelColorSampler {
     public static var cacheEntryCount: Int { cacheLock.withLock { $0.entries.count } }
     internal static var cacheByteCount: Int {
         cacheLock.withLock { state in
-            state.entries.values.reduce(0) { $0 + $1.pixels.count }
+            state.entries.values.reduce(0) { $0 + $1.byteCount }
         }
     }
-    internal static var hasLastTile: Bool { cacheLock.withLock { !$0.recent.isEmpty } }
+    internal static var hasLastTile: Bool { cacheLock.withLock { $0.fastCount > 0 } }
+
+    @inline(__always)
+    private static func fastSlotIndex(tileX: Int, tileY: Int) -> Int {
+        ((tileX &>> 6) & 3) | (((tileY &>> 6) & 3) &<< 2)
+    }
 
     public static func clearCache() {
         cacheLock.withLock { state in
-            state.recent.removeAll(keepingCapacity: false)
-            state.recentOrder.removeAll(keepingCapacity: false)
+            for i in 0..<16 { state.fastSlots[i] = nil }
+            state.fastCount = 0
             state.entries.removeAll(keepingCapacity: false)
             state.order.removeAll(keepingCapacity: false)
             state.generation &+= 1
@@ -117,27 +124,22 @@ public enum PixelColorSampler {
     }
 
     private static func recordRecent(_ key: TileKey, image: CGImage, tile: SRGBTile, in state: inout CacheState) {
-        let fastKey = FastTileKey(image: ObjectIdentifier(image), x: key.x, y: key.y)
-        state.recentOrder.removeAll { $0 == fastKey }
-        state.recentOrder.append(fastKey)
-        state.recent[fastKey] = CacheState.RecentTile(key: key, image: image, buffer: tile)
-        if state.recentOrder.count > 16 {
-            let oldest = state.recentOrder.removeFirst()
-            state.recent.removeValue(forKey: oldest)
+        let slot = fastSlotIndex(tileX: key.x, tileY: key.y)
+        if state.fastSlots[slot] == nil {
+            state.fastCount &+= 1
         }
+        state.fastSlots[slot] = CacheState.RecentTile(tileX: key.x, tileY: key.y, key: key, image: image, buffer: tile)
     }
 
     private static func trimCache(_ state: inout CacheState) {
         while !state.order.isEmpty && state.order.count > maxCachedTiles {
             let oldest = state.order.removeFirst()
             state.entries.removeValue(forKey: oldest)
-            let stale = state.recent.compactMap { key, value in
-                value.key == oldest ? key : nil
+            let slot = fastSlotIndex(tileX: oldest.x, tileY: oldest.y)
+            if let existing = state.fastSlots[slot], existing.key == oldest {
+                state.fastSlots[slot] = nil
+                state.fastCount &-= 1
             }
-            for key in stale {
-                state.recent.removeValue(forKey: key)
-            }
-            state.recentOrder.removeAll { stale.contains($0) }
         }
     }
 
@@ -150,10 +152,11 @@ public enum PixelColorSampler {
         let x = min(max(0, pixelX), tile.width - 1)
         let y = min(max(0, pixelY), tile.height - 1)
         let index = (y &* tile.width &+ x) &* 4
+        let p = tile.ptr
         return SampledPixelColor(
-            red: tile.pixels[index],
-            green: tile.pixels[index + 1],
-            blue: tile.pixels[index + 2]
+            red: p[index],
+            green: p[index &+ 1],
+            blue: p[index &+ 2]
         )
     }
 
@@ -161,17 +164,22 @@ public enum PixelColorSampler {
         guard image.width > 0, image.height > 0 else { return nil }
         let x = min(max(0, pixelX), image.width - 1)
         let y = min(max(0, pixelY), image.height - 1)
-        let tileX = (x / tileSize) * tileSize
-        let tileY = (y / tileSize) * tileSize
-        let localX = x - tileX
-        let localY = y - tileY
+        let tileX = x & ~(tileSize &- 1)
+        let tileY = y & ~(tileSize &- 1)
+        let localX = x &- tileX
+        let localY = y &- tileY
+        let slot = fastSlotIndex(tileX: tileX, tileY: tileY)
 
-        let fastKey = FastTileKey(image: ObjectIdentifier(image), x: tileX, y: tileY)
-        if let tile = cacheLock.withLock({ state -> SRGBTile? in
-            guard let recent = state.recent[fastKey], recent.image === image else { return nil }
-            return recent.buffer
+        if let hit = cacheLock.withLock({ state -> SampledPixelColor? in
+            guard let recent = state.fastSlots[slot],
+                  recent.tileX == tileX,
+                  recent.tileY == tileY,
+                  recent.image === image else {
+                return nil
+            }
+            return color(in: recent.buffer, pixelX: localX, pixelY: localY)
         }) {
-            return color(in: tile, pixelX: localX, pixelY: localY)
+            return hit
         }
 
         let key = TileKey(fingerprint: CGImageContentFingerprint.forSession(image), x: tileX, y: tileY)
@@ -231,9 +239,9 @@ public enum PixelColorSampler {
         decodeHookLock.withLock { $0 }?(image, width, height)
         let rect = CGRect(x: key.x, y: key.y, width: width, height: height)
         guard let cropped = image.cropping(to: rect) else { return nil }
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let tile = SRGBTile(width: width, height: height)
         guard let context = CGContext(
-            data: &pixels,
+            data: tile.ptr,
             width: width,
             height: height,
             bitsPerComponent: 8,
@@ -244,7 +252,7 @@ public enum PixelColorSampler {
             return nil
         }
         context.draw(cropped, in: CGRect(x: 0, y: 0, width: width, height: height))
-        return SRGBTile(width: width, height: height, pixels: pixels)
+        return tile
     }
 
     /// IEC 61966-2-1 sRGB relative luminance in [0, 1].
