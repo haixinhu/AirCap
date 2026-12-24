@@ -60,7 +60,13 @@ struct RealTranslationItemMetrics: Sendable, Codable {
     let complexBlocks: Int
     let truncatedBlocks: Int
     let outsideOCRCollateralPx: Int
+    let ocrMs: Double
+    let sampleMs: Double
+    let patchMs: Double
+    let layoutMs: Double
+    let compMs: Double
     let renderTotalMs: Double
+    let usedDocumentEngine: Bool
     let p3Required: Bool
     let p3Verified: Bool
 }
@@ -71,8 +77,18 @@ struct RealTranslationSummary: Sendable, Codable {
     let totalComplexBlocks: Int
     let totalTruncatedBlocks: Int
     let totalOutsideOCRCollateralPx: Int
+    let p50SampleMs: Double
+    let p95SampleMs: Double
+    let p50PatchMs: Double
+    let p95PatchMs: Double
+    let p50LayoutMs: Double
+    let p95LayoutMs: Double
+    let p50CompMs: Double
+    let p95CompMs: Double
     let p50RenderTotalMs: Double
     let p95RenderTotalMs: Double
+    let docEngineSuccessCount: Int
+    let docEngineFallbackCount: Int
     let p3PreservedRate: Double
     let items: [RealTranslationItemMetrics]
 }
@@ -643,6 +659,10 @@ private func runRealTranslationCorpusBench(corpusRoot: URL, outputDir: URL) asyn
 
     let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
     var items: [RealTranslationItemMetrics] = []
+    var sampleTimes: [Double] = []
+    var patchTimes: [Double] = []
+    var layoutTimes: [Double] = []
+    var compTimes: [Double] = []
     var renderTimes: [Double] = []
     var p3Total = 0
     var p3OK = 0
@@ -651,7 +671,9 @@ private func runRealTranslationCorpusBench(corpusRoot: URL, outputDir: URL) asyn
         guard let image = benchLoadPNG(at: url) else { continue }
         do {
             OCRService.clearCache()
+            let ocrT0 = ContinuousClock.now
             let ocr = try await OCRService.recognize(image: image)
+            let ocrMs = benchMs(ocrT0)
             let rawBlocks = ocr.blocks.isEmpty
                 ? ocr.observations.map { OCRTextBlock(sourceText: $0.text, normalizedRect: $0.normalizedRect, lineCount: 1) }
                 : ocr.blocks
@@ -659,7 +681,9 @@ private func runRealTranslationCorpusBench(corpusRoot: URL, outputDir: URL) asyn
                 items.append(RealTranslationItemMetrics(
                     file: url.lastPathComponent, width: image.width, height: image.height,
                     ocrBlocks: 0, complexBlocks: 0, truncatedBlocks: 0, outsideOCRCollateralPx: 0,
-                    renderTotalMs: 0, p3Required: image.colorSpace?.name == CGColorSpace.displayP3, p3Verified: true
+                    ocrMs: ocrMs, sampleMs: 0, patchMs: 0, layoutMs: 0, compMs: 0, renderTotalMs: 0,
+                    usedDocumentEngine: ocr.usedDocumentEngine,
+                    p3Required: image.colorSpace?.name == CGColorSpace.displayP3, p3Verified: true
                 ))
                 continue
             }
@@ -701,6 +725,10 @@ private func runRealTranslationCorpusBench(corpusRoot: URL, outputDir: URL) asyn
             let rendered = try TranslationOverlayRenderer.renderCompositeImage(base: image, blocks: blocks, scale: 2.0)
             let compMs = benchMs(compT0)
             let totalMs = sampleMs + patchMs + layoutMs + compMs
+            sampleTimes.append(sampleMs)
+            patchTimes.append(patchMs)
+            layoutTimes.append(layoutMs)
+            compTimes.append(compMs)
             renderTimes.append(totalMs)
 
             var outsideCollateral = 0
@@ -764,7 +792,13 @@ private func runRealTranslationCorpusBench(corpusRoot: URL, outputDir: URL) asyn
                 complexBlocks: blocks.filter(\.isComplexBackground).count,
                 truncatedBlocks: layouts.filter(\.needsTailTruncation).count,
                 outsideOCRCollateralPx: outsideCollateral,
+                ocrMs: ocrMs,
+                sampleMs: sampleMs,
+                patchMs: patchMs,
+                layoutMs: layoutMs,
+                compMs: compMs,
                 renderTotalMs: totalMs,
+                usedDocumentEngine: ocr.usedDocumentEngine,
                 p3Required: p3Req,
                 p3Verified: p3Pass
             ))
@@ -773,14 +807,26 @@ private func runRealTranslationCorpusBench(corpusRoot: URL, outputDir: URL) asyn
         }
     }
 
+    let docOK = items.filter { $0.ocrBlocks > 0 && $0.usedDocumentEngine }.count
+    let docFallback = items.filter { $0.ocrBlocks > 0 && !$0.usedDocumentEngine }.count
     return RealTranslationSummary(
         count: items.count,
         totalOCRBlocks: items.reduce(0) { $0 + $1.ocrBlocks },
         totalComplexBlocks: items.reduce(0) { $0 + $1.complexBlocks },
         totalTruncatedBlocks: items.reduce(0) { $0 + $1.truncatedBlocks },
         totalOutsideOCRCollateralPx: items.reduce(0) { $0 + $1.outsideOCRCollateralPx },
+        p50SampleMs: benchPercentile(sampleTimes, 0.50),
+        p95SampleMs: benchPercentile(sampleTimes, 0.95),
+        p50PatchMs: benchPercentile(patchTimes, 0.50),
+        p95PatchMs: benchPercentile(patchTimes, 0.95),
+        p50LayoutMs: benchPercentile(layoutTimes, 0.50),
+        p95LayoutMs: benchPercentile(layoutTimes, 0.95),
+        p50CompMs: benchPercentile(compTimes, 0.50),
+        p95CompMs: benchPercentile(compTimes, 0.95),
         p50RenderTotalMs: benchPercentile(renderTimes, 0.50),
         p95RenderTotalMs: benchPercentile(renderTimes, 0.95),
+        docEngineSuccessCount: docOK,
+        docEngineFallbackCount: docFallback,
         p3PreservedRate: p3Total == 0 ? 1.0 : Double(p3OK) / Double(p3Total),
         items: items
     )
@@ -1222,9 +1268,12 @@ func runPerfBenchmark() async {
         let rt = await runRealTranslationCorpusBench(corpusRoot: corpusRoot, outputDir: benchDir.appendingPathComponent("real-translation", isDirectory: true))
         realTransSummary = rt
         print(String(
-            format: "real-translation: n=%d blocks=%d complex=%d truncated=%d outsideColPx=%d p50=%.2fms p95=%.2fms p3=%.0f%%",
+            format: "real-translation: n=%d blocks=%d complex=%d truncated=%d outsideColPx=%d docOCR=%d/%d (fallback=%d) p50=%.2fms p95=%.2fms [sample=%.2f/%.2f patch=%.2f/%.2f layout=%.2f/%.2f comp=%.2f/%.2f] p3=%.0f%%",
             rt.count, rt.totalOCRBlocks, rt.totalComplexBlocks, rt.totalTruncatedBlocks,
-            rt.totalOutsideOCRCollateralPx, rt.p50RenderTotalMs, rt.p95RenderTotalMs, rt.p3PreservedRate * 100
+            rt.totalOutsideOCRCollateralPx, rt.docEngineSuccessCount, rt.docEngineSuccessCount + rt.docEngineFallbackCount,
+            rt.docEngineFallbackCount, rt.p50RenderTotalMs, rt.p95RenderTotalMs,
+            rt.p50SampleMs, rt.p95SampleMs, rt.p50PatchMs, rt.p95PatchMs,
+            rt.p50LayoutMs, rt.p95LayoutMs, rt.p50CompMs, rt.p95CompMs, rt.p3PreservedRate * 100
         ))
         let rs = runRealScrollingCorpusBench(corpusRoot: corpusRoot)
         realScrollSummary = rs

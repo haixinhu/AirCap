@@ -134,6 +134,7 @@ public struct OCRPOCResult: Sendable {
     public let elapsed: Duration
     public let usedFallback: Bool
     public let accurateTimedOut: Bool
+    public let usedDocumentEngine: Bool
 
     public init(
         lines: [String],
@@ -142,7 +143,8 @@ public struct OCRPOCResult: Sendable {
         layout: DocumentTextLayout? = nil,
         elapsed: Duration,
         usedFallback: Bool,
-        accurateTimedOut: Bool
+        accurateTimedOut: Bool,
+        usedDocumentEngine: Bool = false
     ) {
         let resolvedLayout = layout ?? TextLayoutAnalyzer.analyze(observations: observations)
         self.lines = lines
@@ -152,6 +154,7 @@ public struct OCRPOCResult: Sendable {
         self.elapsed = elapsed
         self.usedFallback = usedFallback
         self.accurateTimedOut = accurateTimedOut
+        self.usedDocumentEngine = usedDocumentEngine
     }
 }
 
@@ -225,7 +228,8 @@ public actor OCRService {
                 layout: cached.layout,
                 elapsed: start.duration(to: .now),
                 usedFallback: cached.usedFallback,
-                accurateTimedOut: cached.accurateTimedOut
+                accurateTimedOut: cached.accurateTimedOut,
+                usedDocumentEngine: cached.usedDocumentEngine
             )
             PerfMetrics.record("ocr.recognize", elapsed: result.elapsed)
             return result
@@ -247,7 +251,8 @@ public actor OCRService {
                 layout: docResult.layout,
                 elapsed: start.duration(to: .now),
                 usedFallback: false,
-                accurateTimedOut: false
+                accurateTimedOut: false,
+                usedDocumentEngine: true
             )
             if let key {
                 _ = activeCache.insert(res, forKey: key, ifGeneration: startGen)

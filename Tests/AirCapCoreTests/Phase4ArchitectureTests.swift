@@ -259,4 +259,75 @@ struct Phase4ArchitectureTests {
         #expect(prefs2.hasPersistedDirectoryBookmark == false)
         #expect(prefs2.autoSaveDirectoryURL?.standardizedFileURL == dirRaw.standardizedFileURL)
     }
+
+    @Test("Tall-image 60-frame drag benchmark measures viewport repaints and latency")
+    @MainActor
+    func tallImageDragBenchmarkMeasuresStaticAndOverlayRepaints() throws {
+        defer { FeatureFlags.shared.resetOverrides() }
+        let tallImage = try Self.makeSampleImage(width: 1600, height: 12_000, seed: 101)
+
+        func makeTallScene() -> (NSWindow, NSScrollView, EditorCanvasView, EditorStore) {
+            var doc = AnnotationDocument(image: tallImage, scale: 2.0)
+            for idx in 0..<12 {
+                let x = 80.0 + Double(idx % 4) * 140.0
+                let y = 60.0 + Double(idx / 4) * 110.0
+                doc.annotations.append(Annotation(
+                    kind: idx % 2 == 0 ? .rectangle : .ellipse,
+                    start: CGPoint(x: x, y: y),
+                    end: CGPoint(x: x + 90, y: y + 60),
+                    color: RGBAColor(red: 0.9, green: 0.25, blue: 0.2, alpha: 1.0),
+                    lineWidth: 4.0
+                ))
+            }
+            let store = EditorStore(document: doc)
+            store.zoom = 1.0
+            let canvas = EditorCanvasView(frame: NSRect(origin: .zero, size: doc.canvasSize))
+            canvas.store = store
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+            scroll.hasVerticalScroller = true
+            scroll.hasHorizontalScroller = true
+            scroll.documentView = canvas
+            canvas.observeScrollClipView(scroll.contentView)
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.contentView = scroll
+            scroll.layoutSubtreeIfNeeded()
+            canvas.syncLayerMode()
+            return (win, scroll, canvas, store)
+        }
+
+        // Baseline single-layer / viewport drag
+        FeatureFlags.shared.setOverride(false, for: .dualLayerInteractiveCanvas)
+        let (legacyWin, _, legacyCanvas, legacyStore) = makeTallScene()
+        #expect(legacyStore.isTallImage)
+        let legacyT0 = ContinuousClock.now
+        legacyCanvas.performDualLayerDragBenchmark(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 560, y: 380), steps: 60, tool: .rectangle)
+        let legacyElapsed = legacyT0.duration(to: .now)
+        let legacyMs = Double(legacyElapsed.components.seconds) * 1000.0 + Double(legacyElapsed.components.attoseconds) / 1e15
+        #expect(legacyStore.document.annotations.count == 13)
+        legacyWin.close()
+
+        // Dual-layer flag enabled (before Step 3, tall images still fall back to ViewportCanvasView)
+        FeatureFlags.shared.setOverride(true, for: .dualLayerInteractiveCanvas)
+        let (dualWin, _, dualCanvas, dualStore) = makeTallScene()
+        #expect(dualStore.isTallImage)
+        let dualT0 = ContinuousClock.now
+        dualCanvas.performDualLayerDragBenchmark(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 560, y: 380), steps: 60, tool: .rectangle)
+        let dualElapsed = dualT0.duration(to: .now)
+        let dualMs = Double(dualElapsed.components.seconds) * 1000.0 + Double(dualElapsed.components.attoseconds) / 1e15
+        #expect(dualStore.document.annotations.count == 13)
+        let counts = dualCanvas.dualLayerDrawCountsForTesting
+        dualWin.close()
+
+        let speedup = legacyMs / max(0.001, dualMs)
+        print(String(
+            format: "[benchmark] tallImageDrag60: legacy=%.2fms vs flagOn=%.2fms (%.2fx) counts=%@",
+            legacyMs, dualMs, speedup, counts.map { "static=\($0.staticDraws),overlay=\($0.overlayDraws)" } ?? "nil(viewportFallback)"
+        ))
+    }
 }
