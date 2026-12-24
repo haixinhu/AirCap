@@ -101,7 +101,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     private let liveTextController = LiveTextOverlayController()
     private let translationInspector = TranslationInspectorPanelController()
     private var hoveredTranslationBlockID: UUID?, hoverTrackingArea: NSTrackingArea?
-    private var hoveredHandleCursor = false
+    private var hoveredHandleCursor: NSCursor?
     private var hoveredAnnotationCursor = false
     private var viewportCanvasView: ViewportCanvasView?
     private var dualLayerController: InteractiveCanvasLayerController?
@@ -380,8 +380,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         if shouldUseDualLayerCanvas && dualLayerController != nil { return }
         PerfMetrics.measure("canvas.draw") {
             if store.document.backdrop == nil { NSColor.white.setFill(); bounds.fill() }
-            let effectiveSelectedID = interactionEngine.creating ? nil : store.selectedID
-            AnnotationRenderer.draw(document: store.document, in: bounds, zoom: store.zoom, selectedID: effectiveSelectedID, hiddenID: textSession.activeAnnotationID, visibleRect: dirtyRect)
+            AnnotationRenderer.draw(document: store.document, in: bounds, zoom: store.zoom, selectedID: nil, hiddenID: textSession.activeAnnotationID, visibleRect: dirtyRect)
             drawVectorOverlaysAfterBase()
         }
     }
@@ -392,12 +391,11 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
             NSColor.white.setFill()
             dirtyRect.fill()
         }
-        let effectiveSelectedID = interactionEngine.creating ? nil : store.selectedID
         AnnotationRenderer.draw(
             document: store.document,
             in: canvasRect,
             zoom: store.zoom,
-            selectedID: effectiveSelectedID,
+            selectedID: nil,
             hiddenID: textSession.activeAnnotationID,
             visibleRect: dirtyRect
         )
@@ -457,26 +455,26 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         }
         clearHoveredTranslationBlock()
         guard !store.isLiveTextActive, !store.isBackdropPanelActive, store.tool != .crop, !textSession.isActive else {
-            if hoveredHandleCursor || hoveredAnnotationCursor {
-                hoveredHandleCursor = false
+            if hoveredHandleCursor != nil || hoveredAnnotationCursor {
+                hoveredHandleCursor = nil
                 hoveredAnnotationCursor = false
                 window?.invalidateCursorRects(for: self)
             }
             return
         }
         let local = convert(event.locationInWindow, from: nil)
-        let onHandle = store.selectedAnnotation.map { interactionEngine.hasSelectedHandle(at: local, for: $0) } ?? false
-        let onAnnotation = !onHandle && store.document.hitTestAnnotation(at: documentPoint(event)) != nil
-        if onHandle != hoveredHandleCursor || onAnnotation != hoveredAnnotationCursor {
-            hoveredHandleCursor = onHandle
+        let handleCursor = store.selectedAnnotation.flatMap { interactionEngine.cursorForSelectedHandle(at: local, for: $0) }
+        let onAnnotation = handleCursor == nil && store.document.hitTestAnnotation(at: documentPoint(event)) != nil
+        if handleCursor !== hoveredHandleCursor || onAnnotation != hoveredAnnotationCursor {
+            hoveredHandleCursor = handleCursor
             hoveredAnnotationCursor = onAnnotation
             window?.invalidateCursorRects(for: self)
         }
     }
     public override func mouseExited(with event: NSEvent) {
         clearHoveredTranslationBlock()
-        if hoveredHandleCursor || hoveredAnnotationCursor {
-            hoveredHandleCursor = false
+        if hoveredHandleCursor != nil || hoveredAnnotationCursor {
+            hoveredHandleCursor = nil
             hoveredAnnotationCursor = false
             window?.invalidateCursorRects(for: self)
         }
@@ -488,8 +486,8 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     public override func resetCursorRects() {
         if store?.isTranslationActive == true && hoveredTranslationBlockID != nil {
             addCursorRect(bounds, cursor: .pointingHand)
-        } else if hoveredHandleCursor {
-            addCursorRect(bounds, cursor: .pointingHand)
+        } else if let hoveredHandleCursor {
+            addCursorRect(bounds, cursor: hoveredHandleCursor)
         } else if hoveredAnnotationCursor {
             addCursorRect(bounds, cursor: .openHand)
         }

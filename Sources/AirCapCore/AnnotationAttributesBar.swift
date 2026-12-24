@@ -197,10 +197,15 @@ struct AnnotationAttributesBar: View {
                 LiquidGlassOptionStrip(selection: $store.lineWidth, presets: Self.strokeSizes, tolerance: 0.7) {
                     store.applyLiveLineWidth(isEditing: false)
                 }
-                if store.isFillableShapeContext {
+                .opacity(store.isFillableShapeContext && store.shapeFillEnabled ? 0.38 : 1.0)
+                if let shapeKind = store.activeFillableShapeKind {
                     FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                    let symbol: String = switch shapeKind {
+                    case .ellipse: store.shapeFillEnabled ? "circle.fill" : "circle"
+                    default: store.shapeFillEnabled ? "square.fill" : "square"
+                    }
                     FloatingToolbarButton(
-                        symbol: store.shapeFillEnabled ? "square.fill" : "square",
+                        symbol: symbol,
                         help: "实心填充",
                         isSelected: store.shapeFillEnabled,
                         width: 28,
@@ -209,19 +214,6 @@ struct AnnotationAttributesBar: View {
                     ) {
                         store.shapeFillEnabled.toggle()
                         store.applyLiveShapeFill()
-                    }
-                }
-                if store.isRectangleCornerContext {
-                    FloatingToolbarButton(
-                        symbol: store.shapeRoundedEnabled ? "app" : "square",
-                        help: store.shapeRoundedEnabled ? "圆角矩形（点击切换直角）" : "直角矩形（点击切换圆角）",
-                        isSelected: store.shapeRoundedEnabled,
-                        width: 28,
-                        height: 26,
-                        iconSize: 12.5
-                    ) {
-                        store.shapeRoundedEnabled.toggle()
-                        store.applyLiveShapeRounded()
                     }
                 }
             }

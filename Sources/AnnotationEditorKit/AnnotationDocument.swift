@@ -294,7 +294,6 @@ public struct AnnotationDocument: Sendable {
                             magnification: ann.magnification,
                             effectShape: ann.effectShape,
                             isFilled: ann.isFilled,
-                            isRounded: ann.isRounded,
                             textBackground: ann.textBackground,
                             freehandStyle: ann.freehandStyle,
                             arrowStyle: ann.arrowStyle,

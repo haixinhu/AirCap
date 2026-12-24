@@ -190,7 +190,6 @@ final class CanvasInteractionEngine {
                 magnification: store.magnification,
                 effectShape: nil,
                 isFilled: kind.supportsFill ? store.shapeFillEnabled : false,
-                isRounded: kind == .rectangle ? store.shapeRoundedEnabled : true,
                 arrowStyle: .openChevron
             )
             store.document.annotations.append(ann)
@@ -505,31 +504,49 @@ final class CanvasInteractionEngine {
             if hypot(e.x - s.x, e.y - s.y) >= 24 || sel.controlPoint != nil {
                 let mid = docToView(ArrowGeometry.curveMidpoint(start: sel.start, controlPoint: sel.controlPoint, end: sel.end))
                 let mp = NSBezierPath(ovalIn: NSRect(x: mid.x - 4.25, y: mid.y - 4.25, width: 8.5, height: 8.5))
+                NSGraphicsContext.saveGraphicsState()
+                let shadow = NSShadow()
+                shadow.shadowColor = NSColor.black.withAlphaComponent(0.18)
+                shadow.shadowBlurRadius = 2.0
+                shadow.shadowOffset = NSSize(width: 0, height: -0.75)
+                shadow.set()
                 NSColor(srgbRed: 0.976, green: 0.145, blue: 0.380, alpha: 1.0).setFill()
                 mp.fill()
+                NSGraphicsContext.restoreGraphicsState()
                 NSColor.white.setStroke()
                 mp.lineWidth = 1.5
                 mp.stroke()
             }
             for pt in [s, e] {
                 let p = NSBezierPath(ovalIn: NSRect(x: pt.x - 4.0, y: pt.y - 4.0, width: 8.0, height: 8.0))
+                NSGraphicsContext.saveGraphicsState()
+                let shadow = NSShadow()
+                shadow.shadowColor = NSColor.black.withAlphaComponent(0.18)
+                shadow.shadowBlurRadius = 2.0
+                shadow.shadowOffset = NSSize(width: 0, height: -0.75)
+                shadow.set()
                 NSColor.white.setFill()
                 p.fill()
+                NSGraphicsContext.restoreGraphicsState()
                 NSColor.controlAccentColor.setStroke()
                 p.lineWidth = 1.5
                 p.stroke()
             }
             return
         }
-        // Draw subtle bounding wireframe for selected rectangle/ellipse so corner handles have a clear anchor.
-        if sel.kind == .rectangle || sel.kind == .ellipse {
-            let frameRect = docRectToView(sel.visualBounds)
-            let wireframe = NSBezierPath(rect: frameRect)
-            wireframe.lineWidth = 1.0
-            NSColor.controlAccentColor.withAlphaComponent(0.50).setStroke()
-            wireframe.stroke()
-        }
-        for (handle, pt) in handleLocations(for: sel) {
+        // Single-owner unified pixel-aligned bounding wireframe for all non-arrow annotations.
+        let rawFrame = docRectToView(sel.visualBounds)
+        let frameRect = NSRect(
+            x: floor(rawFrame.minX) + 0.5,
+            y: floor(rawFrame.minY) + 0.5,
+            width: max(1, floor(rawFrame.maxX) - floor(rawFrame.minX)),
+            height: max(1, floor(rawFrame.maxY) - floor(rawFrame.minY))
+        )
+        let wireframe = NSBezierPath(rect: frameRect)
+        wireframe.lineWidth = 1.0
+        NSColor.controlAccentColor.withAlphaComponent(0.52).setStroke()
+        wireframe.stroke()
+        for (handle, pt) in visibleHandles(for: sel) {
             let isSquareScaleHandle = sel.kind == .text && handle == .southEast
             let size: CGFloat = 7.5
             let half = size * 0.5
@@ -551,11 +568,62 @@ final class CanvasInteractionEngine {
         }
     }
 
+    private static func isUnifiedBoxShape(_ kind: AnnotationKind) -> Bool {
+        switch kind {
+        case .rectangle, .ellipse, .blur, .magnifier, .spotlight, .freehand, .counter:
+            return true
+        case .arrow, .text, .highlighter:
+            return false
+        }
+    }
+
     func hasSelectedHandle(at viewPoint: NSPoint, for annotation: Annotation) -> Bool {
         if annotation.kind == .arrow {
             return arrowHandle(at: viewPoint, for: annotation) != nil
         }
         return resizeHandle(at: viewPoint, for: annotation) != nil
+    }
+
+    func cursorForSelectedHandle(at viewPoint: NSPoint, for annotation: Annotation) -> NSCursor? {
+        if annotation.kind == .arrow {
+            return arrowHandle(at: viewPoint, for: annotation) != nil ? .pointingHand : nil
+        }
+        guard let handle = resizeHandle(at: viewPoint, for: annotation) else {
+            return nil
+        }
+        return switch handle {
+        case .northWest: NSCursor.frameResize(position: .topLeft, directions: .all)
+        case .north: NSCursor.frameResize(position: .top, directions: .all)
+        case .northEast: NSCursor.frameResize(position: .topRight, directions: .all)
+        case .east: NSCursor.frameResize(position: .right, directions: .all)
+        case .southEast: NSCursor.frameResize(position: .bottomRight, directions: .all)
+        case .south: NSCursor.frameResize(position: .bottom, directions: .all)
+        case .southWest: NSCursor.frameResize(position: .bottomLeft, directions: .all)
+        case .west: NSCursor.frameResize(position: .left, directions: .all)
+        }
+    }
+
+    func visibleHandles(for annotation: Annotation) -> [ResizeHandle: NSPoint] {
+        if annotation.kind == .highlighter {
+            return [:]
+        }
+        let r = docRectToView(annotation.visualBounds)
+        if annotation.kind == .text {
+            return [
+                .west: .init(x: r.minX, y: r.midY),
+                .east: .init(x: r.maxX, y: r.midY),
+                .southEast: .init(x: r.maxX, y: r.minY)
+            ]
+        }
+        if Self.isUnifiedBoxShape(annotation.kind) {
+            return [
+                .northWest: .init(x: r.minX, y: r.maxY),
+                .northEast: .init(x: r.maxX, y: r.maxY),
+                .southEast: .init(x: r.maxX, y: r.minY),
+                .southWest: .init(x: r.minX, y: r.minY)
+            ]
+        }
+        return [:]
     }
 
     func handleLocations(for annotation: Annotation) -> [ResizeHandle: NSPoint] {
@@ -578,18 +646,18 @@ final class CanvasInteractionEngine {
                 .southEast: .init(x: r.maxX, y: r.minY)
             ]
         }
-        if annotation.kind == .ellipse || (annotation.kind == .rectangle && (r.width < 44 || r.height < 44)) {
+        if annotation.kind == .rectangle && r.width >= 44 && r.height >= 44 {
             return [
-                .northWest: .init(x: r.minX, y: r.maxY),
-                .northEast: .init(x: r.maxX, y: r.maxY),
-                .southEast: .init(x: r.maxX, y: r.minY),
-                .southWest: .init(x: r.minX, y: r.minY)
+                .northWest: .init(x: r.minX, y: r.maxY), .north: .init(x: r.midX, y: r.maxY), .northEast: .init(x: r.maxX, y: r.maxY),
+                .east: .init(x: r.maxX, y: r.midY), .southEast: .init(x: r.maxX, y: r.minY), .south: .init(x: r.midX, y: r.minY),
+                .southWest: .init(x: r.minX, y: r.minY), .west: .init(x: r.minX, y: r.midY)
             ]
         }
         return [
-            .northWest: .init(x: r.minX, y: r.maxY), .north: .init(x: r.midX, y: r.maxY), .northEast: .init(x: r.maxX, y: r.maxY),
-            .east: .init(x: r.maxX, y: r.midY), .southEast: .init(x: r.maxX, y: r.minY), .south: .init(x: r.midX, y: r.minY),
-            .southWest: .init(x: r.minX, y: r.minY), .west: .init(x: r.minX, y: r.midY)
+            .northWest: .init(x: r.minX, y: r.maxY),
+            .northEast: .init(x: r.maxX, y: r.maxY),
+            .southEast: .init(x: r.maxX, y: r.minY),
+            .southWest: .init(x: r.minX, y: r.minY)
         ]
     }
 
@@ -605,11 +673,15 @@ final class CanvasInteractionEngine {
     }
 
     private func resizeHandle(at pt: NSPoint, for ann: Annotation) -> ResizeHandle? {
-        if let dot = handleLocations(for: ann).first(where: { hypot($0.value.x - pt.x, $0.value.y - pt.y) <= 12 })?.key {
-            return dot
+        let visible = visibleHandles(for: ann)
+        if let closest = visible
+            .map({ (handle: $0.key, dist: hypot($0.value.x - pt.x, $0.value.y - pt.y)) })
+            .filter({ $0.dist <= 12 })
+            .min(by: { $0.dist < $1.dist }) {
+            return closest.handle
         }
-        // Ellipses (and small rectangles) show only 4 corner dots visually but keep full 8-direction edge dragging.
-        if ann.kind == .ellipse || ann.kind == .rectangle {
+        // Unified 4-edge direct dragging across all 2D box-bounded annotations.
+        if Self.isUnifiedBoxShape(ann.kind) {
             let r = docRectToView(ann.visualBounds)
             let edgeTol: CGFloat = 6.0
             let cornerPad: CGFloat = 12.0

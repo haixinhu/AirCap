@@ -99,7 +99,6 @@ public final class EditorStore: ObservableObject {
     @Published public var magnifierShape: EffectShape = .oval
     @Published public var spotlightShape: EffectShape = .roundedRect
     @Published public var shapeFillEnabled = false
-    @Published public var shapeRoundedEnabled = true
     @Published public var spotlightDimOpacity = 0.55
     @Published public private(set) var renderRevision = 0
     @Published public var textBackgroundEnabled = false
@@ -141,7 +140,6 @@ public final class EditorStore: ObservableObject {
     private var pendingMagnifierShape: EffectShape = .oval
     private var pendingSpotlightShape: EffectShape = .roundedRect
     private var pendingShapeFillEnabled = false
-    private var pendingShapeRoundedEnabled = true
     private var pendingTextSize = 24.0
     private var pendingTextBackgroundEnabled = false
     private var standardToolColor = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
@@ -197,14 +195,17 @@ public final class EditorStore: ObservableObject {
     public var canUndo: Bool { history.canUndo }
     public var canRedo: Bool { history.canRedo }
     var selectedAnnotation: Annotation? { selectedID.flatMap { id in document.annotations.first { $0.id == id } } }
-    public var isFillableShapeContext: Bool {
-        if let sel = selectedAnnotation { return sel.kind.supportsFill }
-        return tool == .rectangle || tool == .ellipse
+    public var activeFillableShapeKind: AnnotationKind? {
+        if let sel = selectedAnnotation {
+            return sel.kind.supportsFill ? sel.kind : nil
+        }
+        switch tool {
+        case .rectangle: return .rectangle
+        case .ellipse: return .ellipse
+        default: return nil
+        }
     }
-    public var isRectangleCornerContext: Bool {
-        if let sel = selectedAnnotation { return sel.kind == .rectangle }
-        return tool == .rectangle
-    }
+    public var isFillableShapeContext: Bool { activeFillableShapeKind != nil }
 
     public init(document: AnnotationDocument) {
         self.document = document
@@ -362,7 +363,6 @@ public final class EditorStore: ObservableObject {
         magnifierShape = pendingMagnifierShape
         spotlightShape = pendingSpotlightShape
         shapeFillEnabled = pendingShapeFillEnabled
-        shapeRoundedEnabled = pendingShapeRoundedEnabled
         textSize = pendingTextSize
         textBackgroundEnabled = pendingTextBackgroundEnabled
         if tool == .highlighter {
@@ -568,7 +568,6 @@ public final class EditorStore: ObservableObject {
         pendingMagnifierShape = magnifierShape
         pendingSpotlightShape = spotlightShape
         pendingShapeFillEnabled = shapeFillEnabled
-        pendingShapeRoundedEnabled = shapeRoundedEnabled
         deactivateModes()
         translationStore.reset()
         bumpRevision()
@@ -583,7 +582,6 @@ public final class EditorStore: ObservableObject {
         let wasMagnifier = prevKind == .magnifier
         let wasSpotlight = prevKind == .spotlight
         let wasFillable = prevKind?.supportsFill == true
-        let wasRectangle = prevKind == .rectangle
         if id != nil { isBackdropPanelActive = false }
         styleEditStart = nil
         lastNudge = nil
@@ -606,12 +604,6 @@ public final class EditorStore: ObservableObject {
                 shapeFillEnabled = ann.isFilled
             } else if wasFillable {
                 shapeFillEnabled = pendingShapeFillEnabled
-            }
-            if ann.kind == .rectangle {
-                if !wasRectangle { pendingShapeRoundedEnabled = shapeRoundedEnabled }
-                shapeRoundedEnabled = ann.isRounded
-            } else if wasRectangle {
-                shapeRoundedEnabled = pendingShapeRoundedEnabled
             }
             if ann.kind == .magnifier {
                 if !wasMagnifier { pendingMagnifierShape = magnifierShape }
@@ -796,17 +788,6 @@ public final class EditorStore: ObservableObject {
         }
         mutateSelectedStyle(matching: { $0.kind.supportsFill }) {
             guard $0.isFilled != filled else { return false }; $0.isFilled = filled; return true
-        }
-    }
-
-    public func applyLiveShapeRounded() {
-        let rounded = shapeRoundedEnabled
-        guard selectedAnnotation?.kind == .rectangle else {
-            pendingShapeRoundedEnabled = rounded
-            return
-        }
-        mutateSelectedStyle(matching: { $0.kind == .rectangle }) {
-            guard $0.isRounded != rounded else { return false }; $0.isRounded = rounded; return true
         }
     }
 

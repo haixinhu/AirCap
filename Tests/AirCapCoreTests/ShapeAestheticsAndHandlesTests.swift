@@ -47,108 +47,202 @@ struct ShapeAestheticsAndHandlesTests {
         return [UInt8](data as Data)
     }
 
-    @Test("Default stroke width is 3.5pt and rectangle corner style toggles with selection sync and undo/redo")
-    func defaultStrokeAndRoundedCornerUndoRedo() throws {
-        let store = EditorStore(document: AnnotationDocument(image: try Self.makeCanvas(), scale: 1.0))
-        #expect(abs(store.lineWidth - 3.5) < 1e-6)
-        #expect(store.shapeRoundedEnabled == true)
-
-        store.selectTool(.rectangle)
-        #expect(store.isRectangleCornerContext == true)
-
-        let engine = CanvasInteractionEngine(
+    private static func makeEngine(canvasHeight: CGFloat = 300) -> CanvasInteractionEngine {
+        CanvasInteractionEngine(
             supportsCropAndEffects: true,
-            docToView: { NSPoint(x: $0.x, y: 300 - $0.y) },
-            docRectToView: { NSRect(x: $0.minX, y: 300 - $0.maxY, width: $0.width, height: $0.height) },
+            docToView: { NSPoint(x: $0.x, y: canvasHeight - $0.y) },
+            docRectToView: { NSRect(x: $0.minX, y: canvasHeight - $0.maxY, width: $0.width, height: $0.height) },
             zoomProvider: { 1.0 }
         )
+    }
+
+    @Test("Default stroke width is 3.5pt and activeFillableShapeKind matches rectangle/ellipse with undo/redo")
+    func defaultStrokeAndFillableShapeKind() throws {
+        let store = EditorStore(document: AnnotationDocument(image: try Self.makeCanvas(), scale: 1.0))
+        #expect(abs(store.lineWidth - 3.5) < 1e-6)
+        #expect(store.activeFillableShapeKind == nil)
+
+        store.selectTool(.arrow)
+        #expect(store.activeFillableShapeKind == nil)
+        #expect(!store.isFillableShapeContext)
+
+        store.selectTool(.freehand)
+        #expect(store.activeFillableShapeKind == nil)
+        #expect(!store.isFillableShapeContext)
+
+        store.selectTool(.rectangle)
+        #expect(store.activeFillableShapeKind == .rectangle)
+        #expect(store.isFillableShapeContext)
+
+        let engine = Self.makeEngine()
         engine.begin(at: CGPoint(x: 40, y: 40), in: store, onStartDraftText: { _ in })
         engine.update(to: CGPoint(x: 180, y: 140), square: false, in: store)
         engine.finish(in: store, isInlineTextActive: false)
 
         let rect = try #require(store.document.annotations.first)
-        #expect(rect.isRounded == true)
         #expect(abs(rect.lineWidth - 3.5) < 1e-6)
+        #expect(rect.isFilled == false)
+        #expect(store.activeFillableShapeKind == .rectangle)
 
-        store.shapeRoundedEnabled = false
-        store.applyLiveShapeRounded()
-        #expect(store.document.annotations.first?.isRounded == false)
+        store.shapeFillEnabled = true
+        store.applyLiveShapeFill()
+        #expect(store.document.annotations.first?.isFilled == true)
 
         store.undo()
-        #expect(store.document.annotations.first?.isRounded == true)
+        #expect(store.document.annotations.first?.isFilled == false)
         store.redo()
-        #expect(store.document.annotations.first?.isRounded == false)
+        #expect(store.document.annotations.first?.isFilled == true)
 
-        // Switching to ellipse hides rectangle corner context
+        // Switching to ellipse reports .ellipse and supports live fill toggle + undo/redo
         store.selectAnnotation(id: nil)
         store.selectTool(.ellipse)
-        #expect(store.isRectangleCornerContext == false)
-    }
-
-    @Test("Ellipse exposes 4 corner handles visually while supporting direct edge dragging")
-    func ellipseFourCornerHandlesAndEdgeResize() throws {
-        let store = EditorStore(document: AnnotationDocument(image: try Self.makeCanvas(), scale: 1.0))
-        let ellipse = Annotation(kind: .ellipse, start: CGPoint(x: 60, y: 60), end: CGPoint(x: 240, y: 180), lineWidth: 3.5)
+        #expect(store.activeFillableShapeKind == .ellipse)
+        let ellipse = Annotation(kind: .ellipse, start: CGPoint(x: 210, y: 40), end: CGPoint(x: 340, y: 150), lineWidth: 3.5)
         store.addAnnotation(ellipse)
         store.selectAnnotation(id: ellipse.id)
-
-        let engine = CanvasInteractionEngine(
-            supportsCropAndEffects: true,
-            docToView: { NSPoint(x: $0.x, y: 300 - $0.y) },
-            docRectToView: { NSRect(x: $0.minX, y: 300 - $0.maxY, width: $0.width, height: $0.height) },
-            zoomProvider: { 1.0 }
-        )
-
-        #expect(Set(engine.handleLocations(for: ellipse).keys) == [.northWest, .northEast, .southEast, .southWest])
-
-        // Verify idle draw draws wireframe + white corner dots
-        let idleBytes = try Self.renderOverlay { engine.drawHandles(for: store) }
-        let idleOpaqueCount = stride(from: 3, to: idleBytes.count, by: 4).filter { idleBytes[$0] > 0 }.count
-        #expect(idleOpaqueCount > 100)
-
-        // Direct east edge drag resizes ellipse horizontally even without an east dot
-        let origRight = ellipse.bounds.maxX
-        let edgePoint = CGPoint(x: ellipse.visualBounds.maxX, y: ellipse.visualBounds.midY)
-        engine.begin(at: edgePoint, in: store, onStartDraftText: { _ in })
-
-        // While actively resizing, drawHandles must render ZERO handle/wireframe pixels
-        let dragBytes = try Self.renderOverlay { engine.drawHandles(for: store) }
-        let dragOpaqueCount = stride(from: 3, to: dragBytes.count, by: 4).filter { dragBytes[$0] > 0 }.count
-        #expect(dragOpaqueCount == 0)
-
-        engine.update(to: CGPoint(x: edgePoint.x + 40, y: edgePoint.y), square: false, in: store)
-        engine.finish(in: store, isInlineTextActive: false)
-        let resized = try #require(store.document.annotations.first)
-        #expect(resized.bounds.maxX > origRight + 30)
-
-        // After releasing drag, handles reappear cleanly
-        let postDragBytes = try Self.renderOverlay { engine.drawHandles(for: store) }
-        let postDragOpaqueCount = stride(from: 3, to: postDragBytes.count, by: 4).filter { postDragBytes[$0] > 0 }.count
-        #expect(postDragOpaqueCount > 100)
+        #expect(store.activeFillableShapeKind == .ellipse)
+        store.shapeFillEnabled = true
+        store.applyLiveShapeFill()
+        #expect(store.document.annotations.last?.isFilled == true)
+        store.undo()
+        #expect(store.document.annotations.last?.isFilled == false)
     }
 
-    @Test("Sharp rectangle keeps crisp square corners while rounded rectangle cuts corner pixels")
-    func roundedVsSharpRectangleRendering() throws {
+    @Test("All box-bounded annotations share 4 corner handles visually and byte-for-byte identical overlay pixels")
+    func unifiedFourCornerVisualChromeAndPixelIdentity() throws {
+        let base = try Self.makeCanvas()
+        let engine = Self.makeEngine()
+        let start = CGPoint(x: 60, y: 60)
+        let end = CGPoint(x: 240, y: 180)
+        let expectedCorners: Set<ResizeHandle> = [.northWest, .northEast, .southEast, .southWest]
+
+        let boxAnnotations: [Annotation] = [
+            Annotation(kind: .rectangle, start: start, end: end, lineWidth: 3.5),
+            Annotation(kind: .ellipse, start: start, end: end, lineWidth: 3.5),
+            Annotation(kind: .blur, start: start, end: end, blurStyle: .syntheticMosaic),
+            Annotation(kind: .magnifier, start: start, end: end, effectShape: .oval),
+            Annotation(kind: .spotlight, start: start, end: end, effectShape: .roundedRect),
+            Annotation(kind: .freehand, start: start, end: end, points: [start, end]),
+            Annotation(kind: .counter, start: start, end: end, counterNumber: 1)
+        ]
+
+        for ann in boxAnnotations {
+            #expect(Set(engine.visibleHandles(for: ann).keys) == expectedCorners)
+        }
+        // Logical handleLocations preserves frozen 8-anchor contract on large rectangles
+        #expect(engine.handleLocations(for: boxAnnotations[0]).count == 8)
+
+        // Pixel-level proof: rectangle, ellipse, and blur selection overlays are 100% byte-for-byte identical
+        func overlayBytes(for ann: Annotation) throws -> [UInt8] {
+            let store = EditorStore(document: AnnotationDocument(image: base, scale: 1.0))
+            store.addAnnotation(ann)
+            store.selectAnnotation(id: ann.id)
+            return try Self.renderOverlay { engine.drawHandles(for: store) }
+        }
+        let rectBytes = try overlayBytes(for: boxAnnotations[0])
+        let ellipseBytes = try overlayBytes(for: boxAnnotations[1])
+        let blurBytes = try overlayBytes(for: boxAnnotations[2])
+
+        let rectOpaque = stride(from: 3, to: rectBytes.count, by: 4).filter { rectBytes[$0] > 0 }.count
+        #expect(rectOpaque > 100)
+        #expect(rectBytes == ellipseBytes)
+        #expect(rectBytes == blurBytes)
+    }
+
+    @Test("Direct 4-edge drag resizes rectangle, ellipse, and blur, hides handles mid-drag, and exposes directional cursors")
+    func unifiedEdgeResizeDragHidingAndDirectionalCursors() throws {
+        let base = try Self.makeCanvas()
+        let kinds: [AnnotationKind] = [.rectangle, .ellipse, .blur]
+
+        for kind in kinds {
+            let store = EditorStore(document: AnnotationDocument(image: base, scale: 1.0))
+            let ann = Annotation(
+                kind: kind,
+                start: CGPoint(x: 60, y: 60),
+                end: CGPoint(x: 240, y: 180),
+                lineWidth: 3.5,
+                blurStyle: kind == .blur ? .syntheticMosaic : .aestheticBlur
+            )
+            store.addAnnotation(ann)
+            store.selectAnnotation(id: ann.id)
+            let engine = Self.makeEngine()
+
+            let b = ann.visualBounds
+            let corners = [
+                CGPoint(x: b.minX, y: b.minY),
+                CGPoint(x: b.maxX, y: b.minY),
+                CGPoint(x: b.maxX, y: b.maxY),
+                CGPoint(x: b.minX, y: b.maxY)
+            ]
+            let edges = [
+                CGPoint(x: b.midX, y: b.minY),
+                CGPoint(x: b.midX, y: b.maxY),
+                CGPoint(x: b.minX, y: b.midY),
+                CGPoint(x: b.maxX, y: b.midY)
+            ]
+            for pt in corners + edges {
+                let vpt = NSPoint(x: pt.x, y: 300 - pt.y)
+                #expect(engine.cursorForSelectedHandle(at: vpt, for: ann) != nil)
+            }
+            let interior = NSPoint(x: b.midX, y: 300 - b.midY)
+            #expect(engine.cursorForSelectedHandle(at: interior, for: ann) == nil)
+
+            // East edge drag
+            let origRight = b.maxX
+            let east = CGPoint(x: b.maxX, y: b.midY)
+            engine.begin(at: east, in: store, onStartDraftText: { _ in })
+            let dragBytes = try Self.renderOverlay { engine.drawHandles(for: store) }
+            #expect(stride(from: 3, to: dragBytes.count, by: 4).allSatisfy { dragBytes[$0] == 0 })
+            engine.update(to: CGPoint(x: east.x + 35, y: east.y), square: false, in: store)
+            engine.finish(in: store, isInlineTextActive: false)
+            #expect(try #require(store.document.annotations.first).bounds.maxX > origRight + 30)
+            let postDragBytes = try Self.renderOverlay { engine.drawHandles(for: store) }
+            #expect(stride(from: 3, to: postDragBytes.count, by: 4).filter { postDragBytes[$0] > 0 }.count > 100)
+
+            // South edge drag
+            let afterEast = try #require(store.document.annotations.first)
+            let origBottom = afterEast.bounds.maxY
+            let south = CGPoint(x: afterEast.visualBounds.midX, y: afterEast.visualBounds.maxY)
+            engine.begin(at: south, in: store, onStartDraftText: { _ in })
+            engine.update(to: CGPoint(x: south.x, y: south.y + 30), square: false, in: store)
+            engine.finish(in: store, isInlineTextActive: false)
+            #expect(try #require(store.document.annotations.first).bounds.maxY > origBottom + 25)
+
+            // North edge drag
+            let afterSouth = try #require(store.document.annotations.first)
+            let origTop = afterSouth.bounds.minY
+            let north = CGPoint(x: afterSouth.visualBounds.midX, y: afterSouth.visualBounds.minY)
+            engine.begin(at: north, in: store, onStartDraftText: { _ in })
+            engine.update(to: CGPoint(x: north.x, y: north.y - 20), square: false, in: store)
+            engine.finish(in: store, isInlineTextActive: false)
+            #expect(try #require(store.document.annotations.first).bounds.minY < origTop - 15)
+
+            // West edge drag
+            let afterNorth = try #require(store.document.annotations.first)
+            let origLeft = afterNorth.bounds.minX
+            let west = CGPoint(x: afterNorth.visualBounds.minX, y: afterNorth.visualBounds.midY)
+            engine.begin(at: west, in: store, onStartDraftText: { _ in })
+            engine.update(to: CGPoint(x: west.x - 20, y: west.y), square: false, in: store)
+            engine.finish(in: store, isInlineTextActive: false)
+            #expect(try #require(store.document.annotations.first).bounds.minX < origLeft - 15)
+        }
+    }
+
+    @Test("Rectangle always renders with smooth continuous-curvature rounded corners")
+    func rectangleUsesContinuousRoundedCorners() throws {
         let base = try Self.makeCanvas(width: 200, height: 140)
-        let sharpDoc = AnnotationDocument(
-            image: base,
-            scale: 1.0,
-            annotations: [Annotation(kind: .rectangle, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 160, y: 110), color: .red, lineWidth: 3.5, isFilled: true, isRounded: false)]
-        )
         let roundDoc = AnnotationDocument(
             image: base,
             scale: 1.0,
-            annotations: [Annotation(kind: .rectangle, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 160, y: 110), color: .red, lineWidth: 3.5, isFilled: true, isRounded: true)]
+            annotations: [Annotation(kind: .rectangle, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 160, y: 110), color: .red, lineWidth: 3.5, isFilled: true)]
         )
-        let sharpImg = try #require(AnnotationRenderer.render(document: sharpDoc))
         let roundImg = try #require(AnnotationRenderer.render(document: roundDoc))
-        let sharpData = try #require(sharpImg.dataProvider?.data)
         let roundData = try #require(roundImg.dataProvider?.data)
-        let sPtr = try #require(CFDataGetBytePtr(sharpData))
         let rPtr = try #require(CFDataGetBytePtr(roundData))
-        let off = 21 * sharpImg.bytesPerRow + 21 * 4
-        // Sharp corner pixel is saturated red; rounded corner pixel is light white/shadow background.
-        #expect(sPtr[off] > 200 && sPtr[off + 1] < 80)
-        #expect(rPtr[off + 1] > 180)
+        let cornerOff = 21 * roundImg.bytesPerRow + 21 * 4
+        let interiorOff = 65 * roundImg.bytesPerRow + 90 * 4
+        // Outer corner tip is cleanly rounded off (white/shadow background); interior is solid red fill.
+        #expect(rPtr[cornerOff + 1] > 180)
+        #expect(rPtr[interiorOff] > 200 && rPtr[interiorOff + 1] < 80)
     }
 }

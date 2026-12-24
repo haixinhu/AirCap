@@ -1062,6 +1062,7 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     private enum DragMode { case none, move(NSPoint, NSRect), resize(SelectionEdgeHandle, NSPoint, NSRect) }
     private var dragMode: DragMode = .none
     private var hoveredHandle: SelectionEdgeHandle?
+    private var hoveredAnnotationHandleCursor: NSCursor?
     private var isInsideSelection = false
 
     private var canAdjustSelection: Bool { isAnnotating && editor?.isIntelligenceActive == false && editor?.tool == .select && editor?.document.annotations.isEmpty == true && !textSession.isActive }
@@ -1205,6 +1206,10 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
             let cur: NSCursor = hoveredHandle.map { ($0 == .left || $0 == .right) ? .resizeLeftRight : (($0 == .top || $0 == .bottom) ? .resizeUpDown : .crosshair) } ?? (isInsideSelection ? .openHand : .arrow)
             addCursorRect(bounds, cursor: cur); return
         }
+        if let hoveredAnnotationHandleCursor {
+            addCursorRect(bounds, cursor: hoveredAnnotationHandleCursor)
+            return
+        }
         addCursorRect(bounds, cursor: (isAnnotating || mode == .window) ? .arrow : .crosshair)
     }
 
@@ -1338,12 +1343,11 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         guard isAnnotating, isDragNone, let selection, let editor else { return }
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: selection).addClip()
-        let effectiveSelectedID = interactionEngine.creating ? nil : editor.selectedID
         AnnotationRenderer.drawVectorOverlay(
             document: editor.document,
             in: selection,
             zoom: 1.0,
-            selectedID: effectiveSelectedID,
+            selectedID: nil,
             hiddenID: textSession.activeAnnotationID,
             layers: [.blurs, .spotlights]
         )
@@ -1354,12 +1358,11 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         guard isAnnotating, isDragNone, let selection, let editor else { return }
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: selection).addClip()
-        let effectiveSelectedID = interactionEngine.creating ? nil : editor.selectedID
         AnnotationRenderer.drawVectorOverlay(
             document: editor.document,
             in: selection,
             zoom: 1.0,
-            selectedID: effectiveSelectedID,
+            selectedID: nil,
             hiddenID: textSession.activeAnnotationID,
             layers: layers,
             rawHighlighterFill: true
@@ -1381,12 +1384,11 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         }
         guard isAnnotating, isDragNone, let selection, let editor else { return }
         NSGraphicsContext.saveGraphicsState(); NSBezierPath(rect: selection).addClip()
-        let effectiveSelectedID = interactionEngine.creating ? nil : editor.selectedID
         AnnotationRenderer.drawVectorOverlay(
             document: editor.document,
             in: selection,
             zoom: 1.0,
-            selectedID: effectiveSelectedID,
+            selectedID: nil,
             hiddenID: textSession.activeAnnotationID,
             layers: [.foreground]
         )
@@ -1400,6 +1402,10 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
 
     override func mouseExited(with event: NSEvent) {
         if !isAnnotating && !isQuickTranslating { loupeHost?.isHidden = true }
+        if hoveredAnnotationHandleCursor != nil {
+            hoveredAnnotationHandleCursor = nil
+            window?.invalidateCursorRects(for: self)
+        }
     }
 
     override func mouseMoved(with event: NSEvent) { handleHover(event) }
@@ -1432,7 +1438,20 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
             if hoveredTranslationBlockID != nil { hoveredTranslationBlockID = nil; window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay() }
             guard canAdjustSelection, let selection else {
                 if hoveredHandle != nil || isInsideSelection { hoveredHandle = nil; isInsideSelection = false; window?.invalidateCursorRects(for: self) }
+                let handleCursor: NSCursor? = if let editor, !textSession.isActive, !editor.isLiveTextActive, !editor.isTranslationActive {
+                    editor.selectedAnnotation.flatMap { interactionEngine.cursorForSelectedHandle(at: local, for: $0) }
+                } else {
+                    nil
+                }
+                if handleCursor !== hoveredAnnotationHandleCursor {
+                    hoveredAnnotationHandleCursor = handleCursor
+                    window?.invalidateCursorRects(for: self)
+                }
                 return
+            }
+            if hoveredAnnotationHandleCursor != nil {
+                hoveredAnnotationHandleCursor = nil
+                window?.invalidateCursorRects(for: self)
             }
             let h = selectionHandlePoints(for: selection).first { hypot(local.x - $0.1.x, local.y - $0.1.y) <= 8.0 }?.0
             let inside = h == nil && selection.contains(local)

@@ -501,12 +501,12 @@ public enum AnnotationRenderer {
 
         case .rectangle:
             let r = appRect(annotation.bounds, canvasRect: canvasRect, zoom: zoom)
-            let cr = annotation.isRounded ? min(5.0 * zoom, min(r.width, r.height) * 0.18) : 0
+            let cr = min(5.0 * zoom, min(r.width, r.height) * 0.18)
             let path = cr > 0.5
                 ? continuousRoundedRectPath(r, radius: cr)
                 : CGPath(rect: r, transform: nil)
             if annotation.isFilled {
-                drawCrispFilledAnnotation(path, color: annotation.color, cg: cg, zoom: zoom, lineJoin: annotation.isRounded ? .round : .miter)
+                drawCrispFilledAnnotation(path, color: annotation.color, cg: cg, zoom: zoom, lineJoin: .round)
                 if relativeLuminance(of: annotation.color) > 0.85 {
                     let borderInset = max(0.5, 0.5 * zoom)
                     let innerRect = r.insetBy(dx: borderInset, dy: borderInset)
@@ -527,8 +527,8 @@ public enum AnnotationRenderer {
                     color: annotation.color,
                     cg: cg,
                     zoom: zoom,
-                    lineCap: annotation.isRounded ? .round : .square,
-                    lineJoin: annotation.isRounded ? .round : .miter,
+                    lineCap: .round,
+                    lineJoin: .round,
                     useElevationShadow: true
                 )
             }
