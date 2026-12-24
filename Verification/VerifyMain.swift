@@ -18,18 +18,6 @@ struct AirCapVerifyApp: App {
             } else if arguments.contains("--translation-stage50-probe") {
                 Task { await runStage50VisualProbe() }
                 return true
-            } else if arguments.contains("--translation-stage35-calibration") {
-                Task { await runStage35SentinelCalibration() }
-                return true
-            } else if arguments.contains("--translation-stage3-probe") {
-                Task { await runStage3TranslationProbe() }
-                return true
-            } else if arguments.contains("--translation-stage2-probe") {
-                Task { await runStage2TranslationProbe() }
-                return true
-            } else if arguments.contains("--translation-stage0-probe") {
-                Task { await runStage0TranslationProbe() }
-                return true
             } else if arguments.contains("--phaseb-self-test") {
                 Task { await CaptureStore.shared.runPhaseBSelfTest() }
                 return true
@@ -44,9 +32,6 @@ struct AirCapVerifyApp: App {
                 return true
             } else if arguments.contains("--intelligence-self-test") {
                 Task { await CaptureStore.shared.runIntelligenceSelfTest() }
-                return true
-            } else if arguments.contains("--scrolling-production-baseline") {
-                Task { await CaptureStore.shared.runScrollingProductionBaseline() }
                 return true
             } else if arguments.contains("--scrolling-benchmark") {
                 Task { await CaptureStore.shared.runScrollingBenchmarkSelfTest() }
