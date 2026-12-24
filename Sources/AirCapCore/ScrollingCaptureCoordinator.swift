@@ -150,7 +150,7 @@ final class ScrollingHUDModel: ObservableObject {
     }
 }
 
-private struct ScrollingCaptureHUDView: View {
+internal struct ScrollingCaptureHUDView: View {
     @ObservedObject var model: ScrollingHUDModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let onCancel: () -> Void
@@ -159,157 +159,174 @@ private struct ScrollingCaptureHUDView: View {
     let onFinish: () -> Void
 
     var body: some View {
-        GlassEffectContainer(spacing: 10) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.up.and.down.text.horizontal")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                    Text("长截图")
-                        .font(.system(size: 13, weight: .semibold))
-                    Spacer(minLength: 6)
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(model.statusBadgeColor)
-                            .frame(width: 6, height: 6)
-                        Text(model.statusBadgeText)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(model.statusBadgeColor)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(model.statusBadgeColor.opacity(0.14), in: Capsule())
-                }
-
-                Text("\(String(model.pixelWidth)) × \(String(model.totalHeight)) px")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-
-                if model.isWarning {
-                    Text(model.statusHint)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.orange)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            Color.orange.opacity(0.14),
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        )
-                } else if !model.hasExtendedContent {
-                    Text(model.statusHint)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .transition(.opacity)
-                }
-
-                Group {
-                    if let thumbnail = model.thumbnail {
-                        let baseImage = Image(nsImage: thumbnail)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: 190)
-                            .frame(maxHeight: 320, alignment: model.previewIsCroppedBottom ? .top : .bottom)
-                        Group {
-                            if model.previewIsCroppedTop {
-                                baseImage.mask(
-                                    LinearGradient(
-                                        stops: [
-                                            .init(color: .clear, location: 0.0),
-                                            .init(color: .black, location: 0.14),
-                                            .init(color: .black, location: 1.0)
-                                        ],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                )
-                            } else if model.previewIsCroppedBottom {
-                                baseImage.mask(
-                                    LinearGradient(
-                                        stops: [
-                                            .init(color: .black, location: 0.0),
-                                            .init(color: .black, location: 0.86),
-                                            .init(color: .clear, location: 1.0)
-                                        ],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                )
-                            } else {
-                                baseImage
+        GlassEffectContainer(spacing: 8) {
+            VStack(alignment: .center, spacing: 8) {
+                previewContent
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                    )
+                    .overlay(alignment: .top) {
+                        if model.isWarning {
+                            HStack(spacing: 4) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(model.statusBadgeText)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .lineLimit(1)
                             }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(Color.orange.opacity(0.92), in: Capsule())
+                            .shadow(color: .black.opacity(0.18), radius: 3, y: 1)
+                            .padding(.top, 6)
+                            .help(model.statusHint)
+                            .transition(.opacity)
                         }
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(statusDotColor)
+                                .frame(width: 6, height: 6)
+                            Text(model.totalHeight > 0 ? "\(model.totalHeight) px" : model.statusBadgeText)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.66), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5))
+                        .padding(6)
+                        .help(model.totalHeight > 0
+                            ? "\(model.pixelWidth) × \(model.totalHeight) px · \(model.statusBadgeText)"
+                            : model.statusHint)
+                    }
+                    .padding(6)
+                    .frame(width: 168)
+                    .glassEffect(.regular, in: .rect(cornerRadius: 15))
+                    .animation(reduceMotion ? .easeInOut(duration: 0.16) : .easeOut(duration: 0.18), value: model.isWarning)
+
+                HStack(spacing: 8) {
+                    FloatingToolbar(spacing: 4, horizontalPadding: 10, verticalPadding: 4, shape: .capsule) {
+                        FloatingToolbarButton(
+                            symbol: "xmark",
+                            help: "取消 (Esc)",
+                            isDisabled: model.phase == .finalizing,
+                            width: 28,
+                            height: 28,
+                            iconSize: 12.5,
+                            action: onCancel
                         )
-                        .frame(maxWidth: .infinity, alignment: .center)
+                        FloatingToolbarDivider(height: 16, horizontalPadding: 2)
+                        FloatingToolbarButton(
+                            symbol: "slider.horizontal.3",
+                            help: "在编辑器中标注",
+                            isDisabled: !model.canComplete,
+                            width: 28,
+                            height: 28,
+                            iconSize: 12.5,
+                            action: onEdit
+                        )
+                        FloatingToolbarButton(
+                            symbol: "square.and.arrow.down",
+                            help: "保存图片",
+                            isDisabled: !model.canComplete,
+                            width: 28,
+                            height: 28,
+                            iconSize: 13,
+                            action: onSave
+                        )
+                    }
+                    if model.canComplete {
+                        FloatingToolbarButton(
+                            symbol: "checkmark",
+                            help: "复制完成",
+                            isProminent: true,
+                            useGlassBackground: true,
+                            width: 36,
+                            height: 36,
+                            iconSize: 13.5,
+                            iconWeight: .bold,
+                            action: onFinish
+                        )
                     } else {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.primary.opacity(0.05))
-                            .frame(width: 190, height: 120)
-                            .overlay {
-                                ProgressView()
-                                    .controlSize(.small)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .center)
+                        FloatingToolbarButton(
+                            symbol: "checkmark",
+                            help: "复制完成",
+                            isDisabled: true,
+                            width: 36,
+                            height: 36,
+                            iconSize: 13.5,
+                            iconWeight: .bold,
+                            action: onFinish
+                        )
+                        .glassEffect(.regular, in: .capsule)
                     }
                 }
-
-                HStack(spacing: 5) {
-                    FloatingToolbarButton(
-                        symbol: "xmark",
-                        help: "取消 (Esc)",
-                        isDisabled: model.phase == .finalizing,
-                        width: 28,
-                        height: 28,
-                        iconSize: 12.5,
-                        action: onCancel
-                    )
-                    Spacer(minLength: 6)
-                    FloatingToolbarButton(
-                        symbol: "slider.horizontal.3",
-                        help: "在编辑器中标注",
-                        isDisabled: !model.canComplete,
-                        width: 28,
-                        height: 28,
-                        iconSize: 12.5,
-                        action: onEdit
-                    )
-                    FloatingToolbarButton(
-                        symbol: "square.and.arrow.down",
-                        help: "保存图片",
-                        isDisabled: !model.canComplete,
-                        width: 28,
-                        height: 28,
-                        iconSize: 13,
-                        action: onSave
-                    )
-                    FloatingToolbarButton(
-                        symbol: "checkmark",
-                        help: "复制完成",
-                        isProminent: model.canComplete,
-                        useGlassBackground: false,
-                        isDisabled: !model.canComplete,
-                        width: 34,
-                        height: 28,
-                        iconSize: 13.5,
-                        iconWeight: .bold,
-                        action: onFinish
-                    )
-                }
-        }
-        .padding(12)
-        .frame(width: 214)
-        .animation(reduceMotion ? .easeInOut(duration: 0.2) : .easeOut(duration: 0.22), value: model.hasExtendedContent)
-        .glassEffect(.regular, in: .rect(cornerRadius: 16))
+            }
         }
         .padding(8)
+    }
+
+    private var statusDotColor: Color {
+        switch model.phase {
+        case .idle, .preparing, .lowTexture: .white.opacity(0.78)
+        case .capturing: Color(red: 0.24, green: 0.86, blue: 0.44)
+        case .inCapturedRange: .cyan
+        case .recovering: .mint
+        case .pausedTooFast, .pausedRollback, .heightLimitReached: .orange
+        case .finalizing: .cyan
+        }
+    }
+
+    @ViewBuilder
+    private var previewContent: some View {
+        if let thumbnail = model.thumbnail {
+            let baseImage = Image(nsImage: thumbnail)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 156)
+                .frame(maxHeight: 320, alignment: model.previewIsCroppedBottom ? .top : .bottom)
+            if model.previewIsCroppedTop {
+                baseImage.mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .black, location: 0.14),
+                            .init(color: .black, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            } else if model.previewIsCroppedBottom {
+                baseImage.mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0.0),
+                            .init(color: .black, location: 0.86),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            } else {
+                baseImage
+            }
+        } else {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(0.06))
+                .frame(width: 156, height: 108)
+                .overlay {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+        }
     }
 }
 
@@ -431,7 +448,7 @@ public final class ScrollingCaptureCoordinator {
             )
             let screenVisible = (NSScreen.screens.first(where: { $0.frame.intersects(target.screenRect) }) ?? NSScreen.main)?.visibleFrame
                 ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-            let initialSize = NSSize(width: 230, height: 480)
+            let initialSize = NSSize(width: 184, height: 184)
             let initialFrame = Self.hudFrame(forSelection: target.screenRect, hudSize: initialSize, inVisibleFrame: screenVisible)
             let panel = ScrollingFloatingHUDPanel(contentRect: initialFrame, rootView: hudView)
             hudPanel = panel
@@ -620,13 +637,12 @@ public final class ScrollingCaptureCoordinator {
     private func applyUIUpdate(progress: ScrollingStitchProgress, thumbnail: CGImage?, isCroppedTop: Bool, isCroppedBottom: Bool) {
         guard hudModel?.phase != .finalizing else { return }
         let prevPhase = hudModel?.phase
-        let prevExtended = hudModel?.hasExtendedContent ?? false
         hudModel?.applyProgress(progress, thumbnailImage: thumbnail, isCroppedTop: isCroppedTop, isCroppedBottom: isCroppedBottom)
         borderPanel?.borderView.isWarning = hudModel?.isWarning ?? false
         if prevPhase != .heightLimitReached, hudModel?.phase == .heightLimitReached {
             HapticFeedback.levelChange()
         }
-        if thumbnail != nil || hudModel?.phase != prevPhase || hudModel?.hasExtendedContent != prevExtended {
+        if thumbnail != nil {
             repositionHUDIfNeeded()
         }
     }
