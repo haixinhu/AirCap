@@ -4,6 +4,7 @@ import CoreFoundationKit
 import Darwin
 import Foundation
 import ImageIO
+import ImageProcessingKit
 import UniformTypeIdentifiers
 
 public enum ImageExportFormat: String, Sendable, Equatable, CaseIterable, Identifiable {
@@ -172,9 +173,80 @@ public enum ImageOutputService {
             scale: scale,
             requestedFormat: .png
         )
-        let png = try pngData(image: image, scale: scale)
-        let tiff: Data? = route.includeTIFFInPasteboard ? try tiffData(image: image, scale: scale) : nil
-        return PasteboardEncodedPayload(pngData: png, tiffData: tiff)
+        if route.includeTIFFInPasteboard {
+            async let png = encodedPNG(image: image, scale: scale)
+            async let tiff = encodedTIFF(image: image, scale: scale)
+            return PasteboardEncodedPayload(pngData: try await png, tiffData: try await tiff)
+        }
+        let png = try await encodedPNG(image: image, scale: scale)
+        return PasteboardEncodedPayload(pngData: png, tiffData: nil)
+    }
+
+    @concurrent
+    private static func encodedTIFF(image: CGImage, scale: Double) async throws -> Data {
+        try tiffData(image: image, scale: scale)
+    }
+
+    private static func fastEncodedPNG(image: CGImage, scale: Double) -> Data? {
+        let width = image.width
+        let height = image.height
+        let (pixelCount, overflow) = width.multipliedReportingOverflow(by: height)
+        guard !overflow, pixelCount >= 65_536,
+              image.bitsPerComponent == 8,
+              image.bitsPerPixel == 32,
+              image.alphaInfo == .premultipliedLast,
+              image.bitmapInfo.intersection(.byteOrderMask).isEmpty,
+              let cs = image.colorSpace,
+              cs.model == .rgb else {
+            return nil
+        }
+        let iccData: Data?
+        if cs.name == CGColorSpace.sRGB {
+            iccData = nil
+        } else {
+            guard let rawICC = cs.copyICCData() as Data?, !rawICC.isEmpty else {
+                return nil
+            }
+            iccData = rawICC
+        }
+        let rowBytes = width &* 4
+        let bpr = image.bytesPerRow
+        guard bpr >= rowBytes,
+              let providerData = image.dataProvider?.data,
+              let basePtr = CFDataGetBytePtr(providerData) else {
+            return nil
+        }
+        let (span, ov1) = (height - 1).multipliedReportingOverflow(by: bpr)
+        let (minLen, ov2) = span.addingReportingOverflow(rowBytes)
+        guard !ov1, !ov2, CFDataGetLength(providerData) >= minLen else {
+            return nil
+        }
+        return try? StreamingPNGEncoder.encodePNGData(
+            width: width,
+            height: height,
+            scale: scale,
+            bandHeight: 256,
+            iccProfileData: iccData
+        ) { bandH, consumer in
+            var scratch = bpr > rowBytes ? [UInt8](repeating: 0, count: bandH * rowBytes) : []
+            var y = 0
+            while y < height {
+                let rows = min(bandH, height - y)
+                if bpr == rowBytes {
+                    let buf = UnsafeBufferPointer(start: basePtr.advanced(by: y &* rowBytes), count: rows &* rowBytes)
+                    try consumer(y, rows, buf)
+                } else {
+                    try scratch.withUnsafeMutableBufferPointer { dstBuf in
+                        guard let dst = dstBuf.baseAddress else { return }
+                        for r in 0..<rows {
+                            memcpy(dst.advanced(by: r &* rowBytes), basePtr.advanced(by: (y &+ r) &* bpr), rowBytes)
+                        }
+                        try consumer(y, rows, UnsafeBufferPointer(start: dst, count: rows &* rowBytes))
+                    }
+                }
+                y += rows
+            }
+        }
     }
 
     public static func encodedData(
@@ -192,6 +264,9 @@ public enum ImageOutputService {
         let prepared = route.shouldDownscaleTo1x
             ? downscaleTo1xIfNeeded(image: image, scale: scale)
             : (image: image, scale: scale)
+        if route.effectiveFormat == .png, let fast = fastEncodedPNG(image: prepared.image, scale: prepared.scale) {
+            return (fast, .png)
+        }
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, route.effectiveFormat.utType.identifier as CFString, 1, nil) else {
             throw ImageOutputError.encodingFailed(format: route.effectiveFormat.rawValue.uppercased())

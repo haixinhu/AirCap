@@ -74,6 +74,7 @@ public enum StreamingPNGEncoder {
         height: Int,
         scale: Double,
         bandHeight: Int = 256,
+        iccProfileData: Data? = nil,
         streamBands: (Int, (Int, Int, UnsafeBufferPointer<UInt8>) throws -> Void) throws -> Void
     ) throws -> Int {
         guard width > 0, height > 0 else {
@@ -97,6 +98,7 @@ public enum StreamingPNGEncoder {
             height: height,
             scale: scale,
             bandHeight: bandHeight,
+            iccProfileData: iccProfileData,
             sink: sink,
             streamBands: streamBands
         )
@@ -109,6 +111,7 @@ public enum StreamingPNGEncoder {
         height: Int,
         scale: Double,
         bandHeight: Int = 256,
+        iccProfileData: Data? = nil,
         streamBands: (Int, (Int, Int, UnsafeBufferPointer<UInt8>) throws -> Void) throws -> Void
     ) throws -> Data {
         guard width > 0, height > 0 else {
@@ -120,6 +123,7 @@ public enum StreamingPNGEncoder {
             height: height,
             scale: scale,
             bandHeight: bandHeight,
+            iccProfileData: iccProfileData,
             sink: sink,
             streamBands: streamBands
         )
@@ -333,6 +337,7 @@ public enum StreamingPNGEncoder {
         height: Int,
         scale: Double,
         bandHeight: Int,
+        iccProfileData: Data?,
         sink: OutputSink,
         streamBands: (Int, (Int, Int, UnsafeBufferPointer<UInt8>) throws -> Void) throws -> Void
     ) throws {
@@ -385,9 +390,28 @@ public enum StreamingPNGEncoder {
         ihdr[12] = 0 // interlace none
         try ihdr.withUnsafeBytes { try writeChunk(type: [0x49, 0x48, 0x44, 0x52], payload: $0.baseAddress, length: 13) }
 
-        // sRGB perceptual intent
-        let srgb: [UInt8] = [0]
-        try srgb.withUnsafeBytes { try writeChunk(type: [0x73, 0x52, 0x47, 0x42], payload: $0.baseAddress, length: 1) }
+        if let icc = iccProfileData, !icc.isEmpty {
+            var compLen = zlib.compressBound(uLong(icc.count))
+            var compBuf = [UInt8](repeating: 0, count: Int(compLen))
+            let rc = icc.withUnsafeBytes { srcRaw -> Int32 in
+                guard let srcPtr = srcRaw.bindMemory(to: Bytef.self).baseAddress else { return Z_DATA_ERROR }
+                return compBuf.withUnsafeMutableBufferPointer { dstBuf in
+                    zlib.compress2(dstBuf.baseAddress, &compLen, srcPtr, uLong(icc.count), Z_DEFAULT_COMPRESSION)
+                }
+            }
+            if rc == Z_OK {
+                var iccp = [UInt8]([0x49, 0x43, 0x43, 0x00, 0x00]) // "ICC\0" + deflate method 0
+                iccp.append(contentsOf: compBuf.prefix(Int(compLen)))
+                try iccp.withUnsafeBytes { try writeChunk(type: [0x69, 0x43, 0x43, 0x50], payload: $0.baseAddress, length: iccp.count) }
+            } else {
+                let srgb: [UInt8] = [0]
+                try srgb.withUnsafeBytes { try writeChunk(type: [0x73, 0x52, 0x47, 0x42], payload: $0.baseAddress, length: 1) }
+            }
+        } else {
+            // sRGB perceptual intent
+            let srgb: [UInt8] = [0]
+            try srgb.withUnsafeBytes { try writeChunk(type: [0x73, 0x52, 0x47, 0x42], payload: $0.baseAddress, length: 1) }
+        }
 
         // pHYs (pixels per meter matching 72 * scale DPI)
         let ppm = UInt32(clamping: Int64((72.0 * max(1.0, scale) / 0.0254).rounded()))
