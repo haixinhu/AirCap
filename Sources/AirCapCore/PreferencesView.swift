@@ -39,22 +39,52 @@ public struct AirCapSettingsView: View {
         self.preferences = preferences
     }
 
+    private var sidebarSelection: Binding<PreferencesTab?> {
+        Binding(
+            get: { currentTab },
+            set: { if let tab = $0 { currentTab = tab } }
+        )
+    }
+
+    private var appVersion: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0"
+    }
+
     public var body: some View {
-        TabView(selection: $currentTab) {
-            GeneralSettingsView(preferences: preferences)
-                .tabItem { Label(PreferencesTab.general.title, systemImage: PreferencesTab.general.symbolName) }
-                .tag(PreferencesTab.general)
-
-            HotKeysSettingsView(preferences: preferences)
-                .tabItem { Label(PreferencesTab.hotKeys.title, systemImage: PreferencesTab.hotKeys.symbolName) }
-                .tag(PreferencesTab.hotKeys)
-
-            CaptureExportSettingsView(preferences: preferences)
-                .tabItem { Label(PreferencesTab.captureAndExport.title, systemImage: PreferencesTab.captureAndExport.symbolName) }
-                .tag(PreferencesTab.captureAndExport)
+        NavigationSplitView(columnVisibility: .constant(.all)) {
+            List(PreferencesTab.allCases, selection: sidebarSelection) { tab in
+                Label(tab.title, systemImage: tab.symbolName)
+                    .tag(tab)
+            }
+            .listStyle(.sidebar)
+            .safeAreaInset(edge: .bottom, alignment: .leading) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("AirCap · 轻截")
+                        .fontWeight(.medium)
+                    Text("v\(appVersion)")
+                }
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+            .navigationSplitViewColumnWidth(min: 172, ideal: 176, max: 184)
+            .toolbar(removing: .sidebarToggle)
+        } detail: {
+            ScrollView(.vertical) {
+                switch currentTab {
+                case .general:
+                    GeneralSettingsView(preferences: preferences)
+                case .hotKeys:
+                    HotKeysSettingsView(preferences: preferences)
+                case .captureAndExport:
+                    CaptureExportSettingsView(preferences: preferences)
+                }
+            }
+            .navigationTitle(currentTab.title)
         }
-        .formStyle(.grouped)
-        .frame(minWidth: 450, idealWidth: 468, maxWidth: 500)
+        .navigationSplitViewStyle(.balanced)
+        .frame(width: 640, height: 460)
     }
 }
 
@@ -71,14 +101,16 @@ public struct GeneralSettingsView: View {
         Form {
             Section("外观与启动") {
                 Toggle("纯菜单栏模式（隐藏 Dock 图标）", isOn: $preferences.hideDockIcon)
-                Picker("Dock 图标", selection: $dockIconStyle) {
-                    ForEach(DockIconStyle.allCases) { style in
-                        Text(style.title).tag(style)
+                if !preferences.hideDockIcon {
+                    Picker("Dock 图标", selection: $dockIconStyle) {
+                        ForEach(DockIconStyle.allCases) { style in
+                            Text(style.title).tag(style)
+                        }
                     }
-                }
-                .pickerStyle(.menu)
-                .onChange(of: dockIconStyle) { _, newValue in
-                    DockIconManager.shared.apply(newValue)
+                    .pickerStyle(.menu)
+                    .onChange(of: dockIconStyle) { _, newValue in
+                        DockIconManager.shared.apply(newValue)
+                    }
                 }
                 Toggle("开机自动启动", isOn: $preferences.launchAtLogin)
                 if let err = preferences.launchAtLoginError {
@@ -89,30 +121,33 @@ public struct GeneralSettingsView: View {
             }
 
             Section("系统权限") {
-                HStack(spacing: 10) {
-                    Circle()
-                        .fill(hasScreenPermission ? Color.green : Color.orange)
-                        .frame(width: 8, height: 8)
-                    Text(hasScreenPermission ? "屏幕录制权限已开启" : "尚未开启屏幕录制权限")
-                        .font(.callout)
-                        .foregroundStyle(hasScreenPermission ? Color.primary : Color.orange)
-                    Spacer()
-                    if !hasScreenPermission {
-                        Button("查看引导…") {
-                            PermissionOnboardingWindowController.shared.show()
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        if !hasScreenPermission {
+                            Button("查看引导…") {
+                                PermissionOnboardingWindowController.shared.show()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        Button("打开系统设置…") {
+                            CaptureStore.shared.openScreenRecordingSettings()
                         }
                         .buttonStyle(.bordered)
                     }
-                    Button("打开系统设置…") {
-                        CaptureStore.shared.openScreenRecordingSettings()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: hasScreenPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(hasScreenPermission ? Color.green : Color.orange)
+                        Text(hasScreenPermission ? "屏幕录制权限已开启" : "尚未开启屏幕录制权限")
+                            .foregroundStyle(hasScreenPermission ? Color.primary : Color.orange)
                     }
-                    .buttonStyle(.bordered)
                 }
             }
         }
         .formStyle(.grouped)
         .scrollDisabled(true)
         .fixedSize(horizontal: false, vertical: true)
+        .animation(.snappy(duration: 0.2), value: preferences.hideDockIcon)
         .onAppear {
             hasScreenPermission = CaptureService.preflight()
         }
@@ -265,11 +300,12 @@ public struct CaptureExportSettingsView: View {
 
     public var body: some View {
         Form {
-            Section("截图识字") {
+            Section {
                 Toggle("截图识字成功后显示轻提示", isOn: $preferences.showQuickOCRToast)
+            } header: {
+                Text("截图识字")
+            } footer: {
                 Text("默认静默复制到剪贴板；识别失败或未识别到文字时仍会提示")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             Section("导出格式") {
@@ -281,21 +317,20 @@ public struct CaptureExportSettingsView: View {
                 .pickerStyle(.menu)
             }
 
-            Section("保存与命名") {
+            Section {
                 Toggle("保存时直接写入目录（跳过保存弹窗）", isOn: $preferences.autoSaveEnabled)
 
-                HStack {
-                    Text("默认目录")
-                    Spacer()
-                    Text((preferences.autoSaveDirectoryPath as NSString).abbreviatingWithTildeInPath)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Button("选择目录…") {
-                        chooseSaveDirectory()
+                LabeledContent("默认目录") {
+                    HStack(spacing: 8) {
+                        Text((preferences.autoSaveDirectoryPath as NSString).abbreviatingWithTildeInPath)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Button("选择目录…") {
+                            chooseSaveDirectory()
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
                 }
 
                 Picker("文件命名", selection: namingPresetBinding) {
@@ -307,20 +342,22 @@ public struct CaptureExportSettingsView: View {
 
                 if showCustomTemplate {
                     TextField("自定义模板", text: $preferences.filenameTemplate)
-                    Text("可用变量：{date} {time} {width} {height}")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
-
+            } header: {
+                Text("保存与命名")
+            } footer: {
                 let preview = ImageFilenameFormatter.format(
                     template: preferences.filenameTemplate,
                     width: 1920,
                     height: 1080,
                     format: preferences.exportFormat
                 )
-                Text("预览：\(preview)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    if showCustomTemplate {
+                        Text("可用变量：{date} {time} {width} {height}")
+                    }
+                    Text("预览：\(preview)")
+                }
             }
         }
         .formStyle(.grouped)

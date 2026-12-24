@@ -1413,4 +1413,52 @@ struct UIInvariantTests {
         #expect(size.width <= 520)
         #expect(size.height < 320)
     }
+
+    @Test @MainActor
+    func settingsSidebarMaintainsFixedSizeAcrossTabsAndHidesDockPickerInMenuBarMode() throws {
+        let suiteName = "com.aircap.tests.settingslayout.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = AppPreferences(defaults: defaults, manageSystemServices: false)
+
+        let standardDefaults = UserDefaults.standard
+        let tabKey = AirCapSettingsView.currentTabStorageKey
+        let previousTab = standardDefaults.object(forKey: tabKey)
+        defer {
+            if let previousTab {
+                standardDefaults.set(previousTab, forKey: tabKey)
+            } else {
+                standardDefaults.removeObject(forKey: tabKey)
+            }
+        }
+
+        // Fixed 640x460 frame across all 3 sidebar tabs (zero resize jump on switch).
+        var sizes: [PreferencesTab: CGSize] = [:]
+        for tab in PreferencesTab.allCases {
+            standardDefaults.set(tab.rawValue, forKey: tabKey)
+            let host = NSHostingView(rootView: AirCapSettingsView(preferences: prefs))
+            host.layoutSubtreeIfNeeded()
+            let fit = host.fittingSize
+            sizes[tab] = fit
+            #expect(abs(fit.width - 640) <= 1, "tab \(tab) width=\(fit.width)")
+            #expect(abs(fit.height - 460) <= 1, "tab \(tab) height=\(fit.height)")
+        }
+        #expect(sizes[.general] == sizes[.hotKeys])
+        #expect(sizes[.hotKeys] == sizes[.captureAndExport])
+
+        // Dock icon picker hides when pure menu-bar mode is enabled.
+        prefs.hideDockIcon = false
+        let visibleHost = NSHostingView(rootView: GeneralSettingsView(preferences: prefs))
+        visibleHost.layoutSubtreeIfNeeded()
+        let visibleHeight = visibleHost.fittingSize.height
+
+        prefs.hideDockIcon = true
+        let hiddenHost = NSHostingView(rootView: GeneralSettingsView(preferences: prefs))
+        hiddenHost.layoutSubtreeIfNeeded()
+        let hiddenHeight = hiddenHost.fittingSize.height
+
+        #expect(hiddenHeight < visibleHeight, "hidden=\(hiddenHeight) should be < visible=\(visibleHeight)")
+        #expect(visibleHeight < 320)
+        #expect(hiddenHeight < 320)
+    }
 }
