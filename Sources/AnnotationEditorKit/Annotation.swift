@@ -173,6 +173,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
     public var counterNumber: Int
     public var effectShape: EffectShape
     public var isFilled: Bool
+    public var isRounded: Bool
     public var textBackground: RGBAColor?
     public var controlPoint: CGPoint?
     public var extraStrokes: [[CGPoint]]
@@ -222,7 +223,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         color: RGBAColor = .red, lineWidth: Double = 4, text: String = "", textSize: Double = 24,
         points: [CGPoint] = [], dimOpacity: Double = 0.55, counterNumber: Int = 1,
         blurIntensity: Double = 1.0, magnification: Double = 2.0, effectShape: EffectShape? = nil,
-        isFilled: Bool = false, textBackground: RGBAColor? = nil,
+        isFilled: Bool = false, isRounded: Bool = true, textBackground: RGBAColor? = nil,
         controlPoint: CGPoint? = nil, extraStrokes: [[CGPoint]] = [],
         freehandStyle: FreehandStrokeStyle = .smooth,
         arrowStyle: ArrowStyle = .openChevron,
@@ -245,6 +246,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         self.magnification = magnification
         self.effectShape = effectShape ?? (kind == .magnifier ? .oval : .roundedRect)
         self.isFilled = isFilled
+        self.isRounded = isRounded
         self.textBackground = textBackground
         self.controlPoint = controlPoint
         self.extraStrokes = extraStrokes
@@ -377,6 +379,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
             magnification: magnification,
             effectShape: effectShape,
             isFilled: isFilled,
+            isRounded: isRounded,
             textBackground: textBackground,
             controlPoint: controlPoint,
             extraStrokes: extraStrokes,

@@ -501,17 +501,19 @@ public enum AnnotationRenderer {
 
         case .rectangle:
             let r = appRect(annotation.bounds, canvasRect: canvasRect, zoom: zoom)
-            let cr = min(max(6.0, annotation.lineWidth * 1.6) * zoom, min(r.width, r.height) * 0.22)
-            let path = CGPath(roundedRect: r, cornerWidth: cr, cornerHeight: cr, transform: nil)
+            let cr = annotation.isRounded ? min(5.0 * zoom, min(r.width, r.height) * 0.18) : 0
+            let path = cr > 0.5
+                ? continuousRoundedRectPath(r, radius: cr)
+                : CGPath(rect: r, transform: nil)
             if annotation.isFilled {
-                drawCrispFilledAnnotation(path, color: annotation.color, cg: cg, zoom: zoom, lineJoin: .round)
+                drawCrispFilledAnnotation(path, color: annotation.color, cg: cg, zoom: zoom, lineJoin: annotation.isRounded ? .round : .miter)
                 if relativeLuminance(of: annotation.color) > 0.85 {
                     let borderInset = max(0.5, 0.5 * zoom)
                     let innerRect = r.insetBy(dx: borderInset, dy: borderInset)
                     if innerRect.width > 4, innerRect.height > 4 {
                         let innerRadius = max(0, cr - borderInset)
                         cg.saveGState()
-                        cg.addPath(CGPath(roundedRect: innerRect, cornerWidth: innerRadius, cornerHeight: innerRadius, transform: nil))
+                        cg.addPath(innerRadius > 0.5 ? continuousRoundedRectPath(innerRect, radius: innerRadius) : CGPath(rect: innerRect, transform: nil))
                         cg.setStrokeColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.10))
                         cg.setLineWidth(max(0.75, 0.75 * zoom))
                         cg.strokePath()
@@ -519,7 +521,16 @@ public enum AnnotationRenderer {
                     }
                 }
             } else {
-                drawCrispStrokedAnnotation(path, lineWidth: annotation.lineWidth * zoom, color: annotation.color, cg: cg, zoom: zoom, lineCap: .round, lineJoin: .round)
+                drawCrispStrokedAnnotation(
+                    path,
+                    lineWidth: annotation.lineWidth * zoom,
+                    color: annotation.color,
+                    cg: cg,
+                    zoom: zoom,
+                    lineCap: annotation.isRounded ? .round : .square,
+                    lineJoin: annotation.isRounded ? .round : .miter,
+                    useElevationShadow: true
+                )
             }
 
         case .ellipse:
@@ -528,7 +539,16 @@ public enum AnnotationRenderer {
             if annotation.isFilled {
                 drawCrispFilledAnnotation(path, color: annotation.color, cg: cg, zoom: zoom, lineJoin: .round)
             } else {
-                drawCrispStrokedAnnotation(path, lineWidth: annotation.lineWidth * zoom, color: annotation.color, cg: cg, zoom: zoom, lineCap: .round, lineJoin: .round)
+                drawCrispStrokedAnnotation(
+                    path,
+                    lineWidth: annotation.lineWidth * zoom,
+                    color: annotation.color,
+                    cg: cg,
+                    zoom: zoom,
+                    lineCap: .round,
+                    lineJoin: .round,
+                    useElevationShadow: true
+                )
             }
 
         case .text:
@@ -926,7 +946,7 @@ public enum AnnotationRenderer {
             cg.fillPath()
             cg.restoreGState()
         } else {
-            withShadow(cg: cg, blur: max(4.0, 6.0 * zoom), offsetY: -max(1.5, 2.0 * zoom), opacity: 0.14) {
+            withElevationShadow(cg: cg, zoom: zoom) {
                 cg.addPath(path)
                 cg.setFillColor(cgColor(from: color))
                 cg.fillPath()
@@ -941,7 +961,8 @@ public enum AnnotationRenderer {
         cg: CGContext,
         zoom: Double,
         lineCap: CGLineCap = .round,
-        lineJoin: CGLineJoin = .round
+        lineJoin: CGLineJoin = .round,
+        useElevationShadow: Bool = false
     ) {
         let halo = contrastHaloStyle(for: color, zoom: zoom)
         if halo.strokeWidth > 0 {
@@ -961,6 +982,18 @@ public enum AnnotationRenderer {
             cg.setStrokeColor(cgColor(from: color))
             cg.strokePath()
             cg.restoreGState()
+        } else if useElevationShadow {
+            let strokeDraw = {
+                cg.addPath(path)
+                cg.setLineWidth(lineWidth)
+                cg.setLineCap(lineCap)
+                cg.setLineJoin(lineJoin)
+                cg.setStrokeColor(cgColor(from: color))
+                cg.strokePath()
+            }
+            // True 2-pass CleanShot X elevation shadow: soft ambient + crisp contact.
+            withShadow(cg: cg, blur: max(5.0, 7.0 * zoom), offsetY: -max(1.5, 2.5 * zoom), opacity: 0.11, strokeDraw)
+            withShadow(cg: cg, blur: max(1.5, 2.0 * zoom), offsetY: -max(0.5, 0.8 * zoom), opacity: 0.12, strokeDraw)
         } else {
             withShadow(cg: cg, blur: max(2.5, 3.5 * zoom), offsetY: -max(0.8, 1.2 * zoom), opacity: 0.09) {
                 cg.addPath(path)
@@ -971,6 +1004,52 @@ public enum AnnotationRenderer {
                 cg.strokePath()
             }
         }
+    }
+
+    /// True 2-pass CleanShot X elevation shadow for filled shapes (soft ambient + crisp contact).
+    private static func withElevationShadow(cg: CGContext, zoom: Double, _ draw: () -> Void) {
+        withShadow(cg: cg, blur: max(5.0, 7.0 * zoom), offsetY: -max(1.5, 2.5 * zoom), opacity: 0.11, draw)
+        withShadow(cg: cg, blur: max(1.5, 2.0 * zoom), offsetY: -max(0.5, 0.8 * zoom), opacity: 0.12, draw)
+    }
+
+    /// Builds a smooth continuous-curvature (squircle) rounded rectangle path.
+    private static func continuousRoundedRectPath(_ rect: CGRect, radius rawRadius: CGFloat) -> CGPath {
+        let maxR = min(rect.width, rect.height) * 0.5
+        let r = min(maxR, max(0, rawRadius))
+        guard r > 0.5 else { return CGPath(rect: rect, transform: nil) }
+        // Pull tangent slightly further along edges for smooth optical curvature continuity.
+        let p = min(maxR, r * 1.28)
+        let c1 = p * 0.42
+        let c2 = r * 0.44
+        let minX = rect.minX, maxX = rect.maxX, minY = rect.minY, maxY = rect.maxY
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: minX + p, y: minY))
+        path.addLine(to: CGPoint(x: maxX - p, y: minY))
+        path.addCurve(
+            to: CGPoint(x: maxX, y: minY + p),
+            control1: CGPoint(x: maxX - c1, y: minY),
+            control2: CGPoint(x: maxX, y: minY + c2)
+        )
+        path.addLine(to: CGPoint(x: maxX, y: maxY - p))
+        path.addCurve(
+            to: CGPoint(x: maxX - p, y: maxY),
+            control1: CGPoint(x: maxX, y: maxY - c1),
+            control2: CGPoint(x: maxX - c2, y: maxY)
+        )
+        path.addLine(to: CGPoint(x: minX + p, y: maxY))
+        path.addCurve(
+            to: CGPoint(x: minX, y: maxY - p),
+            control1: CGPoint(x: minX + c1, y: maxY),
+            control2: CGPoint(x: minX, y: maxY - c2)
+        )
+        path.addLine(to: CGPoint(x: minX, y: minY + p))
+        path.addCurve(
+            to: CGPoint(x: minX + p, y: minY),
+            control1: CGPoint(x: minX, y: minY + c1),
+            control2: CGPoint(x: minX + c2, y: minY)
+        )
+        path.closeSubpath()
+        return path
     }
 
     private static func blurPixelRectAndImage(

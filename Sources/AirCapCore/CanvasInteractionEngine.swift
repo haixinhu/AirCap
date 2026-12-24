@@ -190,6 +190,7 @@ final class CanvasInteractionEngine {
                 magnification: store.magnification,
                 effectShape: nil,
                 isFilled: kind.supportsFill ? store.shapeFillEnabled : false,
+                isRounded: kind == .rectangle ? store.shapeRoundedEnabled : true,
                 arrowStyle: .openChevron
             )
             store.document.annotations.append(ann)
@@ -496,46 +497,56 @@ final class CanvasInteractionEngine {
             }
             NSGraphicsContext.restoreGraphicsState()
         }
-        if creating { return }
+        if creating || activeResizeHandle != nil || draggingArrowHandle != nil || draggingID != nil { return }
         guard let sel = store.document.annotations.first(where: { $0.id == store.selectedID }) else { return }
         if sel.kind == .arrow {
             let s = docToView(sel.start)
             let e = docToView(sel.end)
             if hypot(e.x - s.x, e.y - s.y) >= 24 || sel.controlPoint != nil {
                 let mid = docToView(ArrowGeometry.curveMidpoint(start: sel.start, controlPoint: sel.controlPoint, end: sel.end))
-                let mp = NSBezierPath(ovalIn: NSRect(x: mid.x - 5, y: mid.y - 5, width: 10, height: 10))
+                let mp = NSBezierPath(ovalIn: NSRect(x: mid.x - 4.25, y: mid.y - 4.25, width: 8.5, height: 8.5))
                 NSColor(srgbRed: 0.976, green: 0.145, blue: 0.380, alpha: 1.0).setFill()
                 mp.fill()
                 NSColor.white.setStroke()
-                mp.lineWidth = 1.75
+                mp.lineWidth = 1.5
                 mp.stroke()
             }
-            NSColor.controlAccentColor.setFill()
             for pt in [s, e] {
-                let p = NSBezierPath(ovalIn: NSRect(x: pt.x - 5, y: pt.y - 5, width: 10, height: 10))
+                let p = NSBezierPath(ovalIn: NSRect(x: pt.x - 4.0, y: pt.y - 4.0, width: 8.0, height: 8.0))
+                NSColor.white.setFill()
                 p.fill()
-                NSColor.white.setStroke()
-                p.lineWidth = 1.75
+                NSColor.controlAccentColor.setStroke()
+                p.lineWidth = 1.5
                 p.stroke()
             }
             return
         }
+        // Draw subtle bounding wireframe for selected rectangle/ellipse so corner handles have a clear anchor.
+        if sel.kind == .rectangle || sel.kind == .ellipse {
+            let frameRect = docRectToView(sel.visualBounds)
+            let wireframe = NSBezierPath(rect: frameRect)
+            wireframe.lineWidth = 1.0
+            NSColor.controlAccentColor.withAlphaComponent(0.50).setStroke()
+            wireframe.stroke()
+        }
         for (handle, pt) in handleLocations(for: sel) {
             let isSquareScaleHandle = sel.kind == .text && handle == .southEast
+            let size: CGFloat = 7.5
+            let half = size * 0.5
             let p: NSBezierPath = isSquareScaleHandle
-                ? NSBezierPath(roundedRect: NSRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9), xRadius: 2, yRadius: 2)
-                : NSBezierPath(ovalIn: NSRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9))
+                ? NSBezierPath(roundedRect: NSRect(x: pt.x - half, y: pt.y - half, width: size, height: size), xRadius: 1.8, yRadius: 1.8)
+                : NSBezierPath(ovalIn: NSRect(x: pt.x - half, y: pt.y - half, width: size, height: size))
             NSGraphicsContext.saveGraphicsState()
             let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.22)
-            shadow.shadowBlurRadius = 2.5
-            shadow.shadowOffset = NSSize(width: 0, height: -1)
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.18)
+            shadow.shadowBlurRadius = 2.0
+            shadow.shadowOffset = NSSize(width: 0, height: -0.75)
             shadow.set()
-            NSColor.controlAccentColor.setFill()
+            NSColor.white.setFill()
             p.fill()
             NSGraphicsContext.restoreGraphicsState()
-            NSColor.white.setStroke()
-            p.lineWidth = 1.75
+            NSColor.controlAccentColor.setStroke()
+            p.lineWidth = 1.5
             p.stroke()
         }
     }
@@ -567,7 +578,7 @@ final class CanvasInteractionEngine {
                 .southEast: .init(x: r.maxX, y: r.minY)
             ]
         }
-        if (annotation.kind == .rectangle || annotation.kind == .ellipse), (r.width < 44 || r.height < 44) {
+        if annotation.kind == .ellipse || (annotation.kind == .rectangle && (r.width < 44 || r.height < 44)) {
             return [
                 .northWest: .init(x: r.minX, y: r.maxY),
                 .northEast: .init(x: r.maxX, y: r.maxY),
@@ -594,7 +605,32 @@ final class CanvasInteractionEngine {
     }
 
     private func resizeHandle(at pt: NSPoint, for ann: Annotation) -> ResizeHandle? {
-        handleLocations(for: ann).first { hypot($0.value.x - pt.x, $0.value.y - pt.y) <= 12 }?.key
+        if let dot = handleLocations(for: ann).first(where: { hypot($0.value.x - pt.x, $0.value.y - pt.y) <= 12 })?.key {
+            return dot
+        }
+        // Ellipses (and small rectangles) show only 4 corner dots visually but keep full 8-direction edge dragging.
+        if ann.kind == .ellipse || ann.kind == .rectangle {
+            let r = docRectToView(ann.visualBounds)
+            let edgeTol: CGFloat = 6.0
+            let cornerPad: CGFloat = 12.0
+            if r.width >= cornerPad * 2 {
+                if abs(pt.y - r.maxY) <= edgeTol && pt.x >= r.minX + cornerPad && pt.x <= r.maxX - cornerPad {
+                    return .north
+                }
+                if abs(pt.y - r.minY) <= edgeTol && pt.x >= r.minX + cornerPad && pt.x <= r.maxX - cornerPad {
+                    return .south
+                }
+            }
+            if r.height >= cornerPad * 2 {
+                if abs(pt.x - r.minX) <= edgeTol && pt.y >= r.minY + cornerPad && pt.y <= r.maxY - cornerPad {
+                    return .west
+                }
+                if abs(pt.x - r.maxX) <= edgeTol && pt.y >= r.minY + cornerPad && pt.y <= r.maxY - cornerPad {
+                    return .east
+                }
+            }
+        }
+        return nil
     }
 
     private func normalizedRect(from start: CGPoint, to end: CGPoint, square: Bool) -> CGRect {

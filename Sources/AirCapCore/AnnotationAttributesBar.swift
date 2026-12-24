@@ -46,9 +46,9 @@ struct AnnotationAttributesBar: View {
     ]
     private static let textSizePresets: [Double] = [12, 14, 16, 20, 24, 32, 40, 48]
     private static let strokeSizes: [LiquidGlassOptionPreset] = [
-        .init(value: 2.5, style: .dot(6), help: "细线"),
-        .init(value: 5.5, style: .dot(10), help: "中线"),
-        .init(value: 9.0, style: .dot(15), help: "粗线")
+        .init(value: 2.0, style: .dot(6), help: "细线"),
+        .init(value: 3.5, style: .dot(10), help: "中线"),
+        .init(value: 6.0, style: .dot(15), help: "粗线")
     ]
     private static let highlighterSizes: [LiquidGlassOptionPreset] = [
         .init(value: 14.0, style: .dot(8), help: "窄高亮 (14pt)"),
@@ -194,7 +194,7 @@ struct AnnotationAttributesBar: View {
 
             case .shape:
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-                LiquidGlassOptionStrip(selection: $store.lineWidth, presets: Self.strokeSizes, tolerance: 1.3) {
+                LiquidGlassOptionStrip(selection: $store.lineWidth, presets: Self.strokeSizes, tolerance: 0.7) {
                     store.applyLiveLineWidth(isEditing: false)
                 }
                 if store.isFillableShapeContext {
@@ -209,6 +209,19 @@ struct AnnotationAttributesBar: View {
                     ) {
                         store.shapeFillEnabled.toggle()
                         store.applyLiveShapeFill()
+                    }
+                }
+                if store.isRectangleCornerContext {
+                    FloatingToolbarButton(
+                        symbol: store.shapeRoundedEnabled ? "app" : "square",
+                        help: store.shapeRoundedEnabled ? "圆角矩形（点击切换直角）" : "直角矩形（点击切换圆角）",
+                        isSelected: store.shapeRoundedEnabled,
+                        width: 28,
+                        height: 26,
+                        iconSize: 12.5
+                    ) {
+                        store.shapeRoundedEnabled.toggle()
+                        store.applyLiveShapeRounded()
                     }
                 }
             }
