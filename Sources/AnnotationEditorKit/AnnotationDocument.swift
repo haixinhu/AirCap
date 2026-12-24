@@ -1,3 +1,4 @@
+import Accelerate
 import CoreFoundationKit
 import CoreGraphics
 import CoreImage
@@ -185,6 +186,66 @@ public struct AnnotationDocument: Sendable {
         let newW = srcH
         let newH = srcW
         let cs = AnnotationRenderer.resolvedOutputColorSpace(for: source)
+
+        if source.bitsPerComponent == 8,
+           source.bitsPerPixel == 32,
+           source.colorSpace?.model == .rgb,
+           let srcData = source.dataProvider?.data,
+           let srcBase = CFDataGetBytePtr(srcData) {
+            let srcBPR = source.bytesPerRow
+            let needed = (srcH - 1) * srcBPR + srcW * 4
+            if srcBPR >= srcW * 4, CFDataGetLength(srcData) >= needed {
+                let dstBPR = newW * 4
+                let dstBytes = dstBPR * newH
+                let dstPtr = UnsafeMutableRawPointer.allocate(byteCount: dstBytes, alignment: 64)
+                var srcBuf = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: srcBase),
+                    height: vImagePixelCount(srcH),
+                    width: vImagePixelCount(srcW),
+                    rowBytes: srcBPR
+                )
+                var dstBuf = vImage_Buffer(
+                    data: dstPtr,
+                    height: vImagePixelCount(newH),
+                    width: vImagePixelCount(newW),
+                    rowBytes: dstBPR
+                )
+                var bg: [UInt8] = [0, 0, 0, 0]
+                let err = vImageRotate90_ARGB8888(
+                    &srcBuf,
+                    &dstBuf,
+                    UInt8(kRotate90DegreesClockwise),
+                    &bg,
+                    vImage_Flags(kvImageNoFlags)
+                )
+                if err == kvImageNoError,
+                   let provider = CGDataProvider(
+                       dataInfo: nil,
+                       data: dstPtr,
+                       size: dstBytes,
+                       releaseData: { _, ptr, _ in ptr.deallocate() }
+                   ),
+                   let rotated = CGImage(
+                       width: newW,
+                       height: newH,
+                       bitsPerComponent: 8,
+                       bitsPerPixel: 32,
+                       bytesPerRow: dstBPR,
+                       space: cs,
+                       bitmapInfo: source.bitmapInfo,
+                       provider: provider,
+                       decode: nil,
+                       shouldInterpolate: true,
+                       intent: source.renderingIntent
+                   ) {
+                    return rotated
+                }
+                if err != kvImageNoError {
+                    dstPtr.deallocate()
+                }
+            }
+        }
+
         guard let cg = CGContext(
             data: nil,
             width: newW,
