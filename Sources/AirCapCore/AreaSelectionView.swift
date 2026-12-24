@@ -438,19 +438,18 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         let local = convert(event.locationInWindow, from: nil)
         if isAnnotating {
             if let editor, let selection, editor.isTranslationActive, !editor.translationStore.showingOriginal, !editor.translationStore.blocks.isEmpty {
-                let hit = TranslationOverlayRenderer.hitTestRendered(at: local, blocks: editor.translationStore.blocks, in: selection)
-                if hit?.block.id != hoveredTranslationBlockID { hoveredTranslationBlockID = hit?.block.id; window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay() }
-                if let hit, let window {
-                    let blockScreenRect = window.convertToScreen(convert(hit.cardRect, to: nil))
-                    translationInspector.update(
-                        block: hit.block,
-                        anchorScreenRect: blockScreenRect,
-                        avoidScreenRect: blockScreenRect,
-                        pointerScreenPoint: NSEvent.mouseLocation,
-                        level: CapturePanel.inspectorLevel
-                    )
-                } else {
-                    translationInspector.hide()
+                let res = TranslationHoverHelper.updateHover(
+                    at: local,
+                    blocks: editor.translationStore.blocks,
+                    imageRect: selection,
+                    in: self,
+                    inspector: translationInspector,
+                    level: CapturePanel.inspectorLevel,
+                    currentHoveredID: hoveredTranslationBlockID
+                )
+                if res.changed {
+                    hoveredTranslationBlockID = res.hoveredID
+                    invalidateAnnotationOverlay()
                 }
                 return
             }
@@ -911,20 +910,11 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
             }
         }
         if event.keyCode == 51 || event.keyCode == 117 { editor.deleteSelected(); invalidateAnnotationOverlay(); return true }
-        if editor.selectedID != nil {
-            let step = event.modifierFlags.contains(.shift) ? 10.0 : 1.0
-            let delta: (Double, Double)? = switch event.keyCode {
-            case 123: (-step, 0)
-            case 124: (step, 0)
-            case 125: (0, step)
-            case 126: (0, -step)
-            default: nil
-            }
-            if let delta {
-                editor.nudgeSelectedAnnotation(dx: delta.0, dy: delta.1)
-                invalidateAnnotationOverlay()
-                return true
-            }
+        if editor.selectedID != nil,
+           let delta = CanvasNudgeKeyHelper.nudgeDelta(for: event.keyCode, shift: event.modifierFlags.contains(.shift)) {
+            editor.nudgeSelectedAnnotation(dx: delta.0, dy: delta.1)
+            invalidateAnnotationOverlay()
+            return true
         }
         if canAdjustSelection, let selection {
             let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
@@ -959,11 +949,7 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         guard let selection, let editor, let capturedResult else { return }
         if editor.isLiveTextActive { return }
         let local = convert(event.locationInWindow, from: nil)
-        if editor.isTranslationActive {
-            if !editor.translationStore.showingOriginal, !editor.translationStore.blocks.isEmpty,
-               let hit = TranslationOverlayRenderer.hitTest(at: local, blocks: editor.translationStore.blocks, in: selection) {
-                editor.translationStore.copyBlock(hit)
-            }
+        if TranslationHoverHelper.handleClickCopy(at: local, store: editor, imageRect: selection) {
             return
         }
         if canAdjustSelection {

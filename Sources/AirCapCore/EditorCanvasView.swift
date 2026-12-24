@@ -410,23 +410,18 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     public override func mouseMoved(with event: NSEvent) {
         guard let store else { return }
         if store.isTranslationActive && !store.translationStore.showingOriginal && !store.translationStore.blocks.isEmpty {
-            let hit = TranslationOverlayRenderer.hitTestRendered(at: convert(event.locationInWindow, from: nil), blocks: store.translationStore.blocks, in: baseImageViewRect())
-            if hit?.block.id != hoveredTranslationBlockID {
-                hoveredTranslationBlockID = hit?.block.id
-                window?.invalidateCursorRects(for: self)
+            let res = TranslationHoverHelper.updateHover(
+                at: convert(event.locationInWindow, from: nil),
+                blocks: store.translationStore.blocks,
+                imageRect: baseImageViewRect(),
+                in: self,
+                inspector: translationInspector,
+                level: .floating,
+                currentHoveredID: hoveredTranslationBlockID
+            )
+            if res.changed {
+                hoveredTranslationBlockID = res.hoveredID
                 invalidateInteractiveOverlay()
-            }
-            if let hit, let window {
-                let blockScreenRect = window.convertToScreen(convert(hit.cardRect, to: nil))
-                translationInspector.update(
-                    block: hit.block,
-                    anchorScreenRect: blockScreenRect,
-                    avoidScreenRect: blockScreenRect,
-                    pointerScreenPoint: NSEvent.mouseLocation,
-                    level: .floating
-                )
-            } else {
-                translationInspector.hide()
             }
             return
         }
@@ -475,11 +470,11 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
 
     public override func mouseDown(with event: NSEvent) {
         if store.isLiveTextActive { return }
-        if store.isTranslationActive {
-            if !store.translationStore.showingOriginal, !store.translationStore.blocks.isEmpty,
-               let hit = TranslationOverlayRenderer.hitTest(at: convert(event.locationInWindow, from: nil), blocks: store.translationStore.blocks, in: baseImageViewRect()) {
-                store.translationStore.copyBlock(hit)
-            }
+        if TranslationHoverHelper.handleClickCopy(
+            at: convert(event.locationInWindow, from: nil),
+            store: store,
+            imageRect: baseImageViewRect()
+        ) {
             return
         }
         if textSession.isActive { textSession.commit() }
@@ -677,16 +672,11 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "d" {
             _ = store.duplicateSelectedAnnotation(); invalidateCanvas(); return
         }
-        if store.selectedID != nil {
-            let step = event.modifierFlags.contains(.shift) ? 10.0 : 1.0
-            let delta: (Double, Double)? = switch event.keyCode {
-            case 123: (-step, 0)
-            case 124: (step, 0)
-            case 125: (0, step)
-            case 126: (0, -step)
-            default: nil
-            }
-            if let delta { store.nudgeSelectedAnnotation(dx: delta.0, dy: delta.1); invalidateCanvas(); return }
+        if store.selectedID != nil,
+           let delta = CanvasNudgeKeyHelper.nudgeDelta(for: event.keyCode, shift: event.modifierFlags.contains(.shift)) {
+            store.nudgeSelectedAnnotation(dx: delta.0, dy: delta.1)
+            invalidateCanvas()
+            return
         }
         if let sel = store.document.annotations.first(where: { $0.id == store.selectedID }), sel.kind == .spotlight, let ch = event.charactersIgnoringModifiers, ch.count == 1, let key = Int(ch) {
             store.applySpotlightOpacity(key); return
