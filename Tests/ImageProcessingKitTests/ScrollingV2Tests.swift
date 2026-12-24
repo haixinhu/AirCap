@@ -372,4 +372,121 @@ struct ScrollingV2Tests {
         #expect(tooFast == 0)
         #expect(abs(out.height - (offsets.last! + viewportH)) <= 2)
     }
+
+    @Test("Parallel StreamingPNGEncoder roundtrips small, odd-width opaque, and translucent multi-band PNGs exactly")
+    func streamingPNGEncoderParallelRoundtripExactPixels() throws {
+        struct CaseSpec {
+            let name: String
+            let width: Int
+            let height: Int
+            let bandHeight: Int
+            let translucent: Bool
+        }
+        let specs: [CaseSpec] = [
+            CaseSpec(name: "small-1band", width: 64, height: 40, bandHeight: 64, translucent: false),
+            CaseSpec(name: "odd-width-11bands-opaque", width: 103, height: 700, bandHeight: 64, translucent: false),
+            CaseSpec(name: "translucent-multiband", width: 128, height: 600, bandHeight: 64, translucent: true)
+        ]
+        let alphas: [UInt8] = [0, 1, 85, 170, 255]
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aircap-png-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        for spec in specs {
+            var premul = [UInt8](repeating: 0, count: spec.width * spec.height * 4)
+            var expectedStraight = [UInt8](repeating: 0, count: spec.width * spec.height * 4)
+            for y in 0..<spec.height {
+                for x in 0..<spec.width {
+                    let i = (y * spec.width + x) * 4
+                    let a: UInt8 = spec.translucent ? alphas[(x + y * 3) % alphas.count] : 255
+                    let sr = UInt8((x * 13 + y * 7) & 0xFF)
+                    let sg = UInt8((x * 5 + y * 17) & 0xFF)
+                    let sb = UInt8((x * 19 + y * 3) & 0xFF)
+                    let pr = UInt8((Int(sr) * Int(a) + 127) / 255)
+                    let pg = UInt8((Int(sg) * Int(a) + 127) / 255)
+                    let pb = UInt8((Int(sb) * Int(a) + 127) / 255)
+                    premul[i] = pr
+                    premul[i + 1] = pg
+                    premul[i + 2] = pb
+                    premul[i + 3] = a
+
+                    if a == 255 {
+                        expectedStraight[i] = pr
+                        expectedStraight[i + 1] = pg
+                        expectedStraight[i + 2] = pb
+                    } else if a == 0 {
+                        expectedStraight[i] = 0
+                        expectedStraight[i + 1] = 0
+                        expectedStraight[i + 2] = 0
+                    } else {
+                        let ai = Int(a)
+                        let half = ai >> 1
+                        expectedStraight[i] = UInt8(min(255, (Int(pr) * 255 + half) / ai))
+                        expectedStraight[i + 1] = UInt8(min(255, (Int(pg) * 255 + half) / ai))
+                        expectedStraight[i + 2] = UInt8(min(255, (Int(pb) * 255 + half) / ai))
+                    }
+                    expectedStraight[i + 3] = a
+                }
+            }
+
+            let feed: (Int, (Int, Int, UnsafeBufferPointer<UInt8>) throws -> Void) throws -> Void = { reqH, emit in
+                var y = 0
+                try premul.withUnsafeBufferPointer { full in
+                    let base = full.baseAddress!
+                    while y < spec.height {
+                        let rows = min(reqH, spec.height - y)
+                        let start = y * spec.width * 4
+                        let count = rows * spec.width * 4
+                        try emit(y, rows, UnsafeBufferPointer(start: base.advanced(by: start), count: count))
+                        y += rows
+                    }
+                }
+            }
+
+            let pngData = try StreamingPNGEncoder.encodePNGData(
+                width: spec.width,
+                height: spec.height,
+                scale: 2.0,
+                bandHeight: spec.bandHeight,
+                streamBands: feed
+            )
+            let fileURL = tempDir.appendingPathComponent("\(spec.name).png")
+            let written = try StreamingPNGEncoder.writePNG(
+                to: fileURL,
+                width: spec.width,
+                height: spec.height,
+                scale: 2.0,
+                bandHeight: spec.bandHeight,
+                streamBands: feed
+            )
+            #expect(written == pngData.count)
+            let diskData = try Data(contentsOf: fileURL)
+            #expect(diskData == pngData)
+
+            let source = try #require(CGImageSourceCreateWithData(pngData as CFData, nil))
+            let props = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+            let dpiX = (props[kCGImagePropertyDPIWidth] as? Double) ?? 0
+            let dpiY = (props[kCGImagePropertyDPIHeight] as? Double) ?? 0
+            #expect(abs(dpiX - 144.0) <= 1.0)
+            #expect(abs(dpiY - 144.0) <= 1.0)
+
+            let decoded = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            #expect(decoded.width == spec.width)
+            #expect(decoded.height == spec.height)
+            let decodedData = try #require(decoded.dataProvider?.data)
+            let decodedBytes = [UInt8](decodedData as Data)
+            let bpr = decoded.bytesPerRow
+            for y in 0..<spec.height {
+                for x in 0..<spec.width {
+                    let srcOff = y * bpr + x * 4
+                    let expOff = (y * spec.width + x) * 4
+                    #expect(decodedBytes[srcOff] == expectedStraight[expOff], "\(spec.name) R mismatch at (\(x),\(y))")
+                    #expect(decodedBytes[srcOff + 1] == expectedStraight[expOff + 1], "\(spec.name) G mismatch at (\(x),\(y))")
+                    #expect(decodedBytes[srcOff + 2] == expectedStraight[expOff + 2], "\(spec.name) B mismatch at (\(x),\(y))")
+                    #expect(decodedBytes[srcOff + 3] == expectedStraight[expOff + 3], "\(spec.name) A mismatch at (\(x),\(y))")
+                }
+            }
+        }
+    }
 }

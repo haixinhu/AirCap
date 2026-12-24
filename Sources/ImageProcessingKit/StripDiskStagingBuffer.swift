@@ -219,7 +219,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     private let beforeWriteHandler: (@Sendable () -> Void)?
     private let lock: OSAllocatedUnfairLock<State>
     private let assemblyLock = OSAllocatedUnfairLock(initialState: ())
-    private let diskWriterQueue = DispatchQueue(label: "com.aircap.DiskWriterQueue", qos: .userInitiated)
+    private let diskWriterQueue = DispatchQueue(label: "com.aircap.DiskWriterQueue", qos: .utility)
 
     public convenience init(
         width: Int,
