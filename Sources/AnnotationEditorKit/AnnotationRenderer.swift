@@ -217,13 +217,89 @@ public enum AnnotationRenderer {
             }
             let pixelW = max(1, Int((document.canvasSize.width * document.scale).rounded()))
             let pixelH = max(1, Int((document.canvasSize.height * document.scale).rounded()))
+            let outSpace = resolvedOutputColorSpace(for: document.image)
+            if document.backdrop == nil,
+               document.image.width == pixelW,
+               document.image.height == pixelH {
+                let order = document.image.bitmapInfo.intersection(.byteOrderMask)
+                let isMatchingRGBA = document.image.bitsPerComponent == 8
+                    && document.image.bitsPerPixel == 32
+                    && document.image.alphaInfo == .premultipliedLast
+                    && (order.isEmpty || order == .byteOrder32Big)
+                    && document.image.colorSpace?.name == outSpace.name
+                if isMatchingRGBA,
+                   let data = document.image.dataProvider?.data,
+                   let srcPtr = CFDataGetBytePtr(data) {
+                    let srcBPR = document.image.bytesPerRow
+                    let dstBPR = pixelW * 4
+                    let minNeeded = (pixelH - 1) * srcBPR + dstBPR
+                    if srcBPR >= dstBPR && CFDataGetLength(data) >= minNeeded {
+                        let totalBytes = dstBPR * pixelH
+                        let buf = UnsafeMutableRawPointer.allocate(byteCount: totalBytes, alignment: 64)
+                        if srcBPR == dstBPR {
+                            memcpy(buf, srcPtr, totalBytes)
+                        } else {
+                            for row in 0..<pixelH {
+                                memcpy(buf.advanced(by: row * dstBPR), srcPtr.advanced(by: row * srcBPR), dstBPR)
+                            }
+                        }
+                        let drewOverlay: Bool = {
+                            guard let fastCG = CGContext(
+                                data: buf,
+                                width: pixelW,
+                                height: pixelH,
+                                bitsPerComponent: 8,
+                                bytesPerRow: dstBPR,
+                                space: outSpace,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                            ) else {
+                                return false
+                            }
+                            fastCG.interpolationQuality = .high
+                            drawVectorOverlay(
+                                document: document,
+                                in: CGRect(x: 0, y: 0, width: pixelW, height: pixelH),
+                                cg: fastCG,
+                                zoom: document.scale,
+                                selectedID: nil
+                            )
+                            return true
+                        }()
+                        if drewOverlay {
+                            guard let provider = CGDataProvider(
+                                dataInfo: buf,
+                                data: buf,
+                                size: totalBytes,
+                                releaseData: { info, _, _ in info?.deallocate() }
+                            ) else {
+                                buf.deallocate()
+                                return nil
+                            }
+                            return CGImage(
+                                width: pixelW,
+                                height: pixelH,
+                                bitsPerComponent: 8,
+                                bitsPerPixel: 32,
+                                bytesPerRow: dstBPR,
+                                space: outSpace,
+                                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                                provider: provider,
+                                decode: nil,
+                                shouldInterpolate: true,
+                                intent: .defaultIntent
+                            )
+                        }
+                        buf.deallocate()
+                    }
+                }
+            }
             guard let cg = CGContext(
                 data: nil,
                 width: pixelW,
                 height: pixelH,
                 bitsPerComponent: 8,
                 bytesPerRow: 0,
-                space: resolvedOutputColorSpace(for: document.image),
+                space: outSpace,
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
             ) else { return nil }
             cg.interpolationQuality = .high

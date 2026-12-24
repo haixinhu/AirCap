@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import CoreFoundationKit
 import CoreImage
@@ -456,17 +457,84 @@ extension AnnotationRenderer {
         }
         guard let downImage = downCtx.makeImage() else { return nil }
 
-        let targetExtent = CGRect(origin: .zero, size: pixelRect.size)
-        let scaledInput = CIImage(cgImage: downImage).transformed(by: CGAffineTransform(
-            scaleX: pixelRect.width / Double(downW),
-            y: pixelRect.height / Double(downH)
-        ))
         let radius = min(96.0 * effectiveScale, (3.2 * pow(42.0 / 3.2, t)) * effectiveScale)
-        guard let filter = CIFilter(name: "CIGaussianBlur") else { return nil }
-        filter.setValue(scaledInput.clampedToExtent(), forKey: kCIInputImageKey)
-        filter.setValue(radius, forKey: kCIInputRadiusKey)
-        guard let blurred = filter.outputImage?.cropped(to: targetExtent) else { return nil }
-        return SharedRenderResources.createCGImage(blurred, from: targetExtent)
+        let workW = min(max(1, Int(pixelRect.width.rounded())), max(downW * 2, 1))
+        let workH = min(max(1, Int(pixelRect.height.rounded())), max(downH * 2, 1))
+        let bpr = workW * 4
+        let byteCount = bpr * workH
+        let bufA = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 64)
+        let drewWork: Bool = {
+            guard let workCtx = CGContext(
+                data: bufA,
+                width: workW,
+                height: workH,
+                bitsPerComponent: 8,
+                bytesPerRow: bpr,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return false
+            }
+            workCtx.interpolationQuality = .high
+            workCtx.draw(downImage, in: CGRect(x: 0, y: 0, width: workW, height: workH))
+            return true
+        }()
+        guard drewWork else {
+            bufA.deallocate()
+            return nil
+        }
+
+        func boxKernelSize(sigma: Double, dim: Int) -> UInt32 {
+            var k = max(1, Int(floor(sigma * 1.8799712 + 0.5)))
+            if k.isMultiple(of: 2) { k += 1 }
+            let maxOdd = max(1, (dim * 2) | 1)
+            return UInt32(min(k, maxOdd))
+        }
+        let sigmaX = radius * (Double(workW) / max(1.0, pixelRect.width))
+        let sigmaY = radius * (Double(workH) / max(1.0, pixelRect.height))
+        let kx = boxKernelSize(sigma: sigmaX, dim: workW)
+        let ky = boxKernelSize(sigma: sigmaY, dim: workH)
+
+        let finalBuf: UnsafeMutableRawPointer
+        if kx >= 3 || ky >= 3 {
+            let bufB = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 64)
+            var vA = vImage_Buffer(data: bufA, height: vImagePixelCount(workH), width: vImagePixelCount(workW), rowBytes: bpr)
+            var vB = vImage_Buffer(data: bufB, height: vImagePixelCount(workH), width: vImagePixelCount(workW), rowBytes: bpr)
+            let flags = vImage_Flags(kvImageEdgeExtend)
+            let tempSize = vImageBoxConvolve_ARGB8888(&vA, &vB, nil, 0, 0, ky, kx, nil, vImage_Flags(kvImageGetTempBufferSize | kvImageEdgeExtend))
+            let tempBuf: UnsafeMutableRawPointer? = tempSize > 0 ? UnsafeMutableRawPointer.allocate(byteCount: tempSize, alignment: 64) : nil
+            defer { tempBuf?.deallocate() }
+            vImageBoxConvolve_ARGB8888(&vA, &vB, tempBuf, 0, 0, ky, kx, nil, flags)
+            vImageBoxConvolve_ARGB8888(&vB, &vA, tempBuf, 0, 0, ky, kx, nil, flags)
+            vImageBoxConvolve_ARGB8888(&vA, &vB, tempBuf, 0, 0, ky, kx, nil, flags)
+            bufA.deallocate()
+            finalBuf = bufB
+        } else {
+            finalBuf = bufA
+        }
+
+        guard let provider = CGDataProvider(
+            dataInfo: finalBuf,
+            data: finalBuf,
+            size: byteCount,
+            releaseData: { info, _, _ in info?.deallocate() }
+        ) else {
+            finalBuf.deallocate()
+            return nil
+        }
+        return CGImage(
+            width: workW,
+            height: workH,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bpr,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
     }
 
     static func drawBlur(
