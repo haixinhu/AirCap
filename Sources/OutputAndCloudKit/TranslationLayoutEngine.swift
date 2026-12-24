@@ -946,7 +946,8 @@ extension TranslationOverlayRenderer {
         let iy = min(isExpanded ? 2.0 : 1.0, cardRect.height * 0.2)
         let aw = max(1, cardRect.width - leftInset - rightInset)
         let ah = max(1, cardRect.height - iy * 2)
-        let verifiedFont = font
+        let finalCardRect = cardRect
+        var verifiedFont = font
         var verifiedTrunc = needsTailTruncation
         let measuredHeight: CGFloat
         if !verifiedTrunc && aw >= 20 && ah >= 14 {
@@ -970,11 +971,44 @@ extension TranslationOverlayRenderer {
             let visualMidFromTop = ascent * 0.55 + descent * 0.08
             let idealMaxY = opticalCenterY + visualMidFromTop
             let idealMinY = idealMaxY - th
-            textY = max(cardRect.minY + 0.5, min(cardRect.maxY - th - 0.5, idealMinY))
+            textY = max(finalCardRect.minY + 0.5, min(finalCardRect.maxY - th - 0.5, idealMinY))
         } else {
-            textY = cardRect.midY - th / 2
+            textY = finalCardRect.midY - th / 2
         }
-        let textRect = NSRect(x: cardRect.minX + leftInset, y: textY, width: aw, height: th)
+        var textRect = NSRect(x: finalCardRect.minX + leftInset, y: textY, width: aw, height: th)
+
+        // Global Invariant A: non-empty translatedText must NEVER silently render 0 visible glyphs in CoreText,
+        // without ever expanding `cardRect` beyond its containment/non-overlap bounds.
+        if !block.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            func visibleGlyphLength(font candidateFont: NSFont, in rect: NSRect) -> Int {
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: candidateFont,
+                    .foregroundColor: textColor
+                ]
+                let setter = CTFramesetterCreateWithAttributedString(NSAttributedString(string: block.translatedText, attributes: attrs))
+                let frame = CTFramesetterCreateFrame(setter, CFRange(location: 0, length: 0), CGPath(rect: rect, transform: nil), nil)
+                return CTFrameGetVisibleStringRange(frame).length
+            }
+            if visibleGlyphLength(font: verifiedFont, in: textRect) == 0 {
+                // Reclaim vertical card padding inside `finalCardRect` first.
+                let fullH = max(1, finalCardRect.height)
+                textRect = NSRect(x: textRect.minX, y: finalCardRect.minY, width: max(1, textRect.width), height: fullH)
+                // If still clipped, shrink font cleanly inside `finalCardRect` until CoreText draws glyphs.
+                let floorPt = max(3.5, min(6.0, fullH * 0.72))
+                var attempts = 0
+                while visibleGlyphLength(font: verifiedFont, in: textRect) == 0 && verifiedFont.pointSize > floorPt && attempts < 10 {
+                    let nextSize = max(floorPt, verifiedFont.pointSize * 0.82)
+                    let weight: NSFont.Weight = NSFontManager.shared.weight(of: verifiedFont) >= 7 ? .semibold : .regular
+                    verifiedFont = NSFont.systemFont(ofSize: nextSize, weight: weight)
+                    attempts += 1
+                }
+                if visibleGlyphLength(font: verifiedFont, in: textRect) == 0 {
+                    let wideW = max(1, finalCardRect.width)
+                    textRect = NSRect(x: finalCardRect.minX, y: finalCardRect.minY, width: wideW, height: fullH)
+                }
+                verifiedTrunc = visibleGlyphLength(font: verifiedFont, in: textRect) < (block.translatedText as NSString).length
+            }
+        }
         let lineAppRects: [NSRect]
         if let existingLineRects {
             lineAppRects = existingLineRects
@@ -1003,7 +1037,7 @@ extension TranslationOverlayRenderer {
             lineAppRects = []
         }
         return RenderedTranslationBlock(
-            block: block, cardRect: cardRect, textRect: textRect, lineAppRects: lineAppRects, font: verifiedFont,
+            block: block, cardRect: finalCardRect, textRect: textRect, lineAppRects: lineAppRects, font: verifiedFont,
             isExpanded: isExpanded, isHorizontalGradient: block.gradientIsHorizontal,
             isFrosted: isFrosted, isTightlyFitted: isTightlyFitted,
             alignment: alignment, kern: kern,

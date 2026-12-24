@@ -420,6 +420,53 @@ extension TranslationOverlayRenderer {
         var isCleanUniformSurface = false
         var strokeInkConfidence = 0.0
 
+        // Global Invariant B: Before declaring a compact button/pill complex from wide `pad` sampling
+        // (which can cross a pill border or adjacent icon), inspect a close 1–2px perimeter ring.
+        var verifiedCleanCloseRing = false
+        if isComplex {
+            let closePad = width >= 1600 ? 2 : 1
+            let cTopY = max(0, min(height - 1, minY - closePad))
+            let cBotY = max(0, min(height - 1, maxY + closePad))
+            let cLeftX = max(0, min(width - 1, minX - closePad))
+            let cRightX = max(0, min(width - 1, maxX + closePad))
+            let cXs = (0...10).map { max(0, min(width - 1, minX + spanX * $0 / 10)) }
+            let cYs = (0...6).map { max(0, min(height - 1, minY + spanY * $0 / 6)) }
+            var closeRing: [(Double, Double, Double)] = []
+            closeRing.reserveCapacity(36)
+            for cx in cXs {
+                if alpha(cx, cTopY) >= 0.92 { closeRing.append(pixel(cx, cTopY)) }
+                if alpha(cx, cBotY) >= 0.92 { closeRing.append(pixel(cx, cBotY)) }
+            }
+            for cy in cYs {
+                if alpha(cLeftX, cy) >= 0.92 { closeRing.append(pixel(cLeftX, cy)) }
+                if alpha(cRightX, cy) >= 0.92 { closeRing.append(pixel(cRightX, cy)) }
+            }
+            if closeRing.count >= 12, let closeMode = modeColor(closeRing) {
+                let ringMatch = closeRing.filter { colorDiff($0, closeMode) <= 0.05 }.count
+                if Double(ringMatch) / Double(closeRing.count) >= 0.85 {
+                    let totalInteriorCells = (rowSteps + 1) * (colSteps + 1)
+                    var interiorBgMatch = 0
+                    for row in 0...rowSteps {
+                        let py = max(0, min(height - 1, minY + spanY * row / max(1, rowSteps)))
+                        for col in 0...colSteps {
+                            let px = max(0, min(width - 1, minX + spanX * col / max(1, colSteps)))
+                            if colorDiff(pixel(px, py), closeMode) <= 0.06 {
+                                interiorBgMatch += 1
+                            }
+                        }
+                    }
+                    if Double(interiorBgMatch) / Double(max(1, totalInteriorCells)) >= 0.35 {
+                        verifiedCleanCloseRing = true
+                        finalStart = closeMode
+                        finalEnd = closeMode
+                        finalIsDark = !PixelColorSampler.prefersDarkForeground(red: closeMode.r, green: closeMode.g, blue: closeMode.b)
+                        finalIsComplex = false
+                        isCleanUniformSurface = true
+                    }
+                }
+            }
+        }
+
         if FeatureFlags.shared.isEnabled(.translationSceneV2) {
             let decomp = TranslationSceneDecomposer.decompose(
                 bytes: bytes,
@@ -431,14 +478,14 @@ extension TranslationOverlayRenderer {
                 normalizedRect: normalizedRect,
                 allRects: allRects,
                 index: index,
-                midBg: midBg,
+                midBg: verifiedCleanCloseRing ? finalStart : midBg,
                 exteriorSamples: allSamples,
                 isDisplayP3: isDisplayP3
             )
             protectedBoxes = decomp.protectedBoxesNormalized
             containerMinX = decomp.measuredContainerMinX
             containerMaxX = decomp.measuredContainerMaxX
-            isCleanUniformSurface = decomp.isCleanUniformSurface
+            isCleanUniformSurface = isCleanUniformSurface || decomp.isCleanUniformSurface
             strokeInkConfidence = decomp.strokeInkConfidence
             if let decompTight = decomp.tightTextRectNormalized {
                 finalTightRect = decompTight
@@ -456,9 +503,10 @@ extension TranslationOverlayRenderer {
             }
             if decomp.hasComplexBackdrop {
                 finalIsComplex = true
+                isCleanUniformSurface = false
             } else if decomp.isCleanUniformSurface {
                 finalIsComplex = false
-                if let cleanBg = decomp.cleanSurfaceRGB, max(hDiff, vDiff) <= 0.36 {
+                if !verifiedCleanCloseRing, let cleanBg = decomp.cleanSurfaceRGB, max(hDiff, vDiff) <= 0.36 {
                     finalStart = cleanBg
                     finalEnd = cleanBg
                     finalIsDark = !PixelColorSampler.prefersDarkForeground(red: cleanBg.r, green: cleanBg.g, blue: cleanBg.b)

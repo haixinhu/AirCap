@@ -461,4 +461,114 @@ struct TranslationV2Tests {
         }
         #expect(outWhiteDiff * 4 < fullWhiteDiff, "Expected inpainting to remove >75% of text error vs clean backdrop, got \(outWhiteDiff) vs \(fullWhiteDiff)")
     }
+
+    @Test("Global Invariant A: non-empty Chinese button text never silently renders 0 visible glyphs")
+    func zeroSilentBlankGlyphInvariantOnCompactButton() throws {
+        let block = TranslatedTextBlock(
+            sourceText: "Review",
+            translatedText: "审查",
+            normalizedRect: CGRect(x: 0.40, y: 0.45, width: 0.20, height: 0.08),
+            lineCount: 1,
+            backgroundRed: 245.0 / 255.0,
+            backgroundGreen: 245.0 / 255.0,
+            backgroundBlue: 245.0 / 255.0,
+            isDarkBackground: false,
+            isCleanUniformSurface: true
+        )
+        // Tiny 10pt tall imageRect representing an ultra-compact pill button.
+        let tinyRect = NSRect(x: 0, y: 0, width: 120, height: 125)
+        let laidOut = TranslationOverlayRenderer.layoutBlocks([block], in: tinyRect)
+        let item = try #require(laidOut.first)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: item.font,
+            .foregroundColor: item.textColor
+        ]
+        let setter = CTFramesetterCreateWithAttributedString(NSAttributedString(string: item.block.translatedText, attributes: attrs))
+        let frame = CTFramesetterCreateFrame(setter, CFRange(location: 0, length: 0), CGPath(rect: item.textRect, transform: nil), nil)
+        #expect(CTFrameGetVisibleStringRange(frame).length > 0)
+    }
+
+    @Test("Global Invariant B: compact gray pill button samples as clean uniform surface and keeps adjacent icon untouched")
+    func compactButtonClosePerimeterSurfaceAndIconPreservation() async throws {
+        let width = 360, height = 100
+        let img = try Self.makeCanvas(width: width, height: height) { ctx, _ in
+            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+            // Light gray pill button with crisp border
+            let pill = CGRect(x: 100, y: 24, width: 153, height: 52)
+            let p = CGPath(roundedRect: pill, cornerWidth: 10, cornerHeight: 10, transform: nil)
+            ctx.addPath(p)
+            ctx.setFillColor(red: 245.0 / 255.0, green: 245.0 / 255.0, blue: 245.0 / 255.0, alpha: 1)
+            ctx.fillPath()
+            ctx.addPath(p)
+            ctx.setStrokeColor(red: 185.0 / 255.0, green: 185.0 / 255.0, blue: 190.0 / 255.0, alpha: 1)
+            ctx.setLineWidth(2.0)
+            ctx.strokePath()
+
+            // Monochrome file icon inside pill (left of "Review")
+            ctx.setStrokeColor(red: 0.42, green: 0.42, blue: 0.46, alpha: 1)
+            ctx.setLineWidth(2.2)
+            ctx.stroke(CGRect(x: 120, y: 38, width: 16, height: 22))
+            ctx.move(to: CGPoint(x: 124, y: 49))
+            ctx.addLine(to: CGPoint(x: 132, y: 49))
+            ctx.strokePath()
+
+            let attr = NSAttributedString(string: "Review", attributes: [
+                .font: NSFont.systemFont(ofSize: 22, weight: .medium),
+                .foregroundColor: NSColor(srgbRed: 0.25, green: 0.25, blue: 0.28, alpha: 1)
+            ])
+            let line = CTLineCreateWithAttributedString(attr)
+            ctx.saveGState()
+            ctx.textMatrix = .identity
+            ctx.textPosition = CGPoint(x: 148, y: 42)
+            CTLineDraw(line, ctx)
+            ctx.restoreGState()
+        }
+
+        // Tight rect strictly around "Review" text (right of icon x=120..136)
+        let reviewRect = CGRect(x: 147.0 / Double(width), y: 35.0 / Double(height), width: 82.0 / Double(width), height: 28.0 / Double(height))
+        let profiles = await TranslationOverlayRenderer.sampleBlockSurfaceProfiles(image: img, rects: [reviewRect])
+        let p = try #require(profiles.first)
+        #expect(!p.isComplex, "Expected uniform #F5F5F5 pill button to avoid complex inpainting fallback")
+        #expect(!p.isDark)
+        #expect(abs(p.startR - 245.0 / 255.0) < 0.06)
+
+        let translatedBlock = TranslatedTextBlock(
+            sourceText: "Review",
+            translatedText: "审查",
+            normalizedRect: reviewRect,
+            lineCount: 1,
+            backgroundRed: p.startR,
+            backgroundGreen: p.startG,
+            backgroundBlue: p.startB,
+            isDarkBackground: p.isDark,
+            isComplexBackground: p.isComplex,
+            isCleanUniformSurface: p.isCleanUniformSurface
+        )
+        let out = try TranslationOverlayRenderer.renderCompositeImage(base: img, blocks: [translatedBlock], scale: 1.0)
+        // Verify dark Chinese ink pixels exist inside the button text region AND icon pixels are untouched
+        var darkTextPx = 0
+        for y in 34..<66 {
+            for x in 148..<232 {
+                let c = try Self.rgba(out, x: x, y: y)
+                if c.0 < 150 && c.1 < 150 && c.2 < 150 {
+                    darkTextPx += 1
+                }
+            }
+        }
+        #expect(darkTextPx > 40, "Expected crisp dark Chinese glyphs rendered inside Review pill, got \(darkTextPx)")
+
+        var iconDiffPx = 0
+        for y in 36..<64 {
+            for x in 116..<140 {
+                let a = try Self.rgba(img, x: x, y: y)
+                let b = try Self.rgba(out, x: x, y: y)
+                if a.0 != b.0 || a.1 != b.1 || a.2 != b.2 {
+                    iconDiffPx += 1
+                }
+            }
+        }
+        #expect(iconDiffPx == 0, "Expected monochrome file icon untouched, got \(iconDiffPx) modified pixels")
+    }
 }

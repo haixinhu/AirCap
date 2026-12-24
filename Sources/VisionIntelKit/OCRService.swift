@@ -181,6 +181,10 @@ public actor OCRService {
         await shared.performPrewarm()
     }
 
+    public static func prewarmDocumentEngine() async {
+        await DocumentOCREngine.prewarmAndWait()
+    }
+
     private func performPrewarm() async {
         if let existing = prewarmTask {
             await existing.value
@@ -191,6 +195,7 @@ public actor OCRService {
             if let warmImage = Self.makeWarmupImage() {
                 _ = try? await performAccurate(image: warmImage)
             }
+            DocumentOCREngine.prewarmInBackground()
             PerfMetrics.record("ocr.prewarm", elapsed: start.duration(to: .now))
         }
         prewarmTask = task
@@ -230,6 +235,26 @@ public actor OCRService {
 
         var timedOut = false
         let accurateOverride = Self.accurateRecognizeOverride
+        if accurateOverride == nil,
+           let docResult = try await DocumentOCREngine.recognizeDocumentLayout(
+               image: image,
+               timeoutSeconds: timeoutSeconds
+           ),
+           !docResult.observations.isEmpty {
+            let res = OCRPOCResult(
+                lines: docResult.observations.map(\.text),
+                observations: docResult.observations,
+                blocks: docResult.layout.blocks,
+                layout: docResult.layout,
+                elapsed: start.duration(to: .now),
+                usedFallback: false,
+                accurateTimedOut: false
+            )
+            if let key {
+                _ = activeCache.insert(res, forKey: key, ifGeneration: startGen)
+            }
+            return res
+        }
         do {
             let obs = try await withHardTimeout(.seconds(timeoutSeconds), timeoutError: OCRPOCError.timedOut) {
                 if let accurateOverride {
