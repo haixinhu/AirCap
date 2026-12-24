@@ -359,41 +359,115 @@ public enum BackdropRenderer {
         let cr = min(config.cornerRadius * zoom, min(content.width, content.height) * 0.45)
         let roundedPath = CGPath(roundedRect: content, cornerWidth: cr, cornerHeight: cr, transform: nil)
 
-        cg.saveGState()
-        cg.setShadow(
-            offset: CGSize(width: 0, height: -config.shadowRadius * zoom * 0.28),
-            blur: config.shadowRadius * zoom * 1.15,
-            color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: config.shadowOpacity)
-        )
-        cg.beginTransparencyLayer(auxiliaryInfo: nil)
-        cg.saveGState()
-        cg.addPath(roundedPath)
-        cg.clip()
-        cg.interpolationQuality = .high
-        if image.height > 16_384 {
-            let totalH = Double(image.height)
-            var y = 0
-            while y < image.height {
-                let tileH = min(4096, image.height - y)
-                let fracTop = Double(y) / totalH
-                let fracHeight = Double(tileH) / totalH
-                let tileRect = CGRect(
-                    x: content.minX,
-                    y: content.maxY - (fracTop + fracHeight) * content.height,
-                    width: content.width,
-                    height: fracHeight * content.height
-                )
-                if let tile = image.cropping(to: CGRect(x: 0, y: y, width: image.width, height: tileH)) {
-                    cg.draw(tile, in: tileRect)
+        let devSize = cg.convertToDeviceSpace(rect.size)
+        let devW = max(1.0, abs(devSize.width))
+        let devH = max(1.0, abs(devSize.height))
+        let hasShadow = config.shadowOpacity > 0.001 && config.shadowRadius * zoom > 0.5
+        let useDownscaledShadow = hasShadow && (devW * devH > 160_000.0)
+
+        let drawImageClipped: (CGContext, CGInterpolationQuality) -> Void = { targetCtx, quality in
+            targetCtx.saveGState()
+            targetCtx.addPath(roundedPath)
+            targetCtx.clip()
+            targetCtx.interpolationQuality = quality
+            if image.height > 16_384 {
+                let totalH = Double(image.height)
+                var y = 0
+                while y < image.height {
+                    let tileH = min(4096, image.height - y)
+                    let fracTop = Double(y) / totalH
+                    let fracHeight = Double(tileH) / totalH
+                    let tileRect = CGRect(
+                        x: content.minX,
+                        y: content.maxY - (fracTop + fracHeight) * content.height,
+                        width: content.width,
+                        height: fracHeight * content.height
+                    )
+                    if let tile = image.cropping(to: CGRect(x: 0, y: y, width: image.width, height: tileH)) {
+                        targetCtx.draw(tile, in: tileRect)
+                    }
+                    y += tileH
                 }
-                y += tileH
+            } else {
+                targetCtx.draw(image, in: content)
             }
-        } else {
-            cg.draw(image, in: content)
+            targetCtx.restoreGState()
         }
-        cg.restoreGState()
-        cg.endTransparencyLayer()
-        cg.restoreGState()
+
+        if useDownscaledShadow, rect.width > 0, rect.height > 0 {
+            let shadowScale = min(0.25, 1024.0 / max(devW, devH))
+            let sw = max(16, Int((devW * shadowScale).rounded()))
+            let sh = max(16, Int((devH * shadowScale).rounded()))
+            if let sctx = CGContext(
+                data: nil,
+                width: sw,
+                height: sh,
+                bitsPerComponent: 8,
+                bytesPerRow: sw * 4,
+                space: srgbSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                let scaleX = CGFloat(sw) / rect.width
+                let scaleY = CGFloat(sh) / rect.height
+                sctx.scaleBy(x: scaleX, y: scaleY)
+                sctx.translateBy(x: -rect.minX, y: -rect.minY)
+                let baseBlur = config.shadowRadius * zoom * 1.15
+                let baseOffsetY = -config.shadowRadius * zoom * 0.28
+                let shadowBlur = baseBlur * (CGFloat(sw) / devW)
+                let shadowOffsetY = baseOffsetY * (CGFloat(sh) / devH)
+                let isOpaqueImage: Bool
+                switch image.alphaInfo {
+                case .none, .noneSkipLast, .noneSkipFirst: isOpaqueImage = true
+                default: isOpaqueImage = false
+                }
+                sctx.saveGState()
+                sctx.setShadow(
+                    offset: CGSize(width: 0, height: shadowOffsetY),
+                    blur: shadowBlur,
+                    color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: config.shadowOpacity)
+                )
+                if isOpaqueImage {
+                    sctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
+                    sctx.addPath(roundedPath)
+                    sctx.fillPath()
+                    sctx.restoreGState()
+                    sctx.saveGState()
+                    sctx.setBlendMode(.clear)
+                    sctx.addPath(roundedPath)
+                    sctx.fillPath()
+                    sctx.restoreGState()
+                } else {
+                    sctx.beginTransparencyLayer(auxiliaryInfo: nil)
+                    drawImageClipped(sctx, .medium)
+                    sctx.endTransparencyLayer()
+                    sctx.restoreGState()
+                    sctx.saveGState()
+                    sctx.setBlendMode(.destinationOut)
+                    drawImageClipped(sctx, .medium)
+                    sctx.restoreGState()
+                }
+                if let shadowImage = sctx.makeImage() {
+                    cg.saveGState()
+                    cg.interpolationQuality = .high
+                    cg.draw(shadowImage, in: rect)
+                    cg.restoreGState()
+                }
+            }
+            drawImageClipped(cg, .high)
+        } else if hasShadow {
+            cg.saveGState()
+            cg.setShadow(
+                offset: CGSize(width: 0, height: -config.shadowRadius * zoom * 0.28),
+                blur: config.shadowRadius * zoom * 1.15,
+                color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: config.shadowOpacity)
+            )
+            cg.beginTransparencyLayer(auxiliaryInfo: nil)
+            drawImageClipped(cg, .high)
+            cg.endTransparencyLayer()
+            cg.restoreGState()
+        } else {
+            drawImageClipped(cg, .high)
+        }
 
         let hw = max(0.75, 1.0 * zoom)
         if config.outerHairlineOpacity > 0 {
