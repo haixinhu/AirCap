@@ -17,7 +17,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "CoreFoundationKit"),
-        .target(name: "CaptureKitEngine", dependencies: ["CoreFoundationKit"]),
+        .target(name: "CaptureKitEngine", dependencies: ["CoreFoundationKit", "ImageProcessingKit"]),
         .target(name: "VisionIntelKit", dependencies: ["CoreFoundationKit"]),
         .target(name: "TranslationKit", dependencies: ["CoreFoundationKit"]),
         .target(name: "OutputAndCloudKit", dependencies: ["CoreFoundationKit", "VisionIntelKit", "TranslationKit", "ImageProcessingKit"]),

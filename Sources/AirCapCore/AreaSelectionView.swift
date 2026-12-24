@@ -637,7 +637,7 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         let composited: CGImage
         do {
             composited = try TranslationOverlayRenderer.renderCompositeImage(
-                base: captured.image,
+                base: captured.sdrImage,
                 blocks: result.blocks,
                 imageInset: 0,
                 scale: captured.scale
@@ -718,7 +718,11 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     func beginInlineAnnotation(captured: CapturedImage, rect: NSRect) {
         isAnnotating = true; capturedResult = captured; selection = rect
         loupeHost?.isHidden = true
-        let store = EditorStore(document: AnnotationDocument(image: captured.image, scale: captured.scale))
+        let store = EditorStore(
+            document: AnnotationDocument(image: captured.image, scale: captured.scale),
+            sdrReferenceImage: captured.sdrReferenceImage,
+            hdrMetadata: captured.hdrMetadata
+        )
         store.zoom = 1.0
         store.onCommitInlineText = { [weak self] in
             self?.textSession.commit()
@@ -823,7 +827,7 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         if !editor.isLiveTextActive && !editor.liveTextSelectedText.isEmpty {
             editor.liveTextSelectedText = ""
         }
-        liveTextController.sync(in: self, below: toolbarHost, frame: selection, active: editor.isLiveTextActive, image: editor.document.image, delegate: self) { [weak self] analyzing in
+        liveTextController.sync(in: self, below: toolbarHost, frame: selection, active: editor.isLiveTextActive, image: editor.intelligenceImage, delegate: self) { [weak self] analyzing in
             self?.toolbarModel.isAnalyzingLiveText = analyzing
         }
     }
@@ -1026,7 +1030,12 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         let localCG = ScreenRect(x: rect.origin.x, y: snapshotCGFrame.height - rect.origin.y - rect.height, width: rect.width, height: rect.height)
         guard let recropped = try? CaptureService.crop(snapshot: snapshot, localRect: localCG) else { return }
         capturedResult = recropped
-        editor.replaceBaseImage(recropped.image, scale: recropped.scale)
+        editor.replaceBaseImage(
+            recropped.image,
+            scale: recropped.scale,
+            sdrReferenceImage: recropped.sdrReferenceImage,
+            hdrMetadata: recropped.hdrMetadata
+        )
     }
 
     private func selectionHandlePoints(for r: NSRect) -> [(SelectionEdgeHandle, NSPoint)] {

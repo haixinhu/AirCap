@@ -863,7 +863,7 @@ final class CaptureSessionController {
             panels.filter { $0 !== view.window }.forEach { $0.orderOut(nil) }
             view.window?.makeKeyAndOrderFront(nil)
             view.beginQuickTranslate(captured: captured, rect: viewRect)
-            launchQuickTranslateTask(image: captured.image, handler: handler, view: view)
+            launchQuickTranslateTask(image: captured.sdrImage, handler: handler, view: view)
         } catch {
             resumeQuickTranslate(.success(.failed(error.localizedDescription)))
         }

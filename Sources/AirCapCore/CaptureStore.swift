@@ -228,7 +228,7 @@ public final class CaptureStore: ObservableObject {
             let image: CGImage
             if let customRegion {
                 do {
-                    image = try await customRegion().image
+                    image = try await customRegion().sdrImage
                 } catch CaptureError.cancelled {
                     throw CaptureError.cancelled
                 } catch {
@@ -236,7 +236,7 @@ public final class CaptureStore: ObservableObject {
                     throw error
                 }
             } else {
-                image = try await session.captureQuickRegion().captured.image
+                image = try await session.captureQuickRegion().captured.sdrImage
             }
             await completeSilentQuickOCR(for: image)
         }
@@ -730,7 +730,11 @@ public final class CaptureStore: ObservableObject {
             existingEditor.resetZoomToFit()
             nextEditor = existingEditor
         } else {
-            nextEditor = EditorStore(document: AnnotationDocument(image: result.image, scale: result.scale))
+            nextEditor = EditorStore(
+                document: AnnotationDocument(image: result.image, scale: result.scale),
+                sdrReferenceImage: result.sdrReferenceImage,
+                hdrMetadata: result.hdrMetadata
+            )
         }
         if activeSessionContext?.id != nextEditor.sessionContext.id {
             activeSessionContext?.purge()

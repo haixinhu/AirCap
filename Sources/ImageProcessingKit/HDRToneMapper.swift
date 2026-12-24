@@ -1,0 +1,215 @@
+import CoreFoundationKit
+import CoreGraphics
+import CoreImage
+import Foundation
+import os
+
+public enum HDRToneMapper {
+    private static let ciLock = OSAllocatedUnfairLock()
+
+    private static let displayP3: CGColorSpace =
+        CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+
+    private struct RawByteBox: @unchecked Sendable {
+        let ptr: UnsafePointer<UInt8>
+    }
+
+    private struct MutableByteBox: @unchecked Sendable {
+        let ptr: UnsafeMutablePointer<UInt8>
+    }
+
+    public static func toneMapToSDRDisplayP3(
+        _ image: CGImage,
+        sourceHeadroom: Float? = nil
+    ) -> CGImage? {
+        let csName = image.colorSpace?.name as String?
+        if !BitmapContextFactory.isHDRCandidate(image),
+           image.bitsPerComponent == 8,
+           csName == (CGColorSpace.displayP3 as String) {
+            return image
+        }
+
+        let rawHeadroom = sourceHeadroom ?? image.contentHeadroom
+        let effectiveSourceHeadroom: Float = rawHeadroom.isFinite ? max(1.0, rawHeadroom) : 1.0
+
+        if MetalRenderContext.shared.isMetalAvailable,
+           let gpuMapped = toneMapViaCoreImage(
+               image,
+               sourceHeadroom: effectiveSourceHeadroom
+           ) {
+            return gpuMapped
+        }
+
+        if let cpuMapped = toneMapFloat16DisplayP3CPU(
+            image,
+            sourceHeadroom: effectiveSourceHeadroom
+        ) {
+            return cpuMapped
+        }
+
+        return drawFallbackToSDRDisplayP3(image)
+    }
+
+    private static func toneMapViaCoreImage(
+        _ image: CGImage,
+        sourceHeadroom: Float
+    ) -> CGImage? {
+        let ciImage = CIImage(cgImage: image)
+        guard !ciImage.extent.isEmpty else { return nil }
+        guard let filter = CIFilter(
+            name: "CIToneMapHeadroom",
+            parameters: [
+                kCIInputImageKey: ciImage,
+                "inputSourceHeadroom": NSNumber(value: sourceHeadroom),
+                "inputTargetHeadroom": NSNumber(value: Float(1.0))
+            ]
+        ),
+        let output = filter.outputImage else {
+            return nil
+        }
+        return ciLock.withLock {
+            MetalRenderContext.shared.ciContext.createCGImage(
+                output,
+                from: ciImage.extent,
+                format: .RGBA8,
+                colorSpace: displayP3
+            )
+        }
+    }
+
+    private static func toneMapFloat16DisplayP3CPU(
+        _ image: CGImage,
+        sourceHeadroom: Float
+    ) -> CGImage? {
+        let csName = image.colorSpace?.name as String?
+        let order = image.bitmapInfo.intersection(.byteOrderMask)
+        guard image.bitsPerComponent == 16,
+              image.bitsPerPixel == 64,
+              image.bitmapInfo.contains(.floatComponents),
+              (order == .byteOrder16Little || order.isEmpty),
+              csName == (CGColorSpace.extendedLinearDisplayP3 as String) else {
+            return nil
+        }
+
+        let width = image.width
+        let height = image.height
+        let srcBPR = image.bytesPerRow
+        guard width > 0, height > 0, srcBPR >= width * 8,
+              let srcData = image.dataProvider?.data,
+              let srcPtr = CFDataGetBytePtr(srcData) else {
+            return nil
+        }
+        let (span, ov1) = (height - 1).multipliedReportingOverflow(by: srcBPR)
+        let (minLen, ov2) = span.addingReportingOverflow(width * 8)
+        guard !ov1, !ov2, CFDataGetLength(srcData) >= minLen else {
+            return nil
+        }
+
+        let dstBPR = width * 4
+        var outData = Data(count: dstBPR * height)
+        let srcBox = RawByteBox(ptr: srcPtr)
+        let applyRolloff = sourceHeadroom > HDRSurfaceMetadata.hdrPeakThreshold
+        let knee: Float = 0.8
+        let invRange: Float = 1.0 / max(0.001, sourceHeadroom - knee)
+        let stripes = min(8, max(1, height))
+
+        outData.withUnsafeMutableBytes { rawOut in
+            guard let dstBase = rawOut.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return
+            }
+            let dstBox = MutableByteBox(ptr: dstBase)
+            DispatchQueue.concurrentPerform(iterations: stripes) { stripe in
+                let y0 = (stripe * height) / stripes
+                let y1 = ((stripe + 1) * height) / stripes
+                for y in y0..<y1 {
+                    let srcRow = UnsafeRawPointer(srcBox.ptr.advanced(by: y &* srcBPR))
+                        .assumingMemoryBound(to: UInt16.self)
+                    let dstRow = dstBox.ptr.advanced(by: y &* dstBPR)
+                    var si = 0
+                    var di = 0
+                    while di < dstBPR {
+                        let aRaw = Float(Float16(bitPattern: srcRow[si &+ 3]))
+                        let aClamped: Float = aRaw.isFinite ? max(0.0, min(1.0, aRaw)) : 0.0
+                        if aClamped <= 0 {
+                            dstRow[di] = 0
+                            dstRow[di &+ 1] = 0
+                            dstRow[di &+ 2] = 0
+                            dstRow[di &+ 3] = 0
+                        } else {
+                            let invA: Float = aClamped < 1.0 ? (1.0 / aClamped) : 1.0
+                            let rRaw = Float(Float16(bitPattern: srcRow[si])) * invA
+                            let gRaw = Float(Float16(bitPattern: srcRow[si &+ 1])) * invA
+                            let bRaw = Float(Float16(bitPattern: srcRow[si &+ 2])) * invA
+                            let aByte = UInt8(max(0, min(255, Int((aClamped * 255.0 + 0.5).rounded(.down)))))
+
+                            dstRow[di] = encodeChannel(rRaw, alpha: aClamped, alphaByte: aByte, applyRolloff: applyRolloff, knee: knee, invRange: invRange)
+                            dstRow[di &+ 1] = encodeChannel(gRaw, alpha: aClamped, alphaByte: aByte, applyRolloff: applyRolloff, knee: knee, invRange: invRange)
+                            dstRow[di &+ 2] = encodeChannel(bRaw, alpha: aClamped, alphaByte: aByte, applyRolloff: applyRolloff, knee: knee, invRange: invRange)
+                            dstRow[di &+ 3] = aByte
+                        }
+                        si &+= 4
+                        di &+= 4
+                    }
+                }
+            }
+        }
+        _ = srcData
+
+        guard let provider = CGDataProvider(data: outData as CFData) else {
+            return nil
+        }
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: dstBPR,
+            space: displayP3,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
+    @inline(__always)
+    private static func encodeChannel(
+        _ value: Float,
+        alpha: Float,
+        alphaByte: UInt8,
+        applyRolloff: Bool,
+        knee: Float,
+        invRange: Float
+    ) -> UInt8 {
+        guard value.isFinite, value > 0 else { return 0 }
+        let mapped: Float
+        if !applyRolloff {
+            mapped = min(1.0, value)
+        } else if value <= knee {
+            mapped = value
+        } else {
+            let t = min(1.0, max(0.0, (value - knee) * invRange))
+            mapped = min(1.0, knee + (1.0 - knee) * (t * (2.0 - t)))
+        }
+        let encoded: Float = mapped <= 0.0031308
+            ? mapped * 12.92
+            : 1.055 * powf(mapped, 1.0 / 2.4) - 0.055
+        let premultiplied = alpha < 1.0 ? encoded * alpha : encoded
+        let byte = UInt8(max(0, min(255, Int((premultiplied * 255.0 + 0.5).rounded(.down)))))
+        return min(byte, alphaByte)
+    }
+
+    private static func drawFallbackToSDRDisplayP3(_ image: CGImage) -> CGImage? {
+        guard let ctx = BitmapContextFactory.makeContext(
+            width: image.width,
+            height: image.height,
+            precision: .sdr8Bit,
+            colorSpace: displayP3
+        ) else {
+            return nil
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return ctx.makeImage()
+    }
+}

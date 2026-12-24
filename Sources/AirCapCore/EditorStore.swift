@@ -75,6 +75,9 @@ public final class EditorStore: ObservableObject {
     public enum ActiveMode { case backdrop, liveText, translation }
 
     @Published public var document: AnnotationDocument
+    public private(set) var sdrReferenceImage: CGImage?
+    public private(set) var hdrMetadata: HDRSurfaceMetadata
+    public var intelligenceImage: CGImage { sdrReferenceImage ?? document.image }
     @Published public var selectedID: UUID?
     @Published public var tool: EditorTool = .select
     @Published public var color = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
@@ -207,8 +210,14 @@ public final class EditorStore: ObservableObject {
     }
     public var isFillableShapeContext: Bool { activeFillableShapeKind != nil }
 
-    public init(document: AnnotationDocument) {
+    public init(
+        document: AnnotationDocument,
+        sdrReferenceImage: CGImage? = nil,
+        hdrMetadata: HDRSurfaceMetadata = .sdr
+    ) {
         self.document = document
+        self.sdrReferenceImage = sdrReferenceImage
+        self.hdrMetadata = hdrMetadata
         let defaultBlurStyle: BlurStyle = .syntheticMosaic
         self.blurStyle = defaultBlurStyle
         self.pendingBlurStyle = defaultBlurStyle
@@ -418,12 +427,12 @@ public final class EditorStore: ObservableObject {
     internal func setDetectedTextLinesForTesting(_ lines: [TextLineLayout]) {
         textLineLoadTask?.cancel()
         textLineLoadTask = nil
-        cachedTextLineFingerprint = CGImageContentFingerprint.forSession(document.image)
+        cachedTextLineFingerprint = CGImageContentFingerprint.forSession(intelligenceImage)
         cachedRawTextLines = lines
     }
 
     func preloadTextLayoutIfNeeded() {
-        let image = document.image
+        let image = intelligenceImage
         let fp = CGImageContentFingerprint.forSession(image)
         if cachedTextLineFingerprint == fp {
             return
@@ -434,7 +443,7 @@ public final class EditorStore: ObservableObject {
             guard let result = try? await OCRService.recognize(image: image),
                   !Task.isCancelled,
                   let self,
-                  CGImageContentFingerprint.forSession(self.document.image) == fp else {
+                  CGImageContentFingerprint.forSession(self.intelligenceImage) == fp else {
                 return
             }
             let docLayout = result.layout
@@ -517,7 +526,7 @@ public final class EditorStore: ObservableObject {
             pendingCrop = nil
             deactivateModes(except: .translation)
             isTranslationActive = true
-            let img = document.image
+            let img = intelligenceImage
             let ctx = sessionContext
             Task { [weak self] in
                 await CaptureSessionContext.$current.withValue(ctx) {
@@ -530,12 +539,19 @@ public final class EditorStore: ObservableObject {
         bumpRevision()
     }
 
-    public func replaceBaseImage(_ image: CGImage, scale: Double) {
+    public func replaceBaseImage(
+        _ image: CGImage,
+        scale: Double,
+        sdrReferenceImage: CGImage? = nil,
+        hdrMetadata: HDRSurfaceMetadata = .sdr
+    ) {
         history.clear()
         backdropEditStart = nil
         inlineEditSession = nil
         gestureStart = nil
         document = AnnotationDocument(image: image, scale: scale)
+        self.sdrReferenceImage = sdrReferenceImage
+        self.hdrMetadata = hdrMetadata
         sessionContext.purge()
         sessionContext = CaptureSessionContext()
         invalidateTextLineCache()

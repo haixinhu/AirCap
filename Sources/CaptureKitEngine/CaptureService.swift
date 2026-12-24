@@ -1,7 +1,9 @@
+import AppKit
 import CoreFoundation
 import CoreFoundationKit
 import CoreGraphics
 import Foundation
+import ImageProcessingKit
 import ScreenCaptureKit
 
 public enum CaptureError: LocalizedError {
@@ -50,9 +52,90 @@ struct WindowEnumerationCandidate: Sendable {
     }
 }
 
+public struct DisplayEDRState: Sendable, Equatable {
+    public let currentEDR: Double
+    public let potentialEDR: Double
+
+    public init(currentEDR: Double, potentialEDR: Double) {
+        self.currentEDR = currentEDR
+        self.potentialEDR = potentialEDR
+    }
+}
+
 public enum CaptureService {
+    private struct CapturePayload: Sendable {
+        let image: CGImage
+        let sdrReferenceImage: CGImage?
+        let hdrMetadata: HDRSurfaceMetadata
+        let scale: Double
+        let elapsed: Duration
+    }
+
     public static func preflight() -> Bool { CGPreflightScreenCaptureAccess() }
     public static func requestPermission() -> Bool { CGRequestScreenCaptureAccess() }
+
+    @MainActor
+    public static func currentDisplayEDRMap() -> [CGDirectDisplayID: DisplayEDRState] {
+        var result: [CGDirectDisplayID: DisplayEDRState] = [:]
+        for screen in NSScreen.screens {
+            guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                continue
+            }
+            let id = CGDirectDisplayID(num.uint32Value)
+            result[id] = DisplayEDRState(
+                currentEDR: Double(screen.maximumExtendedDynamicRangeColorComponentValue),
+                potentialEDR: Double(screen.maximumPotentialExtendedDynamicRangeColorComponentValue)
+            )
+        }
+        return result
+    }
+
+    public static func shouldCaptureHDR(
+        currentEDR: Double,
+        captureEnabled: Bool = HDRFeatureFlags.captureEnabled
+    ) -> Bool {
+        guard captureEnabled else { return false }
+        return currentEDR.isFinite && currentEDR > 1.02
+    }
+
+    public static func resolveDualTrackOutput(
+        hdrCandidate: CGImage,
+        sdrFallback: CGImage? = nil
+    ) -> (image: CGImage, sdrReferenceImage: CGImage?, hdrMetadata: HDRSurfaceMetadata) {
+        let meta = HDRImageInspector.inspect(hdrCandidate)
+        guard meta.isHDR else {
+            let sdrImage = sdrFallback
+                ?? HDRToneMapper.toneMapToSDRDisplayP3(hdrCandidate, sourceHeadroom: 1.0)
+                ?? hdrCandidate
+            return (image: sdrImage, sdrReferenceImage: nil, hdrMetadata: .sdr)
+        }
+        let taggedHDR = BitmapContextFactory.attachingHeadroom(meta.contentHeadroom, to: hdrCandidate)
+        let sdrRef = sdrFallback
+            ?? HDRToneMapper.toneMapToSDRDisplayP3(taggedHDR, sourceHeadroom: meta.contentHeadroom)
+        return (image: taggedHDR, sdrReferenceImage: sdrRef, hdrMetadata: meta)
+    }
+
+    private static func bestMatchingEDR(
+        for windowFrame: CGRect,
+        in displays: [SCDisplay],
+        edrMap: [CGDirectDisplayID: DisplayEDRState]
+    ) -> Double {
+        var bestArea: CGFloat = 0
+        var bestDisplayID: CGDirectDisplayID?
+        for display in displays {
+            let inter = windowFrame.intersection(display.frame)
+            guard !inter.isNull, !inter.isEmpty else { continue }
+            let area = inter.width * inter.height
+            if area > bestArea {
+                bestArea = area
+                bestDisplayID = display.displayID
+            }
+        }
+        if let bestDisplayID, let state = edrMap[bestDisplayID] {
+            return state.currentEDR
+        }
+        return edrMap.values.map(\.currentEDR).max() ?? 1.0
+    }
 
     @concurrent
     public static func captureAllDisplays() async throws -> [DisplaySnapshot] {
@@ -60,9 +143,15 @@ public enum CaptureService {
             try ensurePermission()
             let content = try await sharedContent()
             let own = ownApplications(in: content)
+            let edrMap = HDRFeatureFlags.captureEnabled ? await currentDisplayEDRMap() : [:]
             var out: [DisplaySnapshot] = []
             for display in content.displays {
-                out.append(try await snapshot(display: display, excludingApplications: own))
+                let currentEDR = edrMap[display.displayID]?.currentEDR ?? 1.0
+                out.append(try await snapshot(
+                    display: display,
+                    excludingApplications: own,
+                    captureHDR: shouldCaptureHDR(currentEDR: currentEDR)
+                ))
             }
             return out
         }
@@ -171,7 +260,13 @@ public enum CaptureService {
         try ensurePermission()
         let content = try await sharedContent()
         guard let display = content.displays.first(where: { $0.displayID == id }) else { throw CaptureError.displayNotFound }
-        let snap = try await snapshot(display: display, excludingApplications: ownApplications(in: content))
+        let edrMap = HDRFeatureFlags.captureEnabled ? await currentDisplayEDRMap() : [:]
+        let currentEDR = edrMap[display.displayID]?.currentEDR ?? 1.0
+        let snap = try await snapshot(
+            display: display,
+            excludingApplications: ownApplications(in: content),
+            captureHDR: shouldCaptureHDR(currentEDR: currentEDR)
+        )
         if let localRect {
             let cropped = try crop(snapshot: snap, localRect: localRect)
             return CapturedImage(
@@ -179,7 +274,9 @@ public enum CaptureService {
                 scale: cropped.scale,
                 displayID: cropped.displayID,
                 sourceName: sourceName,
-                elapsed: snap.elapsed
+                elapsed: snap.elapsed,
+                sdrReferenceImage: cropped.sdrReferenceImage,
+                hdrMetadata: cropped.hdrMetadata
             )
         }
         return CapturedImage(
@@ -187,7 +284,9 @@ public enum CaptureService {
             scale: snap.scale,
             displayID: snap.displayID,
             sourceName: sourceName,
-            elapsed: snap.elapsed
+            elapsed: snap.elapsed,
+            sdrReferenceImage: snap.sdrReferenceImage,
+            hdrMetadata: snap.hdrMetadata
         )
     }
 
@@ -217,17 +316,63 @@ public enum CaptureService {
         try ensurePermission()
         let content = try await sharedContent()
         guard let window = content.windows.first(where: { $0.windowID == id }) else { throw CaptureError.windowNotFound }
-        let (image, scale, elapsed) = try await captureFiltered(SCContentFilter(desktopIndependentWindow: window), ignoreShadows: ignoreShadows)
-        return CapturedImage(image: image, scale: scale, displayID: nil, sourceName: window.title ?? window.owningApplication?.applicationName ?? "窗口截图", elapsed: elapsed)
+        let currentEDR: Double
+        if HDRFeatureFlags.captureEnabled {
+            let edrMap = await currentDisplayEDRMap()
+            currentEDR = bestMatchingEDR(for: window.frame, in: content.displays, edrMap: edrMap)
+        } else {
+            currentEDR = 1.0
+        }
+        let payload = try await captureFiltered(
+            SCContentFilter(desktopIndependentWindow: window),
+            ignoreShadows: ignoreShadows,
+            captureHDR: shouldCaptureHDR(currentEDR: currentEDR)
+        )
+        return CapturedImage(
+            image: payload.image,
+            scale: payload.scale,
+            displayID: nil,
+            sourceName: window.title ?? window.owningApplication?.applicationName ?? "窗口截图",
+            elapsed: payload.elapsed,
+            sdrReferenceImage: payload.sdrReferenceImage,
+            hdrMetadata: payload.hdrMetadata
+        )
     }
 
     public static func crop(snapshot: DisplaySnapshot, localRect: ScreenRect) throws -> CapturedImage {
         let start = ContinuousClock.now
-        guard let crop = PixelCropper.cropRect(localRect: localRect, scale: snapshot.scale, imageWidth: snapshot.image.width, imageHeight: snapshot.image.height),
-              let image = snapshot.image.cropping(to: CGRect(x: crop.x, y: crop.y, width: crop.width, height: crop.height)) else {
+        guard let cropRect = PixelCropper.cropRect(localRect: localRect, scale: snapshot.scale, imageWidth: snapshot.image.width, imageHeight: snapshot.image.height),
+              let croppedImage = snapshot.image.cropping(to: CGRect(x: cropRect.x, y: cropRect.y, width: cropRect.width, height: cropRect.height)) else {
             throw CaptureError.invalidCrop
         }
-        return CapturedImage(image: image, scale: snapshot.scale, displayID: snapshot.displayID, sourceName: "区域截图", elapsed: start.duration(to: .now))
+        guard snapshot.isHDR else {
+            return CapturedImage(
+                image: croppedImage,
+                scale: snapshot.scale,
+                displayID: snapshot.displayID,
+                sourceName: "区域截图",
+                elapsed: start.duration(to: .now)
+            )
+        }
+        let cgCrop = CGRect(x: cropRect.x, y: cropRect.y, width: cropRect.width, height: cropRect.height)
+        let croppedSDR: CGImage?
+        if let sdrRef = snapshot.sdrReferenceImage,
+           sdrRef.width == snapshot.image.width,
+           sdrRef.height == snapshot.image.height {
+            croppedSDR = sdrRef.cropping(to: cgCrop)
+        } else {
+            croppedSDR = nil
+        }
+        let resolved = resolveDualTrackOutput(hdrCandidate: croppedImage, sdrFallback: croppedSDR)
+        return CapturedImage(
+            image: resolved.image,
+            scale: snapshot.scale,
+            displayID: snapshot.displayID,
+            sourceName: "区域截图",
+            elapsed: start.duration(to: .now),
+            sdrReferenceImage: resolved.sdrReferenceImage,
+            hdrMetadata: resolved.hdrMetadata
+        )
     }
 
     @concurrent
@@ -241,17 +386,68 @@ public enum CaptureService {
     }
 
     @concurrent
-    private static func snapshot(display: SCDisplay, excludingApplications: [SCRunningApplication]) async throws -> DisplaySnapshot {
+    private static func snapshot(
+        display: SCDisplay,
+        excludingApplications: [SCRunningApplication],
+        captureHDR: Bool = false
+    ) async throws -> DisplaySnapshot {
         let filter = SCContentFilter(display: display, excludingApplications: excludingApplications, exceptingWindows: [])
-        let (image, scale, elapsed) = try await captureFiltered(filter, ignoreShadows: nil)
-        return DisplaySnapshot(displayID: display.displayID, cgFrame: ScreenRect(x: display.frame.origin.x, y: display.frame.origin.y, width: display.frame.size.width, height: display.frame.size.height), scale: scale, image: image, elapsed: elapsed)
+        let payload = try await captureFiltered(filter, ignoreShadows: nil, captureHDR: captureHDR)
+        return DisplaySnapshot(
+            displayID: display.displayID,
+            cgFrame: ScreenRect(x: display.frame.origin.x, y: display.frame.origin.y, width: display.frame.size.width, height: display.frame.size.height),
+            scale: payload.scale,
+            image: payload.image,
+            elapsed: payload.elapsed,
+            sdrReferenceImage: payload.sdrReferenceImage,
+            hdrMetadata: payload.hdrMetadata
+        )
     }
 
     @concurrent
-    private static func captureFiltered(_ filter: SCContentFilter, ignoreShadows: Bool?) async throws -> (CGImage, Double, Duration) {
+    private static func captureFiltered(
+        _ filter: SCContentFilter,
+        ignoreShadows: Bool?,
+        captureHDR: Bool
+    ) async throws -> CapturePayload {
+        let pixelWidth = max(1, Int(ceil(filter.contentRect.width * CGFloat(filter.pointPixelScale))))
+        let pixelHeight = max(1, Int(ceil(filter.contentRect.height * CGFloat(filter.pointPixelScale))))
+        let scale = Double(filter.pointPixelScale)
+
+        if captureHDR {
+            // Do NOT use SCStreamConfiguration(preset: .captureHDRScreenshotLocalDisplay):
+            // on macOS 27.3 it crashes with SIGSEGV (exit 139). Manual configuration with
+            // hdrLocalDisplay + 64RGBAHalf + extendedLinearDisplayP3 captures linear Float16
+            // cleanly and atomically; fall back to SDR if the OS call throws.
+            let streamConfig = SCStreamConfiguration()
+            streamConfig.width = pixelWidth
+            streamConfig.height = pixelHeight
+            streamConfig.showsCursor = false
+            streamConfig.captureDynamicRange = .hdrLocalDisplay
+            streamConfig.pixelFormat = kCVPixelFormatType_64RGBAHalf
+            streamConfig.colorSpaceName = CGColorSpace.extendedLinearDisplayP3
+            if let ignoreShadows {
+                streamConfig.ignoreShadowsSingleWindow = ignoreShadows
+            }
+            let start = ContinuousClock.now
+            if let hdrCandidate = try? await SCScreenshotManager.captureImage(
+                contentFilter: filter,
+                configuration: streamConfig
+            ) {
+                let resolved = resolveDualTrackOutput(hdrCandidate: hdrCandidate)
+                return CapturePayload(
+                    image: resolved.image,
+                    sdrReferenceImage: resolved.sdrReferenceImage,
+                    hdrMetadata: resolved.hdrMetadata,
+                    scale: scale,
+                    elapsed: start.duration(to: .now)
+                )
+            }
+        }
+
         let config = SCScreenshotConfiguration()
-        config.width = max(1, Int(ceil(filter.contentRect.width * CGFloat(filter.pointPixelScale))))
-        config.height = max(1, Int(ceil(filter.contentRect.height * CGFloat(filter.pointPixelScale))))
+        config.width = pixelWidth
+        config.height = pixelHeight
         config.showsCursor = false
         config.dynamicRange = .sdr
         config.displayIntent = .local
@@ -259,7 +455,13 @@ public enum CaptureService {
         let start = ContinuousClock.now
         let output = try await SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: config)
         guard let image = output.sdrImage else { throw CaptureError.missingImage }
-        return (image, Double(filter.pointPixelScale), start.duration(to: .now))
+        return CapturePayload(
+            image: image,
+            sdrReferenceImage: nil,
+            hdrMetadata: .sdr,
+            scale: scale,
+            elapsed: start.duration(to: .now)
+        )
     }
 
     private static func ensurePermission() throws {

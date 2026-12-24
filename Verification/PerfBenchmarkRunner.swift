@@ -12,6 +12,7 @@ import ImageProcessingKit
 import IOSurface
 import os
 import OutputAndCloudKit
+import QuartzCore
 import UniformTypeIdentifiers
 import VisionIntelKit
 
@@ -178,6 +179,14 @@ struct HDRBenchSummary: Sendable, Codable {
     let metalPSOArchiveMs: Double
     let metalFloat16PassthroughMedianMs: Double?
     let metalFloat16PeakPreserved: Bool
+    let toneMap3024x1964MedianMs: Double?
+    let liveCaptureSDRFlagOffMs: Double?
+    let liveCaptureSDRFlagOnMs: Double?
+    let liveCaptureEDRWindowMs: Double?
+    let liveCaptureEDRWindowBPC: Int?
+    let liveCaptureEDRWindowHeadroom: Float?
+    let liveCaptureEDRWindowPeak: Float?
+    let liveCaptureEDRWindowSDRRefBPC: Int?
 }
 
 struct PerfBenchmarkReport: Sendable, Codable {
@@ -1188,9 +1197,13 @@ private nonisolated func makeBenchFloat16Image(
     data.withUnsafeMutableBytes { raw in
         guard let base = raw.baseAddress else { return }
         let fp = base.assumingMemoryBound(to: Float16.self)
-        let total = width * height * 4
-        for i in 0..<total {
-            fp[i] = fill
+        let pixelCount = width * height
+        for p in 0..<pixelCount {
+            let off = p * 4
+            fp[off] = fill
+            fp[off + 1] = fill
+            fp[off + 2] = fill
+            fp[off + 3] = 1.0
         }
         if let peakPixel {
             let off = (peakPixel.y * width + peakPixel.x) * 4
@@ -1221,7 +1234,8 @@ private nonisolated func makeBenchFloat16Image(
     return (img, data)
 }
 
-private nonisolated func runHDRBenchmarkSuite() -> HDRBenchSummary {
+@MainActor
+private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
     let w = 3024, h = 1964
     let sdrP3 = CGColorSpace(name: CGColorSpace.displayP3)!
     let sdrCtx = CGContext(
@@ -1346,6 +1360,117 @@ private nonisolated func runHDRBenchmarkSuite() -> HDRBenchSummary {
     }
 
     let telemetry = metal.currentTelemetry()
+
+    _ = HDRToneMapper.toneMapToSDRDisplayP3(peakF16Img, sourceHeadroom: 4.0)
+    var toneMapTimes: [Double] = []
+    for _ in 0..<7 {
+        let t0 = ContinuousClock.now
+        _ = HDRToneMapper.toneMapToSDRDisplayP3(peakF16Img, sourceHeadroom: 4.0)
+        toneMapTimes.append(benchMs(t0))
+    }
+    let toneMapMedianMs: Double? = toneMapTimes.isEmpty ? nil : benchPercentile(toneMapTimes, 0.5)
+
+    var sdrFlagOffMs: Double? = nil
+    var sdrFlagOnMs: Double? = nil
+    var edrWinMs: Double? = nil
+    var edrWinBPC: Int? = nil
+    var edrWinHeadroom: Float? = nil
+    var edrWinPeak: Float? = nil
+    var edrWinSDRRefBPC: Int? = nil
+
+    if CaptureService.preflight() {
+        let targetScreen = NSScreen.screens.max(by: {
+            $0.maximumPotentialExtendedDynamicRangeColorComponentValue < $1.maximumPotentialExtendedDynamicRangeColorComponentValue
+        }) ?? NSScreen.main
+        let displayID = (targetScreen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+            .map { CGDirectDisplayID($0.uint32Value) } ?? CGMainDisplayID()
+
+        if let targetScreen {
+            print(String(
+                format: "  [Display capture] id=%u curEDR=%.2f potEDR=%.2f",
+                displayID,
+                Double(targetScreen.maximumExtendedDynamicRangeColorComponentValue),
+                Double(targetScreen.maximumPotentialExtendedDynamicRangeColorComponentValue)
+            ))
+        }
+        if let offResult = await measureDisplayCaptureMs(displayID: displayID, captureFlag: false) {
+            sdrFlagOffMs = benchPercentile(offResult.times, 0.5)
+            print(String(format: "  [Display capture] flagOff -> bpc=%d isHDR=%@ peak=%.2f", offResult.lastBPC, String(offResult.lastIsHDR), offResult.lastPeak))
+        }
+        if let onResult = await measureDisplayCaptureMs(displayID: displayID, captureFlag: true) {
+            sdrFlagOnMs = benchPercentile(onResult.times, 0.5)
+            print(String(format: "  [Display capture] flagOn  -> bpc=%d isHDR=%@ peak=%.2f", onResult.lastBPC, String(onResult.lastIsHDR), onResult.lastPeak))
+        }
+
+        if let targetScreen {
+            let winSize: CGFloat = 240
+            let origin = NSPoint(
+                x: targetScreen.frame.midX - winSize / 2,
+                y: targetScreen.frame.midY - winSize / 2
+            )
+            let testWindow = NSWindow(
+                contentRect: NSRect(origin: origin, size: NSSize(width: winSize, height: winSize)),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            testWindow.title = "AirCapEDRProbe"
+            testWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            testWindow.level = .floating
+            testWindow.isOpaque = true
+            testWindow.colorSpace = NSColorSpace(cgColorSpace: BitmapContextFactory.extendedLinearDisplayP3)
+            testWindow.isReleasedWhenClosed = false
+            let hostView = NSView(frame: NSRect(x: 0, y: 0, width: winSize, height: winSize))
+            hostView.wantsLayer = true
+            let (edrPatch, _) = makeBenchFloat16Image(width: Int(winSize), height: Int(winSize), fill: 3.5)
+            let taggedPatch = BitmapContextFactory.attachingHeadroom(4.0, to: edrPatch)
+            hostView.layer?.preferredDynamicRange = .high
+            hostView.layer?.contentsFormat = .RGBA16Float
+            hostView.layer?.contents = taggedPatch
+            testWindow.contentView = hostView
+            testWindow.orderFrontRegardless()
+            testWindow.displayIfNeeded()
+            CATransaction.flush()
+            defer {
+                testWindow.orderOut(nil)
+                testWindow.close()
+            }
+            for step in 0..<20 {
+                try? await Task.sleep(for: .milliseconds(50))
+                if step >= 2 && targetScreen.maximumExtendedDynamicRangeColorComponentValue > 1.05 {
+                    break
+                }
+            }
+            let winID = CGWindowID(testWindow.windowNumber)
+            let edrBefore = Double(targetScreen.maximumExtendedDynamicRangeColorComponentValue)
+            let potEDR = Double(targetScreen.maximumPotentialExtendedDynamicRangeColorComponentValue)
+            do {
+                let captured = try await HDRFeatureFlags.withOverrides(["AIRCAP_HDR_CAPTURE": true]) {
+                    try await CaptureService.captureWindow(id: winID, ignoreShadows: true)
+                }
+                if let dur = captured.elapsed {
+                    edrWinMs = Double(dur.components.seconds) * 1000.0 + Double(dur.components.attoseconds) / 1e15
+                }
+                edrWinBPC = captured.image.bitsPerComponent
+                edrWinHeadroom = captured.hdrMetadata.contentHeadroom
+                edrWinPeak = captured.hdrMetadata.peakLinear
+                edrWinSDRRefBPC = captured.sdrReferenceImage?.bitsPerComponent
+                print(String(
+                    format: "  [EDR probe] screen curEDR=%.2f potEDR=%.2f -> bpc=%d peak=%.2f headroom=%.2f sdrRefBPC=%@ cs=%@",
+                    edrBefore, potEDR, captured.image.bitsPerComponent,
+                    captured.hdrMetadata.peakLinear, captured.hdrMetadata.contentHeadroom,
+                    captured.sdrReferenceImage.map { "\($0.bitsPerComponent)" } ?? "nil",
+                    (captured.image.colorSpace?.name as String?) ?? "nil"
+                ))
+            } catch {
+                print(String(
+                    format: "  [EDR probe] screen curEDR=%.2f potEDR=%.2f winID=%u -> error=%@",
+                    edrBefore, potEDR, winID, String(describing: error)
+                ))
+            }
+        }
+    }
+
     return HDRBenchSummary(
         sdrFastPathMedianMs: benchPercentile(sdrTimes, 0.5),
         float16PeakScanMedianMs: benchPercentile(f16Times, 0.5),
@@ -1361,8 +1486,43 @@ private nonisolated func runHDRBenchmarkSuite() -> HDRBenchSummary {
         metalPSOColdMs: metalPSOColdMs,
         metalPSOArchiveMs: metalPSOArchiveMs,
         metalFloat16PassthroughMedianMs: metalPassthroughMs,
-        metalFloat16PeakPreserved: metalFloat16PeakPreserved
+        metalFloat16PeakPreserved: metalFloat16PeakPreserved,
+        toneMap3024x1964MedianMs: toneMapMedianMs,
+        liveCaptureSDRFlagOffMs: sdrFlagOffMs,
+        liveCaptureSDRFlagOnMs: sdrFlagOnMs,
+        liveCaptureEDRWindowMs: edrWinMs,
+        liveCaptureEDRWindowBPC: edrWinBPC,
+        liveCaptureEDRWindowHeadroom: edrWinHeadroom,
+        liveCaptureEDRWindowPeak: edrWinPeak,
+        liveCaptureEDRWindowSDRRefBPC: edrWinSDRRefBPC
     )
+}
+
+@MainActor
+private func measureDisplayCaptureMs(
+    displayID: CGDirectDisplayID,
+    captureFlag: Bool
+) async -> (times: [Double], lastBPC: Int, lastIsHDR: Bool, lastPeak: Float)? {
+    _ = try? await HDRFeatureFlags.withOverrides(["AIRCAP_HDR_CAPTURE": captureFlag]) {
+        try await CaptureService.captureDisplay(id: displayID)
+    }
+    var times: [Double] = []
+    var lastBPC = 0
+    var lastIsHDR = false
+    var lastPeak: Float = 1.0
+    for _ in 0..<5 {
+        let t0 = ContinuousClock.now
+        guard let shot = try? await HDRFeatureFlags.withOverrides(["AIRCAP_HDR_CAPTURE": captureFlag], operation: {
+            try await CaptureService.captureDisplay(id: displayID)
+        }) else {
+            return nil
+        }
+        times.append(benchMs(t0))
+        lastBPC = shot.image.bitsPerComponent
+        lastIsHDR = shot.isHDR
+        lastPeak = shot.hdrMetadata.peakLinear
+    }
+    return times.isEmpty ? nil : (times, lastBPC, lastIsHDR, lastPeak)
 }
 
 @MainActor
@@ -1479,8 +1639,8 @@ func runPerfBenchmark() async {
     }
 
     if suite == "all" || suite == "hdr" {
-        print("\n=== Suite: HDR Step 0 (Contracts, Inspector & Metal Foundation) ===")
-        let h = runHDRBenchmarkSuite()
+        print("\n=== Suite: HDR Step 0 + Step 1 (Contracts, Inspector, Metal & Dual-Track Capture) ===")
+        let h = await runHDRBenchmarkSuite()
         hdrSummary = h
         print(String(
             format: "HDRInspector SDR 8-bit fast path (3024x1964): median=%.4f ms",
@@ -1504,6 +1664,26 @@ func runPerfBenchmark() async {
             h.metalPSOArchiveMs,
             h.metalFloat16PassthroughMedianMs.map { String(format: "%.3f ms", $0) } ?? "N/A",
             String(h.metalFloat16PeakPreserved)
+        ))
+        print(String(
+            format: "Step1 HDRToneMapper (3024x1964): median=%@",
+            h.toneMap3024x1964MedianMs.map { String(format: "%.3f ms", $0) } ?? "N/A"
+        ))
+        print(String(
+            format: "Step1 Live Capture Display: flagOff=%@ | flagOn=%@ | delta=%@",
+            h.liveCaptureSDRFlagOffMs.map { String(format: "%.2f ms", $0) } ?? "N/A",
+            h.liveCaptureSDRFlagOnMs.map { String(format: "%.2f ms", $0) } ?? "N/A",
+            (h.liveCaptureSDRFlagOffMs != nil && h.liveCaptureSDRFlagOnMs != nil)
+                ? String(format: "%+.2f ms", h.liveCaptureSDRFlagOnMs! - h.liveCaptureSDRFlagOffMs!)
+                : "N/A"
+        ))
+        print(String(
+            format: "Step1 Live EDR Window: ms=%@ BPC=%@ Headroom=%@ Peak=%@ SDRRefBPC=%@",
+            h.liveCaptureEDRWindowMs.map { String(format: "%.2f ms", $0) } ?? "N/A",
+            h.liveCaptureEDRWindowBPC.map(String.init) ?? "N/A",
+            h.liveCaptureEDRWindowHeadroom.map { String(format: "%.2f", $0) } ?? "N/A",
+            h.liveCaptureEDRWindowPeak.map { String(format: "%.2f", $0) } ?? "N/A",
+            h.liveCaptureEDRWindowSDRRefBPC.map(String.init) ?? "N/A"
         ))
     }
 
