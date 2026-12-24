@@ -217,6 +217,18 @@ public enum AnnotationRenderer {
             }
             let pixelW = max(1, Int((document.canvasSize.width * document.scale).rounded()))
             let pixelH = max(1, Int((document.canvasSize.height * document.scale).rounded()))
+            if document.annotations.isEmpty,
+               let backdrop = document.backdrop,
+               let direct = BackdropRenderer.renderedImage(
+                   image: document.image,
+                   logicalSize: document.baseCanvasSize,
+                   config: backdrop,
+                   pixelWidth: pixelW,
+                   pixelHeight: pixelH,
+                   zoom: document.scale
+               ) {
+                return direct
+            }
             let outSpace = resolvedOutputColorSpace(for: document.image)
             if document.backdrop == nil,
                document.image.width == pixelW,

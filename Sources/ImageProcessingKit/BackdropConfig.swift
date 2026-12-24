@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import CoreFoundationKit
 import CoreGraphics
@@ -218,6 +219,49 @@ public enum BackdropRenderer {
         BackdropPalette.clearCache()
     }
 
+    public static func renderedImage(
+        image: CGImage,
+        logicalSize: CGSize,
+        config: BackdropConfig,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        zoom: Double
+    ) -> CGImage? {
+        let pw = max(1, pixelWidth)
+        let ph = max(1, pixelHeight)
+        let targetSize = CGSize(width: pw, height: ph)
+        if pw <= 4096 && ph <= 4096 {
+            return renderCache.getOrInsert(
+                RenderCacheKey(
+                    imageFingerprint: CGImageContentFingerprint.forSession(image),
+                    config: config,
+                    pixelWidth: pw,
+                    pixelHeight: ph
+                ),
+                produce: {
+                    renderCompositeOffscreen(
+                        image: image,
+                        logicalSize: logicalSize,
+                        config: config,
+                        pixelW: pw,
+                        pixelH: ph,
+                        targetSize: targetSize,
+                        zoom: zoom
+                    )
+                }
+            )
+        }
+        return renderCompositeOffscreen(
+            image: image,
+            logicalSize: logicalSize,
+            config: config,
+            pixelW: pw,
+            pixelH: ph,
+            targetSize: targetSize,
+            zoom: zoom
+        )
+    }
+
     public static func draw(image: CGImage, logicalSize: CGSize, config: BackdropConfig, in rect: NSRect, zoom: Double) {
         guard let cg = NSGraphicsContext.current?.cgContext else { return }
         draw(image: image, logicalSize: logicalSize, config: config, in: rect, cg: cg, zoom: zoom)
@@ -302,6 +346,58 @@ public enum BackdropRenderer {
             zoom: zoom
         )
         return cg.makeImage()
+    }
+
+    private static func isImageEffectivelyOpaque(_ image: CGImage) -> Bool {
+        switch image.alphaInfo {
+        case .none, .noneSkipLast, .noneSkipFirst:
+            return true
+        default:
+            break
+        }
+        guard image.bitsPerComponent == 8, image.bitsPerPixel == 32 else { return false }
+        let order = image.bitmapInfo.intersection(.byteOrderMask)
+        let alphaOffset: Int
+        let alphaMask: UInt64
+        if (image.alphaInfo == .premultipliedLast || image.alphaInfo == .last)
+            && (order.isEmpty || order == .byteOrder32Big) {
+            alphaOffset = 3
+            alphaMask = 0xFF00_0000_FF00_0000
+        } else if (image.alphaInfo == .premultipliedFirst || image.alphaInfo == .first)
+            && order == .byteOrder32Little {
+            alphaOffset = 3
+            alphaMask = 0xFF00_0000_FF00_0000
+        } else if (image.alphaInfo == .premultipliedFirst || image.alphaInfo == .first)
+            && (order.isEmpty || order == .byteOrder32Big) {
+            alphaOffset = 0
+            alphaMask = 0x0000_00FF_0000_00FF
+        } else {
+            return false
+        }
+        let w = image.width
+        let h = image.height
+        let bpr = image.bytesPerRow
+        guard w > 0, h > 0, bpr >= w * 4,
+              let data = image.dataProvider?.data,
+              let ptr = CFDataGetBytePtr(data),
+              CFDataGetLength(data) >= (h - 1) * bpr + w * 4 else {
+            return false
+        }
+        let pairCount = w / 2
+        let hasTail = (w & 1) != 0
+        for y in 0..<h {
+            let rowPtr = ptr.advanced(by: y &* bpr)
+            let rowRaw = UnsafeRawPointer(rowPtr)
+            for i in 0..<pairCount {
+                if (rowRaw.loadUnaligned(fromByteOffset: i &* 8, as: UInt64.self) & alphaMask) != alphaMask {
+                    return false
+                }
+            }
+            if hasTail && rowPtr[(w &- 1) &* 4 &+ alphaOffset] != 255 {
+                return false
+            }
+        }
+        return true
     }
 
     private static func drawGradientAndGlows(
@@ -442,11 +538,7 @@ public enum BackdropRenderer {
                     let baseOffsetY = -config.shadowRadius * zoom * 0.28
                     let shadowBlur = baseBlur * (CGFloat(bw) / devW)
                     let shadowOffsetY = baseOffsetY * (CGFloat(bh) / devH)
-                    let isOpaqueImage: Bool
-                    switch image.alphaInfo {
-                    case .none, .noneSkipLast, .noneSkipFirst: isOpaqueImage = true
-                    default: isOpaqueImage = false
-                    }
+                    let isOpaqueImage = isImageEffectivelyOpaque(image)
                     sctx.saveGState()
                     sctx.setShadow(
                         offset: CGSize(width: 0, height: shadowOffsetY),
@@ -463,6 +555,36 @@ public enum BackdropRenderer {
                         sctx.addPath(roundedPath)
                         sctx.fillPath()
                         sctx.restoreGState()
+                    } else if let maskCtx = CGContext(
+                        data: nil,
+                        width: bw,
+                        height: bh,
+                        bitsPerComponent: 8,
+                        bytesPerRow: bw,
+                        space: CGColorSpaceCreateDeviceGray(),
+                        bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue
+                    ) {
+                        maskCtx.scaleBy(x: scaleX, y: scaleY)
+                        maskCtx.translateBy(x: -rect.minX, y: -rect.minY)
+                        drawImageClipped(maskCtx, .medium)
+                        if let maskImage = maskCtx.makeImage() {
+                            sctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
+                            sctx.draw(maskImage, in: rect)
+                            sctx.restoreGState()
+                            sctx.saveGState()
+                            sctx.setBlendMode(.destinationOut)
+                            sctx.draw(maskImage, in: rect)
+                            sctx.restoreGState()
+                        } else {
+                            sctx.beginTransparencyLayer(auxiliaryInfo: nil)
+                            drawImageClipped(sctx, .medium)
+                            sctx.endTransparencyLayer()
+                            sctx.restoreGState()
+                            sctx.saveGState()
+                            sctx.setBlendMode(.destinationOut)
+                            drawImageClipped(sctx, .medium)
+                            sctx.restoreGState()
+                        }
                     } else {
                         sctx.beginTransparencyLayer(auxiliaryInfo: nil)
                         drawImageClipped(sctx, .medium)
@@ -481,9 +603,49 @@ public enum BackdropRenderer {
                     }
                 }
 
-                if let backdropImage = bgCtx.makeImage() {
+                let outW = max(1, Int(devW.rounded()))
+                let outH = max(1, Int(devH.rounded()))
+                var drewFastBackdrop = false
+                if let srcData = bgCtx.data, outW <= 8192, outH <= 8192, outW * outH <= 36_000_000 {
+                    let dstBPR = outW * 4
+                    let dstBytes = dstBPR * outH
+                    let dstBuf = UnsafeMutableRawPointer.allocate(byteCount: dstBytes, alignment: 64)
+                    var srcV = vImage_Buffer(data: srcData, height: vImagePixelCount(bh), width: vImagePixelCount(bw), rowBytes: bw * 4)
+                    var dstV = vImage_Buffer(data: dstBuf, height: vImagePixelCount(outH), width: vImagePixelCount(outW), rowBytes: dstBPR)
+                    let err = vImageScale_ARGB8888(&srcV, &dstV, nil, vImage_Flags(kvImageNoFlags))
+                    if err == kvImageNoError,
+                       let provider = CGDataProvider(
+                           dataInfo: dstBuf,
+                           data: dstBuf,
+                           size: dstBytes,
+                           releaseData: { info, _, _ in info?.deallocate() }
+                       ) {
+                        if let scaledImage = CGImage(
+                            width: outW,
+                            height: outH,
+                            bitsPerComponent: 8,
+                            bitsPerPixel: 32,
+                            bytesPerRow: dstBPR,
+                            space: bgSpace,
+                            bitmapInfo: CGBitmapInfo(rawValue: bgBitmapInfo),
+                            provider: provider,
+                            decode: nil,
+                            shouldInterpolate: false,
+                            intent: .defaultIntent
+                        ) {
+                            cg.saveGState()
+                            cg.interpolationQuality = .none
+                            cg.draw(scaledImage, in: rect)
+                            cg.restoreGState()
+                            drewFastBackdrop = true
+                        }
+                    } else {
+                        dstBuf.deallocate()
+                    }
+                }
+                if !drewFastBackdrop, let backdropImage = bgCtx.makeImage() {
                     cg.saveGState()
-                    cg.interpolationQuality = .high
+                    cg.interpolationQuality = .low
                     cg.draw(backdropImage, in: rect)
                     cg.restoreGState()
                 }
