@@ -169,8 +169,7 @@ extension TranslationOverlayRenderer {
             return blocks.indices.map { frozen[$0].replacingBlock(blocks[$0]) }
         }
         let activeLayoutCache: LRUCache<LayoutCacheKey, [RenderedTranslationBlock]>
-        if FeatureFlags.shared.isEnabled(.sessionScopedCaches),
-           let ctx = CaptureSessionContext.current {
+        if let ctx = CaptureSessionContext.current {
             activeLayoutCache = ctx.cache(namespace: "translation.layout", capacity: 16)
         } else {
             activeLayoutCache = layoutCache
@@ -270,7 +269,7 @@ extension TranslationOverlayRenderer {
         if finalItems.count > 1 {
             finalItems = resolveCrossBlockCollisions(finalItems, in: imageRect)
         }
-        if FeatureFlags.shared.isEnabled(.translationSceneV2), finalItems.count > 1 {
+        if finalItems.count > 1 {
             finalItems = harmonizeCrossColumnSiblings(
                 finalItems,
                 naturalLineHeights: naturalLineHeights,
@@ -758,8 +757,7 @@ extension TranslationOverlayRenderer {
         let edgePad = min(2.0, imageRect.width * 0.1)
         var minX = max(imageRect.minX + edgePad, imageRect.minX + CGFloat(max(block.columnNormalizedMinX, block.freeLeftNormalized)) * imageRect.width)
         var maxX = min(imageRect.maxX - edgePad, imageRect.minX + CGFloat(min(block.columnNormalizedMaxX, block.freeRightNormalized)) * imageRect.width)
-        let sceneV2 = FeatureFlags.shared.isEnabled(.translationSceneV2)
-        if sceneV2, let cMaxX = block.measuredContainerMaxX {
+        if let cMaxX = block.measuredContainerMaxX {
             maxX = max(maxX, min(imageRect.maxX - edgePad, imageRect.minX + CGFloat(cMaxX) * imageRect.width))
         } else if block.columnNormalizedMaxX < 0.99 {
             maxX = min(maxX, imageRect.minX + CGFloat(block.columnNormalizedMaxX) * imageRect.width + 6.0)
@@ -776,7 +774,7 @@ extension TranslationOverlayRenderer {
                 }
             }
         }
-        if sceneV2, !block.protectedBoxesNormalized.isEmpty {
+        if !block.protectedBoxesNormalized.isEmpty {
             let textAnchor = block.tightInkRectNormalized.map { tr in
                 NSRect(
                     x: imageRect.minX + tr.minX * imageRect.width,
@@ -828,9 +826,8 @@ extension TranslationOverlayRenderer {
         let defaultInkRGB: (Double, Double, Double) = darkInkChoice ? (0.04, 0.04, 0.05) : (0.99, 0.99, 0.99)
         let startContrast = abs(PixelColorSampler.apcaContrast(text: defaultInkRGB, background: rawStart, isDisplayP3: block.isDisplayP3))
         let endContrast = abs(PixelColorSampler.apcaContrast(text: defaultInkRGB, background: rawEnd, isDisplayP3: block.isDisplayP3))
-        let sceneV2 = FeatureFlags.shared.isEnabled(.translationSceneV2)
         let isFrosted: Bool
-        if sceneV2 && block.isCleanUniformSurface && !block.isComplexBackground {
+        if block.isCleanUniformSurface && !block.isComplexBackground {
             isFrosted = false
         } else {
             isFrosted = block.isComplexBackground || min(startContrast, endContrast) < 45.0
@@ -850,7 +847,7 @@ extension TranslationOverlayRenderer {
         let startC = color(rawStart.0, rawStart.1, rawStart.2)
         let endC = color(rawEnd.0, rawEnd.1, rawEnd.2)
         let fg: NSColor
-        if sceneV2 && block.isCleanUniformSurface,
+        if block.isCleanUniformSurface,
            let fr = block.foregroundRed, let fgVal = block.foregroundGreen, let fb = block.foregroundBlue {
             let srcL = PixelColorSampler.relativeLuminance(red: fr, green: fgVal, blue: fb)
             let bgChroma = max(midRGB.0, max(midRGB.1, midRGB.2)) - min(midRGB.0, min(midRGB.1, midRGB.2))

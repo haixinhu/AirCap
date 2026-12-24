@@ -40,11 +40,7 @@ public struct ScrollingStitchConfig: Sendable, Equatable {
         self.minTextureStdDev = max(0.5, minTextureStdDev)
         self.seamFeatherRows = max(0, min(8, seamFeatherRows))
         self.spillThresholdPixels = max(512, spillThresholdPixels)
-        let resolvedMaxHeight = maxOutputHeightPixels ?? (
-            FeatureFlags.shared.isEnabled(.scrollingStreamingExport)
-                ? ScrollingStitcher.streamingMaxOutputHeightPixels
-                : ScrollingStitcher.legacyMaxOutputHeightPixels
-        )
+        let resolvedMaxHeight = maxOutputHeightPixels ?? ScrollingStitcher.streamingMaxOutputHeightPixels
         self.maxOutputHeightPixels = max(2048, resolvedMaxHeight)
         self.recoveryGraceFrames = max(0, min(6, recoveryGraceFrames))
         self.maxAlignedPixelMAD = max(4.0, min(30.0, maxAlignedPixelMAD))
@@ -779,11 +775,9 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 }
             }
 
-            let useV2 = FeatureFlags.shared.isEnabled(.scrollingSlabPieceTable)
-            let legacyPassedPixelGate = (primaryRes.p60AlignedMAD <= config.maxAlignedPixelMAD && (primaryRes.confidence >= 0.76 || primaryRes.p60AlignedMAD <= 4.0))
+            let standardPassedPixelGate = (primaryRes.p60AlignedMAD <= config.maxAlignedPixelMAD && (primaryRes.confidence >= 0.76 || primaryRes.p60AlignedMAD <= 4.0))
                 || (primaryRes.confidence >= 0.97 && primaryRes.p25AlignedMAD <= 4.0)
-            let passedLazySwapGate = useV2
-                && !hadBackpressureDrop
+            let passedLazySwapGate = !hadBackpressureDrop
                 && !primaryRes.isAmbiguousPeriodic
                 && primaryRes.inlierFraction >= 0.40
                 && primaryRes.inlierCount >= 64
@@ -799,7 +793,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
                     || (primaryRes.inlierFullColMAD <= 0.05
                         && primaryRes.inlierCount >= max(240, Int(Double(primaryRes.secondPeakInlierCount) * 1.5))))
             let effectiveConfidence = passedLazySwapGate ? max(primaryRes.confidence, primaryRes.inlierZNCC) : primaryRes.confidence
-            let passedPixelGate = legacyPassedPixelGate || passedLazySwapGate
+            let passedPixelGate = standardPassedPixelGate || passedLazySwapGate
             let wideStepAllowed = abs(primaryRes.deltaY) <= normalMaxStep
                 || (abs(primaryRes.deltaY) <= maxAllowedStep && effectiveConfidence >= 0.88 && (primaryRes.p60AlignedMAD <= 5.0 || passedLazySwapGate))
             let passedBackpressureGate = !hadBackpressureDrop
@@ -1606,23 +1600,21 @@ public final class ScrollingStitcher: @unchecked Sendable {
             }
         }
 
-        let useV2 = FeatureFlags.shared.isEnabled(.scrollingSlabPieceTable)
         let sortedCoarse = coarseScores.sorted(by: { $0.score > $1.score })
         let bestCoarseScore = sortedCoarse.first?.score ?? 0
         var distinctPeaks4: [Int] = []
         for candidate in sortedCoarse {
             if distinctPeaks4.count >= 8 {
-                guard useV2,
-                      distinctPeaks4.count < 16,
+                guard distinctPeaks4.count < 16,
                       candidate.score >= 0.80,
                       candidate.score >= bestCoarseScore - 0.12 else { break }
             }
             if !distinctPeaks4.contains(where: { abs($0 - candidate.shift4) <= 2 }) {
                 distinctPeaks4.append(candidate.shift4)
-                if distinctPeaks4.count == (useV2 ? 16 : 8) { break }
+                if distinctPeaks4.count == 16 { break }
             }
         }
-        if useV2, let hint = hintDeltaY, abs(hint) > 2 {
+        if let hint = hintDeltaY, abs(hint) > 2 {
             let hint4 = Int((Double(hint) / Double(geom.vScaleTotal4)).rounded())
             if hint4 >= -maxUp4 && hint4 <= maxDown4 && (safeH4 - abs(hint4)) >= minOverlap4,
                !distinctPeaks4.contains(where: { abs($0 - hint4) <= 2 }) {
@@ -1634,7 +1626,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
         let safeBottom2 = min(geom.ds2H, (safeBottom + geom.vScale2 - 1) / geom.vScale2)
         let safeH2 = safeBottom2 - safeTop2
         let col2Width = max(4, geom.ds2W / 5)
-        let minSep2 = useV2 ? max(8, 24 / geom.vScale2) : max(4, 10 / geom.vScale2)
+        let minSep2 = max(8, 24 / geom.vScale2)
 
         var ds2Candidates: [(shiftDS: Int, score: Double)] = []
         ds2Candidates.reserveCapacity(distinctPeaks4.count * 3)
@@ -1651,7 +1643,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
             }
         }
 
-        let maxPeaks2 = useV2 ? 4 : 3
+        let maxPeaks2 = 4
         var topPeaks2: [(shiftDS: Int, score: Double)] = []
         for cand in ds2Candidates.sorted(by: { $0.score > $1.score }) {
             if !topPeaks2.contains(where: { abs($0.shiftDS - cand.shiftDS) < minSep2 }) {
@@ -1666,10 +1658,10 @@ public final class ScrollingStitcher: @unchecked Sendable {
             return RegistrationResult(deltaY: 0, confidence: 0, p25AlignedMAD: 999, p60AlignedMAD: 999, isAmbiguousPeriodic: false, residualsReadyForDeltaY: false, coarseSearchMs: coarseMs)
         }
 
-        let topPeakIsExtremeJump = useV2 && abs(topPeaks2[0].shiftDS * geom.vScale2) > Int(Double(safeH) * 0.75)
+        let topPeakIsExtremeJump = abs(topPeaks2[0].shiftDS * geom.vScale2) > Int(Double(safeH) * 0.75)
         let isAmbiguousAtDS2 = topPeakIsExtremeJump || (topPeaks2.count >= 2 && (topPeaks2[0].score < 0.90 || topPeaks2[0].score - topPeaks2[1].score <= 0.08))
-        var peaksToRefine = isAmbiguousAtDS2 ? Array(topPeaks2.prefix(useV2 ? 4 : 2)) : Array(topPeaks2.prefix(1))
-        if useV2, let hint = hintDeltaY, abs(hint) > 2 {
+        var peaksToRefine = isAmbiguousAtDS2 ? Array(topPeaks2.prefix(4)) : Array(topPeaks2.prefix(1))
+        if let hint = hintDeltaY, abs(hint) > 2 {
             let hint2 = Int((Double(hint) / Double(geom.vScale2)).rounded())
             if (safeH2 - abs(hint2)) >= max(8, safeH2 / 8),
                !peaksToRefine.contains(where: { abs($0.shiftDS - hint2) < minSep2 }) {
@@ -1705,20 +1697,15 @@ public final class ScrollingStitcher: @unchecked Sendable {
                 computeAlignedRowMADs(prevSamples: anchor.fullResSamples, curSamples: scratch.curFullResSamples, safeTop: safeTop, safeBottom: safeBottom, deltaY: bestDelta, out: &scratch.alignedResiduals)
                 lastComputedResidualsDelta = bestDelta
                 let (p25, p60, p85) = percentileMADs(scratch.alignedResiduals)
-                let stats: (fullColMeanMAD: Double, inlierCount: Int, inlierFraction: Double, inlierZNCC: Double, inlierFullColMAD: Double, outlierBandCount: Int, textInlierFraction: Double)
-                if useV2 {
-                    stats = computeFullColMeanMADAndInliers(
-                        prevSamples: anchor.fullResSamples,
-                        curSamples: scratch.curFullResSamples,
-                        safeTop: safeTop,
-                        safeBottom: safeBottom,
-                        deltaY: bestDelta,
-                        p60MAD: p60,
-                        fullResZNCC: max(0, min(1, bestScore))
-                    )
-                } else {
-                    stats = (999, 0, 0, -1, 999, 999, 0)
-                }
+                let stats = computeFullColMeanMADAndInliers(
+                    prevSamples: anchor.fullResSamples,
+                    curSamples: scratch.curFullResSamples,
+                    safeTop: safeTop,
+                    safeBottom: safeBottom,
+                    deltaY: bestDelta,
+                    p60MAD: p60,
+                    fullResZNCC: max(0, min(1, bestScore))
+                )
                 refinedPeaks.append(RefinedPeak(
                     deltaY: bestDelta,
                     zncc: max(0, min(1, bestScore)),
@@ -1740,49 +1727,37 @@ public final class ScrollingStitcher: @unchecked Sendable {
             return RegistrationResult(deltaY: 0, confidence: 0, p25AlignedMAD: 999, p60AlignedMAD: 999, isAmbiguousPeriodic: false, residualsReadyForDeltaY: false, coarseSearchMs: coarseMs)
         }
 
-        let sortedRefined: [RefinedPeak]
-        if useV2 {
-            let normalMaxStep = Int(Double(safeH) * 0.78)
-            func peakTier(_ p: RefinedPeak) -> Int {
-                let isClean = p.p60MAD <= config.maxAlignedPixelMAD || (p.zncc >= 0.97 && p.p25MAD <= 4.0)
-                if isClean && ((abs(p.deltaY) <= normalMaxStep && p.fullColMeanMAD <= 0.25 && p.zncc >= 0.99) || (p.fullColMeanMAD <= 0.10 && p.zncc >= 0.995)) {
-                    return 4
-                }
-                if p.inlierFraction >= 0.40 && p.inlierCount >= 64 && p.inlierZNCC >= 0.99 && p.inlierFullColMAD <= 0.20 && p.p25MAD <= 2.5 && p.outlierBandCount <= 2 && p.textInlierFraction >= 0.50 {
-                    return 3
-                }
-                if isClean {
-                    return 2
-                }
-                if p.inlierFraction >= 0.40 && p.inlierCount >= 64 && p.inlierZNCC >= 0.96 && p.inlierFullColMAD <= 1.2 && p.p25MAD <= 2.5 && p.outlierBandCount <= 2 && p.textInlierFraction >= 0.45 {
-                    return 1
-                }
-                return 0
+        let normalMaxStep = Int(Double(safeH) * 0.78)
+        func peakTier(_ p: RefinedPeak) -> Int {
+            let isClean = p.p60MAD <= config.maxAlignedPixelMAD || (p.zncc >= 0.97 && p.p25MAD <= 4.0)
+            if isClean && ((abs(p.deltaY) <= normalMaxStep && p.fullColMeanMAD <= 0.25 && p.zncc >= 0.99) || (p.fullColMeanMAD <= 0.10 && p.zncc >= 0.995)) {
+                return 4
             }
-            sortedRefined = refinedPeaks.sorted { lhs, rhs in
-                let lTier = peakTier(lhs)
-                let rTier = peakTier(rhs)
-                if lTier != rTier { return lTier > rTier }
-                if lTier == 3 || lTier == 1 {
-                    if abs(lhs.inlierFullColMAD - rhs.inlierFullColMAD) > 0.15 { return lhs.inlierFullColMAD < rhs.inlierFullColMAD }
-                    if abs(lhs.inlierZNCC - rhs.inlierZNCC) > 0.005 { return lhs.inlierZNCC > rhs.inlierZNCC }
-                    if lhs.inlierCount != rhs.inlierCount { return lhs.inlierCount > rhs.inlierCount }
-                    return lhs.zncc > rhs.zncc
-                }
-                if abs(lhs.zncc - rhs.zncc) > 0.015 { return lhs.zncc > rhs.zncc }
-                if abs(lhs.p85MAD - rhs.p85MAD) > 1.5 { return lhs.p85MAD < rhs.p85MAD }
-                if abs(lhs.fullColMeanMAD - rhs.fullColMeanMAD) > 0.35 { return lhs.fullColMeanMAD < rhs.fullColMeanMAD }
-                return lhs.p60MAD < rhs.p60MAD
+            if p.inlierFraction >= 0.40 && p.inlierCount >= 64 && p.inlierZNCC >= 0.99 && p.inlierFullColMAD <= 0.20 && p.p25MAD <= 2.5 && p.outlierBandCount <= 2 && p.textInlierFraction >= 0.50 {
+                return 3
             }
-        } else {
-            sortedRefined = refinedPeaks.sorted { lhs, rhs in
-                let lhsValid = lhs.p60MAD <= config.maxAlignedPixelMAD || (lhs.zncc >= 0.97 && lhs.p25MAD <= 4.0)
-                let rhsValid = rhs.p60MAD <= config.maxAlignedPixelMAD || (rhs.zncc >= 0.97 && rhs.p25MAD <= 4.0)
-                if lhsValid != rhsValid { return lhsValid }
-                if abs(lhs.zncc - rhs.zncc) > 0.015 { return lhs.zncc > rhs.zncc }
-                if abs(lhs.p85MAD - rhs.p85MAD) > 1.5 { return lhs.p85MAD < rhs.p85MAD }
-                return lhs.p60MAD < rhs.p60MAD
+            if isClean {
+                return 2
             }
+            if p.inlierFraction >= 0.40 && p.inlierCount >= 64 && p.inlierZNCC >= 0.96 && p.inlierFullColMAD <= 1.2 && p.p25MAD <= 2.5 && p.outlierBandCount <= 2 && p.textInlierFraction >= 0.45 {
+                return 1
+            }
+            return 0
+        }
+        let sortedRefined = refinedPeaks.sorted { lhs, rhs in
+            let lTier = peakTier(lhs)
+            let rTier = peakTier(rhs)
+            if lTier != rTier { return lTier > rTier }
+            if lTier == 3 || lTier == 1 {
+                if abs(lhs.inlierFullColMAD - rhs.inlierFullColMAD) > 0.15 { return lhs.inlierFullColMAD < rhs.inlierFullColMAD }
+                if abs(lhs.inlierZNCC - rhs.inlierZNCC) > 0.005 { return lhs.inlierZNCC > rhs.inlierZNCC }
+                if lhs.inlierCount != rhs.inlierCount { return lhs.inlierCount > rhs.inlierCount }
+                return lhs.zncc > rhs.zncc
+            }
+            if abs(lhs.zncc - rhs.zncc) > 0.015 { return lhs.zncc > rhs.zncc }
+            if abs(lhs.p85MAD - rhs.p85MAD) > 1.5 { return lhs.p85MAD < rhs.p85MAD }
+            if abs(lhs.fullColMeanMAD - rhs.fullColMeanMAD) > 0.35 { return lhs.fullColMeanMAD < rhs.fullColMeanMAD }
+            return lhs.p60MAD < rhs.p60MAD
         }
 
         let best = sortedRefined[0]
@@ -1823,7 +1798,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
            abs(best.deltaY - second.deltaY) >= 10,
            best.zncc >= 0.96, second.zncc >= 0.96, best.p85MAD <= 2.5, second.p85MAD <= 2.5,
            abs(best.zncc - second.zncc) < 0.008, abs(best.p85MAD - second.p85MAD) < 0.6,
-           (!useV2 || abs(best.fullColMeanMAD - second.fullColMeanMAD) < 0.35) {
+           abs(best.fullColMeanMAD - second.fullColMeanMAD) < 0.35 {
             if abs(best.deltaY) <= 2 { return makeResult(best) }
             if abs(second.deltaY) <= 2 { return makeResult(second) }
             return makeResult(best, isAmbiguous: true)

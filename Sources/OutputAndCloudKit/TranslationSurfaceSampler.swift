@@ -255,40 +255,29 @@ extension TranslationOverlayRenderer {
 
         let ys = (0...8).map { max(0, min(height - 1, minY + spanY * $0 / 8)) }
         let xs = (0...8).map { max(0, min(width - 1, minX + spanX * $0 / 8)) }
-        let lS: [(Double, Double, Double)]
-        let rS: [(Double, Double, Double)]
-        let tS: [(Double, Double, Double)]
-        let bS: [(Double, Double, Double)]
-        if FeatureFlags.shared.isEnabled(.translationSceneV2) {
-            var siblingPxRects: [(x0: Int, x1: Int, y0: Int, y1: Int)] = []
-            siblingPxRects.reserveCapacity(max(0, allRects.count - 1))
-            for (j, sib) in allRects.enumerated() where j != index {
-                siblingPxRects.append((
-                    Int((sib.minX * w).rounded(.down)) - 2,
-                    Int((sib.maxX * w).rounded(.up)) + 2,
-                    Int((sib.minY * h).rounded(.down)) - 2,
-                    Int((sib.maxY * h).rounded(.up)) + 2
-                ))
-            }
-            func isBorderSampleValid(_ px: Int, _ py: Int) -> Bool {
-                if alpha(px, py) < 0.92 { return false }
-                for r in siblingPxRects {
-                    if px >= r.x0 && px <= r.x1 && py >= r.y0 && py <= r.y1 {
-                        return false
-                    }
-                }
-                return true
-            }
-            lS = ys.compactMap { isBorderSampleValid(leftX, $0) ? pixel(leftX, $0) : nil }
-            rS = ys.compactMap { isBorderSampleValid(rightX, $0) ? pixel(rightX, $0) : nil }
-            tS = xs.compactMap { isBorderSampleValid($0, topY) ? pixel($0, topY) : nil }
-            bS = xs.compactMap { isBorderSampleValid($0, botY) ? pixel($0, botY) : nil }
-        } else {
-            lS = ys.compactMap { alpha(leftX, $0) >= 0.92 ? pixel(leftX, $0) : nil }
-            rS = ys.compactMap { alpha(rightX, $0) >= 0.92 ? pixel(rightX, $0) : nil }
-            tS = xs.compactMap { alpha($0, topY) >= 0.92 ? pixel($0, topY) : nil }
-            bS = xs.compactMap { alpha($0, botY) >= 0.92 ? pixel($0, botY) : nil }
+        var siblingPxRects: [(x0: Int, x1: Int, y0: Int, y1: Int)] = []
+        siblingPxRects.reserveCapacity(max(0, allRects.count - 1))
+        for (j, sib) in allRects.enumerated() where j != index {
+            siblingPxRects.append((
+                Int((sib.minX * w).rounded(.down)) - 2,
+                Int((sib.maxX * w).rounded(.up)) + 2,
+                Int((sib.minY * h).rounded(.down)) - 2,
+                Int((sib.maxY * h).rounded(.up)) + 2
+            ))
         }
+        func isBorderSampleValid(_ px: Int, _ py: Int) -> Bool {
+            if alpha(px, py) < 0.92 { return false }
+            for r in siblingPxRects {
+                if px >= r.x0 && px <= r.x1 && py >= r.y0 && py <= r.y1 {
+                    return false
+                }
+            }
+            return true
+        }
+        let lS = ys.compactMap { isBorderSampleValid(leftX, $0) ? pixel(leftX, $0) : nil }
+        let rS = ys.compactMap { isBorderSampleValid(rightX, $0) ? pixel(rightX, $0) : nil }
+        let tS = xs.compactMap { isBorderSampleValid($0, topY) ? pixel($0, topY) : nil }
+        let bS = xs.compactMap { isBorderSampleValid($0, botY) ? pixel($0, botY) : nil }
         let allSamples = lS + rS + tS + bS
         let all = modeColor(trimmed(allSamples)) ?? (1.0, 1.0, 1.0)
         let left = modeColor(trimmed(lS)) ?? all
@@ -467,50 +456,48 @@ extension TranslationOverlayRenderer {
             }
         }
 
-        if FeatureFlags.shared.isEnabled(.translationSceneV2) {
-            let decomp = TranslationSceneDecomposer.decompose(
-                bytes: bytes,
-                bytesPerRow: bytesPerRow,
-                isBGRA: isBGRA,
-                alphaOffset: alphaOffset,
-                width: width,
-                height: height,
-                normalizedRect: normalizedRect,
-                allRects: allRects,
-                index: index,
-                midBg: verifiedCleanCloseRing ? finalStart : midBg,
-                exteriorSamples: allSamples,
-                isDisplayP3: isDisplayP3
+        let decomp = TranslationSceneDecomposer.decompose(
+            bytes: bytes,
+            bytesPerRow: bytesPerRow,
+            isBGRA: isBGRA,
+            alphaOffset: alphaOffset,
+            width: width,
+            height: height,
+            normalizedRect: normalizedRect,
+            allRects: allRects,
+            index: index,
+            midBg: verifiedCleanCloseRing ? finalStart : midBg,
+            exteriorSamples: allSamples,
+            isDisplayP3: isDisplayP3
+        )
+        protectedBoxes = decomp.protectedBoxesNormalized
+        containerMinX = decomp.measuredContainerMinX
+        containerMaxX = decomp.measuredContainerMaxX
+        isCleanUniformSurface = isCleanUniformSurface || decomp.isCleanUniformSurface
+        strokeInkConfidence = decomp.strokeInkConfidence
+        if let decompTight = decomp.tightTextRectNormalized {
+            finalTightRect = decompTight
+            exactBoundsPx = (
+                minX: max(0, min(width - 1, Int((decompTight.minX * w).rounded(.down)))),
+                maxX: max(0, min(width - 1, Int((decompTight.maxX * w).rounded(.up)) - 1)),
+                minY: max(0, min(height - 1, Int((decompTight.minY * h).rounded(.down)))),
+                maxY: max(0, min(height - 1, Int((decompTight.maxY * h).rounded(.up)) - 1))
             )
-            protectedBoxes = decomp.protectedBoxesNormalized
-            containerMinX = decomp.measuredContainerMinX
-            containerMaxX = decomp.measuredContainerMaxX
-            isCleanUniformSurface = isCleanUniformSurface || decomp.isCleanUniformSurface
-            strokeInkConfidence = decomp.strokeInkConfidence
-            if let decompTight = decomp.tightTextRectNormalized {
-                finalTightRect = decompTight
-                exactBoundsPx = (
-                    minX: max(0, min(width - 1, Int((decompTight.minX * w).rounded(.down)))),
-                    maxX: max(0, min(width - 1, Int((decompTight.maxX * w).rounded(.up)) - 1)),
-                    minY: max(0, min(height - 1, Int((decompTight.minY * h).rounded(.down)))),
-                    maxY: max(0, min(height - 1, Int((decompTight.maxY * h).rounded(.up)) - 1))
-                )
-            }
-            if decomp.strokeInkConfidence >= 0.4, let strokeInk = decomp.strokeInkRGB {
-                finalFg = strokeInk
-            } else if !decomp.protectedBoxesNormalized.isEmpty {
-                finalFg = decomp.strokeInkRGB
-            }
-            if decomp.hasComplexBackdrop {
-                finalIsComplex = true
-                isCleanUniformSurface = false
-            } else if decomp.isCleanUniformSurface {
-                finalIsComplex = false
-                if !verifiedCleanCloseRing, let cleanBg = decomp.cleanSurfaceRGB, max(hDiff, vDiff) <= 0.36 {
-                    finalStart = cleanBg
-                    finalEnd = cleanBg
-                    finalIsDark = !PixelColorSampler.prefersDarkForeground(red: cleanBg.r, green: cleanBg.g, blue: cleanBg.b)
-                }
+        }
+        if decomp.strokeInkConfidence >= 0.4, let strokeInk = decomp.strokeInkRGB {
+            finalFg = strokeInk
+        } else if !decomp.protectedBoxesNormalized.isEmpty {
+            finalFg = decomp.strokeInkRGB
+        }
+        if decomp.hasComplexBackdrop {
+            finalIsComplex = true
+            isCleanUniformSurface = false
+        } else if decomp.isCleanUniformSurface {
+            finalIsComplex = false
+            if !verifiedCleanCloseRing, let cleanBg = decomp.cleanSurfaceRGB, max(hDiff, vDiff) <= 0.36 {
+                finalStart = cleanBg
+                finalEnd = cleanBg
+                finalIsDark = !PixelColorSampler.prefersDarkForeground(red: cleanBg.r, green: cleanBg.g, blue: cleanBg.b)
             }
         }
 

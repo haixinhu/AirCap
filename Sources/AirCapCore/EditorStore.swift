@@ -247,20 +247,11 @@ public final class EditorStore: ObservableObject {
 
     private func handleOverlayFlagChanged(for target: EditorOverlayMode, value: Bool) {
         guard isInitializedForOverlaySync, !isSyncingOverlayMode else { return }
-        if FeatureFlags.shared.isEnabled(.observableUIState) {
-            if value {
-                setOverlayMode(target)
-            } else if overlayMode == target {
-                setOverlayMode(.none)
-            } else {
-                syncOverlayUIState()
-            }
+        if value {
+            setOverlayMode(target)
+        } else if overlayMode == target {
+            setOverlayMode(.none)
         } else {
-            if value {
-                overlayMode = target
-            } else if overlayMode == target {
-                overlayMode = isTranslationActive ? .translation : (isLiveTextActive ? .liveText : (isBackdropPanelActive ? .backdrop : .none))
-            }
             syncOverlayUIState()
         }
     }
@@ -342,19 +333,13 @@ public final class EditorStore: ObservableObject {
     func cancelPendingInlineTextIfNeeded() { if isEditingInlineText { onCancelInlineText?() } }
 
     private func deactivateModes(except keeper: ActiveMode? = nil) {
-        if FeatureFlags.shared.isEnabled(.observableUIState) {
-            let nextMode: EditorOverlayMode = switch keeper {
-            case .backdrop: .backdrop
-            case .liveText: .liveText
-            case .translation: .translation
-            case nil: .none
-            }
-            setOverlayMode(nextMode)
-            return
+        let nextMode: EditorOverlayMode = switch keeper {
+        case .backdrop: .backdrop
+        case .liveText: .liveText
+        case .translation: .translation
+        case nil: .none
         }
-        if keeper != .backdrop { isBackdropPanelActive = false }
-        if keeper != .liveText { isLiveTextActive = false; liveTextSelectedText = ""; isLiveTextAnalyzing = false }
-        if keeper != .translation { isTranslationActive = false }
+        setOverlayMode(nextMode)
     }
 
     private func restoreToolPresets() {
@@ -535,11 +520,7 @@ public final class EditorStore: ObservableObject {
             let img = document.image
             let ctx = sessionContext
             Task { [weak self] in
-                if FeatureFlags.shared.isEnabled(.sessionScopedCaches) {
-                    await CaptureSessionContext.$current.withValue(ctx) {
-                        await self?.translationStore.translateImage(img)
-                    }
-                } else {
+                await CaptureSessionContext.$current.withValue(ctx) {
                     await self?.translationStore.translateImage(img)
                 }
             }
@@ -555,10 +536,8 @@ public final class EditorStore: ObservableObject {
         inlineEditSession = nil
         gestureStart = nil
         document = AnnotationDocument(image: image, scale: scale)
-        if FeatureFlags.shared.isEnabled(.sessionScopedCaches) {
-            sessionContext.purge()
-            sessionContext = CaptureSessionContext()
-        }
+        sessionContext.purge()
+        sessionContext = CaptureSessionContext()
         invalidateTextLineCache()
         pendingCrop = nil
         nextCounterValue = 1

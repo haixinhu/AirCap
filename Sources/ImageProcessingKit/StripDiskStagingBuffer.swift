@@ -519,78 +519,6 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     private func trimEdgeRows(_ count: Int, fromTop: Bool) throws -> Data? {
         guard count > 0 else { return nil }
-        if FeatureFlags.shared.isEnabled(.scrollingSlabPieceTable) {
-            return try trimEdgeRowsPieceTable(count, fromTop: fromTop)
-        }
-        let trimBytes = count * bytesPerRow
-        while true {
-            let snapshot = try lock.withLock { state in
-                try ensureActiveLocked(state)
-                let useHead = fromTop ? !state.headStrips.isEmpty : state.tailStrips.isEmpty
-                guard !(useHead ? state.headStrips.isEmpty : state.tailStrips.isEmpty) else {
-                    throw StripStagingError.stripOutOfRange
-                }
-                let idx = fromTop
-                    ? (useHead ? state.headStrips.count - 1 : 0)
-                    : (useHead ? 0 : state.tailStrips.count - 1)
-                let entry = useHead ? state.headStrips[idx] : state.tailStrips[idx]
-                guard count < entry.height else { throw StripStagingError.stripOutOfRange }
-                let shouldRebuild = useHead
-                    ? !state.headThumbnailSlices.isEmpty && (fromTop || state.headThumbnailSlices.count == state.headStrips.count)
-                    : !state.tailThumbnailSlices.isEmpty && (!fromTop || state.tailThumbnailSlices.count == state.tailStrips.count)
-                return (
-                    useHead: useHead,
-                    entry: entry,
-                    shouldRebuild: shouldRebuild,
-                    scale: state.thumbScale,
-                    width: state.thumbWidth,
-                    revision: state.thumbnailRevision
-                )
-            }
-
-            let oldData = try readStripData(snapshot.entry.pieces)
-            let removed = fromTop ? Data(oldData.prefix(trimBytes)) : Data(oldData.suffix(trimBytes))
-            let remaining = fromTop ? Data(oldData.suffix(oldData.count - trimBytes)) : Data(oldData.prefix(oldData.count - trimBytes))
-            let newHeight = snapshot.entry.height - count
-            let rebuilt = snapshot.shouldRebuild
-                ? makeThumbnailSlice(from: remaining, sourceHeight: newHeight, scale: snapshot.scale, thumbWidth: snapshot.width)
-                : nil
-
-            if let committed = try lock.withLock({ state -> Data? in
-                try ensureActiveLocked(state)
-                guard state.thumbnailRevision == snapshot.revision else { return nil }
-                let entries = snapshot.useHead ? state.headStrips : state.tailStrips
-                guard let idx = entries.firstIndex(where: { $0.id == snapshot.entry.id }),
-                      entries[idx].contentVersion == snapshot.entry.contentVersion else { return nil }
-                let updated = StripEntry(
-                    id: snapshot.entry.id,
-                    height: newHeight,
-                    contentVersion: snapshot.entry.contentVersion + 1,
-                    payload: .memory(remaining)
-                )
-                if snapshot.useHead {
-                    state.headStrips[idx] = updated
-                    if let rebuilt {
-                        let tIdx = fromTop ? state.headThumbnailSlices.count - 1 : 0
-                        state.headThumbnailSlices[tIdx] = rebuilt
-                    }
-                } else {
-                    state.tailStrips[idx] = updated
-                    if let rebuilt {
-                        let tIdx = fromTop ? 0 : state.tailThumbnailSlices.count - 1
-                        state.tailThumbnailSlices[tIdx] = rebuilt
-                    }
-                }
-                state.totalHeight -= count
-                state.thumbnailRevision += 1
-                return removed
-            }) {
-                return committed
-            }
-        }
-    }
-
-    private func trimEdgeRowsPieceTable(_ count: Int, fromTop: Bool) throws -> Data? {
         while true {
             let snapshot = try lock.withLock { state in
                 try ensureActiveLocked(state)
@@ -669,75 +597,43 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         guard rowCount > 0, rowsData.count == rowCount * bytesPerRow else {
             throw StripStagingError.invalidDimensions
         }
-        if FeatureFlags.shared.isEnabled(.scrollingSlabPieceTable) {
-            while true {
-                let snapshot = try lock.withLock { state in
-                    try ensureActiveLocked(state)
-                    guard let last = state.tailStrips.last else { throw StripStagingError.stripOutOfRange }
-                    return (entry: last, scale: state.thumbScale, width: state.thumbWidth, revision: state.thumbnailRevision)
-                }
-                let addedThumb = makeThumbnailSlice(from: rowsData, sourceHeight: rowCount, scale: snapshot.scale, thumbWidth: snapshot.width)
-                let outcome: (committed: Bool, resumes: [CheckedContinuation<Void, Never>]) = try lock.withLock { state in
-                    try ensureActiveLocked(state)
-                    guard state.thumbnailRevision == snapshot.revision,
-                          let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.entry.id }),
-                          state.tailStrips[idx].contentVersion == snapshot.entry.contentVersion else { return (false, []) }
-                    var updatedPieces = state.tailStrips[idx].pieces.map { piece in
-                        var p = piece
-                        p.payload = Self.normalizeTouchedPayload(p.payload)
-                        return p
-                    }
-                    updatedPieces.append(RowPiece(rowOffset: 0, height: rowCount, payload: .memory(rowsData)))
-                    state.tailStrips[idx] = StripEntry(
-                        id: snapshot.entry.id,
-                        height: snapshot.entry.height + rowCount,
-                        contentVersion: snapshot.entry.contentVersion + 1,
-                        pieces: updatedPieces
-                    )
-                    state.totalHeight += rowCount
-                    if let addedThumb {
-                        if let oldThumb = state.tailThumbnailSlices.popLast() {
-                            state.tailThumbnailSlices.append(appendThumbnail(oldThumb, added: addedThumb))
-                        } else {
-                            state.tailThumbnailSlices.append(addedThumb)
-                        }
-                    }
-                    state.thumbnailRevision += 1
-                    return (true, backpressureWaitersToResumeLocked(&state))
-                }
-                resumeBackpressureWaiters(outcome.resumes)
-                if outcome.committed { return }
-            }
-        }
         while true {
             let snapshot = try lock.withLock { state in
                 try ensureActiveLocked(state)
                 guard let last = state.tailStrips.last else { throw StripStagingError.stripOutOfRange }
                 return (entry: last, scale: state.thumbScale, width: state.thumbWidth, revision: state.thumbnailRevision)
             }
-            var merged = try readStripData(snapshot.entry.pieces)
-            merged.append(rowsData)
-            let newHeight = snapshot.entry.height + rowCount
-            let rebuilt = makeThumbnailSlice(from: merged, sourceHeight: newHeight, scale: snapshot.scale, thumbWidth: snapshot.width)
-            let mergedData = merged
-            let committed = try lock.withLock { state in
+            let addedThumb = makeThumbnailSlice(from: rowsData, sourceHeight: rowCount, scale: snapshot.scale, thumbWidth: snapshot.width)
+            let outcome: (committed: Bool, resumes: [CheckedContinuation<Void, Never>]) = try lock.withLock { state in
                 try ensureActiveLocked(state)
                 guard state.thumbnailRevision == snapshot.revision,
                       let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.entry.id }),
-                      state.tailStrips[idx].contentVersion == snapshot.entry.contentVersion else { return false }
+                      state.tailStrips[idx].contentVersion == snapshot.entry.contentVersion else { return (false, []) }
+                var updatedPieces = state.tailStrips[idx].pieces.map { piece in
+                    var p = piece
+                    p.payload = Self.normalizeTouchedPayload(p.payload)
+                    return p
+                }
+                updatedPieces.append(RowPiece(rowOffset: 0, height: rowCount, payload: .memory(rowsData)))
                 state.tailStrips[idx] = StripEntry(
                     id: snapshot.entry.id,
-                    height: newHeight,
+                    height: snapshot.entry.height + rowCount,
                     contentVersion: snapshot.entry.contentVersion + 1,
-                    payload: .memory(mergedData)
+                    pieces: updatedPieces
                 )
                 state.totalHeight += rowCount
-                if !state.tailThumbnailSlices.isEmpty { state.tailThumbnailSlices.removeLast() }
-                if let rebuilt { state.tailThumbnailSlices.append(rebuilt) }
+                if let addedThumb {
+                    if let oldThumb = state.tailThumbnailSlices.popLast() {
+                        state.tailThumbnailSlices.append(appendThumbnail(oldThumb, added: addedThumb))
+                    } else {
+                        state.tailThumbnailSlices.append(addedThumb)
+                    }
+                }
                 state.thumbnailRevision += 1
-                return true
+                return (true, backpressureWaitersToResumeLocked(&state))
             }
-            if committed { return }
+            resumeBackpressureWaiters(outcome.resumes)
+            if outcome.committed { return }
         }
     }
 
@@ -753,73 +649,6 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     private func blendEdgeRows(with overlapRows: Data, rowCount: Int, atHead: Bool) throws -> Data? {
         guard rowCount > 0, overlapRows.count == rowCount * bytesPerRow else { return nil }
-        if FeatureFlags.shared.isEnabled(.scrollingSlabPieceTable) {
-            return try blendEdgeRowsPieceTable(with: overlapRows, rowCount: rowCount, atHead: atHead)
-        }
-        while true {
-            let snapshot: (useHead: Bool, entry: StripEntry)? = try lock.withLock { state in
-                try ensureActiveLocked(state)
-                let useHead = atHead ? !state.headStrips.isEmpty : false
-                let target: StripEntry? = atHead
-                    ? (useHead ? state.headStrips.last : state.tailStrips.first)
-                    : state.tailStrips.last
-                guard let target, target.height >= rowCount else { return nil }
-                return (useHead: useHead, entry: target)
-            }
-            guard let snapshot else { return nil }
-
-            var data = try readStripData(snapshot.entry.pieces)
-            let bandBytes = rowCount * bytesPerRow
-            let bandStart = atHead ? 0 : (data.count - bandBytes)
-            let original = Data(data[bandStart..<(bandStart + bandBytes)])
-            data.withUnsafeMutableBytes { dstRaw in
-                overlapRows.withUnsafeBytes { srcRaw in
-                    let dst = dstRaw.bindMemory(to: UInt8.self)
-                    let src = srcRaw.bindMemory(to: UInt8.self)
-                    for row in 0..<rowCount {
-                        let alpha = atHead
-                            ? Double(rowCount - row) / Double(rowCount + 1)
-                            : Double(row + 1) / Double(rowCount + 1)
-                        let invAlpha = 1.0 - alpha
-                        let rowDst = bandStart + row * bytesPerRow
-                        let rowSrc = row * bytesPerRow
-                        for i in 0..<bytesPerRow {
-                            let blended = Double(dst[rowDst + i]) * invAlpha + Double(src[rowSrc + i]) * alpha
-                            dst[rowDst + i] = UInt8(min(255, max(0, Int(blended.rounded()))))
-                        }
-                    }
-                }
-            }
-
-            let blendedData = data
-            let committed = try lock.withLock { state in
-                try ensureActiveLocked(state)
-                if snapshot.useHead {
-                    guard let idx = state.headStrips.firstIndex(where: { $0.id == snapshot.entry.id }),
-                          idx == state.headStrips.count - 1,
-                          state.headStrips[idx].contentVersion == snapshot.entry.contentVersion else { return false }
-                    state.headStrips[idx].pieces = [RowPiece(rowOffset: 0, height: snapshot.entry.height, payload: .memory(blendedData))]
-                    state.headStrips[idx].contentVersion += 1
-                } else {
-                    guard let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.entry.id }),
-                          state.tailStrips[idx].contentVersion == snapshot.entry.contentVersion else { return false }
-                    if atHead {
-                        guard idx == 0 else { return false }
-                        state.tailStrips[0].pieces = [RowPiece(rowOffset: 0, height: snapshot.entry.height, payload: .memory(blendedData))]
-                        state.tailStrips[0].contentVersion += 1
-                    } else {
-                        guard idx == state.tailStrips.count - 1 else { return false }
-                        state.tailStrips[idx].pieces = [RowPiece(rowOffset: 0, height: snapshot.entry.height, payload: .memory(blendedData))]
-                        state.tailStrips[idx].contentVersion += 1
-                    }
-                }
-                return true
-            }
-            if committed { return original }
-        }
-    }
-
-    private func blendEdgeRowsPieceTable(with overlapRows: Data, rowCount: Int, atHead: Bool) throws -> Data? {
         while true {
             let snapshot: (useHead: Bool, entry: StripEntry)? = try lock.withLock { state in
                 try ensureActiveLocked(state)
@@ -890,29 +719,6 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         guard rowCount > 0, originalTail.count == rowCount * bytesPerRow else {
             throw StripStagingError.invalidDimensions
         }
-        if FeatureFlags.shared.isEnabled(.scrollingSlabPieceTable) {
-            while true {
-                let snapshot = try lock.withLock { state in
-                    try ensureActiveLocked(state)
-                    guard let last = state.tailStrips.last, last.height >= rowCount else {
-                        throw StripStagingError.stripOutOfRange
-                    }
-                    return last
-                }
-                let restoredPieces = Self.slicingPieces(snapshot.pieces, removingFromBottom: rowCount)
-                    + [RowPiece(rowOffset: 0, height: rowCount, payload: .memory(originalTail))]
-                let outcome: (committed: Bool, resumes: [CheckedContinuation<Void, Never>]) = try lock.withLock { state in
-                    try ensureActiveLocked(state)
-                    guard let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.id }),
-                          state.tailStrips[idx].contentVersion == snapshot.contentVersion else { return (false, []) }
-                    state.tailStrips[idx].pieces = restoredPieces
-                    state.tailStrips[idx].contentVersion += 1
-                    return (true, backpressureWaitersToResumeLocked(&state))
-                }
-                resumeBackpressureWaiters(outcome.resumes)
-                if outcome.committed { return }
-            }
-        }
         while true {
             let snapshot = try lock.withLock { state in
                 try ensureActiveLocked(state)
@@ -921,18 +727,18 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 }
                 return last
             }
-            var data = try readStripData(snapshot.pieces)
-            data.replaceSubrange((data.count - originalTail.count)..<data.count, with: originalTail)
-            let restoredData = data
-            let committed = try lock.withLock { state in
+            let restoredPieces = Self.slicingPieces(snapshot.pieces, removingFromBottom: rowCount)
+                + [RowPiece(rowOffset: 0, height: rowCount, payload: .memory(originalTail))]
+            let outcome: (committed: Bool, resumes: [CheckedContinuation<Void, Never>]) = try lock.withLock { state in
                 try ensureActiveLocked(state)
                 guard let idx = state.tailStrips.firstIndex(where: { $0.id == snapshot.id }),
-                      state.tailStrips[idx].contentVersion == snapshot.contentVersion else { return false }
-                state.tailStrips[idx].pieces = [RowPiece(rowOffset: 0, height: snapshot.height, payload: .memory(restoredData))]
+                      state.tailStrips[idx].contentVersion == snapshot.contentVersion else { return (false, []) }
+                state.tailStrips[idx].pieces = restoredPieces
                 state.tailStrips[idx].contentVersion += 1
-                return true
+                return (true, backpressureWaitersToResumeLocked(&state))
             }
-            if committed { return }
+            resumeBackpressureWaiters(outcome.resumes)
+            if outcome.committed { return }
         }
     }
 
@@ -2238,11 +2044,6 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             }
         }
         return buffer
-    }
-
-    private func readStripData(_ pieces: [RowPiece]) throws -> Data {
-        let totalRows = pieces.reduce(0) { $0 + $1.height }
-        return try readPiecesRowSlice(pieces, startRow: 0, rowCount: totalRows)
     }
 
     private static func copyPayloadSlice(

@@ -149,11 +149,9 @@ public enum TextLayoutAnalyzer {
             let ordered = row.sorted { $0.normalizedRect.minX < $1.normalizedRect.minX }
             let denoised = dropIsolatedRowIconNoise(ordered)
             guard !denoised.isEmpty else { continue }
-            let sceneV2 = FeatureFlags.shared.isEnabled(.translationSceneV2)
-
             var merged: [(observation: OCRTextObservation, mergedCount: Int)] = []
             var startIdx = 0
-            if sceneV2, denoised.count >= 2 {
+            if denoised.count >= 2 {
                 let firstTrim = denoised[0].text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if firstTrim.count == 1,
                    let ch = firstTrim.unicodeScalars.first,
@@ -166,15 +164,13 @@ public enum TextLayoutAnalyzer {
             for next in denoised.dropFirst(startIdx + 1) {
                 let prevEntry = merged[merged.count - 1]
                 let prev = prevEntry.observation
-                if sceneV2 {
-                    let prevTrim = prev.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if prevTrim.count == 1,
-                       let ch = prevTrim.unicodeScalars.first,
-                       "•·●◦▪○◉◎".unicodeScalars.contains(ch),
-                       prev.normalizedRect.height >= next.normalizedRect.height * 1.38 {
-                        merged[merged.count - 1] = (next, next.mergedSourceCount)
-                        continue
-                    }
+                let prevTrim = prev.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if prevTrim.count == 1,
+                   let ch = prevTrim.unicodeScalars.first,
+                   "•·●◦▪○◉◎".unicodeScalars.contains(ch),
+                   prev.normalizedRect.height >= next.normalizedRect.height * 1.38 {
+                    merged[merged.count - 1] = (next, next.mergedSourceCount)
+                    continue
                 }
                 let minH = max(0.0001, min(prev.normalizedRect.height, next.normalizedRect.height))
                 let gapX = next.normalizedRect.minX - prev.normalizedRect.maxX
@@ -792,25 +788,23 @@ public enum TextLayoutAnalyzer {
         guard alignedX else { return false }
 
         let vGap = cr.minY - pr.maxY
-        if FeatureFlags.shared.isEnabled(.translationSceneV2) {
-            let prevWords = prevTrimmed.split(whereSeparator: \.isWhitespace).count
-            let prevEndsWithCont = prevTrimmed.unicodeScalars.last.map { ",;:-—(".unicodeScalars.contains($0) } ?? false
-            let prevAspect = pr.width / max(pr.height, 0.001)
-            let prevIsShortRow = prevWords <= 4 && prevTrimmed.count <= 28 && prevAspect < 12.5 && !prevEndsWithCont
-            if vGap > maxH * 1.15 && !prevIsWrappingProse && prevIsShortRow {
-                return false
-            }
-            let cWords = cTrimmed.split(whereSeparator: \.isWhitespace).count
-            let prevStartsUpperOrDigit = prevTrimmed.unicodeScalars.first.map { ("A"..."Z").contains($0) || ("0"..."9").contains($0) } ?? false
-            let cStartsUpperOrDigit = cTrimmed.unicodeScalars.first.map { ("A"..."Z").contains($0) || ("0"..."9").contains($0) } ?? false
-            let cAspect = cr.width / max(cr.height, 0.001)
-            let isSentenceCaseUIRowPair = prevIsShortRow
-                && cWords <= 4 && cTrimmed.count <= 28 && cAspect < 12.5
-                && prevStartsUpperOrDigit && cStartsUpperOrDigit
-                && !prevEndsWithSentenceTerminal && !cEndsWithSentenceTerminal
-            if isSentenceCaseUIRowPair && vGap >= maxH * 0.95 {
-                return false
-            }
+        let prevWords = prevTrimmed.split(whereSeparator: \.isWhitespace).count
+        let prevEndsWithCont = prevTrimmed.unicodeScalars.last.map { ",;:-—(".unicodeScalars.contains($0) } ?? false
+        let prevAspect = pr.width / max(pr.height, 0.001)
+        let prevIsShortRow = prevWords <= 4 && prevTrimmed.count <= 28 && prevAspect < 12.5 && !prevEndsWithCont
+        if vGap > maxH * 1.15 && !prevIsWrappingProse && prevIsShortRow {
+            return false
+        }
+        let cWords = cTrimmed.split(whereSeparator: \.isWhitespace).count
+        let prevStartsUpperOrDigit = prevTrimmed.unicodeScalars.first.map { ("A"..."Z").contains($0) || ("0"..."9").contains($0) } ?? false
+        let cStartsUpperOrDigit = cTrimmed.unicodeScalars.first.map { ("A"..."Z").contains($0) || ("0"..."9").contains($0) } ?? false
+        let cAspect = cr.width / max(cr.height, 0.001)
+        let isSentenceCaseUIRowPair = prevIsShortRow
+            && cWords <= 4 && cTrimmed.count <= 28 && cAspect < 12.5
+            && prevStartsUpperOrDigit && cStartsUpperOrDigit
+            && !prevEndsWithSentenceTerminal && !cEndsWithSentenceTerminal
+        if isSentenceCaseUIRowPair && vGap >= maxH * 0.95 {
+            return false
         }
         let isOrphanTail = (pr.width / max(columnWidth, 0.001) >= 0.55 || group.count >= 2 || (cEndsWithSentenceTerminal && !prevEndsWithSentenceTerminal && cr.width < pr.width * 0.68))
             && cr.width < pr.width * 0.68

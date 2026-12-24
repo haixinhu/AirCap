@@ -1,4 +1,3 @@
-import Accelerate
 import AppKit
 import Combine
 import CoreFoundationKit
@@ -294,121 +293,6 @@ public enum TranslationOverlayRenderer {
         ).fits
     }
 
-    private static func gaussianRGBA(_ source: [UInt8], width: Int, height: Int, radius: Int) -> [UInt8]? {
-        var input = source, temporary = [UInt8](repeating: 0, count: source.count)
-        var output = [UInt8](repeating: 0, count: source.count)
-        let sigma = max(1.0, Double(radius) / 3.0)
-        let kernel = (-radius...radius).map {
-            Int16(max(1, (exp(-Double($0 * $0) / (2 * sigma * sigma)) * 1024).rounded()))
-        }
-        let divisor = Int32(kernel.reduce(0) { $0 + Int32($1) })
-        let background: [UInt8] = [0, 0, 0, 0]
-        let result = input.withUnsafeMutableBytes { inputRaw in
-            temporary.withUnsafeMutableBytes { temporaryRaw in
-                output.withUnsafeMutableBytes { outputRaw in
-                    kernel.withUnsafeBufferPointer { kernelPointer in
-                        background.withUnsafeBufferPointer { backgroundPointer in
-                            var sourceBuffer = vImage_Buffer(data: inputRaw.baseAddress, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width * 4)
-                            var temporaryBuffer = vImage_Buffer(data: temporaryRaw.baseAddress, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width * 4)
-                            var outputBuffer = vImage_Buffer(data: outputRaw.baseAddress, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width * 4)
-                            let horizontal = vImageConvolve_ARGB8888(
-                                &sourceBuffer, &temporaryBuffer, nil, 0, 0, kernelPointer.baseAddress,
-                                1, UInt32(kernel.count), divisor, backgroundPointer.baseAddress, vImage_Flags(kvImageEdgeExtend)
-                            )
-                            guard horizontal == kvImageNoError else { return horizontal }
-                            return vImageConvolve_ARGB8888(
-                                &temporaryBuffer, &outputBuffer, nil, 0, 0, kernelPointer.baseAddress,
-                                UInt32(kernel.count), 1, divisor, backgroundPointer.baseAddress, vImage_Flags(kvImageEdgeExtend)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        return result == kvImageNoError ? output : nil
-    }
-
-    private static func makeSurfacePatch(
-        image: CGImage, normalizedRect: CGRect, tightRect: CGRect?,
-        red: Double, green: Double, blue: Double, scale: CGFloat
-    ) -> SurfaceBackdropPatch? {
-        let anchor = tightRect ?? normalizedRect
-        let padded = anchor.insetBy(
-            dx: -5 * scale / CGFloat(image.width), dy: -5 * scale / CGFloat(image.height)
-        ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
-        guard !padded.isNull, !padded.isEmpty else { return nil }
-        let cropRect = CGRect(
-            x: padded.minX * CGFloat(image.width), y: padded.minY * CGFloat(image.height),
-            width: padded.width * CGFloat(image.width), height: padded.height * CGFloat(image.height)
-        ).integral
-        guard let roi = image.cropping(to: cropRect) else { return nil }
-        let width = max(1, roi.width / 2), height = max(1, roi.height / 2)
-        let sourceSpace = image.colorSpace?.model == .rgb
-            ? image.colorSpace!
-            : CGColorSpace(name: CGColorSpace.displayP3)!
-        var bytes = [UInt8](repeating: 0, count: width * height * 4)
-        var context = CGContext(
-            data: &bytes, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-            space: sourceSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        )
-        var renderSpace = sourceSpace
-        if context == nil, sourceSpace.name != CGColorSpace.displayP3 {
-            renderSpace = CGColorSpace(name: CGColorSpace.displayP3)!
-            context = CGContext(
-                data: &bytes, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                space: renderSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            )
-        }
-        guard let context else { return nil }
-        context.interpolationQuality = .high
-        context.draw(roi, in: CGRect(x: 0, y: 0, width: width, height: height))
-        let radius = max(4, min(16, height / 3))
-        guard var blurred = gaussianRGBA(bytes, width: width, height: height, radius: radius) else { return nil }
-        var meanRed = 0.0, meanGreen = 0.0, meanBlue = 0.0
-        for offset in stride(from: 0, to: blurred.count, by: 4) {
-            for channel in 0..<3 {
-                let background = channel == 0 ? red : channel == 1 ? green : blue
-                blurred[offset + channel] = UInt8((Double(blurred[offset + channel]) * 0.35 + background * 255 * 0.65).rounded())
-            }
-            blurred[offset + 3] = 255
-            meanRed += Double(blurred[offset])
-            meanGreen += Double(blurred[offset + 1])
-            meanBlue += Double(blurred[offset + 2])
-        }
-        let normalizer = Double(width * height * 255)
-        meanRed /= normalizer
-        meanGreen /= normalizer
-        meanBlue /= normalizer
-        guard let provider = CGDataProvider(data: Data(blurred) as CFData),
-              let patchImage = CGImage(
-                width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
-                space: renderSpace, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
-              ) else { return nil }
-
-        var maskBytes = [UInt8](repeating: 0, count: width * height * 4)
-        guard let maskContext = CGContext(
-            data: &maskBytes, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        maskContext.setFillColor(gray: 1, alpha: 1)
-        let maskRect = CGRect(x: 2, y: 2, width: max(1, width - 4), height: max(1, height - 4))
-        maskContext.addPath(CGPath(roundedRect: maskRect, cornerWidth: min(6, maskRect.height / 4), cornerHeight: min(6, maskRect.height / 4), transform: nil))
-        maskContext.fillPath()
-        guard let softMask = gaussianRGBA(maskBytes, width: width, height: height, radius: 2),
-              let maskProvider = CGDataProvider(data: Data(softMask) as CFData) else { return nil }
-        let decode: [CGFloat] = [1, 0]
-        let mask = decode.withUnsafeBufferPointer {
-            CGImage(maskWidth: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, provider: maskProvider, decode: $0.baseAddress, shouldInterpolate: false)
-        }
-        guard let mask, let masked = patchImage.masking(mask) else { return nil }
-        let isDisplayP3 = renderSpace.name == CGColorSpace.displayP3
-        let isDark = !PixelColorSampler.prefersDarkForegroundAPCA(
-            red: meanRed, green: meanGreen, blue: meanBlue, isDisplayP3: isDisplayP3
-        )
-        return SurfaceBackdropPatch(image: masked, normalizedRect: padded, isDark: isDark, retainedBytes: width * height * 4)
-    }
-
     private static func cacheSurfacePatch(for id: UUID, produce: () -> SurfaceBackdropPatch?) -> SurfaceBackdropPatch? {
         if let cached = patchCache.value(forKey: id) { return cached }
         let generation = patchCache.generation
@@ -422,28 +306,21 @@ public enum TranslationOverlayRenderer {
     }
 
     private static func prepareSurfacePatches(image: CGImage, blocks: [TranslatedTextBlock], scale: CGFloat) {
-        let useInpainting = FeatureFlags.shared.isEnabled(.translationPatchInpainting)
         for block in blocks where block.isComplexBackground {
             _ = cacheSurfacePatch(for: block.id) {
-                if useInpainting {
-                    let fgRGB: (Double, Double, Double)? = if let fr = block.foregroundRed, let fg = block.foregroundGreen, let fb = block.foregroundBlue {
-                        (fr, fg, fb)
-                    } else {
-                        nil
-                    }
-                    return TranslationInpainter.makeInpaintedSurfacePatch(
-                        image: image,
-                        normalizedRect: block.normalizedRect,
-                        tightRect: block.tightInkRectNormalized,
-                        protectedBoxes: block.protectedBoxesNormalized,
-                        bgRGB: (block.backgroundRed, block.backgroundGreen, block.backgroundBlue),
-                        fgRGB: fgRGB,
-                        scale: scale
-                    )
+                let fgRGB: (Double, Double, Double)? = if let fr = block.foregroundRed, let fg = block.foregroundGreen, let fb = block.foregroundBlue {
+                    (fr, fg, fb)
+                } else {
+                    nil
                 }
-                return makeSurfacePatch(
-                    image: image, normalizedRect: block.normalizedRect, tightRect: block.tightInkRectNormalized,
-                    red: block.backgroundRed, green: block.backgroundGreen, blue: block.backgroundBlue, scale: scale
+                return TranslationInpainter.makeInpaintedSurfacePatch(
+                    image: image,
+                    normalizedRect: block.normalizedRect,
+                    tightRect: block.tightInkRectNormalized,
+                    protectedBoxes: block.protectedBoxesNormalized,
+                    bgRGB: (block.backgroundRed, block.backgroundGreen, block.backgroundBlue),
+                    fgRGB: fgRGB,
+                    scale: scale
                 )
             }
         }
@@ -493,8 +370,7 @@ public enum TranslationOverlayRenderer {
     }
 
     private static func eraseBlockSurface(_ item: RenderedTranslationBlock, in imageRect: CGRect, context: CGContext) {
-        let useInpainting = FeatureFlags.shared.isEnabled(.translationPatchInpainting)
-        if useInpainting && item.block.isComplexBackground {
+        if item.block.isComplexBackground {
             if let patch = patchCache.value(forKey: item.block.id) {
                 let rect = patch.normalizedRect
                 context.draw(patch.image, in: CGRect(
@@ -514,7 +390,7 @@ public enum TranslationOverlayRenderer {
             ))
             return
         }
-        let hasProtected = useInpainting && !item.block.protectedBoxesNormalized.isEmpty
+        let hasProtected = !item.block.protectedBoxesNormalized.isEmpty
         if hasProtected {
             context.saveGState()
             let clipPath = CGMutablePath()
@@ -535,7 +411,7 @@ public enum TranslationOverlayRenderer {
             if hasProtected { context.restoreGState() }
         }
 
-        let eraseOnlyTightLines = useInpainting && !item.lineAppRects.isEmpty
+        let eraseOnlyTightLines = !item.lineAppRects.isEmpty
         let radius = min(item.isFrosted ? 6.0 : 3.0, min(item.cardRect.width, item.cardRect.height) * 0.35)
         let path = CGPath(roundedRect: item.cardRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
         if !item.isFrosted && item.startColor != item.endColor,
@@ -605,8 +481,7 @@ public enum TranslationOverlayRenderer {
         )
         let textPath = CGPath(rect: item.textRect, transform: nil)
         let frame = CTFramesetterCreateFrame(setter, CFRange(location: 0, length: 0), textPath, nil)
-        let applyInpaintHalo = FeatureFlags.shared.isEnabled(.translationPatchInpainting) && item.block.isComplexBackground
-        if applyInpaintHalo {
+        if item.block.isComplexBackground {
             let textComps = item.textColor.cgColor.components ?? []
             let textLum = textComps.count >= 3 ? (0.2126 * textComps[0] + 0.7152 * textComps[1] + 0.0722 * textComps[2]) : 0.9
             let haloColor = textLum >= 0.5
@@ -678,29 +553,22 @@ public enum TranslationOverlayRenderer {
         sources: [OCRTextBlock],
         profiles: [BlockSurfaceProfile]
     ) {
-        let useInpainting = FeatureFlags.shared.isEnabled(.translationPatchInpainting)
         for index in sources.indices where profiles[index].isComplex {
             let source = sources[index], profile = profiles[index]
             _ = cacheSurfacePatch(for: source.id) {
-                if useInpainting {
-                    let fgRGB: (Double, Double, Double)? = if let fr = profile.fgR, let fg = profile.fgG, let fb = profile.fgB {
-                        (fr, fg, fb)
-                    } else {
-                        nil
-                    }
-                    return TranslationInpainter.makeInpaintedSurfacePatch(
-                        image: image,
-                        normalizedRect: source.normalizedRect,
-                        tightRect: profile.tightInkRectNormalized,
-                        protectedBoxes: profile.protectedBoxesNormalized,
-                        bgRGB: (profile.startR, profile.startG, profile.startB),
-                        fgRGB: fgRGB,
-                        scale: 2.0
-                    )
+                let fgRGB: (Double, Double, Double)? = if let fr = profile.fgR, let fg = profile.fgG, let fb = profile.fgB {
+                    (fr, fg, fb)
+                } else {
+                    nil
                 }
-                return makeSurfacePatch(
-                    image: image, normalizedRect: source.normalizedRect, tightRect: profile.tightInkRectNormalized,
-                    red: profile.startR, green: profile.startG, blue: profile.startB, scale: 2.0
+                return TranslationInpainter.makeInpaintedSurfacePatch(
+                    image: image,
+                    normalizedRect: source.normalizedRect,
+                    tightRect: profile.tightInkRectNormalized,
+                    protectedBoxes: profile.protectedBoxesNormalized,
+                    bgRGB: (profile.startR, profile.startG, profile.startB),
+                    fgRGB: fgRGB,
+                    scale: 2.0
                 )
             }
         }
@@ -710,65 +578,7 @@ public enum TranslationOverlayRenderer {
         image: CGImage,
         direction: TranslationDirection
     ) async throws -> ImageTranslationPipelineOutput {
-        if FeatureFlags.shared.isEnabled(.translationUnifiedStreaming) {
-            return try await translateImageBlocksStreaming(image: image, direction: direction, onProgress: { _ in })
-        }
-        let ocr = try await OCRService.recognize(image: image)
-        try Task.checkCancellation()
-        let rawBlocks = ocr.blocks.isEmpty
-            ? ocr.observations.map { OCRTextBlock(sourceText: $0.text, normalizedRect: $0.normalizedRect, lineCount: 1) }
-            : ocr.blocks
-        let filtered = rawBlocks.filter { OCRTextFormatter.containsTranslatableText($0.sourceText) }
-        let ocrBlocks = filtered.isEmpty ? rawBlocks : filtered
-        let recognizedText = ocrBlocks.map(\.sourceText).joined(separator: "\n\n")
-        guard !ocrBlocks.isEmpty else {
-            return ImageTranslationPipelineOutput(
-                blocks: [],
-                recognizedText: recognizedText,
-                translatedText: "",
-                requiresDownload: false,
-                downloadStatus: "",
-                sourceLanguage: nil,
-                targetLanguage: nil
-            )
-        }
-        async let batchTask = TranslationService.translateBlocks(ocrBlocks.map(\.sourceText), direction: direction)
-        async let profilesTask = sampleBlockSurfaceProfiles(
-            image: image,
-            rects: ocrBlocks.map(\.normalizedRect)
-        )
-        let batch = try await batchTask
-        try Task.checkCancellation()
-        if batch.requiresDownload {
-            return ImageTranslationPipelineOutput(
-                blocks: [],
-                recognizedText: recognizedText,
-                translatedText: "",
-                requiresDownload: true,
-                downloadStatus: batch.status,
-                sourceLanguage: batch.sourceLanguage,
-                targetLanguage: batch.targetLanguage
-            )
-        }
-        let profiles = await profilesTask
-        try Task.checkCancellation()
-        prepareComplexSurfacePatches(image: image, sources: ocrBlocks, profiles: profiles)
-        let built: [TranslatedTextBlock] = ocrBlocks.enumerated().map { index, source in
-            makeTranslatedBlock(
-                source: source,
-                translated: batch.translatedTexts.indices.contains(index) ? batch.translatedTexts[index] : source.sourceText,
-                profile: profiles[index]
-            )
-        }
-        return ImageTranslationPipelineOutput(
-            blocks: built,
-            recognizedText: recognizedText,
-            translatedText: built.map(\.translatedText).joined(separator: "\n\n"),
-            requiresDownload: false,
-            downloadStatus: "",
-            sourceLanguage: nil,
-            targetLanguage: nil
-        )
+        try await translateImageBlocksStreaming(image: image, direction: direction, onProgress: { _ in })
     }
 
     @concurrent

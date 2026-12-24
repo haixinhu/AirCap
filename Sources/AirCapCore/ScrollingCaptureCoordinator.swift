@@ -705,8 +705,7 @@ public final class ScrollingCaptureCoordinator {
             await self.streamEngine.stop(discardBuffered: false)
             await consumer?.value
             do {
-                let useStreamingExport = FeatureFlags.shared.isEnabled(.scrollingStreamingExport)
-                    && stitcher.currentTotalHeight > ScrollingStitcher.legacyMaxOutputHeightPixels
+                let useStreamingExport = stitcher.currentTotalHeight > ScrollingStitcher.legacyMaxOutputHeightPixels
                     && (mode == .save || mode == .copy)
                 if useStreamingExport {
                     let exportScale = target?.scale ?? 2.0

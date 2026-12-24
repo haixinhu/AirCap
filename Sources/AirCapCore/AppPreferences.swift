@@ -196,8 +196,7 @@ public final class AppPreferences: ObservableObject {
             guard !isInitializing else { return }
             defaults.set(autoSaveDirectoryPath, forKey: Keys.autoSaveDirectoryPath)
             if !isUpdatingDirectoryFromBookmark,
-               autoSaveDirectoryPath != oldValue,
-               FeatureFlags.shared.isEnabled(.securityScopedBookmarks) {
+               autoSaveDirectoryPath != oldValue {
                 defaults.removeObject(forKey: Keys.autoSaveDirectoryBookmark)
             }
         }
@@ -273,8 +272,7 @@ public final class AppPreferences: ObservableObject {
         }
         self.autoSaveEnabled = defaults.bool(forKey: Keys.autoSaveEnabled)
         var initialDirPath = defaults.string(forKey: Keys.autoSaveDirectoryPath) ?? desktopPath
-        if FeatureFlags.shared.isEnabled(.securityScopedBookmarks),
-           let bookmarkData = defaults.data(forKey: Keys.autoSaveDirectoryBookmark),
+        if let bookmarkData = defaults.data(forKey: Keys.autoSaveDirectoryBookmark),
            let resolved = try? SecurityScopedBookmarkStore.resolveBookmarkData(bookmarkData) {
             initialDirPath = resolved.url.path
             defaults.set(initialDirPath, forKey: Keys.autoSaveDirectoryPath)
@@ -311,15 +309,13 @@ public final class AppPreferences: ObservableObject {
         isUpdatingDirectoryFromBookmark = true
         autoSaveDirectoryPath = standardized.path
         isUpdatingDirectoryFromBookmark = false
-        if FeatureFlags.shared.isEnabled(.securityScopedBookmarks),
-           let data = try? SecurityScopedBookmarkStore.createBookmarkData(for: standardized) {
+        if let data = try? SecurityScopedBookmarkStore.createBookmarkData(for: standardized) {
             defaults.set(data, forKey: Keys.autoSaveDirectoryBookmark)
         }
     }
 
     public var autoSaveDirectoryURL: URL? {
-        if FeatureFlags.shared.isEnabled(.securityScopedBookmarks),
-           let data = defaults.data(forKey: Keys.autoSaveDirectoryBookmark),
+        if let data = defaults.data(forKey: Keys.autoSaveDirectoryBookmark),
            let resolved = try? SecurityScopedBookmarkStore.resolveBookmarkData(data) {
             if resolved.isStale,
                let refreshed = try? SecurityScopedBookmarkStore.createBookmarkData(for: resolved.url) {

@@ -513,8 +513,7 @@ public final class CaptureStore: ObservableObject {
                             }
                         }
                     }
-                    if FeatureFlags.shared.isEnabled(.securityScopedBookmarks),
-                       let scopedDir = preferences.autoSaveDirectoryURL {
+                    if let scopedDir = preferences.autoSaveDirectoryURL {
                         try SecurityScopedBookmarkStore.withScopedAccess(to: scopedDir) { _ in
                             try writeAction()
                         }
@@ -633,25 +632,14 @@ public final class CaptureStore: ObservableObject {
             let prefs = preferences
             let url: URL
             if prefs.autoSaveEnabled, let dir = prefs.autoSaveDirectoryURL {
-                if FeatureFlags.shared.isEnabled(.securityScopedBookmarks) {
-                    url = try await SecurityScopedBookmarkStore.withScopedAccess(to: dir) { scopedDir in
-                        try await ImageOutputService.saveDirectly(
-                            image: out.image,
-                            scale: out.scale,
-                            format: prefs.exportFormat,
-                            quality: prefs.exportQuality,
-                            filenameTemplate: prefs.filenameTemplate,
-                            directory: scopedDir
-                        )
-                    }
-                } else {
-                    url = try await ImageOutputService.saveDirectly(
+                url = try await SecurityScopedBookmarkStore.withScopedAccess(to: dir) { scopedDir in
+                    try await ImageOutputService.saveDirectly(
                         image: out.image,
                         scale: out.scale,
                         format: prefs.exportFormat,
                         quality: prefs.exportQuality,
                         filenameTemplate: prefs.filenameTemplate,
-                        directory: dir
+                        directory: scopedDir
                     )
                 }
             } else {
@@ -744,19 +732,17 @@ public final class CaptureStore: ObservableObject {
         } else {
             nextEditor = EditorStore(document: AnnotationDocument(image: result.image, scale: result.scale))
         }
-        if FeatureFlags.shared.isEnabled(.sessionScopedCaches) {
-            if activeSessionContext?.id != nextEditor.sessionContext.id {
-                activeSessionContext?.purge()
-                activeSessionContext = nextEditor.sessionContext
-                nextEditor.sessionContext.registerCleanup {
-                    Task { @MainActor in
-                        AnnotationRenderer.clearRenderCaches()
-                        PixelColorSampler.clearCache()
-                        OCRService.clearCache()
-                        TranslationService.clearCache()
-                        LiveTextService.clearCache()
-                        TranslationOverlayRenderer.clearLayoutCache()
-                    }
+        if activeSessionContext?.id != nextEditor.sessionContext.id {
+            activeSessionContext?.purge()
+            activeSessionContext = nextEditor.sessionContext
+            nextEditor.sessionContext.registerCleanup {
+                Task { @MainActor in
+                    AnnotationRenderer.clearRenderCaches()
+                    PixelColorSampler.clearCache()
+                    OCRService.clearCache()
+                    TranslationService.clearCache()
+                    LiveTextService.clearCache()
+                    TranslationOverlayRenderer.clearLayoutCache()
                 }
             }
         }
@@ -803,7 +789,7 @@ public final class CaptureStore: ObservableObject {
         editor = nil
         captured = nil
         canCopyOrSave = false
-        if FeatureFlags.shared.isEnabled(.sessionScopedCaches), let ctx = activeSessionContext {
+        if let ctx = activeSessionContext {
             activeSessionContext = nil
             ctx.purge()
         } else {

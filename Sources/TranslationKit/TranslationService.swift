@@ -222,60 +222,7 @@ public enum TranslationService {
 
     @concurrent
     public static func translateBlocks(_ texts: [String], direction: TranslationDirection = .automatic) async throws -> TranslationBatchResult {
-        if backendOverride != nil || FeatureFlags.shared.isEnabled(.translationUnifiedStreaming) {
-            return try await translateBlocksStreaming(texts, direction: direction, onProgress: { _, _ in })
-        }
-        let start = ContinuousClock.now
-        let startGeneration = translationCache.generation
-        let prepared = try prepareBatch(texts, direction: direction)
-        var outputs = prepared.items.indices.map { prepared.available[$0] ?? prepared.items[$0] }
-
-        if !prepared.requests.isEmpty {
-            if let override = testTranslatorOverride {
-                let requestTexts = prepared.requests.map(\.plainText)
-                let translated: [String]
-                if let timeout = translationTimeoutOverride {
-                    translated = try await withTranslationTimeout(timeout) {
-                        try await override(requestTexts, prepared.source, prepared.target)
-                    }
-                } else {
-                    translated = try await override(requestTexts, prepared.source, prepared.target)
-                }
-                for offset in prepared.requests.indices {
-                    let value = translated.indices.contains(offset) ? translated[offset] : prepared.requestKeys[offset].text
-                    applyTranslation(
-                        value, offset: offset, prepared: prepared, outputs: &outputs, startGeneration: startGeneration
-                    )
-                }
-            } else {
-                let selection = try await resolvedStrategyAndStatus(source: prepared.source, target: prepared.target)
-                switch selection.status {
-                case .installed: break
-                case .supported:
-                    return TranslationBatchResult(translatedTexts: [], status: "系统支持该语言对，但语言包尚未安装，请先下载语言包后重试", elapsed: nil, requiresDownload: true, sourceLanguage: prepared.source, targetLanguage: prepared.target)
-                case .unsupported:
-                    throw TranslationServiceError.unavailable("系统不支持该语言对")
-                @unknown default:
-                    throw TranslationServiceError.unavailable("系统返回未知语言可用性状态")
-                }
-                let responses = try await executeTranslations(
-                    reqs: prepared.requests,
-                    source: prepared.source,
-                    target: prepared.target,
-                    preferHighFidelity: selection.strategy == .highFidelity
-                )
-                let byID = Dictionary(responses.compactMap { response in
-                    response.clientID.map { ($0, response.text) }
-                }, uniquingKeysWith: { $1 })
-                for offset in prepared.requests.indices {
-                    let value = byID[String(offset)] ?? (responses.indices.contains(offset) ? responses[offset].text : prepared.requestKeys[offset].text)
-                    applyTranslation(
-                        value, offset: offset, prepared: prepared, outputs: &outputs, startGeneration: startGeneration
-                    )
-                }
-            }
-        }
-        return batchResult(prepared: prepared, outputs: outputs, start: start)
+        try await translateBlocksStreaming(texts, direction: direction, onProgress: { _, _ in })
     }
 
     @concurrent
@@ -302,8 +249,7 @@ public enum TranslationService {
             return batchResult(prepared: prepared, outputs: outputs, start: start)
         }
 
-        let useUnifiedBackend = backendOverride != nil || FeatureFlags.shared.isEnabled(.translationUnifiedStreaming)
-        let activeBackend: (any TranslationBackend)? = (useUnifiedBackend && testTranslatorOverride == nil && streamingTranslatorOverride == nil)
+        let activeBackend: (any TranslationBackend)? = (testTranslatorOverride == nil && streamingTranslatorOverride == nil)
             ? (backendOverride ?? AppleTranslationBackend())
             : nil
 
@@ -618,51 +564,6 @@ public enum TranslationService {
             }
         }
         return false
-    }
-
-    private static func translateCancellably(
-        session: TranslationSession,
-        requests: [TranslationSession.Request]
-    ) async throws -> [TranslationSession.Response] {
-        try await withTaskCancellationHandler {
-            try await session.translations(from: requests)
-        } onCancel: {
-            session.cancel()
-        }
-    }
-
-    private static func executeTranslations(
-        reqs: [RequestSpec],
-        source: Locale.Language,
-        target: Locale.Language,
-        preferHighFidelity: Bool
-    ) async throws -> [(clientID: String?, text: String)] {
-        let timeout = translationTimeoutOverride ?? .seconds(20)
-        return try await withTranslationTimeout(timeout) {
-            let builtRequests = reqs.map { $0.makeRequest() }
-            do {
-                let session = makeTranslationSession(
-                    source: source,
-                    target: target,
-                    strategy: preferHighFidelity ? .highFidelity : nil
-                )
-                let responses = try await translateCancellably(session: session, requests: builtRequests)
-                return responses.map { (clientID: $0.clientIdentifier, text: $0.targetText) }
-            } catch {
-                guard !Task.isCancelled, isTransientXPCInterruption(error) else {
-                    throw error
-                }
-                try await Task.sleep(for: .milliseconds(180))
-                try Task.checkCancellation()
-                let retrySession = makeTranslationSession(
-                    source: source,
-                    target: target,
-                    strategy: preferHighFidelity ? .highFidelity : nil
-                )
-                let responses = try await translateCancellably(session: retrySession, requests: builtRequests)
-                return responses.map { (clientID: $0.clientIdentifier, text: $0.targetText) }
-            }
-        }
     }
 
     internal static func withTranslationTimeout<T: Sendable>(

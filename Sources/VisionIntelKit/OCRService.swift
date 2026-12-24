@@ -209,8 +209,7 @@ public actor OCRService {
     private func performRecognition(image: CGImage, timeoutSeconds: Double) async throws -> OCRPOCResult {
         let start = ContinuousClock.now
         let activeCache: LRUCache<CGImageContentFingerprint, OCRPOCResult>
-        if FeatureFlags.shared.isEnabled(.sessionScopedCaches),
-           let ctx = CaptureSessionContext.current {
+        if let ctx = CaptureSessionContext.current {
             activeCache = ctx.cache(namespace: "ocr.result", capacity: 12)
         } else {
             activeCache = Self.resultCache
