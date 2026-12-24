@@ -312,22 +312,36 @@ struct Phase4ArchitectureTests {
         #expect(legacyStore.document.annotations.count == 13)
         legacyWin.close()
 
-        // Dual-layer flag enabled (before Step 3, tall images still fall back to ViewportCanvasView)
+        // Dual-layer viewport-aware canvas enabled for tall images too
         FeatureFlags.shared.setOverride(true, for: .dualLayerInteractiveCanvas)
-        let (dualWin, _, dualCanvas, dualStore) = makeTallScene()
+        let (dualWin, dualScroll, dualCanvas, dualStore) = makeTallScene()
         #expect(dualStore.isTallImage)
+        let initialFrame = try #require(dualCanvas.dualLayerFrameForTesting)
+        #expect(initialFrame.height <= 701.0)
         let dualT0 = ContinuousClock.now
         dualCanvas.performDualLayerDragBenchmark(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 560, y: 380), steps: 60, tool: .rectangle)
         let dualElapsed = dualT0.duration(to: .now)
         let dualMs = Double(dualElapsed.components.seconds) * 1000.0 + Double(dualElapsed.components.attoseconds) / 1e15
         #expect(dualStore.document.annotations.count == 13)
-        let counts = dualCanvas.dualLayerDrawCountsForTesting
+        let rectCounts = try #require(dualCanvas.dualLayerDrawCountsForTesting)
+        #expect(rectCounts.staticDraws <= 2)
+        #expect(rectCounts.overlayDraws >= 60)
+
+        // Scrolling updates hostView frame origin while keeping height clamped to viewport
+        let clip = dualScroll.contentView
+        let nextY = max(0.0, initialFrame.minY - 600.0)
+        clip.setBoundsOrigin(NSPoint(x: initialFrame.minX, y: nextY))
+        dualScroll.reflectScrolledClipView(clip)
+        dualCanvas.syncViewportCanvas()
+        let scrolledFrame = try #require(dualCanvas.dualLayerFrameForTesting)
+        #expect(abs(scrolledFrame.minY - nextY) <= 1.0)
+        #expect(scrolledFrame.height <= 701.0)
         dualWin.close()
 
         let speedup = legacyMs / max(0.001, dualMs)
         print(String(
-            format: "[benchmark] tallImageDrag60: legacy=%.2fms vs flagOn=%.2fms (%.2fx) counts=%@",
-            legacyMs, dualMs, speedup, counts.map { "static=\($0.staticDraws),overlay=\($0.overlayDraws)" } ?? "nil(viewportFallback)"
+            format: "[benchmark] tallImageDrag60: legacy=%.2fms vs dualLayer=%.2fms (%.2fx faster) static=%d overlay=%d",
+            legacyMs, dualMs, speedup, rectCounts.staticDraws, rectCounts.overlayDraws
         ))
     }
 }

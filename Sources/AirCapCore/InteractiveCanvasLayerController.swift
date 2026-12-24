@@ -21,6 +21,7 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
     public private(set) var staticLayerDrawCount = 0
     public private(set) var overlayLayerDrawCount = 0
 
+    private var lastFrameOrigin: CGPoint = .zero
     private var lastBoundsSize: CGSize = .zero
     private var lastBackingScale: CGFloat = 0
     private var lastStaticOpaque: Bool?
@@ -75,20 +76,26 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
         overlayLayerDrawCount = 0
     }
 
-    func syncBounds(_ bounds: NSRect, backingScale: CGFloat, isOpaqueStatic: Bool) {
+    func convertToLocal(_ rectInSuperview: NSRect) -> NSRect {
+        rectInSuperview.offsetBy(dx: -hostView.frame.minX, dy: -hostView.frame.minY)
+    }
+
+    func syncViewportFrame(_ frame: NSRect, backingScale: CGFloat, isOpaqueStatic: Bool) {
         let scale = max(1.0, backingScale)
-        let sizeChanged = abs(lastBoundsSize.width - bounds.width) > 0.5
-            || abs(lastBoundsSize.height - bounds.height) > 0.5
+        let originChanged = abs(lastFrameOrigin.x - frame.origin.x) > 0.5
+            || abs(lastFrameOrigin.y - frame.origin.y) > 0.5
+        let sizeChanged = abs(lastBoundsSize.width - frame.width) > 0.5
+            || abs(lastBoundsSize.height - frame.height) > 0.5
         let scaleChanged = abs(lastBackingScale - scale) > 0.01
         let opaqueChanged = lastStaticOpaque != isOpaqueStatic
-        guard sizeChanged || scaleChanged || opaqueChanged || hostView.frame != bounds else {
+        guard originChanged || sizeChanged || scaleChanged || opaqueChanged || hostView.frame != frame else {
             return
         }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        hostView.frame = bounds
-        let localBounds = NSRect(origin: .zero, size: bounds.size)
+        hostView.frame = frame
+        let localBounds = NSRect(origin: .zero, size: frame.size)
         staticLayer.frame = localBounds
         overlayLayer.frame = localBounds
         staticLayer.contentsScale = scale
@@ -96,11 +103,12 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
         staticLayer.isOpaque = isOpaqueStatic
         CATransaction.commit()
 
-        lastBoundsSize = bounds.size
+        lastFrameOrigin = frame.origin
+        lastBoundsSize = frame.size
         lastBackingScale = scale
         lastStaticOpaque = isOpaqueStatic
 
-        if sizeChanged || scaleChanged || opaqueChanged {
+        if originChanged || sizeChanged || scaleChanged || opaqueChanged {
             staticLayer.setNeedsDisplay()
             overlayLayer.setNeedsDisplay()
         }
