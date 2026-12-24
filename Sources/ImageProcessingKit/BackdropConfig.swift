@@ -211,12 +211,32 @@ public enum BackdropRenderer {
         let config: BackdropConfig
         let pixelWidth: Int
         let pixelHeight: Int
+        let precision: BitmapPixelPrecision
+        let usesMetal: Bool
     }
 
     private static let renderCache = LRUCache<RenderCacheKey, CGImage>(capacity: 8)
     public static func clearCache() {
         renderCache.removeAll()
         BackdropPalette.clearCache()
+        MetalRenderContext.shared.clearTransientBuffers()
+    }
+
+    private static func shouldUseMetalBackdrop(
+        image: CGImage,
+        config: BackdropConfig,
+        pixelWidth: Int,
+        pixelHeight: Int
+    ) -> Bool {
+        guard HDRFeatureFlags.metalBackdropEnabled,
+              MetalRenderContext.shared.isMetalAvailable,
+              pixelWidth <= 8192,
+              pixelHeight <= 8192,
+              config.glows.count <= 4,
+              image.height <= 16_384 else {
+            return false
+        }
+        return isImageEffectivelyOpaque(image)
     }
 
     public static func renderedImage(
@@ -230,13 +250,17 @@ public enum BackdropRenderer {
         let pw = max(1, pixelWidth)
         let ph = max(1, pixelHeight)
         let targetSize = CGSize(width: pw, height: ph)
+        let precision = BitmapContextFactory.resolvedPrecision(for: image)
+        let usesMetal = shouldUseMetalBackdrop(image: image, config: config, pixelWidth: pw, pixelHeight: ph)
         if pw <= 4096 && ph <= 4096 {
             return renderCache.getOrInsert(
                 RenderCacheKey(
                     imageFingerprint: CGImageContentFingerprint.forSession(image),
                     config: config,
                     pixelWidth: pw,
-                    pixelHeight: ph
+                    pixelHeight: ph,
+                    precision: precision,
+                    usesMetal: usesMetal
                 ),
                 produce: {
                     renderCompositeOffscreen(
@@ -246,7 +270,9 @@ public enum BackdropRenderer {
                         pixelW: pw,
                         pixelH: ph,
                         targetSize: targetSize,
-                        zoom: zoom
+                        zoom: zoom,
+                        precision: precision,
+                        usesMetal: usesMetal
                     )
                 }
             )
@@ -258,7 +284,9 @@ public enum BackdropRenderer {
             pixelW: pw,
             pixelH: ph,
             targetSize: targetSize,
-            zoom: zoom
+            zoom: zoom,
+            precision: precision,
+            usesMetal: usesMetal
         )
     }
 
@@ -278,13 +306,17 @@ public enum BackdropRenderer {
         let dev = cg.convertToDeviceSpace(rect.size)
         let pw = max(1, Int(abs(dev.width).rounded()))
         let ph = max(1, Int(abs(dev.height).rounded()))
+        let precision = BitmapContextFactory.resolvedPrecision(for: image)
+        let usesMetal = shouldUseMetalBackdrop(image: image, config: config, pixelWidth: pw, pixelHeight: ph)
         if pw <= 4096 && ph <= 4096,
            let cached = renderCache.getOrInsert(
                RenderCacheKey(
                    imageFingerprint: CGImageContentFingerprint.forSession(image),
                    config: config,
                    pixelWidth: pw,
-                   pixelHeight: ph
+                   pixelHeight: ph,
+                   precision: precision,
+                   usesMetal: usesMetal
                ),
                produce: {
                    renderCompositeOffscreen(
@@ -294,7 +326,9 @@ public enum BackdropRenderer {
                        pixelW: pw,
                        pixelH: ph,
                        targetSize: rect.size,
-                       zoom: zoom
+                       zoom: zoom,
+                       precision: precision,
+                       usesMetal: usesMetal
                    )
                }
            ) {
@@ -310,6 +344,18 @@ public enum BackdropRenderer {
     private static func resolvedColorSpace(for image: CGImage) -> CGColorSpace {
         let deviceName = CGColorSpaceCreateDeviceRGB().name
         if let cs = image.colorSpace, cs.model == .rgb, cs.supportsOutput, cs.name != deviceName {
+            if let name = cs.name as String? {
+                if name == (CGColorSpace.extendedLinearDisplayP3 as String)
+                    || name == (CGColorSpace.extendedDisplayP3 as String)
+                    || name == (CGColorSpace.itur_2100_PQ as String)
+                    || name == (CGColorSpace.itur_2100_HLG as String) {
+                    return CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+                }
+                if name == (CGColorSpace.extendedLinearSRGB as String)
+                    || name == (CGColorSpace.extendedSRGB as String) {
+                    return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+                }
+            }
             return cs
         }
         return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -322,19 +368,32 @@ public enum BackdropRenderer {
         pixelW: Int,
         pixelH: Int,
         targetSize: CGSize,
-        zoom: Double
+        zoom: Double,
+        precision: BitmapPixelPrecision,
+        usesMetal: Bool
     ) -> CGImage? {
-        guard targetSize.width > 0,
-              targetSize.height > 0,
-              let cg = CGContext(
-                  data: nil,
-                  width: pixelW,
-                  height: pixelH,
-                  bitsPerComponent: 8,
-                  bytesPerRow: 0,
-                  space: resolvedColorSpace(for: image),
-                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else { return nil }
+        guard targetSize.width > 0, targetSize.height > 0 else { return nil }
+        let outSpace: CGColorSpace = precision == .hdrFloat16
+            ? BitmapContextFactory.extendedLinearDisplayP3
+            : resolvedColorSpace(for: image)
+        if usesMetal,
+           let metalImage = MetalRenderContext.shared.renderBackdrop(
+               image: image,
+               config: config,
+               pixelWidth: pixelW,
+               pixelHeight: pixelH,
+               zoom: zoom,
+               precision: precision,
+               outputColorSpace: outSpace
+           ) {
+            return metalImage
+        }
+        guard let cg = BitmapContextFactory.makeContext(
+            width: pixelW,
+            height: pixelH,
+            precision: precision,
+            colorSpace: outSpace
+        ) else { return nil }
         cg.interpolationQuality = .high
         cg.scaleBy(x: CGFloat(pixelW) / targetSize.width, y: CGFloat(pixelH) / targetSize.height)
         drawDirect(
@@ -345,7 +404,10 @@ public enum BackdropRenderer {
             cg: cg,
             zoom: zoom
         )
-        return cg.makeImage()
+        let headroom: Float? = (precision == .hdrFloat16 && image.contentHeadroom > 1.001)
+            ? image.contentHeadroom
+            : nil
+        return BitmapContextFactory.makeCGImage(from: cg, headroom: headroom)
     }
 
     private static func isImageEffectivelyOpaque(_ image: CGImage) -> Bool {
@@ -354,6 +416,38 @@ public enum BackdropRenderer {
             return true
         default:
             break
+        }
+        if image.bitsPerComponent == 16,
+           image.bitsPerPixel == 64,
+           image.bitmapInfo.contains(.floatComponents) {
+            let order = image.bitmapInfo.intersection(.byteOrderMask)
+            guard (order == .byteOrder16Little || order.isEmpty),
+                  (image.alphaInfo == .premultipliedLast || image.alphaInfo == .last) else {
+                return false
+            }
+            let w = image.width
+            let h = image.height
+            let bpr = image.bytesPerRow
+            guard w > 0, h > 0, bpr >= w * 8,
+                  let data = image.dataProvider?.data,
+                  let ptr = CFDataGetBytePtr(data),
+                  CFDataGetLength(data) >= (h - 1) * bpr + w * 8 else {
+                return false
+            }
+            for y in 0..<h {
+                let row = UnsafeRawPointer(ptr.advanced(by: y &* bpr))
+                    .assumingMemoryBound(to: UInt16.self)
+                var i = 3
+                let end = w &* 4
+                while i < end {
+                    if row[i] != 0x3C00 {
+                        return false
+                    }
+                    i &+= 4
+                }
+            }
+            _ = data
+            return true
         }
         guard image.bitsPerComponent == 8, image.bitsPerPixel == 32 else { return false }
         let order = image.bitmapInfo.intersection(.byteOrderMask)
@@ -502,9 +596,14 @@ public enum BackdropRenderer {
             let bgScale = min(0.25, 1024.0 / max(devW, devH))
             let bw = max(16, Int((devW * bgScale).rounded()))
             let bh = max(16, Int((devH * bgScale).rounded()))
-            let bgSpace: CGColorSpace = (cg.colorSpace?.model == .rgb && cg.colorSpace?.supportsOutput == true)
-                ? cg.colorSpace!
-                : srgbSpace
+            let bgSpace: CGColorSpace
+            if cg.bitsPerComponent > 8 {
+                bgSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? srgbSpace
+            } else if cg.colorSpace?.model == .rgb, cg.colorSpace?.supportsOutput == true {
+                bgSpace = cg.colorSpace!
+            } else {
+                bgSpace = srgbSpace
+            }
             let bgOpaque = config.topColor.alpha >= 0.999 && config.bottomColor.alpha >= 0.999
             let bgBitmapInfo = (bgOpaque ? CGImageAlphaInfo.noneSkipLast : CGImageAlphaInfo.premultipliedLast).rawValue
             if let bgCtx = CGContext(

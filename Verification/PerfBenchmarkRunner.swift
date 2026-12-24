@@ -1,4 +1,5 @@
 import AirCapCore
+import AnnotationEditorKit
 import AppKit
 import CaptureKitEngine
 import CoreFoundationKit
@@ -187,6 +188,13 @@ struct HDRBenchSummary: Sendable, Codable {
     let liveCaptureEDRWindowHeadroom: Float?
     let liveCaptureEDRWindowPeak: Float?
     let liveCaptureEDRWindowSDRRefBPC: Int?
+    let backdropSDRCPUMedianMs: Double?
+    let backdropSDRMetalMedianMs: Double?
+    let backdropHDRCPUMedianMs: Double?
+    let backdropHDRMetalMedianMs: Double?
+    let backdropHDRPeakPreserved: Bool?
+    let renderHDR4KAnnotationsMedianMs: Double?
+    let rotateHDR4KMedianMs: Double?
 }
 
 struct PerfBenchmarkReport: Sendable, Codable {
@@ -1471,6 +1479,125 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
         }
     }
 
+    let sdrBackdropW = 2880, sdrBackdropH = 1800
+    let sdrBDSrcCtx = CGContext(
+        data: nil,
+        width: sdrBackdropW,
+        height: sdrBackdropH,
+        bitsPerComponent: 8,
+        bytesPerRow: sdrBackdropW * 4,
+        space: sdrP3,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    sdrBDSrcCtx.setFillColor(CGColor(colorSpace: sdrP3, components: [0.18, 0.42, 0.78, 1.0])!)
+    sdrBDSrcCtx.fill(CGRect(x: 0, y: 0, width: sdrBackdropW, height: sdrBackdropH))
+    let sdrBDSrc = sdrBDSrcCtx.makeImage()!
+    let sdrBDCfg = BackdropPalette.config(
+        for: .oceanTeal,
+        padding: 40,
+        logicalSize: CGSize(width: sdrBackdropW, height: sdrBackdropH)
+    )
+    let sdrBDOutW = sdrBackdropW + 80
+    let sdrBDOutH = sdrBackdropH + 80
+
+    func benchBackdrop(image: CGImage, cfg: BackdropConfig, outW: Int, outH: Int, hdr: Bool, useMetal: Bool, iters: Int = 7) -> (medianMs: Double?, lastImage: CGImage?) {
+        var times: [Double] = []
+        var last: CGImage?
+        BackdropRenderer.clearCache()
+        _ = HDRFeatureFlags.withOverrides([
+            HDRFeatureFlags.renderKey: hdr,
+            HDRFeatureFlags.metalBackdropKey: useMetal
+        ]) {
+            BackdropRenderer.renderedImage(
+                image: image,
+                logicalSize: CGSize(width: image.width, height: image.height),
+                config: cfg,
+                pixelWidth: outW,
+                pixelHeight: outH,
+                zoom: 1.0
+            )
+        }
+        for _ in 0..<iters {
+            BackdropRenderer.clearCache()
+            let t0 = ContinuousClock.now
+            let img = HDRFeatureFlags.withOverrides([
+                HDRFeatureFlags.renderKey: hdr,
+                HDRFeatureFlags.metalBackdropKey: useMetal
+            ]) {
+                BackdropRenderer.renderedImage(
+                    image: image,
+                    logicalSize: CGSize(width: image.width, height: image.height),
+                    config: cfg,
+                    pixelWidth: outW,
+                    pixelHeight: outH,
+                    zoom: 1.0
+                )
+            }
+            if let img {
+                times.append(benchMs(t0))
+                last = img
+            }
+        }
+        return (times.isEmpty ? nil : benchPercentile(times, 0.5), last)
+    }
+
+    let backdropSDRCPU = benchBackdrop(image: sdrBDSrc, cfg: sdrBDCfg, outW: sdrBDOutW, outH: sdrBDOutH, hdr: false, useMetal: false)
+    let backdropSDRMetal: (medianMs: Double?, lastImage: CGImage?) = metal.isMetalAvailable
+        ? benchBackdrop(image: sdrBDSrc, cfg: sdrBDCfg, outW: sdrBDOutW, outH: sdrBDOutH, hdr: false, useMetal: true)
+        : (nil, nil)
+
+    let hdrTagged = BitmapContextFactory.attachingHeadroom(4.0, to: peakF16Img)
+    let hdrBDCfg = BackdropPalette.config(
+        for: .oceanTeal,
+        padding: 40,
+        logicalSize: CGSize(width: w, height: h)
+    )
+    let hdrBDOutW = w + 80
+    let hdrBDOutH = h + 80
+    let backdropHDRCPU = benchBackdrop(image: hdrTagged, cfg: hdrBDCfg, outW: hdrBDOutW, outH: hdrBDOutH, hdr: true, useMetal: false, iters: 5)
+    let backdropHDRMetal: (medianMs: Double?, lastImage: CGImage?) = metal.isMetalAvailable
+        ? benchBackdrop(image: hdrTagged, cfg: hdrBDCfg, outW: hdrBDOutW, outH: hdrBDOutH, hdr: true, useMetal: true, iters: 5)
+        : (nil, nil)
+    let backdropHDRPeakPreserved: Bool? = backdropHDRMetal.lastImage.map { out in
+        out.bitsPerComponent == 16 && HDRImageInspector.inspect(out).peakLinear >= 3.95
+    }
+
+    let hdrAnnotDoc = AnnotationDocument(
+        image: hdrTagged,
+        scale: 1.0,
+        annotations: [
+            Annotation(kind: .rectangle, start: CGPoint(x: 120, y: 120), end: CGPoint(x: 920, y: 620), color: .red, lineWidth: 6),
+            Annotation(kind: .arrow, start: CGPoint(x: 180, y: 800), end: CGPoint(x: 1200, y: 980), color: RGBAColor(red: 0.1, green: 0.6, blue: 1.0), lineWidth: 8),
+            Annotation(kind: .blur, start: CGPoint(x: 1380, y: 880), end: CGPoint(x: 1620, y: 1080), blurIntensity: 0.8, blurStyle: .aestheticBlur),
+            Annotation(kind: .spotlight, start: CGPoint(x: 1200, y: 760), end: CGPoint(x: 1820, y: 1220), dimOpacity: 0.45),
+            Annotation(kind: .magnifier, start: CGPoint(x: 2000, y: 300), end: CGPoint(x: 2440, y: 740), magnification: 2.0)
+        ]
+    )
+    _ = HDRFeatureFlags.withOverrides([HDRFeatureFlags.renderKey: true]) {
+        AnnotationRenderer.render(document: hdrAnnotDoc)
+    }
+    var hdrRenderTimes: [Double] = []
+    for _ in 0..<5 {
+        AnnotationRenderer.clearRenderCaches()
+        let t0 = ContinuousClock.now
+        let out = HDRFeatureFlags.withOverrides([HDRFeatureFlags.renderKey: true]) {
+            AnnotationRenderer.render(document: hdrAnnotDoc)
+        }
+        if out != nil { hdrRenderTimes.append(benchMs(t0)) }
+    }
+    let renderHDR4KMs: Double? = hdrRenderTimes.isEmpty ? nil : benchPercentile(hdrRenderTimes, 0.5)
+
+    var hdrRotTimes: [Double] = []
+    for _ in 0..<5 {
+        var copy = AnnotationDocument(image: hdrTagged, scale: 1.0)
+        let t0 = ContinuousClock.now
+        try? HDRFeatureFlags.withOverrides([HDRFeatureFlags.renderKey: true]) {
+            try copy.rotateClockwise()
+        }
+        hdrRotTimes.append(benchMs(t0))
+    }
+    let rotateHDR4KMs: Double? = hdrRotTimes.isEmpty ? nil : benchPercentile(hdrRotTimes, 0.5)
+
     return HDRBenchSummary(
         sdrFastPathMedianMs: benchPercentile(sdrTimes, 0.5),
         float16PeakScanMedianMs: benchPercentile(f16Times, 0.5),
@@ -1494,7 +1621,14 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
         liveCaptureEDRWindowBPC: edrWinBPC,
         liveCaptureEDRWindowHeadroom: edrWinHeadroom,
         liveCaptureEDRWindowPeak: edrWinPeak,
-        liveCaptureEDRWindowSDRRefBPC: edrWinSDRRefBPC
+        liveCaptureEDRWindowSDRRefBPC: edrWinSDRRefBPC,
+        backdropSDRCPUMedianMs: backdropSDRCPU.medianMs,
+        backdropSDRMetalMedianMs: backdropSDRMetal.medianMs,
+        backdropHDRCPUMedianMs: backdropHDRCPU.medianMs,
+        backdropHDRMetalMedianMs: backdropHDRMetal.medianMs,
+        backdropHDRPeakPreserved: backdropHDRPeakPreserved,
+        renderHDR4KAnnotationsMedianMs: renderHDR4KMs,
+        rotateHDR4KMedianMs: rotateHDR4KMs
     )
 }
 
@@ -1684,6 +1818,22 @@ func runPerfBenchmark() async {
             h.liveCaptureEDRWindowHeadroom.map { String(format: "%.2f", $0) } ?? "N/A",
             h.liveCaptureEDRWindowPeak.map { String(format: "%.2f", $0) } ?? "N/A",
             h.liveCaptureEDRWindowSDRRefBPC.map(String.init) ?? "N/A"
+        ))
+        print(String(
+            format: "Step2 Backdrop SDR (2880x1800 cold): CPU=%@ | Metal=%@",
+            h.backdropSDRCPUMedianMs.map { String(format: "%.3f ms", $0) } ?? "N/A",
+            h.backdropSDRMetalMedianMs.map { String(format: "%.3f ms", $0) } ?? "N/A"
+        ))
+        print(String(
+            format: "Step2 Backdrop HDR (3024x1964 cold): CPU=%@ | Metal=%@ | peakPreserved=%@",
+            h.backdropHDRCPUMedianMs.map { String(format: "%.3f ms", $0) } ?? "N/A",
+            h.backdropHDRMetalMedianMs.map { String(format: "%.3f ms", $0) } ?? "N/A",
+            h.backdropHDRPeakPreserved.map(String.init) ?? "N/A"
+        ))
+        print(String(
+            format: "Step2 HDR 4K Render+Rotate (3024x1964): annotatedRender=%@ | rotateClockwise=%@",
+            h.renderHDR4KAnnotationsMedianMs.map { String(format: "%.3f ms", $0) } ?? "N/A",
+            h.rotateHDR4KMedianMs.map { String(format: "%.3f ms", $0) } ?? "N/A"
         ))
     }
 

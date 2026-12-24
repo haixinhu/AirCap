@@ -23,6 +23,7 @@ extension AnnotationRenderer {
         guard pixelRect.width > 0, pixelRect.height > 0 else { return nil }
         let clampedIntensity = min(2.5, max(0.25, annotation.blurIntensity))
         let style = annotation.blurStyle
+        let precision = BitmapContextFactory.resolvedPrecision(for: document.image)
         let cacheNonce: UInt64 = style == .syntheticMosaic ? annotation.redactionNonce : 0
         guard let outputImage = SharedRenderResources.cachedBlurImage(
             for: document.image,
@@ -32,6 +33,7 @@ extension AnnotationRenderer {
             intensity: clampedIntensity,
             blurStyle: style,
             redactionNonce: cacheNonce,
+            precision: precision,
             produce: {
                 switch style {
                 case .syntheticMosaic:
@@ -409,8 +411,194 @@ extension AnnotationRenderer {
         return ctx.makeImage()
     }
 
+    static func makeIrreversibleBlurImageFloat16(
+        for image: CGImage,
+        crop: CGImage,
+        pixelRect: CGRect,
+        scale: Double,
+        intensity: Double
+    ) -> CGImage? {
+        let effectiveScale = max(1.0, scale)
+        let clampedIntensity = min(2.5, max(0.25, intensity))
+        let t = min(1.0, max(0.0, (clampedIntensity - 0.25) / 1.95))
+        let blockSize = (3.8 * pow(22.0 / 3.8, t)) * effectiveScale
+        let downW = max(1, Int((pixelRect.width / blockSize).rounded(.down)))
+        let downH = max(1, Int((pixelRect.height / blockSize).rounded(.down)))
+
+        guard let downCtx = BitmapContextFactory.makeContext(
+            width: downW,
+            height: downH,
+            precision: .hdrFloat16
+        ), let downPtr = downCtx.data else { return nil }
+        downCtx.interpolationQuality = .high
+        downCtx.draw(crop, in: CGRect(x: 0, y: 0, width: downW, height: downH))
+
+        let regionSeed: UInt64 =
+            UInt64(bitPattern: Int64(Int(pixelRect.minX.rounded()))) &* 0x9E3779B97F4A7C15 ^
+            UInt64(bitPattern: Int64(Int(pixelRect.minY.rounded()))) &* 0xBF58476D1CE4E5B9 ^
+            UInt64(downW &<< 16 | downH) &* 0x94D049BB133111EB ^
+            UInt64(Int((clampedIntensity * 20).rounded()))
+
+        let downWords = downPtr.assumingMemoryBound(to: UInt16.self)
+        for y in 0..<downH {
+            for x in 0..<downW {
+                var z = regionSeed ^ (UInt64(y &* downW &+ x) &* 0x9E3779B97F4A7C15)
+                z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+                z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+                z = z ^ (z >> 31)
+                let baseIdx = (y * downW + x) * 4
+                let aRaw = Float(Float16(bitPattern: downWords[baseIdx + 3]))
+                let a = aRaw.isFinite ? max(0.0, min(1.0, aRaw)) : 0.0
+                for c in 0..<3 {
+                    let delta = (Float(Int((z >> (c * 8)) % 21) - 10) / 255.0) * a
+                    let vRaw = Float(Float16(bitPattern: downWords[baseIdx + c]))
+                    let v = vRaw.isFinite ? max(0.0, vRaw + delta) : 0.0
+                    downWords[baseIdx + c] = Float16(v).bitPattern
+                }
+            }
+        }
+        guard let downImage = downCtx.makeImage() else { return nil }
+
+        let radius = min(96.0 * effectiveScale, (3.2 * pow(42.0 / 3.2, t)) * effectiveScale)
+        let workW = min(max(1, Int(pixelRect.width.rounded())), max(downW * 2, 1))
+        let workH = min(max(1, Int(pixelRect.height.rounded())), max(downH * 2, 1))
+        guard let workCtx = BitmapContextFactory.makeContext(
+            width: workW,
+            height: workH,
+            precision: .hdrFloat16
+        ), let workPtr = workCtx.data else { return nil }
+        workCtx.interpolationQuality = .high
+        workCtx.draw(downImage, in: CGRect(x: 0, y: 0, width: workW, height: workH))
+
+        let pixelCount = workW * workH
+        var bufA = [SIMD4<Float>](repeating: .zero, count: pixelCount)
+        let workWords = workPtr.assumingMemoryBound(to: UInt16.self)
+        for i in 0..<pixelCount {
+            let off = i &* 4
+            let r = Float(Float16(bitPattern: workWords[off]))
+            let g = Float(Float16(bitPattern: workWords[off &+ 1]))
+            let b = Float(Float16(bitPattern: workWords[off &+ 2]))
+            let a = Float(Float16(bitPattern: workWords[off &+ 3]))
+            bufA[i] = SIMD4<Float>(
+                r.isFinite ? max(0.0, r) : 0.0,
+                g.isFinite ? max(0.0, g) : 0.0,
+                b.isFinite ? max(0.0, b) : 0.0,
+                a.isFinite ? max(0.0, min(1.0, a)) : 0.0
+            )
+        }
+
+        func boxRadius(sigma: Double, dim: Int) -> Int {
+            let k = max(1, Int(floor(sigma * 1.8799712 + 0.5)))
+            let odd = k.isMultiple(of: 2) ? (k + 1) : k
+            let maxOdd = max(1, (dim * 2) | 1)
+            return min(odd, maxOdd) / 2
+        }
+        let rx = boxRadius(sigma: radius * (Double(workW) / max(1.0, pixelRect.width)), dim: workW)
+        let ry = boxRadius(sigma: radius * (Double(workH) / max(1.0, pixelRect.height)), dim: workH)
+
+        if rx >= 1 || ry >= 1 {
+            var bufB = [SIMD4<Float>](repeating: .zero, count: pixelCount)
+            func boxPassH(_ src: [SIMD4<Float>], _ dst: inout [SIMD4<Float>], radius r: Int) {
+                guard r >= 1 else { dst = src; return }
+                let inv = 1.0 / Float(2 * r + 1)
+                let zero = SIMD4<Float>.zero
+                for y in 0..<workH {
+                    let rowBase = y &* workW
+                    var sum = zero
+                    for k in (-r)...r {
+                        sum += src[rowBase &+ min(workW - 1, max(0, k))]
+                    }
+                    dst[rowBase] = pointwiseMax(zero, sum * inv)
+                    for x in 1..<workW {
+                        let rem = min(workW - 1, max(0, x - 1 - r))
+                        let add = min(workW - 1, max(0, x + r))
+                        sum += src[rowBase &+ add] - src[rowBase &+ rem]
+                        dst[rowBase &+ x] = pointwiseMax(zero, sum * inv)
+                    }
+                }
+            }
+            func boxPassV(_ src: [SIMD4<Float>], _ dst: inout [SIMD4<Float>], radius r: Int) {
+                guard r >= 1 else { dst = src; return }
+                let inv = 1.0 / Float(2 * r + 1)
+                let zero = SIMD4<Float>.zero
+                for x in 0..<workW {
+                    var sum = zero
+                    for k in (-r)...r {
+                        sum += src[min(workH - 1, max(0, k)) &* workW &+ x]
+                    }
+                    dst[x] = pointwiseMax(zero, sum * inv)
+                    for y in 1..<workH {
+                        let rem = min(workH - 1, max(0, y - 1 - r))
+                        let add = min(workH - 1, max(0, y + r))
+                        sum += src[add &* workW &+ x] - src[rem &* workW &+ x]
+                        dst[y &* workW &+ x] = pointwiseMax(zero, sum * inv)
+                    }
+                }
+            }
+            for _ in 0..<3 {
+                boxPassH(bufA, &bufB, radius: rx)
+                boxPassV(bufB, &bufA, radius: ry)
+            }
+        }
+
+        let bpr = workW * 8
+        let byteCount = bpr * workH
+        let outBuf = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 64)
+        let outWords = outBuf.assumingMemoryBound(to: UInt16.self)
+        for i in 0..<pixelCount {
+            let v = bufA[i]
+            let off = i &* 4
+            outWords[off] = Float16(max(0.0, v.x)).bitPattern
+            outWords[off &+ 1] = Float16(max(0.0, v.y)).bitPattern
+            outWords[off &+ 2] = Float16(max(0.0, v.z)).bitPattern
+            outWords[off &+ 3] = Float16(max(0.0, min(1.0, v.w))).bitPattern
+        }
+
+        guard let provider = CGDataProvider(
+            dataInfo: outBuf,
+            data: outBuf,
+            size: byteCount,
+            releaseData: { info, _, _ in info?.deallocate() }
+        ) else {
+            outBuf.deallocate()
+            return nil
+        }
+        let f16Info = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.premultipliedLast.rawValue
+                | CGBitmapInfo.floatComponents.rawValue
+                | CGBitmapInfo.byteOrder16Little.rawValue
+        )
+        guard let result = CGImage(
+            width: workW,
+            height: workH,
+            bitsPerComponent: 16,
+            bitsPerPixel: 64,
+            bytesPerRow: bpr,
+            space: BitmapContextFactory.extendedLinearDisplayP3,
+            bitmapInfo: f16Info,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        ) else {
+            return nil
+        }
+        return image.contentHeadroom > 1.001
+            ? BitmapContextFactory.attachingHeadroom(image.contentHeadroom, to: result)
+            : result
+    }
+
     static func makeIrreversibleBlurImage(for image: CGImage, pixelRect: CGRect, scale: Double, intensity: Double) -> CGImage? {
         guard let crop = image.cropping(to: pixelRect) else { return nil }
+        if BitmapContextFactory.resolvedPrecision(for: image) == .hdrFloat16 {
+            return makeIrreversibleBlurImageFloat16(
+                for: image,
+                crop: crop,
+                pixelRect: pixelRect,
+                scale: scale,
+                intensity: intensity
+            )
+        }
         let effectiveScale = max(1.0, scale)
         let clampedIntensity = min(2.5, max(0.25, intensity))
         let t = min(1.0, max(0.0, (clampedIntensity - 0.25) / 1.95))
@@ -648,6 +836,7 @@ extension AnnotationRenderer {
 
         if cropPixelRect.width >= 1, cropPixelRect.height >= 1,
            let localCrop = document.image.cropping(to: cropPixelRect) {
+            let precision = BitmapContextFactory.resolvedPrecision(for: document.image)
             // Composite only intersecting blur stickers into this small local patch (O(lensArea), zero full-image allocation)
             var patchImage: CGImage = localCrop
             let intersectingBlurs = activeBlurs.compactMap { blur -> (CGRect, CGImage)? in
@@ -656,10 +845,12 @@ extension AnnotationRenderer {
                 return result
             }
             if !intersectingBlurs.isEmpty {
-                let cs = resolvedOutputColorSpace(for: document.image)
+                let cs = precision == .hdrFloat16
+                    ? BitmapContextFactory.extendedLinearDisplayP3
+                    : resolvedOutputColorSpace(for: document.image)
                 let pw = Int(cropPixelRect.width)
                 let ph = Int(cropPixelRect.height)
-                if let ctx = CGContext(data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                if let ctx = BitmapContextFactory.makeContext(width: pw, height: ph, precision: precision, colorSpace: cs) {
                     ctx.interpolationQuality = .high
                     ctx.draw(localCrop, in: CGRect(x: 0, y: 0, width: pw, height: ph))
                     for (blurPxRect, blurImg) in intersectingBlurs {
@@ -668,7 +859,8 @@ extension AnnotationRenderer {
                         let flippedY = Double(ph) - (relYTop + blurPxRect.height)
                         ctx.draw(blurImg, in: CGRect(x: relX, y: flippedY, width: blurPxRect.width, height: blurPxRect.height))
                     }
-                    if let sanitized = ctx.makeImage() { patchImage = sanitized }
+                    let hr: Float? = (precision == .hdrFloat16 && document.image.contentHeadroom > 1.001) ? document.image.contentHeadroom : nil
+                    if let sanitized = BitmapContextFactory.makeCGImage(from: ctx, headroom: hr) { patchImage = sanitized }
                 }
             }
 
@@ -687,7 +879,7 @@ extension AnnotationRenderer {
                                 upscaled = crisp
                             }
                         }
-                        if let cgUpscaled = SharedRenderResources.createCGImage(upscaled, from: upscaled.extent) {
+                        if let cgUpscaled = SharedRenderResources.createCGImage(upscaled, from: upscaled.extent, precision: precision) {
                             patchImage = cgUpscaled
                         }
                     }

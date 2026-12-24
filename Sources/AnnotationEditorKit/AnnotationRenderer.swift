@@ -11,6 +11,7 @@ internal enum SharedRenderResources {
         let x, y, width, height, quantizedScale, quantizedIntensity: Int
         let blurStyle: BlurStyle
         let redactionNonce: UInt64
+        let precision: BitmapPixelPrecision
     }
 
     struct TileCacheKey: Hashable {
@@ -55,6 +56,7 @@ internal enum SharedRenderResources {
         intensity: Double,
         blurStyle: BlurStyle,
         redactionNonce: UInt64,
+        precision: BitmapPixelPrecision = .sdr8Bit,
         produce: () -> CGImage?
     ) -> CGImage? {
         let fp = fingerprint ?? CGImageContentFingerprint.forSession(image)
@@ -65,13 +67,21 @@ internal enum SharedRenderResources {
             quantizedScale: Int((max(1.0, scale) * 10).rounded()),
             quantizedIntensity: Int((intensity * 40).rounded()),
             blurStyle: blurStyle,
-            redactionNonce: redactionNonce
+            redactionNonce: redactionNonce,
+            precision: precision
         )
         return blurCache.getOrInsert(key, produce: produce)
     }
 
-    static func createCGImage(_ image: CIImage, from rect: CGRect) -> CGImage? {
+    static func createCGImage(_ image: CIImage, from rect: CGRect, precision: BitmapPixelPrecision = .sdr8Bit) -> CGImage? {
         ciLock.withLock {
+            if precision == .hdrFloat16 {
+                let cs = BitmapContextFactory.extendedLinearDisplayP3
+                if let gpuImage = MetalRenderContext.shared.ciContext.createCGImage(image, from: rect, format: .RGBAh, colorSpace: cs) {
+                    return gpuImage
+                }
+                return softwareCIContext.createCGImage(image, from: rect, format: .RGBAh, colorSpace: cs)
+            }
             if let gpuImage = ciContext.createCGImage(image, from: rect) {
                 return gpuImage
             }
@@ -188,6 +198,18 @@ public enum AnnotationRenderer {
     public static func resolvedOutputColorSpace(for image: CGImage) -> CGColorSpace {
         let deviceName = CGColorSpaceCreateDeviceRGB().name
         if let cs = image.colorSpace, cs.model == .rgb, cs.supportsOutput, cs.name != deviceName {
+            if let name = cs.name as String? {
+                if name == (CGColorSpace.extendedLinearDisplayP3 as String)
+                    || name == (CGColorSpace.extendedDisplayP3 as String)
+                    || name == (CGColorSpace.itur_2100_PQ as String)
+                    || name == (CGColorSpace.itur_2100_HLG as String) {
+                    return CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+                }
+                if name == (CGColorSpace.extendedLinearSRGB as String)
+                    || name == (CGColorSpace.extendedSRGB as String) {
+                    return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+                }
+            }
             return cs
         }
         return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -229,8 +251,98 @@ public enum AnnotationRenderer {
                ) {
                 return direct
             }
-            let outSpace = resolvedOutputColorSpace(for: document.image)
-            if document.backdrop == nil,
+            let precision = BitmapContextFactory.resolvedPrecision(for: document.image)
+            let outSpace = precision == .hdrFloat16
+                ? BitmapContextFactory.extendedLinearDisplayP3
+                : resolvedOutputColorSpace(for: document.image)
+            let headroom: Float? = (precision == .hdrFloat16 && document.image.contentHeadroom > 1.001)
+                ? document.image.contentHeadroom
+                : nil
+            if precision == .hdrFloat16,
+               document.backdrop == nil,
+               document.image.width == pixelW,
+               document.image.height == pixelH {
+                let order = document.image.bitmapInfo.intersection(.byteOrderMask)
+                let isMatchingFloat16 = document.image.bitsPerComponent == 16
+                    && document.image.bitsPerPixel == 64
+                    && document.image.bitmapInfo.contains(.floatComponents)
+                    && document.image.alphaInfo == .premultipliedLast
+                    && (order.isEmpty || order == .byteOrder16Little)
+                    && (document.image.colorSpace?.name as String?) == (CGColorSpace.extendedLinearDisplayP3 as String)
+                if isMatchingFloat16,
+                   let data = document.image.dataProvider?.data,
+                   let srcPtr = CFDataGetBytePtr(data) {
+                    let srcBPR = document.image.bytesPerRow
+                    let dstBPR = pixelW * 8
+                    let minNeeded = (pixelH - 1) * srcBPR + dstBPR
+                    if srcBPR >= dstBPR && CFDataGetLength(data) >= minNeeded {
+                        let totalBytes = dstBPR * pixelH
+                        let buf = UnsafeMutableRawPointer.allocate(byteCount: totalBytes, alignment: 64)
+                        if srcBPR == dstBPR {
+                            memcpy(buf, srcPtr, totalBytes)
+                        } else {
+                            for row in 0..<pixelH {
+                                memcpy(buf.advanced(by: row * dstBPR), srcPtr.advanced(by: row * srcBPR), dstBPR)
+                            }
+                        }
+                        let f16Info = CGImageAlphaInfo.premultipliedLast.rawValue
+                            | CGBitmapInfo.floatComponents.rawValue
+                            | CGBitmapInfo.byteOrder16Little.rawValue
+                        let drewOverlay: Bool = {
+                            guard let fastCG = CGContext(
+                                data: buf,
+                                width: pixelW,
+                                height: pixelH,
+                                bitsPerComponent: 16,
+                                bytesPerRow: dstBPR,
+                                space: outSpace,
+                                bitmapInfo: f16Info
+                            ) else {
+                                return false
+                            }
+                            fastCG.interpolationQuality = .high
+                            drawVectorOverlay(
+                                document: document,
+                                in: CGRect(x: 0, y: 0, width: pixelW, height: pixelH),
+                                cg: fastCG,
+                                zoom: document.scale,
+                                selectedID: nil
+                            )
+                            return true
+                        }()
+                        if drewOverlay {
+                            guard let provider = CGDataProvider(
+                                dataInfo: buf,
+                                data: buf,
+                                size: totalBytes,
+                                releaseData: { info, _, _ in info?.deallocate() }
+                            ) else {
+                                buf.deallocate()
+                                return nil
+                            }
+                            guard let raw = CGImage(
+                                width: pixelW,
+                                height: pixelH,
+                                bitsPerComponent: 16,
+                                bitsPerPixel: 64,
+                                bytesPerRow: dstBPR,
+                                space: outSpace,
+                                bitmapInfo: CGBitmapInfo(rawValue: f16Info),
+                                provider: provider,
+                                decode: nil,
+                                shouldInterpolate: true,
+                                intent: .defaultIntent
+                            ) else {
+                                return nil
+                            }
+                            return headroom.map { BitmapContextFactory.attachingHeadroom($0, to: raw) } ?? raw
+                        }
+                        buf.deallocate()
+                    }
+                }
+            }
+            if precision == .sdr8Bit,
+               document.backdrop == nil,
                document.image.width == pixelW,
                document.image.height == pixelH {
                 let order = document.image.bitmapInfo.intersection(.byteOrderMask)
@@ -305,14 +417,11 @@ public enum AnnotationRenderer {
                     }
                 }
             }
-            guard let cg = CGContext(
-                data: nil,
+            guard let cg = BitmapContextFactory.makeContext(
                 width: pixelW,
                 height: pixelH,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: outSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                precision: precision,
+                colorSpace: outSpace
             ) else { return nil }
             cg.interpolationQuality = .high
             draw(
@@ -322,7 +431,7 @@ public enum AnnotationRenderer {
                 zoom: document.scale,
                 selectedID: nil
             )
-            return cg.makeImage()
+            return BitmapContextFactory.makeCGImage(from: cg, headroom: headroom)
         }
     }
 

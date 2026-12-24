@@ -185,7 +185,84 @@ public struct AnnotationDocument: Sendable {
         guard srcW > 0, srcH > 0 else { return nil }
         let newW = srcH
         let newH = srcW
-        let cs = AnnotationRenderer.resolvedOutputColorSpace(for: source)
+        let precision = BitmapContextFactory.resolvedPrecision(for: source)
+        let cs = precision == .hdrFloat16
+            ? BitmapContextFactory.extendedLinearDisplayP3
+            : AnnotationRenderer.resolvedOutputColorSpace(for: source)
+
+        if precision == .hdrFloat16 {
+            let order = source.bitmapInfo.intersection(.byteOrderMask)
+            if source.bitsPerComponent == 16,
+               source.bitsPerPixel == 64,
+               source.bitmapInfo.contains(.floatComponents),
+               (order == .byteOrder16Little || order.isEmpty),
+               let srcData = source.dataProvider?.data,
+               let srcBase = CFDataGetBytePtr(srcData) {
+                let srcBPR = source.bytesPerRow
+                let needed = (srcH - 1) * srcBPR + srcW * 8
+                if srcBPR >= srcW * 8, CFDataGetLength(srcData) >= needed {
+                    let dstBPR = newW * 8
+                    let dstBytes = dstBPR * newH
+                    let dstPtr = UnsafeMutableRawPointer.allocate(byteCount: dstBytes, alignment: 64)
+                    let dst64 = dstPtr.assumingMemoryBound(to: UInt64.self)
+                    let tile = 16
+                    var by = 0
+                    while by < srcH {
+                        let yEnd = min(srcH, by &+ tile)
+                        var bx = 0
+                        while bx < srcW {
+                            let xEnd = min(srcW, bx &+ tile)
+                            for y in by..<yEnd {
+                                let srcRow = UnsafeRawPointer(srcBase.advanced(by: y &* srcBPR))
+                                    .assumingMemoryBound(to: UInt64.self)
+                                let dstX = srcH &- 1 &- y
+                                for x in bx..<xEnd {
+                                    dst64[x &* newW &+ dstX] = srcRow[x]
+                                }
+                            }
+                            bx &+= tile
+                        }
+                        by &+= tile
+                    }
+                    _ = srcData
+                    if let provider = CGDataProvider(
+                        dataInfo: dstPtr,
+                        data: dstPtr,
+                        size: dstBytes,
+                        releaseData: { info, _, _ in info?.deallocate() }
+                    ),
+                    let rotated = CGImage(
+                        width: newW,
+                        height: newH,
+                        bitsPerComponent: 16,
+                        bitsPerPixel: 64,
+                        bytesPerRow: dstBPR,
+                        space: source.colorSpace ?? cs,
+                        bitmapInfo: source.bitmapInfo,
+                        provider: provider,
+                        decode: nil,
+                        shouldInterpolate: true,
+                        intent: source.renderingIntent
+                    ) {
+                        return source.contentHeadroom > 1.001
+                            ? BitmapContextFactory.attachingHeadroom(source.contentHeadroom, to: rotated)
+                            : rotated
+                    }
+                    dstPtr.deallocate()
+                }
+            }
+            guard let cg = BitmapContextFactory.makeContext(width: newW, height: newH, precision: .hdrFloat16) else {
+                return nil
+            }
+            cg.interpolationQuality = .high
+            cg.translateBy(x: 0, y: CGFloat(newH))
+            cg.rotate(by: -.pi / 2)
+            cg.draw(source, in: CGRect(x: 0, y: 0, width: srcW, height: srcH))
+            return BitmapContextFactory.makeCGImage(
+                from: cg,
+                headroom: source.contentHeadroom > 1.001 ? source.contentHeadroom : nil
+            )
+        }
 
         if source.bitsPerComponent == 8,
            source.bitsPerPixel == 32,
