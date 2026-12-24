@@ -16,6 +16,7 @@ public struct FloatingToolbar<Content: View>: View {
     private let horizontalPadding: CGFloat
     private let verticalPadding: CGFloat
     private let shape: FloatingToolbarShape
+    private let glass: Glass
     private let content: Content
 
     public init(
@@ -23,12 +24,14 @@ public struct FloatingToolbar<Content: View>: View {
         horizontalPadding: CGFloat = 10,
         verticalPadding: CGFloat = 5,
         shape: FloatingToolbarShape = .capsule,
+        glass: Glass = .regular,
         @ViewBuilder content: () -> Content
     ) {
         self.spacing = spacing
         self.horizontalPadding = horizontalPadding
         self.verticalPadding = verticalPadding
         self.shape = shape
+        self.glass = glass
         self.content = content()
     }
 
@@ -41,9 +44,9 @@ public struct FloatingToolbar<Content: View>: View {
 
         switch shape {
         case .capsule:
-            base.glassEffect(.regular, in: .capsule)
+            base.glassEffect(glass, in: .capsule)
         case .roundedCard(let radius):
-            base.glassEffect(.regular, in: .rect(cornerRadius: radius))
+            base.glassEffect(glass, in: .rect(cornerRadius: radius))
         }
     }
 }

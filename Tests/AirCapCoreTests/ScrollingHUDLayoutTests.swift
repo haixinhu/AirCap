@@ -74,4 +74,68 @@ struct ScrollingHUDLayoutTests {
         #expect(abs(warnSize.height - capSize.height) < 0.5)
         #expect(abs(warnSize.width - capSize.width) < 0.5)
     }
+
+    @Test("Non-activating scrolling HUD panel keeps vivid blue checkmark and clear zero-fog Liquid Glass")
+    func nonActivatingPanelPreservesVividBlueCTAAndClearGlass() throws {
+        let model = ScrollingHUDModel()
+        model.phase = .capturing
+        model.pixelWidth = 1280
+        model.totalHeight = 2480
+        model.hasExtendedContent = true
+        model.thumbnail = try Self.makeThumb()
+
+        let hudView = ScrollingCaptureHUDView(
+            model: model,
+            onCancel: {},
+            onEdit: {},
+            onSave: {},
+            onFinish: {}
+        )
+        let panel = ScrollingFloatingHUDPanel(
+            contentRect: NSRect(x: -2000, y: -2000, width: 188, height: 340),
+            rootView: hudView
+        )
+        defer { panel.close() }
+        panel.orderFrontRegardless()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+
+        #expect(!panel.hasShadow)
+        #expect(!panel.isKeyWindow)
+
+        let rootLayer = try #require(panel.contentView?.layer)
+        var foundVividBlueCTA = false
+        var glassFilterCount = 0
+        var allGlassClear = true
+
+        func walk(_ layer: CALayer) {
+            if let bg = layer.backgroundColor, bg.alpha > 0.8,
+               let srgb = bg.converted(to: CGColorSpace(name: CGColorSpace.sRGB)!, intent: .defaultIntent, options: nil),
+               let comps = srgb.components, comps.count >= 3 {
+                if comps[2] > 0.7 && comps[0] < 0.25 {
+                    foundVividBlueCTA = true
+                }
+            }
+            if let filters = layer.filters {
+                for item in filters {
+                    let obj = item as AnyObject
+                    if (obj.value(forKey: "name") as? String) == "glassBackground" {
+                        glassFilterCount += 1
+                        let lighten = (obj.value(forKey: "inputBlurFillLightenOpacity") as? NSNumber)?.doubleValue ?? -1
+                        let innerRef = (obj.value(forKey: "inputInnerRefractionAmount") as? NSNumber)?.doubleValue ?? 0
+                        if abs(lighten) > 1e-4 || innerRef > -20.0 {
+                            allGlassClear = false
+                        }
+                    }
+                }
+            }
+            for sub in layer.sublayers ?? [] {
+                walk(sub)
+            }
+        }
+        walk(rootLayer)
+
+        #expect(foundVividBlueCTA)
+        #expect(glassFilterCount >= 1)
+        #expect(allGlassClear)
+    }
 }
