@@ -1045,18 +1045,24 @@ extension TranslationOverlayRenderer {
             }
         }
 
-        let freeLeftNorm = max(0.0, min(Double(normalizedRect.minX), Double(clampedLeftPx) / Double(width)))
-        let freeRightNorm = min(1.0, max(Double(tightTextRect?.maxX ?? normalizedRect.maxX), Double(clampedRightPx) / Double(width)))
+        let anchorRect = tightTextRect ?? normalizedRect
+        let freeLeftNorm = max(0.0, min(Double(anchorRect.minX), Double(clampedLeftPx) / Double(width)))
+        let freeRightNorm = min(1.0, max(Double(anchorRect.maxX), Double(clampedRightPx) / Double(width)))
         let freeBottomNorm = min(1.0, max(Double(normalizedRect.maxY), Double(clampedBottomPx) / Double(height)))
 
-        let leftSpace = Double(normalizedRect.minX) - freeLeftNorm
-        let rightSpace = freeRightNorm - Double(normalizedRect.maxX)
+        let leftSpace = max(0.0, Double(anchorRect.minX) - freeLeftNorm)
+        let rightSpace = max(0.0, freeRightNorm - Double(anchorRect.maxX))
+        let hasBoundedLeft = contHitLeft || freeLeftNorm > 0.005
+        let hasBoundedRight = contHitRight || freeRightNorm < 0.995
         let sourceAlignment: TranslationTextAlignment
-        if leftSpace > 0.01 && rightSpace > 0.01
+        if hasBoundedLeft && hasBoundedRight
+            && leftSpace > 0.01 && rightSpace > 0.01
             && abs(leftSpace - rightSpace) <= max(0.025, min(leftSpace, rightSpace) * 0.45)
             && (freeRightNorm - freeLeftNorm) < 0.55 {
             sourceAlignment = .center
-        } else if rightSpace < 0.015 && leftSpace > 0.04 {
+        } else if rightSpace < 0.015
+            && leftSpace >= max(0.08, Double(anchorRect.width) * 0.35)
+            && (hasBoundedLeft || Double(anchorRect.minX) >= 0.50) {
             sourceAlignment = .right
         } else {
             sourceAlignment = .left

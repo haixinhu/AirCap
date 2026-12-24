@@ -549,6 +549,70 @@ extension TranslationOverlayRenderer {
         return (NSFont.systemFont(ofSize: resolved, weight: weight), fits(resolved), iterations)
     }
 
+    private static func resolveColumnAlignments(
+        indices: [Int],
+        blocks: [TranslatedTextBlock],
+        baseRects: [NSRect],
+        columnMedianBodyEmH: CGFloat,
+        imageRect: NSRect
+    ) -> [Int: TranslationTextAlignment] {
+        var resolved: [Int: TranslationTextAlignment] = [:]
+        resolved.reserveCapacity(indices.count)
+        for idx in indices {
+            resolved[idx] = blocks[idx].sourceAlignment
+        }
+
+        let candidates = indices.filter { idx in
+            let b = blocks[idx]
+            guard let cMin = b.measuredContainerMinX, let cMax = b.measuredContainerMaxX else {
+                return true
+            }
+            return (cMax - cMin) >= 0.45
+        }
+        guard candidates.count >= 3 else { return resolved }
+
+        var anchorByIdx: [Int: NSRect] = [:]
+        anchorByIdx.reserveCapacity(candidates.count)
+        for idx in candidates {
+            let b = blocks[idx]
+            if b.lineCount == 1, let tr = b.tightInkRectNormalized {
+                anchorByIdx[idx] = NSRect(
+                    x: imageRect.minX + tr.minX * imageRect.width,
+                    y: imageRect.minY + (1.0 - tr.maxY) * imageRect.height,
+                    width: max(4.0, tr.width * imageRect.width),
+                    height: max(4.0, tr.height * imageRect.height)
+                )
+            } else {
+                anchorByIdx[idx] = baseRects[idx]
+            }
+        }
+
+        let tol = max(6.0, columnMedianBodyEmH * 0.65)
+        let minXs = candidates.map { anchorByIdx[$0]!.minX }.sorted()
+        let maxXs = candidates.map { anchorByIdx[$0]!.maxX }.sorted()
+        let midXs = candidates.map { anchorByIdx[$0]!.midX }.sorted()
+        let mid = candidates.count / 2
+        let medMinX = minXs[mid]
+        let medMaxX = maxXs[mid]
+        let medMidX = midXs[mid]
+        let minXSpread = minXs[minXs.count - 1] - minXs[0]
+        let maxXSpread = maxXs[maxXs.count - 1] - maxXs[0]
+
+        let leftOnRail = candidates.filter { abs(anchorByIdx[$0]!.minX - medMinX) <= tol }
+        let rightOnRail = candidates.filter { abs(anchorByIdx[$0]!.maxX - medMaxX) <= tol }
+        let centerOnRail = candidates.filter { abs(anchorByIdx[$0]!.midX - medMidX) <= tol }
+        let minCount = max(3, Int(ceil(Double(candidates.count) * 0.6)))
+
+        if leftOnRail.count >= minCount && maxXSpread > tol * 2.5 {
+            for idx in leftOnRail { resolved[idx] = .left }
+        } else if rightOnRail.count >= minCount && minXSpread > tol * 2.5 {
+            for idx in rightOnRail { resolved[idx] = .right }
+        } else if centerOnRail.count >= minCount && minXSpread > tol * 2.5 && maxXSpread > tol * 2.5 {
+            for idx in centerOnRail { resolved[idx] = .center }
+        }
+        return resolved
+    }
+
     private static func layoutColumnFlow(
         indices: [Int],
         blocks: [TranslatedTextBlock],
@@ -571,8 +635,17 @@ extension TranslationOverlayRenderer {
             ? medianBodyLineH
             : colBodyHeights[(colBodyHeights.count - 1) / 2]
 
+        let resolvedAlignments = resolveColumnAlignments(
+            indices: indices,
+            blocks: blocks,
+            baseRects: baseRects,
+            columnMedianBodyEmH: columnMedianBodyEmH,
+            imageRect: imageRect
+        )
+
         for idx in indices {
             let block = blocks[idx]
+            let blockAlignment = resolvedAlignments[idx] ?? block.sourceAlignment
             let baseRect = baseRects[idx]
             let naturalEmH = naturalLineHeights[idx]
             let isHeading = block.role == .heading
@@ -627,7 +700,7 @@ extension TranslationOverlayRenderer {
                 height: rawCovered.height
             )
 
-            let alignment = block.sourceAlignment.nsAlignment
+            let alignment = blockAlignment.nsAlignment
             let availW = max(12.0, corridor.maxX - corridor.minX)
             let padX: CGFloat = 3.0
             let innerW = max(8.0, availW - padX * 2)
@@ -715,7 +788,7 @@ extension TranslationOverlayRenderer {
             let desiredCardH = block.bottomBlockedByPixelBorder ? min(rawCardH, maxSingleBlockH) : rawCardH
 
             let cardX: CGFloat
-            switch block.sourceAlignment {
+            switch blockAlignment {
             case .center:
                 let centeredX = eraseBase.midX - desiredCardW * 0.5
                 cardX = max(corridor.minX, min(corridor.maxX - desiredCardW, centeredX))
@@ -771,9 +844,9 @@ extension TranslationOverlayRenderer {
                 needsTailTruncation = false
             }
             let expandedHoriz = cardRect.width > covered.width + 1.0
-            let effectiveAlignment: NSTextAlignment = (block.lineCount == 1 && block.translatedText.count <= 20 && !expandedHoriz && block.sourceAlignment == .center)
+            let effectiveAlignment: NSTextAlignment = (block.lineCount == 1 && block.translatedText.count <= 20 && !expandedHoriz && blockAlignment == .center)
                 ? .center
-                : (block.sourceAlignment == .center && !expandedHoriz ? .center : alignment)
+                : (blockAlignment == .center && !expandedHoriz ? .center : alignment)
 
             let railLeftX: CGFloat? = (effectiveAlignment == .left) ? eraseBase.minX : nil
             let singleLineOpticalCenterY: CGFloat? = (fitsSingleLineInCorridor && covered.maxY <= prevBottomY - minFlowGap) ? opticalMidY : nil
