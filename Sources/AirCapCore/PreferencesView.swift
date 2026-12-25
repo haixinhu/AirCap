@@ -1,6 +1,7 @@
 import AppKit
 import CaptureKitEngine
 import Carbon.HIToolbox
+import CoreFoundationKit
 import OutputAndCloudKit
 import SwiftUI
 
@@ -308,13 +309,19 @@ public struct CaptureExportSettingsView: View {
                 Text("默认静默复制到剪贴板；识别失败或未识别到文字时仍会提示")
             }
 
-            Section("导出格式") {
+            Section {
                 Picker("图片格式", selection: $preferences.exportFormat) {
                     ForEach(ImageExportFormat.allCases) { format in
                         Text(format.displayName).tag(format)
                     }
                 }
                 .pickerStyle(.menu)
+            } header: {
+                Text("导出格式")
+            } footer: {
+                if HDRFeatureFlags.exportEnabled {
+                    Text("HDR 截图支持以 ISO 21496-1 Gain Map（HEIC / JPEG）或 16-bit PQ（PNG）保存；复制到剪贴板自动色调映射为 SDR Display P3")
+                }
             }
 
             Section {

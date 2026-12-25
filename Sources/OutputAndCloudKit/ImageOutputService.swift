@@ -8,7 +8,11 @@ import ImageProcessingKit
 import UniformTypeIdentifiers
 
 public enum ImageExportFormat: String, Sendable, Equatable, CaseIterable, Identifiable {
-    case png, jpeg
+    case png, jpeg, heic
+
+    public static var allCases: [ImageExportFormat] {
+        HDRFeatureFlags.exportEnabled ? [.png, .jpeg, .heic] : [.png, .jpeg]
+    }
 
     public var id: String { rawValue }
 
@@ -16,6 +20,7 @@ public enum ImageExportFormat: String, Sendable, Equatable, CaseIterable, Identi
         switch self {
         case .png: "png"
         case .jpeg: "jpg"
+        case .heic: "heic"
         }
     }
 
@@ -23,6 +28,7 @@ public enum ImageExportFormat: String, Sendable, Equatable, CaseIterable, Identi
         switch self {
         case .png: .png
         case .jpeg: .jpeg
+        case .heic: .heic
         }
     }
 
@@ -30,7 +36,12 @@ public enum ImageExportFormat: String, Sendable, Equatable, CaseIterable, Identi
         switch self {
         case .png: "PNG（无损）"
         case .jpeg: "JPEG（小体积）"
+        case .heic: "HEIC（HDR / 最小体积）"
         }
+    }
+
+    public var isLossy: Bool {
+        self != .png
     }
 }
 
@@ -167,18 +178,21 @@ public enum ImageOutputService {
 
     @concurrent
     public static func encodePasteboardPayload(image: CGImage, scale: Double) async throws -> PasteboardEncodedPayload {
+        let exportImage = HDRFeatureFlags.exportEnabled
+            ? HDRExportEncoder.preparePasteboardSDRImage(image)
+            : image
         let route = ImageExportRoutingPolicy.resolve(
-            pixelWidth: image.width,
-            pixelHeight: image.height,
+            pixelWidth: exportImage.width,
+            pixelHeight: exportImage.height,
             scale: scale,
             requestedFormat: .png
         )
         if route.includeTIFFInPasteboard {
-            async let png = encodedPNG(image: image, scale: scale)
-            async let tiff = encodedTIFF(image: image, scale: scale)
+            async let png = encodedPNG(image: exportImage, scale: scale)
+            async let tiff = encodedTIFF(image: exportImage, scale: scale)
             return PasteboardEncodedPayload(pngData: try await png, tiffData: try await tiff)
         }
-        let png = try await encodedPNG(image: image, scale: scale)
+        let png = try await encodedPNG(image: exportImage, scale: scale)
         return PasteboardEncodedPayload(pngData: png, tiffData: nil)
     }
 
@@ -264,7 +278,32 @@ public enum ImageOutputService {
         let prepared = route.shouldDownscaleTo1x
             ? downscaleTo1xIfNeeded(image: image, scale: scale)
             : (image: image, scale: scale)
-        if route.effectiveFormat == .png, let fast = fastEncodedPNG(image: prepared.image, scale: prepared.scale) {
+        var workingImage = prepared.image
+        if HDRFeatureFlags.exportEnabled && BitmapContextFactory.isHDRCandidate(workingImage) {
+            let meta = HDRImageInspector.inspect(workingImage)
+            if meta.isHDR {
+                let headroom = HDRExportEncoder.effectiveSourceHeadroom(for: workingImage, inspected: meta)
+                switch route.effectiveFormat {
+                case .heic, .jpeg:
+                    if let data = HDRExportEncoder.encodeISOGainMap(
+                        image: workingImage,
+                        scale: prepared.scale,
+                        format: route.effectiveFormat,
+                        quality: quality,
+                        sourceHeadroom: headroom
+                    ) {
+                        return (data, route.effectiveFormat)
+                    }
+                case .png:
+                    if let data = HDRExportEncoder.encodeHDRPNG(image: workingImage, scale: prepared.scale) {
+                        return (data, .png)
+                    }
+                }
+            } else if let sdrClean = HDRToneMapper.toneMapToSDRDisplayP3(workingImage, sourceHeadroom: 1.0) {
+                workingImage = sdrClean
+            }
+        }
+        if route.effectiveFormat == .png, let fast = fastEncodedPNG(image: workingImage, scale: prepared.scale) {
             return (fast, .png)
         }
         let data = NSMutableData()
@@ -276,12 +315,12 @@ public enum ImageOutputService {
             kCGImagePropertyDPIWidth: dpi,
             kCGImagePropertyDPIHeight: dpi
         ]
-        if route.effectiveFormat != .png {
+        if route.effectiveFormat.isLossy {
             props[kCGImageDestinationLossyCompressionQuality] = min(1.0, max(0.1, quality))
         }
         let outputImage = route.effectiveFormat == .jpeg
-            ? flattenedOpaqueImageIfNeeded(prepared.image)
-            : prepared.image
+            ? flattenedOpaqueImageIfNeeded(workingImage)
+            : workingImage
         CGImageDestinationAddImage(dest, outputImage, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { throw ImageOutputError.encodingFailed(format: route.effectiveFormat.rawValue.uppercased()) }
         return (data as Data, route.effectiveFormat)
@@ -337,6 +376,20 @@ public enum ImageOutputService {
         ) {
             return ctx
         }
+        if (colorSpace.name as String?)?.contains("P3") == true,
+           let p3 = CGColorSpace(name: CGColorSpace.displayP3),
+           p3.name != colorSpace.name,
+           let ctx = CGContext(
+               data: nil,
+               width: width,
+               height: height,
+               bitsPerComponent: 8,
+               bytesPerRow: width * 4,
+               space: p3,
+               bitmapInfo: alphaInfo.rawValue
+           ) {
+            return ctx
+        }
         let fallback = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         guard fallback.name != colorSpace.name else { return nil }
         return CGContext(
@@ -383,6 +436,9 @@ public enum ImageOutputService {
 
     public static func downscaleTo1xIfNeeded(image: CGImage, scale: Double) -> (image: CGImage, scale: Double) {
         guard scale > 1.0 else { return (image, scale) }
+        if HDRFeatureFlags.exportEnabled && BitmapContextFactory.isHDRCandidate(image) {
+            return HDRExportEncoder.downscaleHDRTo1xIfNeeded(image: image, scale: scale)
+        }
         let target = downscaledDimensions(width: image.width, height: image.height, scale: scale)
         let colorSpace = resolvedRGBColorSpace(for: image)
         guard let ctx = make8BitRGBContext(

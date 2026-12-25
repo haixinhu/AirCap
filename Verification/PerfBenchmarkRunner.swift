@@ -200,6 +200,22 @@ struct HDRBenchSummary: Sendable, Codable {
     let liveEditorCanvasEDRCapturedPeak: Float?
     let liveEditorCanvasEDRCapturedBPC: Int?
     let liveEditorCanvasSDRPreviewCapturedPeak: Float?
+    let exportHEICGainMap3KMs: Double?
+    let exportHEICGainMap3KBytes: Int?
+    let exportHEICGainMapISOValid: Bool?
+    let exportHEICGainMapHDRPeak: Float?
+    let exportJPEGGainMap3KMs: Double?
+    let exportJPEGGainMap3KBytes: Int?
+    let exportJPEGGainMapISOValid: Bool?
+    let exportJPEGGainMapHDRPeak: Float?
+    let exportPNGPQ163KMs: Double?
+    let exportPNGPQ163KBytes: Int?
+    let exportPNGPQ16HDRPeak: Float?
+    let exportSDRJPEG3KMs: Double?
+    let exportSDRHEIC3KMs: Double?
+    let exportClipboardOption1HDR3KMs: Double?
+    let exportClipboardOption1HDRBPC: Int?
+    let exportClipboardOption1HDRIsSDR: Bool?
 }
 
 struct PerfBenchmarkReport: Sendable, Codable {
@@ -1698,6 +1714,97 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
     }
     let rotateHDR4KMs: Double? = hdrRotTimes.isEmpty ? nil : benchPercentile(hdrRotTimes, 0.5)
 
+    // Step 4: HDR ISO 21496-1 Gain Map Export (HEIC / JPEG), PQ16 PNG & Option 1 Clipboard
+    let exportHDRCtx = BitmapContextFactory.makeContext(width: w, height: h, precision: .hdrFloat16, alphaInfo: .premultipliedLast)!
+    let exportHDRPtr = exportHDRCtx.data!.assumingMemoryBound(to: Float16.self)
+    for y in 0..<h {
+        let isTop = y < h / 2
+        for x in 0..<w {
+            let idx = (y * w + x) * 4
+            let isBright = isTop && x < w / 2
+            let isTranslucent = !isTop && x >= w / 2
+            let a: Float = isTranslucent ? 0.5 : 1.0
+            let r: Float = (isBright ? 4.0 : 0.4) * a
+            let g: Float = (isBright ? 4.0 : 0.3) * a
+            let b: Float = (isBright ? 4.0 : 0.2) * a
+            exportHDRPtr[idx + 0] = Float16(r)
+            exportHDRPtr[idx + 1] = Float16(g)
+            exportHDRPtr[idx + 2] = Float16(b)
+            exportHDRPtr[idx + 3] = Float16(a)
+        }
+    }
+    let exportHDRImg = BitmapContextFactory.makeCGImage(from: exportHDRCtx, headroom: 4.0)!
+
+    func benchExport(_ img: CGImage, format: ImageExportFormat, quality: Double) -> (medianMs: Double?, lastData: Data?) {
+        _ = try? HDRFeatureFlags.withOverrides([HDRFeatureFlags.exportKey: true]) {
+            try ImageOutputService.encodedData(image: img, scale: 2.0, format: format, quality: quality)
+        }
+        var times: [Double] = []
+        var lastData: Data?
+        for _ in 0..<5 {
+            let t0 = ContinuousClock.now
+            if let encoded = try? HDRFeatureFlags.withOverrides([HDRFeatureFlags.exportKey: true], operation: {
+                try ImageOutputService.encodedData(image: img, scale: 2.0, format: format, quality: quality)
+            }) {
+                times.append(benchMs(t0))
+                lastData = encoded.data
+            }
+        }
+        return (times.isEmpty ? nil : benchPercentile(times, 0.5), lastData)
+    }
+
+    let heicRes = benchExport(exportHDRImg, format: .heic, quality: 0.88)
+    let jpegRes = benchExport(exportHDRImg, format: .jpeg, quality: 0.88)
+    let pngRes = benchExport(exportHDRImg, format: .png, quality: 1.0)
+    let sdrJPEGRes = benchExport(sdrImg, format: .jpeg, quality: 0.88)
+    let sdrHEICRes = benchExport(sdrImg, format: .heic, quality: 0.88)
+
+    func inspectGainMapData(_ data: Data?) -> (isoValid: Bool?, hdrPeak: Float?) {
+        guard let data, let src = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return (nil, nil)
+        }
+        let isoValid = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeISOGainMap) != nil
+        let hdrOpts: [CFString: Any] = [kCGImageSourceDecodeRequest: kCGImageSourceDecodeToHDR]
+        let hdrPeak = CGImageSourceCreateImageAtIndex(src, 0, hdrOpts as CFDictionary).map {
+            HDRImageInspector.inspect($0).peakLinear
+        }
+        return (isoValid, hdrPeak)
+    }
+
+    let heicInfo = inspectGainMapData(heicRes.lastData)
+    let jpegInfo = inspectGainMapData(jpegRes.lastData)
+    let pngHDRPeak: Float? = pngRes.lastData.flatMap { data in
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let dec = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return nil
+        }
+        return HDRImageInspector.inspect(dec).peakLinear
+    }
+
+    _ = try? await HDRFeatureFlags.withOverrides([HDRFeatureFlags.exportKey: true]) {
+        try await ImageOutputService.encodePasteboardPayload(image: exportHDRImg, scale: 2.0)
+    }
+    var clipTimes: [Double] = []
+    var lastClipPayload: PasteboardEncodedPayload?
+    for _ in 0..<5 {
+        let t0 = ContinuousClock.now
+        if let payload = try? await HDRFeatureFlags.withOverrides([HDRFeatureFlags.exportKey: true], operation: {
+            try await ImageOutputService.encodePasteboardPayload(image: exportHDRImg, scale: 2.0)
+        }) {
+            clipTimes.append(benchMs(t0))
+            lastClipPayload = payload
+        }
+    }
+    let clipMs: Double? = clipTimes.isEmpty ? nil : benchPercentile(clipTimes, 0.5)
+    var clipBPC: Int?
+    var clipIsSDR: Bool?
+    if let pngData = lastClipPayload?.pngData,
+       let src = CGImageSourceCreateWithData(pngData as CFData, nil),
+       let dec = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+        clipBPC = dec.bitsPerComponent
+        clipIsSDR = !HDRImageInspector.inspect(dec).isHDR
+    }
+
     return HDRBenchSummary(
         sdrFastPathMedianMs: benchPercentile(sdrTimes, 0.5),
         float16PeakScanMedianMs: benchPercentile(f16Times, 0.5),
@@ -1733,7 +1840,23 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
         livePinnedEDRCapturedBPC: pinnedEDRBPC,
         liveEditorCanvasEDRCapturedPeak: canvasEDRPeak,
         liveEditorCanvasEDRCapturedBPC: canvasEDRBPC,
-        liveEditorCanvasSDRPreviewCapturedPeak: canvasSDRPreviewPeak
+        liveEditorCanvasSDRPreviewCapturedPeak: canvasSDRPreviewPeak,
+        exportHEICGainMap3KMs: heicRes.medianMs,
+        exportHEICGainMap3KBytes: heicRes.lastData?.count,
+        exportHEICGainMapISOValid: heicInfo.isoValid,
+        exportHEICGainMapHDRPeak: heicInfo.hdrPeak,
+        exportJPEGGainMap3KMs: jpegRes.medianMs,
+        exportJPEGGainMap3KBytes: jpegRes.lastData?.count,
+        exportJPEGGainMapISOValid: jpegInfo.isoValid,
+        exportJPEGGainMapHDRPeak: jpegInfo.hdrPeak,
+        exportPNGPQ163KMs: pngRes.medianMs,
+        exportPNGPQ163KBytes: pngRes.lastData?.count,
+        exportPNGPQ16HDRPeak: pngHDRPeak,
+        exportSDRJPEG3KMs: sdrJPEGRes.medianMs,
+        exportSDRHEIC3KMs: sdrHEICRes.medianMs,
+        exportClipboardOption1HDR3KMs: clipMs,
+        exportClipboardOption1HDRBPC: clipBPC,
+        exportClipboardOption1HDRIsSDR: clipIsSDR
     )
 }
 
@@ -1878,7 +2001,7 @@ func runPerfBenchmark() async {
     }
 
     if suite == "all" || suite == "hdr" {
-        print("\n=== Suite: HDR Step 0 + Step 1 (Contracts, Inspector, Metal & Dual-Track Capture) ===")
+        print("\n=== Suite: HDR Step 0 - Step 4 (Contracts, Capture, Metal Render, EDR Display & Gain Map Export) ===")
         let h = await runHDRBenchmarkSuite()
         hdrSummary = h
         print(String(
@@ -1947,6 +2070,31 @@ func runPerfBenchmark() async {
             h.liveEditorCanvasEDRCapturedPeak.map { String(format: "%.2f", $0) } ?? "N/A",
             h.liveEditorCanvasEDRCapturedBPC.map(String.init) ?? "N/A",
             h.liveEditorCanvasSDRPreviewCapturedPeak.map { String(format: "%.2f", $0) } ?? "N/A"
+        ))
+        print(String(
+            format: "Step4 HDR Export (3024x1964): HEIC=%@ (%@B isoGM=%@ peak=%@) | JPEG=%@ (%@B isoGM=%@ peak=%@) | PNG-PQ16=%@ (%@B peak=%@)",
+            h.exportHEICGainMap3KMs.map { String(format: "%.2f ms", $0) } ?? "N/A",
+            h.exportHEICGainMap3KBytes.map(String.init) ?? "N/A",
+            h.exportHEICGainMapISOValid.map(String.init) ?? "N/A",
+            h.exportHEICGainMapHDRPeak.map { String(format: "%.2f", $0) } ?? "N/A",
+            h.exportJPEGGainMap3KMs.map { String(format: "%.2f ms", $0) } ?? "N/A",
+            h.exportJPEGGainMap3KBytes.map(String.init) ?? "N/A",
+            h.exportJPEGGainMapISOValid.map(String.init) ?? "N/A",
+            h.exportJPEGGainMapHDRPeak.map { String(format: "%.2f", $0) } ?? "N/A",
+            h.exportPNGPQ163KMs.map { String(format: "%.2f ms", $0) } ?? "N/A",
+            h.exportPNGPQ163KBytes.map(String.init) ?? "N/A",
+            h.exportPNGPQ16HDRPeak.map { String(format: "%.2f", $0) } ?? "N/A"
+        ))
+        print(String(
+            format: "Step4 SDR Export (3024x1964): JPEG=%@ | HEIC=%@",
+            h.exportSDRJPEG3KMs.map { String(format: "%.2f ms", $0) } ?? "N/A",
+            h.exportSDRHEIC3KMs.map { String(format: "%.2f ms", $0) } ?? "N/A"
+        ))
+        print(String(
+            format: "Step4 Option 1 Clipboard (3024x1964 HDR->SDR): median=%@ | bpc=%@ | isSDR=%@",
+            h.exportClipboardOption1HDR3KMs.map { String(format: "%.2f ms", $0) } ?? "N/A",
+            h.exportClipboardOption1HDRBPC.map(String.init) ?? "N/A",
+            h.exportClipboardOption1HDRIsSDR.map(String.init) ?? "N/A"
         ))
     }
 

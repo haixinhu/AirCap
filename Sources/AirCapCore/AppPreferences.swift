@@ -168,7 +168,7 @@ public final class AppPreferences: ObservableObject {
         didSet {
             guard !isInitializing else { return }
             defaults.set(exportFormat.rawValue, forKey: Keys.exportFormat)
-            exportQuality = exportFormat == .jpeg ? 0.88 : 1.0
+            exportQuality = exportFormat.isLossy ? 0.88 : 1.0
         }
     }
 
@@ -246,10 +246,14 @@ public final class AppPreferences: ObservableObject {
         let resolvedFormat: ImageExportFormat
         let migratedLegacyFormat: Bool
         if let rawFmt = defaults.string(forKey: Keys.exportFormat) {
-            if let fmt = ImageExportFormat(rawValue: rawFmt) {
+            if rawFmt == ImageExportFormat.heic.rawValue && !HDRFeatureFlags.exportEnabled {
+                resolvedFormat = .jpeg
+                defaults.set(ImageExportFormat.jpeg.rawValue, forKey: Keys.exportFormat)
+                migratedLegacyFormat = true
+            } else if let fmt = ImageExportFormat(rawValue: rawFmt) {
                 resolvedFormat = fmt
                 migratedLegacyFormat = false
-            } else if rawFmt == "heic" || rawFmt == "webp" {
+            } else if rawFmt == "webp" {
                 resolvedFormat = .jpeg
                 defaults.set(ImageExportFormat.jpeg.rawValue, forKey: Keys.exportFormat)
                 migratedLegacyFormat = true
@@ -267,7 +271,7 @@ public final class AppPreferences: ObservableObject {
             self.exportQuality = 0.88
             defaults.set(0.88, forKey: Keys.exportQuality)
         } else {
-            let storedQ = defaults.object(forKey: Keys.exportQuality) as? Double ?? (resolvedFormat == .jpeg ? 0.88 : 1.0)
+            let storedQ = defaults.object(forKey: Keys.exportQuality) as? Double ?? (resolvedFormat.isLossy ? 0.88 : 1.0)
             self.exportQuality = min(1.0, max(0.5, storedQ))
         }
         self.autoSaveEnabled = defaults.bool(forKey: Keys.autoSaveEnabled)

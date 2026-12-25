@@ -70,7 +70,7 @@ let package = Package(
         ),
         .testTarget(
             name: "OutputAndCloudKitTests",
-            dependencies: ["OutputAndCloudKit"]
+            dependencies: ["OutputAndCloudKit", "CoreFoundationKit", "ImageProcessingKit"]
         ),
         .testTarget(
             name: "AnnotationEditorKitTests",
