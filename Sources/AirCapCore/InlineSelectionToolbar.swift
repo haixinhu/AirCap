@@ -105,7 +105,7 @@ struct InlineSelectionToolbar: View {
                         )
                         FloatingToolbarButton(
                             symbol: "slider.horizontal.3",
-                            help: "深度编辑",
+                            help: "编辑",
                             width: 32,
                             height: 32,
                             iconSize: 14.5,

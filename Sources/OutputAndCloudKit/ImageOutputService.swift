@@ -35,8 +35,8 @@ public enum ImageExportFormat: String, Sendable, Equatable, CaseIterable, Identi
     public var displayName: String {
         switch self {
         case .png: "PNG（无损）"
-        case .jpeg: "JPEG（小体积）"
-        case .heic: "HEIC（HDR / 最小体积）"
+        case .jpeg: "JPEG（通用）"
+        case .heic: "HEIC（体积最小）"
         }
     }
 

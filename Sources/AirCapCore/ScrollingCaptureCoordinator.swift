@@ -229,7 +229,7 @@ internal struct ScrollingCaptureHUDView: View {
                         FloatingToolbarDivider(height: 16, horizontalPadding: 2)
                         FloatingToolbarButton(
                             symbol: "slider.horizontal.3",
-                            help: "在编辑器中标注",
+                            help: "在编辑器中打开",
                             isDisabled: !model.canComplete,
                             width: 28,
                             height: 28,
@@ -258,15 +258,15 @@ internal struct ScrollingCaptureHUDView: View {
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .help("复制完成")
-                        .accessibilityLabel("复制完成")
+                        .help("完成并复制")
+                        .accessibilityLabel("完成并复制")
                         .glassEffect(.clear.interactive(), in: .capsule)
                         .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.5))
                         .shadow(color: .black.opacity(0.16), radius: 6, y: 2)
                     } else {
                         FloatingToolbarButton(
                             symbol: "checkmark",
-                            help: "复制完成",
+                            help: "完成并复制",
                             isDisabled: true,
                             width: 36,
                             height: 36,

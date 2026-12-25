@@ -89,7 +89,7 @@ private struct TranslationDownloadView: View {
         VStack(spacing: 14) {
             Text("需要准备翻译语言包后才能继续")
                 .font(.headline)
-            Text("将使用 Apple 系统界面准备所需语言；准备完成后会自动重试翻译。")
+            Text("将打开系统语言下载界面，完成后自动继续翻译。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             ProgressView()

@@ -117,7 +117,7 @@ public struct AirCapMenuBarLabel: View {
                 Image(systemName: "camera.viewfinder")
             }
         }
-        .accessibilityLabel("AirCap 轻截")
+        .accessibilityLabel("AirCap · 轻截")
     }
 
     private static func loadMenuBarIcon() -> NSImage? {
@@ -133,7 +133,7 @@ public struct AirCapMenuBarLabel: View {
         }
         if !composite.representations.isEmpty {
             composite.isTemplate = true
-            composite.accessibilityDescription = "AirCap 轻截"
+            composite.accessibilityDescription = "AirCap · 轻截"
             return composite
         }
         return nil
@@ -159,7 +159,7 @@ public struct AirCapMenuBarContent: View {
                 Divider()
             }
 
-            hotKeyMenuButton("区域截图（含取色）", systemImage: "crop", action: .captureArea) {
+            hotKeyMenuButton("区域截图", systemImage: "crop", action: .captureArea) {
                 Task { await CaptureStore.shared.captureArea() }
             }
             hotKeyMenuButton("截图识字", systemImage: "text.viewfinder", action: .quickOCR) {
@@ -196,7 +196,7 @@ public struct AirCapMenuBarContent: View {
             Button {
                 CaptureStore.shared.showMainWindow()
             } label: {
-                Label("打开深度编辑器", systemImage: "slider.horizontal.3")
+                Label("打开编辑器", systemImage: "slider.horizontal.3")
             }
 
             if captureStore.pinnedCount > 0 {
@@ -211,7 +211,7 @@ public struct AirCapMenuBarContent: View {
                 NSApp.activate(ignoringOtherApps: true)
                 openSettings()
             } label: {
-                Label("偏好设置…", systemImage: "gearshape")
+                Label("设置…", systemImage: "gearshape")
             }
             .keyboardShortcut(",", modifiers: .command)
 

@@ -23,7 +23,7 @@ public final class CaptureStore: ObservableObject {
     public static let shared = CaptureStore()
 
     @Published public var editor: EditorStore?
-    @Published public var status = "选择一种真实截图方式开始"
+    @Published public var status = "选择截图方式开始"
     @Published public var isCapturing = false
     @Published public var canCopyOrSave = false
     @Published public private(set) var isExporting = false
@@ -193,7 +193,7 @@ public final class CaptureStore: ObservableObject {
             }
             statuses[action] = st
             if st != noErr {
-                status = "\(action.displayTitle)热键注册失败，OSStatus \(st)"
+                status = "\(action.displayTitle)快捷键已被占用"
             }
         }
         preferences.hotKeyStatuses = statuses
@@ -433,7 +433,7 @@ public final class CaptureStore: ObservableObject {
         _ operation: @MainActor () async throws -> CapturedImage
     ) async {
         await runCaptureSession(
-            prepareStatus: "正在准备真实截图",
+            prepareStatus: "正在准备截图…",
             cancelStatus: "已取消截图",
             showMainWindowAfter: true,
             requiresSystemCapture: requiresSystemCapture
@@ -682,7 +682,7 @@ public final class CaptureStore: ObservableObject {
             hasCompletedCurrentSession = true
             hideMainWindow()
             handleEditorSessionEnded()
-            status = "已置顶编辑后的图片；双击或点左上角 × 关闭，右键更多操作"
+            status = "已置顶贴图（双击关闭，右键更多操作）"
             return .pinned
         } catch {
             return failedOutput("置顶失败：\(error.localizedDescription)")

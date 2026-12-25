@@ -192,10 +192,9 @@ struct EditorView: View {
                     let pw = max(1, Int((store.document.canvasSize.width * store.document.scale).rounded())), ph = max(1, Int((store.document.canvasSize.height * store.document.scale).rounded()))
                     HStack(spacing: 8) {
                         Text("\(pw) × \(ph) px").font(.system(size: 11, weight: .medium).monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize()
-                            .help(store.document.backdrop != nil ? "含背景美化的导出像素尺寸" : "导出像素尺寸")
+                            .help(store.document.backdrop != nil ? "导出尺寸（含背景）" : "导出尺寸")
                         if store.isHDRDisplayEnabled && store.isHDRDocument {
                             let peak = store.hdrMetadata.peakLinear
-                            let ev = store.hdrMetadata.peakEV
                             let labelText = store.isHDRPreviewEnabled
                                 ? String(format: "HDR %.1f×", peak)
                                 : "SDR 预览"
@@ -218,10 +217,7 @@ struct EditorView: View {
                             }
                             .buttonStyle(.plain)
                             .fixedSize()
-                            .help(String(
-                                format: "峰值亮度 %.2f× (+%.1f EV) · 当前屏幕最大 EDR %.1f× · 点击切换 HDR/SDR 预览",
-                                peak, ev, store.screenPotentialEDR
-                            ))
+                            .help(String(format: "HDR 峰值 %.1f× · 点击切换 SDR 预览", peak))
                         }
                     }
                     Spacer(minLength: 0)
@@ -272,13 +268,13 @@ struct EditorView: View {
             FloatingToolbarDivider(height: 20, horizontalPadding: 3)
             LiquidGlassCompactSlider(
                 value: $store.backdropPadding, range: store.backdropPaddingRange,
-                symbol: "arrow.up.left.and.arrow.down.right", sliderWidth: 96, help: "背景留白边距",
+                symbol: "arrow.up.left.and.arrow.down.right", sliderWidth: 96, help: "背景边距",
                 readoutText: "\(Int(store.backdropPadding.rounded()))"
             ) { store.updateBackdropPaddingLive(isEditing: $0) }
             FloatingToolbarDivider(height: 20, horizontalPadding: 3)
             FloatingToolbarButton(
                 symbol: "trash",
-                help: "移除背景美化",
+                help: "移除背景",
                 tint: .red,
                 width: 26,
                 height: 24,

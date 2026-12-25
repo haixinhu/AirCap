@@ -252,7 +252,7 @@ public struct ImageIntelligenceActionBar: View {
                 FloatingToolbarButton(
                     symbol: "arrow.down.circle",
                     title: "下载语言包",
-                    help: store.errorMessage ?? "下载离线语言包",
+                    help: store.errorMessage ?? "下载语言包",
                     isSelected: true,
                     tint: .accentColor,
                     iconSize: 12,
@@ -303,7 +303,7 @@ public struct ImageIntelligenceActionBar: View {
                 if let onOpenEditor {
                     FloatingToolbarButton(
                         symbol: "slider.horizontal.3",
-                        help: "深度编辑",
+                        help: "编辑",
                         width: 26,
                         height: 24,
                         iconSize: 12.5,

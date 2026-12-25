@@ -40,9 +40,9 @@ struct AnnotationAttributesBar: View {
     var compact: Bool = false
 
     private static let counterSizes: [LiquidGlassOptionPreset] = [
-        .init(value: 24, style: .dot(8), help: "小号编号 (24pt)"),
-        .init(value: 32, style: .dot(12), help: "中号编号 (32pt)"),
-        .init(value: 44, style: .dot(16), help: "大号编号 (44pt)")
+        .init(value: 24, style: .dot(8), help: "小号 (24pt)"),
+        .init(value: 32, style: .dot(12), help: "中号 (32pt)"),
+        .init(value: 44, style: .dot(16), help: "大号 (44pt)")
     ]
     private static let textSizePresets: [Double] = [12, 14, 16, 20, 24, 32, 40, 48]
     private static let strokeSizes: [LiquidGlassOptionPreset] = [
@@ -51,9 +51,9 @@ struct AnnotationAttributesBar: View {
         .init(value: 6.0, style: .dot(15), help: "粗线")
     ]
     private static let highlighterSizes: [LiquidGlassOptionPreset] = [
-        .init(value: 14.0, style: .dot(8), help: "窄高亮 (14pt)"),
-        .init(value: 22.0, style: .dot(12), help: "标准高亮 (22pt)"),
-        .init(value: 32.0, style: .dot(16), help: "宽高亮 (32pt)")
+        .init(value: 14.0, style: .dot(8), help: "窄 (14pt)"),
+        .init(value: 22.0, style: .dot(12), help: "标准 (22pt)"),
+        .init(value: 32.0, style: .dot(16), help: "宽 (32pt)")
     ]
 
     var body: some View {
@@ -114,7 +114,7 @@ struct AnnotationAttributesBar: View {
             case .blur:
                 FloatingToolbarButton(
                     symbol: "drop.halffull",
-                    help: "磨砂模糊（粗块中位数 · 抗字体反推）",
+                    help: "磨砂模糊",
                     isSelected: store.blurStyle == .cleanMatte,
                     width: 28,
                     height: 26,
@@ -125,7 +125,7 @@ struct AnnotationAttributesBar: View {
                 }
                 FloatingToolbarButton(
                     symbol: "square.grid.2x2.fill",
-                    help: "安全马赛克（粗块中位数 · 抗字体反推）",
+                    help: "马赛克",
                     isSelected: store.blurStyle == .syntheticMosaic,
                     width: 28,
                     height: 26,
@@ -164,7 +164,7 @@ struct AnnotationAttributesBar: View {
                 }
 
             case .spotlight:
-                LiquidGlassCompactSlider(value: $store.spotlightDimOpacity, range: 0.15...0.85, symbol: "sun.min", sliderWidth: compact ? 96 : 116, help: "聚光灯背景暗度", readoutText: "\(Int((store.spotlightDimOpacity * 100).rounded()))%") {
+                LiquidGlassCompactSlider(value: $store.spotlightDimOpacity, range: 0.15...0.85, symbol: "sun.min", sliderWidth: compact ? 96 : 116, help: "背景暗度", readoutText: "\(Int((store.spotlightDimOpacity * 100).rounded()))%") {
                     store.applyLiveSpotlightOpacity(isEditing: $0)
                 }
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)

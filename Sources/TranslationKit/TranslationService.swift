@@ -214,10 +214,7 @@ public enum TranslationService {
         if batch.requiresDownload {
             return TranslationPOCResult(status: batch.status, translatedText: nil, elapsed: nil, requiresDownload: true, sourceLanguage: batch.sourceLanguage, targetLanguage: batch.targetLanguage)
         }
-        let status = (PixelColorSampler.containsHan(text) && PixelColorSampler.containsLatin(text))
-            ? "已整句翻译中英混排文本，并通过系统属性保留受保护内容"
-            : "已调用本地语言包完成翻译"
-        return TranslationPOCResult(status: status, translatedText: batch.translatedTexts.first ?? text, elapsed: batch.elapsed)
+        return TranslationPOCResult(status: "已完成翻译", translatedText: batch.translatedTexts.first ?? text, elapsed: batch.elapsed)
     }
 
     @concurrent
@@ -526,7 +523,7 @@ public enum TranslationService {
     ) -> TranslationBatchResult {
         TranslationBatchResult(
             translatedTexts: outputs,
-            status: "已完成原图整句离线翻译",
+            status: "已完成翻译",
             elapsed: start.duration(to: .now)
         )
     }

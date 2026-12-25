@@ -383,7 +383,7 @@ public final class AppPreferences: ObservableObject {
             if let probe = hotKeyConflictProbe {
                 let status = probe(action, binding)
                 if status != noErr {
-                    return "快捷键已被系统或其他应用占用 (OSStatus \(status))"
+                    return "快捷键已被系统或其他应用占用"
                 }
             }
             hotKeys[action] = binding

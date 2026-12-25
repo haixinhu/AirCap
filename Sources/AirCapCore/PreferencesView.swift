@@ -101,7 +101,7 @@ public struct GeneralSettingsView: View {
     public var body: some View {
         Form {
             Section("外观与启动") {
-                Toggle("纯菜单栏模式（隐藏 Dock 图标）", isOn: $preferences.hideDockIcon)
+                Toggle("仅在菜单栏显示", isOn: $preferences.hideDockIcon)
                 if !preferences.hideDockIcon {
                     Picker("Dock 图标", selection: $dockIconStyle) {
                         ForEach(DockIconStyle.allCases) { style in
@@ -181,7 +181,7 @@ public struct HotKeysSettingsView: View {
                             if let st = preferences.hotKeyStatuses[action], st != noErr {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundStyle(.orange)
-                                    .help("热键已被占用")
+                                    .help("快捷键已被占用")
                             }
                             HotKeyRecorderControl(
                                 binding: preferences.hotKeys[action],
@@ -239,7 +239,7 @@ public struct HotKeysSettingsView: View {
 
             Section {
                 HStack {
-                    Text("点按右侧胶囊录入 · Esc 取消 · Delete 清除")
+                    Text("点按右侧录入 · Esc 取消 · Delete 清除")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -302,7 +302,7 @@ public struct CaptureExportSettingsView: View {
     public var body: some View {
         Form {
             Section {
-                Toggle("截图识字成功后显示轻提示", isOn: $preferences.showQuickOCRToast)
+                Toggle("截图识字成功后显示提示", isOn: $preferences.showQuickOCRToast)
             } header: {
                 Text("截图识字")
             } footer: {
@@ -321,14 +321,14 @@ public struct CaptureExportSettingsView: View {
                 Text("导出格式")
             } footer: {
                 if HDRFeatureFlags.exportEnabled {
-                    Text("HDR 截图支持以 ISO 21496-1 Gain Map（HEIC / JPEG）或 16-bit PQ（PNG）保存；复制到剪贴板自动色调映射为 SDR Display P3")
+                    Text("保存为 HEIC、JPEG 或 PNG 时保留 HDR；复制到剪贴板自动兼容标准色彩")
                 } else {
-                    Text("关闭后截图、预览与导出均使用 8-bit SDR Display P3 管线")
+                    Text("关闭后按标准动态范围（SDR）截图与导出")
                 }
             }
 
             Section {
-                Toggle("保存时直接写入目录（跳过保存弹窗）", isOn: $preferences.autoSaveEnabled)
+                Toggle("直接保存到默认目录", isOn: $preferences.autoSaveEnabled)
 
                 LabeledContent("默认目录") {
                     HStack(spacing: 8) {

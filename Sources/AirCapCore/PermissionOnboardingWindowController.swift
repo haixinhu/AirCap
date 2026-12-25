@@ -124,7 +124,7 @@ private struct PermissionOnboardingView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("开启屏幕录制权限")
                         .font(.title2.weight(.semibold))
-                    Text("AirCap 100% 本地离线运行，截图与识字仅在你的 Mac 上处理，绝不上传任何图像数据。")
+                    Text("所有截图与文字识别均在本地完成，不会上传任何数据。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

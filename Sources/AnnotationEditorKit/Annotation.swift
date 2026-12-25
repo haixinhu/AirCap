@@ -45,7 +45,7 @@ public enum BlurStyle: String, Sendable, Equatable, CaseIterable {
     public var displayName: String {
         switch self {
         case .cleanMatte: "磨砂模糊"
-        case .syntheticMosaic: "安全马赛克"
+        case .syntheticMosaic: "马赛克"
         }
     }
 }

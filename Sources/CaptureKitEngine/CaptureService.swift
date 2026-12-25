@@ -12,10 +12,10 @@ public enum CaptureError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .screenRecordingPermissionMissing: "尚未获得屏幕录制权限"
-        case .noDisplay: "ScreenCaptureKit 未返回可截取显示器"
+        case .noDisplay: "未找到可截取的显示器"
         case .displayNotFound: "原截图显示器已断开或无法识别"
         case .windowNotFound: "目标窗口已关闭或不再可截取"
-        case .missingImage: "截图接口未返回 SDR 图像"
+        case .missingImage: "未能获取屏幕图像"
         case .invalidCrop: "选区不在当前图像范围内"
         case .cancelled: "已取消截图"
         case .sessionAlreadyActive: "已有截图会话正在进行"

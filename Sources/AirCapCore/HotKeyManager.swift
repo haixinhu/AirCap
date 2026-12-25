@@ -18,7 +18,7 @@ public enum HotKeyAction: UInt32, Sendable, CaseIterable, Identifiable {
 
     public var displayTitle: String {
         switch self {
-        case .captureArea: "区域截图（含取色）"
+        case .captureArea: "区域截图"
         case .quickOCR: "截图识字"
         case .quickTranslate: "截图翻译"
         case .cancelScrolling: "取消滚动长截图"

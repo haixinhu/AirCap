@@ -43,7 +43,7 @@ private struct DeepEditorRootView: View {
     var body: some View {
         Group {
             if let editor = store.editor { EditorView(store: editor, captureStore: store).id(ObjectIdentifier(editor)) }
-            else { Text("暂无待编辑截图。可通过菜单栏或全局热键截图。").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(nsColor: .windowBackgroundColor)) }
+            else { Text("暂无待编辑截图，可通过菜单栏或快捷键截图。").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(nsColor: .windowBackgroundColor)) }
         }.frame(minWidth: 940, minHeight: 460)
     }
 }

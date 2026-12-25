@@ -172,7 +172,7 @@ public final class ImageIntelligenceStore: ObservableObject {
                     self.downloadSource = output.sourceLanguage
                     self.downloadTarget = output.targetLanguage
                     self.errorMessage = output.downloadStatus
-                    self.status = "需要下载离线语言包"
+                    self.status = "需要下载语言包"
                     return
                 }
                 guard !output.blocks.isEmpty else {
@@ -185,7 +185,7 @@ public final class ImageIntelligenceStore: ObservableObject {
                 }
                 self.finishStreamingProgress(output.blocks)
                 self.translatedText = output.translatedText
-                self.status = "已完成原图离线翻译 · 共 \(output.blocks.count) 段"
+                self.status = "已翻译 \(output.blocks.count) 处文字"
             } catch {
                 guard self.runGeneration == gen else { return }
                 self.lastTranslatedImageFingerprint = nil
