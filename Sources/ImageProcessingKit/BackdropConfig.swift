@@ -397,7 +397,7 @@ public enum BackdropRenderer {
         return BitmapContextFactory.makeCGImage(from: cg, headroom: headroom)
     }
 
-    private static func isImageEffectivelyOpaque(_ image: CGImage) -> Bool {
+    public static func isImageEffectivelyOpaque(_ image: CGImage) -> Bool {
         switch image.alphaInfo {
         case .none, .noneSkipLast, .noneSkipFirst:
             return true

@@ -125,7 +125,8 @@ public enum HDRExportEncoder {
         guard !hdrCI.extent.isEmpty else {
             return nil
         }
-        if format == .jpeg && hasAlphaChannel(tagged),
+        let isOpaque = BackdropRenderer.isImageEffectivelyOpaque(tagged)
+        if format == .jpeg && !isOpaque,
            let whiteColor = CIColor(red: 1, green: 1, blue: 1, alpha: 1, colorSpace: displayP3) {
             let whiteBG = CIImage(color: whiteColor).cropped(to: hdrCI.extent)
             hdrCI = hdrCI.composited(over: whiteBG)
@@ -157,9 +158,10 @@ public enum HDRExportEncoder {
             let ctx = activeCIContext()
             switch format {
             case .heic:
+                let heifFormat: CIFormat = isOpaque ? .RGBX8 : .RGBA8
                 encoded = ctx.heifRepresentation(
                     of: sdrCI,
-                    format: .RGBA8,
+                    format: heifFormat,
                     colorSpace: displayP3,
                     options: options
                 )
