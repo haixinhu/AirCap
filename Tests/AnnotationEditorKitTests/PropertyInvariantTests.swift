@@ -483,7 +483,6 @@ func property16_resetCropRestoresPreCropBlurPrivacyAndPostCropAnnotations() thro
             annotations: preBlurs + [zigzag],
             backdrop: backdrop
         )
-        let origCanvas = doc.canvasSize
 
         let cropX = inset + contentW * rng.nextDouble(in: 0.25...0.35)
         let cropY = inset + contentH * rng.nextDouble(in: 0.12...0.22)

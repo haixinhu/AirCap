@@ -125,12 +125,6 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         dualLayerController?.staticLayerContentsForTesting
     }
 
-    internal var useDualLayerCanvasOverride: Bool? = nil
-
-    private var shouldUseDualLayerCanvas: Bool {
-        useDualLayerCanvasOverride ?? true
-    }
-
     private var activeLayerFrame: NSRect {
         guard store?.isTallImage == true else { return bounds }
         let vis = enclosingScrollView?.documentVisibleRect ?? bounds
@@ -181,7 +175,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     public override func layout() {
         super.layout()
         syncViewportCanvas()
-        if shouldUseDualLayerCanvas, let store, let ctrl = dualLayerController {
+        if let store, let ctrl = dualLayerController {
             let backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
             ctrl.syncViewportFrame(activeLayerFrame, backingScale: backingScale, isOpaqueStatic: store.document.backdrop == nil)
         }
@@ -219,7 +213,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
             }
         }
         syncViewportCanvas()
-        if shouldUseDualLayerCanvas, let store, let ctrl = dualLayerController {
+        if let store, let ctrl = dualLayerController {
             let backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
             ctrl.syncViewportFrame(activeLayerFrame, backingScale: backingScale, isOpaqueStatic: store.document.backdrop == nil)
         }
@@ -271,34 +265,28 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         if !store.isTallImage {
             hasAppliedInitialTallScroll = false
         }
-        if shouldUseDualLayerCanvas {
-            let ctrl: InteractiveCanvasLayerController
-            if let existing = dualLayerController {
-                ctrl = existing
-            } else {
-                let created = InteractiveCanvasLayerController()
-                created.drawStatic = { [weak self] rect, cg in
-                    self?.drawStaticCanvasLayer(in: rect, cg: cg)
-                }
-                created.renderStaticHDRImage = { [weak self] rect, backingScale in
-                    self?.renderStaticCanvasHDRImage(in: rect, backingScale: backingScale)
-                }
-                created.drawOverlay = { [weak self] rect, _ in
-                    self?.drawOverlayCanvasLayer(in: rect)
-                }
-                addSubview(created.hostView, positioned: .below, relativeTo: subviews.first)
-                dualLayerController = created
-                ctrl = created
-            }
-            applyInitialTallScrollIfNeeded()
-            let backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-            ctrl.syncViewportFrame(activeLayerFrame, backingScale: backingScale, isOpaqueStatic: store.document.backdrop == nil)
-            syncEDRDisplayState()
+        let ctrl: InteractiveCanvasLayerController
+        if let existing = dualLayerController {
+            ctrl = existing
         } else {
-            dualLayerController?.tearDown()
-            dualLayerController = nil
-            applyInitialTallScrollIfNeeded()
+            let created = InteractiveCanvasLayerController()
+            created.drawStatic = { [weak self] rect, cg in
+                self?.drawStaticCanvasLayer(in: rect, cg: cg)
+            }
+            created.renderStaticHDRImage = { [weak self] rect, backingScale in
+                self?.renderStaticCanvasHDRImage(in: rect, backingScale: backingScale)
+            }
+            created.drawOverlay = { [weak self] rect, _ in
+                self?.drawOverlayCanvasLayer(in: rect)
+            }
+            addSubview(created.hostView, positioned: .below, relativeTo: subviews.first)
+            dualLayerController = created
+            ctrl = created
         }
+        applyInitialTallScrollIfNeeded()
+        let backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        ctrl.syncViewportFrame(activeLayerFrame, backingScale: backingScale, isOpaqueStatic: store.document.backdrop == nil)
+        syncEDRDisplayState()
     }
 
     private func applyInitialTallScrollIfNeeded() {
@@ -439,7 +427,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     }
 
     private func invalidateInteractiveOverlay(dirtyRect: NSRect? = nil) {
-        if shouldUseDualLayerCanvas, let ctrl = dualLayerController {
+        if let ctrl = dualLayerController {
             ctrl.invalidateOverlayLayer(dirtyRect: dirtyRect.map { ctrl.convertToLocal($0) })
             return
         }
@@ -449,21 +437,15 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     func syncViewportCanvas() {
         guard let store else { return }
         applyInitialTallScrollIfNeeded()
-        if shouldUseDualLayerCanvas, let ctrl = dualLayerController {
+        if let ctrl = dualLayerController {
             let backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
             ctrl.syncViewportFrame(activeLayerFrame, backingScale: backingScale, isOpaqueStatic: store.document.backdrop == nil)
         }
     }
 
     func invalidateCanvas(dirtyRect: NSRect? = nil) {
-        if shouldUseDualLayerCanvas {
-            syncLayerMode()
-            dualLayerController?.invalidateBoth()
-        } else if let dirtyRect {
-            setNeedsDisplay(dirtyRect)
-        } else {
-            needsDisplay = true
-        }
+        syncLayerMode()
+        dualLayerController?.invalidateBoth()
     }
 
     private var shouldEnablePassiveLiveText: Bool {
@@ -515,7 +497,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     }
 
     public override func draw(_ dirtyRect: NSRect) {
-        if shouldUseDualLayerCanvas && dualLayerController != nil { return }
+        if dualLayerController != nil { return }
         PerfMetrics.measure("canvas.draw") {
             if store.document.backdrop == nil { NSColor.white.setFill(); bounds.fill() }
             AnnotationRenderer.draw(document: store.document, in: bounds, zoom: store.zoom, selectedID: nil, hiddenID: textSession.activeAnnotationID, visibleRect: dirtyRect)
@@ -626,20 +608,16 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
             invalidateCanvas(); return
         }
         interactionEngine.begin(at: pt, in: store, optionClone: event.modifierFlags.contains(.option)) { [weak self] in self?.textSession.begin($0, isDraft: true) }
-        if shouldUseDualLayerCanvas {
-            syncLayerMode()
-            if isVectorOnlyAnnotation(interactionEngine.draggingID) {
-                activeDragVectorID = interactionEngine.draggingID
-                dualLayerController?.invalidateBoth()
-            } else if store.tool == .crop {
-                activeDragVectorID = nil
-                dualLayerController?.invalidateOverlayLayer()
-            } else {
-                activeDragVectorID = nil
-                dualLayerController?.invalidateBoth()
-            }
+        syncLayerMode()
+        if isVectorOnlyAnnotation(interactionEngine.draggingID) {
+            activeDragVectorID = interactionEngine.draggingID
+            dualLayerController?.invalidateBoth()
+        } else if store.tool == .crop {
+            activeDragVectorID = nil
+            dualLayerController?.invalidateOverlayLayer()
         } else {
-            needsDisplay = true
+            activeDragVectorID = nil
+            dualLayerController?.invalidateBoth()
         }
     }
 
@@ -684,7 +662,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         let newSelectionRect = currentInteractionBounds()
         let affected = Self.combinedDirtyRect(oldSelectionRect, newSelectionRect)
         let dirty = affected.map { viewRect($0).insetBy(dx: -64, dy: -64) }
-        if shouldUseDualLayerCanvas, (store.tool == .crop || activeDragVectorID != nil) {
+        if store.tool == .crop || activeDragVectorID != nil {
             invalidateInteractiveOverlay(dirtyRect: dirty)
         } else {
             invalidateCanvas(dirtyRect: dirty)
@@ -696,63 +674,19 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         interactionEngine.finish(in: store, isInlineTextActive: textSession.isActive); invalidateCanvas()
     }
 
-    internal func performDualLayerDragBenchmark(from start: CGPoint, to end: CGPoint, steps: Int = 60, tool: EditorTool) {
+    internal func simulateDualLayerDragForTesting(from start: CGPoint, to end: CGPoint, steps: Int = 60, tool: EditorTool) {
         store.selectTool(tool)
         syncLayerMode()
         interactionEngine.begin(at: start, in: store) { [weak self] in self?.textSession.begin($0, isDraft: true) }
-        let legacyRep: NSBitmapImageRep?
-        let legacyCtx: NSGraphicsContext?
-        let legacyViewport = activeLayerFrame
-        func renderLegacyViewport(_ dirty: NSRect?) {
-            guard let legacyCtx else { return }
-            let localDirty = dirty.map { $0.offsetBy(dx: -legacyViewport.minX, dy: -legacyViewport.minY) }
-                ?? NSRect(origin: .zero, size: legacyViewport.size)
-            let canvasRect = NSRect(x: -legacyViewport.minX, y: -legacyViewport.minY, width: bounds.width, height: bounds.height)
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = legacyCtx
-            if store.document.backdrop == nil { NSColor.white.setFill(); localDirty.fill() }
-            AnnotationRenderer.draw(document: store.document, in: canvasRect, zoom: store.zoom, selectedID: nil, hiddenID: textSession.activeAnnotationID, visibleRect: localDirty)
-            let xform = NSAffineTransform()
-            xform.translateX(by: -legacyViewport.minX, yBy: -legacyViewport.minY)
-            xform.concat()
-            drawVectorOverlaysAfterBase()
-            NSGraphicsContext.restoreGraphicsState()
-        }
-        if shouldUseDualLayerCanvas {
-            legacyRep = nil
-            legacyCtx = nil
-            if isVectorOnlyAnnotation(interactionEngine.draggingID) {
-                activeDragVectorID = interactionEngine.draggingID
-                dualLayerController?.invalidateBoth()
-            } else {
-                activeDragVectorID = nil
-                dualLayerController?.invalidateOverlayLayer()
-            }
-            dualLayerController?.displayIfNeededForTesting()
-            dualLayerController?.resetDrawCounters()
+        if isVectorOnlyAnnotation(interactionEngine.draggingID) {
+            activeDragVectorID = interactionEngine.draggingID
+            dualLayerController?.invalidateBoth()
         } else {
-            let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
-            let rep = NSBitmapImageRep(
-                bitmapDataPlanes: nil,
-                pixelsWide: max(1, Int((legacyViewport.width * scale).rounded())),
-                pixelsHigh: max(1, Int((legacyViewport.height * scale).rounded())),
-                bitsPerSample: 8,
-                samplesPerPixel: 4,
-                hasAlpha: true,
-                isPlanar: false,
-                colorSpaceName: .deviceRGB,
-                bytesPerRow: 0,
-                bitsPerPixel: 0
-            )
-            legacyRep = rep
-            legacyCtx = rep.flatMap { NSGraphicsContext(bitmapImageRep: $0) }
-            if store.isTallImage {
-                renderLegacyViewport(nil)
-            } else if let legacyCtx {
-                displayIgnoringOpacity(bounds, in: legacyCtx)
-            }
+            activeDragVectorID = nil
+            dualLayerController?.invalidateOverlayLayer()
         }
-        _ = legacyRep
+        dualLayerController?.displayIfNeededForTesting()
+        dualLayerController?.resetDrawCounters()
         let denom = CGFloat(max(1, steps))
         for step in 1...max(1, steps) {
             let t = CGFloat(step) / denom
@@ -761,25 +695,15 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
             interactionEngine.update(to: pt, square: false, in: store)
             let newRect = currentInteractionBounds()
             let dirty = Self.combinedDirtyRect(oldRect, newRect).map { viewRect($0).insetBy(dx: -64, dy: -64) }
-            if shouldUseDualLayerCanvas, (tool == .crop || activeDragVectorID != nil), let ctrl = dualLayerController {
+            if (tool == .crop || activeDragVectorID != nil), let ctrl = dualLayerController {
                 ctrl.invalidateOverlayLayer(dirtyRect: dirty.map { ctrl.convertToLocal($0) })
                 ctrl.displayIfNeededForTesting()
-            } else if store.isTallImage {
-                renderLegacyViewport(dirty)
-            } else if let legacyCtx {
-                displayIgnoringOpacity(dirty ?? bounds, in: legacyCtx)
             }
         }
         activeDragVectorID = nil
         interactionEngine.finish(in: store, isInlineTextActive: textSession.isActive)
         invalidateCanvas()
-        if shouldUseDualLayerCanvas {
-            dualLayerController?.displayIfNeededForTesting()
-        } else if store.isTallImage {
-            renderLegacyViewport(nil)
-        } else if let legacyCtx {
-            displayIgnoringOpacity(bounds, in: legacyCtx)
-        }
+        dualLayerController?.displayIfNeededForTesting()
     }
 
     public func performVerificationDrag(from start: CGPoint, to end: CGPoint) { runVerificationStroke(from: start, to: end) }

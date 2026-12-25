@@ -86,81 +86,58 @@ struct Phase4ArchitectureTests {
         _ = editorCtx
     }
 
-    @Test("Dual-layer canvas eliminates static layer repaints during drag and benchmarks speedup")
+    @Test("Dual-layer canvas eliminates static layer repaints during drag")
     @MainActor
-    func dualLayerCanvasEliminatesStaticRepaintsDuringDragAndBenchmarksSpeedup() throws {
+    func dualLayerCanvasEliminatesStaticRepaintsDuringDrag() throws {
         let image = try Self.makeSampleImage(width: 1600, height: 1000, seed: 88)
 
-        func makeScene(useDualLayer: Bool) -> (NSWindow, EditorCanvasView, EditorStore) {
-            var doc = AnnotationDocument(image: image, scale: 2.0)
-            doc.backdrop = BackdropPalette.config(for: .adaptive, image: image, customColor: nil, padding: 48, logicalSize: doc.baseCanvasSize, outerRounded: true)
-            for idx in 0..<12 {
-                let x = 80.0 + Double(idx % 4) * 140.0
-                let y = 80.0 + Double(idx / 4) * 110.0
-                doc.annotations.append(Annotation(
-                    kind: idx % 2 == 0 ? .rectangle : .ellipse,
-                    start: CGPoint(x: x, y: y),
-                    end: CGPoint(x: x + 90, y: y + 60),
-                    color: RGBAColor(red: 0.9, green: 0.25, blue: 0.2, alpha: 1.0),
-                    lineWidth: 4.0
-                ))
-            }
-            let store = EditorStore(document: doc)
-            store.zoom = 1.0
-            let canvas = EditorCanvasView(frame: NSRect(origin: .zero, size: doc.canvasSize))
-            canvas.useDualLayerCanvasOverride = useDualLayer
-            canvas.store = store
-            let win = NSWindow(
-                contentRect: NSRect(origin: .zero, size: doc.canvasSize),
-                styleMask: [.titled],
-                backing: .buffered,
-                defer: false
-            )
-            win.isReleasedWhenClosed = false
-            win.contentView = canvas
-            canvas.syncLayerMode()
-            return (win, canvas, store)
+        var doc = AnnotationDocument(image: image, scale: 2.0)
+        doc.backdrop = BackdropPalette.config(for: .adaptive, image: image, customColor: nil, padding: 48, logicalSize: doc.baseCanvasSize, outerRounded: true)
+        for idx in 0..<12 {
+            let x = 80.0 + Double(idx % 4) * 140.0
+            let y = 80.0 + Double(idx / 4) * 110.0
+            doc.annotations.append(Annotation(
+                kind: idx % 2 == 0 ? .rectangle : .ellipse,
+                start: CGPoint(x: x, y: y),
+                end: CGPoint(x: x + 90, y: y + 60),
+                color: RGBAColor(red: 0.9, green: 0.25, blue: 0.2, alpha: 1.0),
+                lineWidth: 4.0
+            ))
         }
-
-        // Legacy single-layer 60-frame drag
-        let (legacyWin, legacyCanvas, legacyStore) = makeScene(useDualLayer: false)
-        let legacyT0 = ContinuousClock.now
-        legacyCanvas.performDualLayerDragBenchmark(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 560, y: 380), steps: 60, tool: .rectangle)
-        let legacyElapsed = legacyT0.duration(to: .now)
-        let legacyMs = Double(legacyElapsed.components.seconds) * 1000.0 + Double(legacyElapsed.components.attoseconds) / 1e15
-        #expect(legacyStore.document.annotations.count == 13)
-        legacyWin.close()
+        let store = EditorStore(document: doc)
+        store.zoom = 1.0
+        let canvas = EditorCanvasView(frame: NSRect(origin: .zero, size: doc.canvasSize))
+        canvas.store = store
+        let win = NSWindow(
+            contentRect: NSRect(origin: .zero, size: doc.canvasSize),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        win.contentView = canvas
+        canvas.syncLayerMode()
+        defer { win.close() }
 
         // Dual-layer 60-frame rectangle drag
-        let (dualWin, dualCanvas, dualStore) = makeScene(useDualLayer: true)
-        let dualT0 = ContinuousClock.now
-        dualCanvas.performDualLayerDragBenchmark(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 560, y: 380), steps: 60, tool: .rectangle)
-        let dualElapsed = dualT0.duration(to: .now)
-        let dualMs = Double(dualElapsed.components.seconds) * 1000.0 + Double(dualElapsed.components.attoseconds) / 1e15
-        let rectCounts = try #require(dualCanvas.dualLayerDrawCountsForTesting)
-        #expect(dualStore.document.annotations.count == 13)
+        canvas.simulateDualLayerDragForTesting(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 560, y: 380), steps: 60, tool: .rectangle)
+        let rectCounts = try #require(canvas.dualLayerDrawCountsForTesting)
+        #expect(store.document.annotations.count == 13)
         #expect(rectCounts.staticDraws <= 2)
         #expect(rectCounts.overlayDraws >= 60)
 
         // Crop drag must also keep static repaints minimal (<= 2)
-        dualCanvas.performDualLayerDragBenchmark(from: CGPoint(x: 90, y: 90), to: CGPoint(x: 420, y: 290), steps: 60, tool: .crop)
-        let cropCounts = try #require(dualCanvas.dualLayerDrawCountsForTesting)
+        canvas.simulateDualLayerDragForTesting(from: CGPoint(x: 90, y: 90), to: CGPoint(x: 420, y: 290), steps: 60, tool: .crop)
+        let cropCounts = try #require(canvas.dualLayerDrawCountsForTesting)
         #expect(cropCounts.staticDraws <= 2)
         #expect(cropCounts.overlayDraws >= 60)
-        #expect(dualStore.pendingCrop != nil)
+        #expect(store.pendingCrop != nil)
 
         // Blur effect annotation drag must still succeed and commit pixel redaction cleanly.
-        dualStore.pendingCrop = nil
-        dualCanvas.performDualLayerDragBenchmark(from: CGPoint(x: 120, y: 120), to: CGPoint(x: 260, y: 220), steps: 6, tool: .blur)
-        #expect(dualStore.document.annotations.count == 14)
-        #expect(try dualStore.renderedImage().width > 0)
-        dualWin.close()
-
-        let speedup = legacyMs / max(0.001, dualMs)
-        print(String(
-            format: "[benchmark] dualLayerDrag60: legacy=%.2fms vs dualLayer=%.2fms (%.2fx faster) rectStatic=%d rectOverlay=%d cropStatic=%d cropOverlay=%d",
-            legacyMs, dualMs, speedup, rectCounts.staticDraws, rectCounts.overlayDraws, cropCounts.staticDraws, cropCounts.overlayDraws
-        ))
+        store.pendingCrop = nil
+        canvas.simulateDualLayerDragForTesting(from: CGPoint(x: 120, y: 120), to: CGPoint(x: 260, y: 220), steps: 6, tool: .blur)
+        #expect(store.document.annotations.count == 14)
+        #expect(try store.renderedImage().width > 0)
     }
 
     @Test("Observable overlay mode enforces mutual exclusion across 500 random transitions and preserves Combine $blocks")
@@ -250,86 +227,61 @@ struct Phase4ArchitectureTests {
         #expect(prefs2.autoSaveDirectoryURL?.standardizedFileURL == dirRaw.standardizedFileURL)
     }
 
-    @Test("Tall-image 60-frame drag benchmark measures viewport repaints and latency")
+    @Test("Tall-image 60-frame drag keeps viewport clamped and minimizes static repaints")
     @MainActor
-    func tallImageDragBenchmarkMeasuresStaticAndOverlayRepaints() throws {
+    func tallImageDragKeepsViewportClampedAndMinimizesStaticRepaints() throws {
         let tallImage = try Self.makeSampleImage(width: 1600, height: 12_000, seed: 101)
 
-        func makeTallScene(useDualLayer: Bool) -> (NSWindow, NSScrollView, EditorCanvasView, EditorStore) {
-            var doc = AnnotationDocument(image: tallImage, scale: 2.0)
-            for idx in 0..<12 {
-                let x = 80.0 + Double(idx % 4) * 140.0
-                let y = 60.0 + Double(idx / 4) * 110.0
-                doc.annotations.append(Annotation(
-                    kind: idx % 2 == 0 ? .rectangle : .ellipse,
-                    start: CGPoint(x: x, y: y),
-                    end: CGPoint(x: x + 90, y: y + 60),
-                    color: RGBAColor(red: 0.9, green: 0.25, blue: 0.2, alpha: 1.0),
-                    lineWidth: 4.0
-                ))
-            }
-            let store = EditorStore(document: doc)
-            store.zoom = 1.0
-            let canvas = EditorCanvasView(frame: NSRect(origin: .zero, size: doc.canvasSize))
-            canvas.useDualLayerCanvasOverride = useDualLayer
-            canvas.store = store
-            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
-            scroll.hasVerticalScroller = true
-            scroll.hasHorizontalScroller = true
-            scroll.documentView = canvas
-            canvas.observeScrollClipView(scroll.contentView)
-            let win = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
-                styleMask: [.titled],
-                backing: .buffered,
-                defer: false
-            )
-            win.isReleasedWhenClosed = false
-            win.contentView = scroll
-            scroll.layoutSubtreeIfNeeded()
-            canvas.syncLayerMode()
-            return (win, scroll, canvas, store)
+        var doc = AnnotationDocument(image: tallImage, scale: 2.0)
+        for idx in 0..<12 {
+            let x = 80.0 + Double(idx % 4) * 140.0
+            let y = 60.0 + Double(idx / 4) * 110.0
+            doc.annotations.append(Annotation(
+                kind: idx % 2 == 0 ? .rectangle : .ellipse,
+                start: CGPoint(x: x, y: y),
+                end: CGPoint(x: x + 90, y: y + 60),
+                color: RGBAColor(red: 0.9, green: 0.25, blue: 0.2, alpha: 1.0),
+                lineWidth: 4.0
+            ))
         }
+        let store = EditorStore(document: doc)
+        store.zoom = 1.0
+        let canvas = EditorCanvasView(frame: NSRect(origin: .zero, size: doc.canvasSize))
+        canvas.store = store
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        scroll.documentView = canvas
+        canvas.observeScrollClipView(scroll.contentView)
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        win.contentView = scroll
+        scroll.layoutSubtreeIfNeeded()
+        canvas.syncLayerMode()
+        defer { win.close() }
 
-        // Baseline single-layer / viewport drag
-        let (legacyWin, _, legacyCanvas, legacyStore) = makeTallScene(useDualLayer: false)
-        #expect(legacyStore.isTallImage)
-        let legacyT0 = ContinuousClock.now
-        legacyCanvas.performDualLayerDragBenchmark(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 560, y: 380), steps: 60, tool: .rectangle)
-        let legacyElapsed = legacyT0.duration(to: .now)
-        let legacyMs = Double(legacyElapsed.components.seconds) * 1000.0 + Double(legacyElapsed.components.attoseconds) / 1e15
-        #expect(legacyStore.document.annotations.count == 13)
-        legacyWin.close()
-
-        // Dual-layer viewport-aware canvas enabled for tall images too
-        let (dualWin, dualScroll, dualCanvas, dualStore) = makeTallScene(useDualLayer: true)
-        #expect(dualStore.isTallImage)
-        let initialFrame = try #require(dualCanvas.dualLayerFrameForTesting)
+        #expect(store.isTallImage)
+        let initialFrame = try #require(canvas.dualLayerFrameForTesting)
         #expect(initialFrame.height <= 701.0)
-        let dualT0 = ContinuousClock.now
-        dualCanvas.performDualLayerDragBenchmark(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 560, y: 380), steps: 60, tool: .rectangle)
-        let dualElapsed = dualT0.duration(to: .now)
-        let dualMs = Double(dualElapsed.components.seconds) * 1000.0 + Double(dualElapsed.components.attoseconds) / 1e15
-        #expect(dualStore.document.annotations.count == 13)
-        let rectCounts = try #require(dualCanvas.dualLayerDrawCountsForTesting)
+        canvas.simulateDualLayerDragForTesting(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 560, y: 380), steps: 60, tool: .rectangle)
+        #expect(store.document.annotations.count == 13)
+        let rectCounts = try #require(canvas.dualLayerDrawCountsForTesting)
         #expect(rectCounts.staticDraws <= 2)
         #expect(rectCounts.overlayDraws >= 60)
 
         // Scrolling updates hostView frame origin while keeping height clamped to viewport
-        let clip = dualScroll.contentView
+        let clip = scroll.contentView
         let nextY = max(0.0, initialFrame.minY - 600.0)
         clip.setBoundsOrigin(NSPoint(x: initialFrame.minX, y: nextY))
-        dualScroll.reflectScrolledClipView(clip)
-        dualCanvas.syncViewportCanvas()
-        let scrolledFrame = try #require(dualCanvas.dualLayerFrameForTesting)
+        scroll.reflectScrolledClipView(clip)
+        canvas.syncViewportCanvas()
+        let scrolledFrame = try #require(canvas.dualLayerFrameForTesting)
         #expect(abs(scrolledFrame.minY - nextY) <= 1.0)
         #expect(scrolledFrame.height <= 701.0)
-        dualWin.close()
-
-        let speedup = legacyMs / max(0.001, dualMs)
-        print(String(
-            format: "[benchmark] tallImageDrag60: legacy=%.2fms vs dualLayer=%.2fms (%.2fx faster) static=%d overlay=%d",
-            legacyMs, dualMs, speedup, rectCounts.staticDraws, rectCounts.overlayDraws
-        ))
     }
 }

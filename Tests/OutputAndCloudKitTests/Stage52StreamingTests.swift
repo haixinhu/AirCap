@@ -287,7 +287,6 @@ struct Stage52StreamingTests {
 
     @Test @MainActor
     func i5bTerminalLayoutMatchesDirectBatchAndExpandsTranslation() {
-        var random = Stage52BRandom(seed: 0x52B5B)
         var failures = 0
         for iteration in 0..<50 {
             let imageRect = CGRect(x: 0, y: 0, width: 1440, height: 960)

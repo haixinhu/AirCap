@@ -635,7 +635,26 @@ struct UIInvariantTests {
         #expect(prefs.filenameTemplate == "截图 {date} {time}")
         #expect(prefs.filenameNamingPreset == .dateTime)
 
-        #expect(ImageExportFormat.allCases == [.png, .jpeg])
+        HDRFeatureFlags.withOverrides([HDRFeatureFlags.pipelineKey: false]) {
+            #expect(ImageExportFormat.allCases == [.png, .jpeg])
+
+            for rawDisabled in ["webp", "heic"] {
+                let disabledSuite = "com.aircap.tests.disabled-hdr.\(UUID().uuidString)"
+                guard let disabledDefaults = UserDefaults(suiteName: disabledSuite) else {
+                    Issue.record("Failed to create UserDefaults suite \(disabledSuite)")
+                    continue
+                }
+                disabledDefaults.set(rawDisabled, forKey: "aircap.pref.exportFormat")
+                let migrated = AppPreferences(defaults: disabledDefaults, manageSystemServices: false)
+                #expect(migrated.exportFormat == .jpeg)
+                #expect(abs(migrated.exportQuality - 0.88) < 1e-6)
+                disabledDefaults.removePersistentDomain(forName: disabledSuite)
+            }
+        }
+
+        HDRFeatureFlags.withOverrides([HDRFeatureFlags.pipelineKey: true]) {
+            #expect(ImageExportFormat.allCases == [.png, .jpeg, .heic])
+        }
 
         prefs.exportFormat = .jpeg
         #expect(prefs.exportFormat == .jpeg)
@@ -644,16 +663,6 @@ struct UIInvariantTests {
         prefs.exportFormat = .png
         #expect(prefs.exportFormat == .png)
         #expect(abs(prefs.exportQuality - 1.0) < 1e-6)
-
-        for legacy in ["webp", "heic"] {
-            let legacySuite = "com.aircap.tests.legacy.\(UUID().uuidString)"
-            let legacyDefaults = try #require(UserDefaults(suiteName: legacySuite))
-            legacyDefaults.set(legacy, forKey: "aircap.pref.exportFormat")
-            let migrated = AppPreferences(defaults: legacyDefaults, manageSystemServices: false)
-            #expect(migrated.exportFormat == .jpeg)
-            #expect(abs(migrated.exportQuality - 0.88) < 1e-6)
-            legacyDefaults.removePersistentDomain(forName: legacySuite)
-        }
 
         prefs.filenameTemplate = FilenameNamingPreset.dateTimeDimensions.template ?? ""
         #expect(prefs.filenameNamingPreset == .dateTimeDimensions)

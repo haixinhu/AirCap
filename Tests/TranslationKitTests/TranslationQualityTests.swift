@@ -220,7 +220,16 @@ struct TranslationQualityTests {
             TranslationService.clearCache()
             defer { TranslationService.clearCache() }
 
-            let inputs = ["已启用 CaptureStore.shared", "CaptureStore.swift — 123"]
+            let inputs = [
+                "已启用 CaptureStore.shared",
+                "CaptureStore.swift — 123",
+                "https://example.com/a/b",
+                "Artifacts.swift",
+                "RenderLayerMask",
+                "--disable-sandbox",
+                "README.md",
+                "v2.4.1"
+            ]
             let requests = OSAllocatedUnfairLock(initialState: [String]())
             let result = try await TranslationService.$enableTerminologyWithTestOverride.withValue(true) {
                 try await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
