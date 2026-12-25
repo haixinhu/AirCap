@@ -251,4 +251,46 @@ struct DelayedCaptureRegressionTests {
             #expect(error == .cancelled)
         }
     }
+
+    @Test("Parent task cancellation aborts countdown immediately and does not poison subsequent session")
+    func parentTaskCancellationAbortsCountdownImmediately() async throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let screen = try #require(NSScreen.main ?? NSScreen.screens.first)
+        let coordinator = DelayedCaptureCoordinator()
+        defer { coordinator.cancel() }
+        let start = ContinuousClock.now
+        let task = Task { @MainActor in
+            try await coordinator.capture(after: 3, screen: screen)
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("Expected CaptureError.cancelled when parent task was cancelled")
+        } catch let error as CaptureError {
+            #expect(error == .cancelled)
+        }
+        let dur = start.duration(to: .now)
+        let ms = Double(dur.components.seconds) * 1000.0 + Double(dur.components.attoseconds) / 1e15
+        print(String(format: "[root-cause-after] delayed_parent_cancel_ms=%.1f", ms))
+        #expect(ms < 250.0)
+        #expect(!coordinator.hasActiveEscapeMonitorsForTesting)
+
+        // Subsequent session starts cleanly and cancels via Escape without being poisoned by stale token.
+        let nextTask = Task { @MainActor in
+            try await coordinator.capture(after: 3, screen: screen)
+        }
+        for _ in 0..<40 where !coordinator.hasActiveEscapeMonitorsForTesting {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(coordinator.hasActiveEscapeMonitorsForTesting)
+        #expect(coordinator.handleEscapeKeyEvent())
+        do {
+            _ = try await nextTask.value
+            Issue.record("Expected CaptureError.cancelled on second session")
+        } catch let error as CaptureError {
+            #expect(error == .cancelled)
+        }
+        #expect(!coordinator.hasActiveEscapeMonitorsForTesting)
+    }
 }

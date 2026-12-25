@@ -89,6 +89,29 @@ public enum AnnotationResizeGeometry {
             rect.size.height = point.y - orig.minY
         }
 
+        let isTextWidthOnly = annotation.kind == .text && (handle == .west || handle == .east)
+        if isTextWidthOnly {
+            let minWidth = max(4.0, min(orig.width, max(36.0, annotation.textSize * 1.5)))
+            if rect.size.width < minWidth {
+                if movesWest { rect.origin.x = orig.maxX - minWidth }
+                rect.size.width = minWidth
+            }
+            rect.origin.y = orig.origin.y
+            if abs(rect.size.width - orig.width) > 1e-6 {
+                rect.size.height = AnnotationRenderer.wrappedTextHeight(
+                    text: annotation.text,
+                    textSize: annotation.textSize,
+                    constrainedWidth: rect.size.width
+                )
+            } else {
+                rect.size.height = orig.height
+            }
+            updated.start = rect.origin
+            updated.end = CGPoint(x: rect.maxX, y: rect.maxY)
+            updated.textSize = annotation.textSize
+            return updated
+        }
+
         if annotation.kind == .counter {
             let isEdgeOnly = (movesWest || movesEast) != (movesNorth || movesSouth)
             let rawSide = isEdgeOnly ? ((movesWest || movesEast) ? rect.width : rect.height) : max(rect.width, rect.height)
@@ -109,6 +132,17 @@ public enum AnnotationResizeGeometry {
         } else if annotation.kind == .arrow {
             let minW = (movesWest || movesEast) ? 4.0 : min(4.0, orig.width)
             let minH = (movesNorth || movesSouth) ? 4.0 : min(4.0, orig.height)
+            if rect.size.width < minW {
+                if movesWest { rect.origin.x = orig.maxX - minW }
+                rect.size.width = minW
+            }
+            if rect.size.height < minH {
+                if movesNorth { rect.origin.y = orig.maxY - minH }
+                rect.size.height = minH
+            }
+        } else if annotation.kind == .freehand || annotation.kind == .highlighter {
+            let minW = (movesWest || movesEast || orig.width > 1e-3) ? 4.0 : 0.0
+            let minH = (movesNorth || movesSouth || orig.height > 1e-3) ? 4.0 : 0.0
             if rect.size.width < minW {
                 if movesWest { rect.origin.x = orig.maxX - minW }
                 rect.size.width = minW
@@ -147,6 +181,35 @@ public enum AnnotationResizeGeometry {
                 updated.start = CGPoint(x: startLeft ? rect.minX : rect.maxX, y: startTop ? rect.minY : rect.maxY)
                 updated.end = CGPoint(x: startLeft ? rect.maxX : rect.minX, y: startTop ? rect.maxY : rect.minY)
             }
+        } else if annotation.kind == .freehand && annotation.freehandStyle == .crispPolyline && annotation.points.count == 2 && (orig.width <= 1e-3 || orig.height <= 1e-3) {
+            let mapEndpoint: (CGPoint) -> CGPoint = { pt in
+                let x: CGFloat
+                if orig.width > 1e-3 {
+                    x = rect.minX + (pt.x - orig.minX) * (rect.width / orig.width)
+                } else if movesWest {
+                    x = rect.minX
+                } else if movesEast {
+                    x = rect.maxX
+                } else {
+                    x = orig.minX
+                }
+                let y: CGFloat
+                if orig.height > 1e-3 {
+                    y = rect.minY + (pt.y - orig.minY) * (rect.height / orig.height)
+                } else if movesNorth {
+                    y = rect.minY
+                } else if movesSouth {
+                    y = rect.maxY
+                } else {
+                    y = orig.minY
+                }
+                return CGPoint(x: x, y: y)
+            }
+            let p0 = mapEndpoint(annotation.points[0])
+            let p1 = mapEndpoint(annotation.points[1])
+            updated.start = p0
+            updated.end = p1
+            updated.points = [p0, p1]
         } else {
             updated.start = rect.origin
             updated.end = CGPoint(x: rect.maxX, y: rect.maxY)
@@ -154,18 +217,41 @@ public enum AnnotationResizeGeometry {
 
         if annotation.kind == .text {
             updated.textSize = min(144, max(8, annotation.textSize * rect.height / max(orig.height, 1)))
-        } else if annotation.kind == .freehand || annotation.kind == .highlighter {
-            let xs = rect.width / max(orig.width, 1), ys = rect.height / max(orig.height, 1)
-            let map: (CGPoint) -> CGPoint = { CGPoint(x: rect.minX + ($0.x - orig.minX) * xs, y: rect.minY + ($0.y - orig.minY) * ys) }
+        } else if (annotation.kind == .freehand || annotation.kind == .highlighter)
+                    && !(annotation.kind == .freehand && annotation.freehandStyle == .crispPolyline && annotation.points.count == 2 && (orig.width <= 1e-3 || orig.height <= 1e-3)) {
+            let map: (CGPoint) -> CGPoint = { pt in
+                let x = orig.width > 1e-3
+                    ? rect.minX + (pt.x - orig.minX) * (rect.width / orig.width)
+                    : rect.midX
+                let y = orig.height > 1e-3
+                    ? rect.minY + (pt.y - orig.minY) * (rect.height / orig.height)
+                    : rect.midY
+                return CGPoint(x: x, y: y)
+            }
             updated.points = annotation.points.map(map)
             updated.extraStrokes = annotation.extraStrokes.map { $0.map(map) }
             updated.highlightRects = annotation.highlightRects.map { r in
                 CGRect(
-                    x: rect.minX + (r.minX - orig.minX) * xs,
-                    y: rect.minY + (r.minY - orig.minY) * ys,
-                    width: max(2.0, r.width * xs),
-                    height: max(2.0, r.height * ys)
+                    x: orig.width > 1e-3 ? rect.minX + (r.minX - orig.minX) * (rect.width / orig.width) : rect.midX,
+                    y: orig.height > 1e-3 ? rect.minY + (r.minY - orig.minY) * (rect.height / orig.height) : rect.midY,
+                    width: max(2.0, orig.width > 1e-3 ? r.width * (rect.width / orig.width) : r.width),
+                    height: max(2.0, orig.height > 1e-3 ? r.height * (rect.height / orig.height) : r.height)
                 )
+            }
+            if let first = updated.points.first {
+                var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+                for p in updated.points.dropFirst() {
+                    minX = min(minX, p.x); maxX = max(maxX, p.x)
+                    minY = min(minY, p.y); maxY = max(maxY, p.y)
+                }
+                for stroke in updated.extraStrokes {
+                    for p in stroke {
+                        minX = min(minX, p.x); maxX = max(maxX, p.x)
+                        minY = min(minY, p.y); maxY = max(maxY, p.y)
+                    }
+                }
+                updated.start = CGPoint(x: minX, y: minY)
+                updated.end = CGPoint(x: maxX, y: maxY)
             }
         }
         return updated

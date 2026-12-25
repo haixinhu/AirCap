@@ -141,6 +141,8 @@ public final class AppPreferences: ObservableObject {
     private let manageSystemServices: Bool
     private var isInitializing = true
     private var isUpdatingDirectoryFromBookmark = false
+    private var isRevertingLaunchAtLogin = false
+    internal var loginServiceHandler: ((Bool) throws -> Void)?
 
     @Published public var hideDockIcon: Bool {
         didSet {
@@ -152,9 +154,8 @@ public final class AppPreferences: ObservableObject {
 
     @Published public var launchAtLogin: Bool {
         didSet {
-            guard !isInitializing else { return }
-            defaults.set(launchAtLogin, forKey: Keys.launchAtLogin)
-            applyLaunchAtLogin(launchAtLogin)
+            guard !isInitializing, !isRevertingLaunchAtLogin else { return }
+            applyLaunchAtLogin(launchAtLogin, previousValue: oldValue)
         }
     }
 
@@ -293,10 +294,7 @@ public final class AppPreferences: ObservableObject {
            let resolved = try? SecurityScopedBookmarkStore.resolveBookmarkData(bookmarkData) {
             initialDirPath = resolved.url.path
             defaults.set(initialDirPath, forKey: Keys.autoSaveDirectoryPath)
-            if resolved.isStale,
-               let refreshed = try? SecurityScopedBookmarkStore.createBookmarkData(for: resolved.url) {
-                defaults.set(refreshed, forKey: Keys.autoSaveDirectoryBookmark)
-            }
+            Self.refreshBookmarkIfStale(resolved, in: defaults)
         }
         self.autoSaveDirectoryPath = initialDirPath
         self.filenameTemplate = defaults.string(forKey: Keys.filenameTemplate) ?? "截图 {date} {time}"
@@ -328,20 +326,52 @@ public final class AppPreferences: ObservableObject {
         isUpdatingDirectoryFromBookmark = false
         if let data = try? SecurityScopedBookmarkStore.createBookmarkData(for: standardized) {
             defaults.set(data, forKey: Keys.autoSaveDirectoryBookmark)
+        } else {
+            defaults.removeObject(forKey: Keys.autoSaveDirectoryBookmark)
+        }
+    }
+
+    private static func refreshBookmarkIfStale(_ resolved: ResolvedBookmark, in defaults: UserDefaults) {
+        guard resolved.isStale else { return }
+        let accessed = resolved.url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                resolved.url.stopAccessingSecurityScopedResource()
+            }
+        }
+        if let refreshed = try? SecurityScopedBookmarkStore.createBookmarkData(for: resolved.url) {
+            defaults.set(refreshed, forKey: Keys.autoSaveDirectoryBookmark)
+        }
+    }
+
+    private static func isInsideTrash(_ url: URL) -> Bool {
+        var relationship: FileManager.URLRelationship = .other
+        do {
+            try FileManager.default.getRelationship(
+                &relationship,
+                of: .trashDirectory,
+                in: .userDomainMask,
+                toItemAt: url
+            )
+            return relationship == .same || relationship == .contains
+        } catch {
+            return false
         }
     }
 
     public var autoSaveDirectoryURL: URL? {
         if let data = defaults.data(forKey: Keys.autoSaveDirectoryBookmark),
-           let resolved = try? SecurityScopedBookmarkStore.resolveBookmarkData(data) {
-            if resolved.isStale,
-               let refreshed = try? SecurityScopedBookmarkStore.createBookmarkData(for: resolved.url) {
-                defaults.set(refreshed, forKey: Keys.autoSaveDirectoryBookmark)
-            }
+           let resolved = try? SecurityScopedBookmarkStore.resolveBookmarkData(data),
+           !Self.isInsideTrash(resolved.url) {
+            Self.refreshBookmarkIfStale(resolved, in: defaults)
             if resolved.url.path != autoSaveDirectoryPath {
-                isUpdatingDirectoryFromBookmark = true
-                autoSaveDirectoryPath = resolved.url.path
-                isUpdatingDirectoryFromBookmark = false
+                let nextPath = resolved.url.path
+                Task { @MainActor [weak self] in
+                    guard let self, self.autoSaveDirectoryPath != nextPath else { return }
+                    self.isUpdatingDirectoryFromBookmark = true
+                    self.autoSaveDirectoryPath = nextPath
+                    self.isUpdatingDirectoryFromBookmark = false
+                }
             }
             return resolved.url
         }
@@ -414,17 +444,27 @@ public final class AppPreferences: ObservableObject {
         }
     }
 
-    private func applyLaunchAtLogin(_ enabled: Bool) {
-        guard manageSystemServices else { return }
+    private func applyLaunchAtLogin(_ enabled: Bool, previousValue: Bool) {
+        guard loginServiceHandler != nil || manageSystemServices else {
+            defaults.set(enabled, forKey: Keys.launchAtLogin)
+            return
+        }
         launchAtLoginError = nil
         do {
-            if enabled {
+            if let handler = loginServiceHandler {
+                try handler(enabled)
+            } else if enabled {
                 try SMAppService.mainApp.register()
             } else {
                 try SMAppService.mainApp.unregister()
             }
+            defaults.set(enabled, forKey: Keys.launchAtLogin)
         } catch {
             launchAtLoginError = "设置开机自启失败：\(error.localizedDescription)"
+            isRevertingLaunchAtLogin = true
+            launchAtLogin = previousValue
+            defaults.set(previousValue, forKey: Keys.launchAtLogin)
+            isRevertingLaunchAtLogin = false
         }
     }
 }

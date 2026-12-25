@@ -80,7 +80,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
         var rowSamples: [Int] = [Int](repeating: 0, count: 64)
         var sparseRowDiffs: [Int] = [Int](repeating: 0, count: 128)
         var vecA: [Float] = [], vecB: [Float] = [], centeredA: [Float] = [], centeredB: [Float] = []
-        var alignedResiduals: [(curRow: Int, mad: Double)] = []
+        var alignedResiduals: [(curRow: Int, mad: Double, p75: Double)] = []
 
         func ensureFloatCapacity(_ count: Int) {
             if vecA.count < count { vecA = [Float](repeating: 0, count: count) }
@@ -737,6 +737,47 @@ public final class ScrollingStitcher: @unchecked Sendable {
                     }
                 }
 
+                if snapshot.staging.stripCount == 1, !snapshot.isProv {
+                    if !primaryRes.residualsReadyForDeltaY {
+                        computeAlignedRowMADs(
+                            prevSamples: activeAnchor.fullResSamples,
+                            curSamples: scratch.curFullResSamples,
+                            safeTop: candidateTop,
+                            safeBottom: candidateBottom,
+                            deltaY: primaryRes.deltaY,
+                            out: &scratch.alignedResiduals
+                        )
+                    }
+                    let (candTop, candBot) = detectCandidateTranslucentEdgeBands(
+                        alignedResiduals: scratch.alignedResiduals,
+                        safeTop: candidateTop,
+                        safeBottom: candidateBottom,
+                        height: height
+                    )
+                    if candTop > candidateTop || candBot < candidateBottom {
+                        let snapAnchor = activeAnchor
+                        stateLock.withLock {
+                            $0.provisionalSnapshot = ProvisionalRollbackSnapshot(
+                                viewportY: $0.viewportY, capturedMinY: $0.capturedMinY, capturedMaxY: $0.capturedMaxY,
+                                currentAnchor: snapAnchor, recentAnchors: $0.recentAnchors, safeTop: $0.safeTop, safeBottom: $0.safeBottom,
+                                persistentSafeTop: $0.persistentSafeTop, persistentSafeBottom: $0.persistentSafeBottom,
+                                pendingHeaderRGBA: $0.pendingHeaderRGBA, pendingHeaderHeight: $0.pendingHeaderHeight,
+                                pendingFooterRGBA: $0.pendingFooterRGBA, pendingFooterHeight: $0.pendingFooterHeight
+                            )
+                            $0.isProvisional = true
+                            $0.provisionalSafeTop = candTop
+                            $0.provisionalSafeBottom = candBot
+                        }
+                        return try applyMatchedDisplacement(
+                            deltaY: primaryRes.deltaY, confidence: effectiveConfidence, reuseAlignedResiduals: false,
+                            activeAnchor: activeAnchor, recentAnchors: snapshot.recent, capturedMinY: activeMinY, capturedMaxY: activeMaxY,
+                            curPtr: ptr, curBPR: bytesPerRow, curIsBGRA: isBGRA, geom: geom,
+                            candidateTop: candTop, candidateBottom: candBot, opaqueTop: candTop, opaqueBottom: candBot,
+                            snapshot: (candTop, candBot, 0, 0, 0, 0), staging: snapshot.staging, provisionalMode: true, hadBackpressureDrop: hadBackpressureDrop
+                        )
+                    }
+                }
+
                 return try applyMatchedDisplacement(
                     deltaY: primaryRes.deltaY, confidence: effectiveConfidence, reuseAlignedResiduals: primaryRes.residualsReadyForDeltaY,
                     activeAnchor: activeAnchor, recentAnchors: snapshot.recent, capturedMinY: activeMinY, capturedMaxY: activeMaxY,
@@ -888,8 +929,8 @@ public final class ScrollingStitcher: @unchecked Sendable {
         let width = geom.width, height = geom.height
         let (prevHeaderH, prevFooterH) = stateLock.withLock { ($0.pendingHeaderHeight, $0.pendingFooterHeight) }
         let newHeaderHeight = max(0, refinedTop), newFooterHeight = max(0, height - refinedBottom)
-        let plannedFooterTrim = (!provisionalMode && newFooterHeight > prevFooterH && (newFooterHeight - prevFooterH) < (staging.lastStripHeight ?? 0)) ? (newFooterHeight - prevFooterH) : 0
-        let plannedHeaderTrim = (!provisionalMode && newHeaderHeight > prevHeaderH && (newHeaderHeight - prevHeaderH) < (staging.firstStripHeight ?? 0)) ? (newHeaderHeight - prevHeaderH) : 0
+        let plannedFooterTrim = (newFooterHeight > prevFooterH && (newFooterHeight - prevFooterH) < (staging.lastStripHeight ?? 0)) ? (newFooterHeight - prevFooterH) : 0
+        let plannedHeaderTrim = (newHeaderHeight > prevHeaderH && (newHeaderHeight - prevHeaderH) < (staging.firstStripHeight ?? 0)) ? (newHeaderHeight - prevHeaderH) : 0
 
         let tailExtension = min(safeH, max(0, (resolvedViewportY + refinedBottom) - (capturedMaxY - plannedFooterTrim)))
         let headExtension = config.allowBidirectional ? min(safeH, max(0, (capturedMinY + plannedHeaderTrim) - (resolvedViewportY + refinedTop))) : 0
@@ -916,18 +957,27 @@ public final class ScrollingStitcher: @unchecked Sendable {
             let finalStripData = try extractRGBASlice(from: curPtr, isBGRA: curIsBGRA, width: width, startRow: sliceStart, rowCount: clampedRows, bytesPerRow: curBPR)
 
             if provisionalMode {
-                try staging.stageProvisionalStrip(isHead: isHead, rgbaPixels: finalStripData, height: clampedRows, overlapRows: overlapSlice, featherRows: featherRows)
+                try staging.stageProvisionalStrip(
+                    isHead: isHead,
+                    rgbaPixels: finalStripData,
+                    height: clampedRows,
+                    overlapRows: overlapSlice,
+                    featherRows: featherRows,
+                    pendingTrimCount: plannedTrim
+                )
                 return stateLock.withLock { state in
                     if isHead {
-                        state.capturedMinY -= clampedRows
+                        state.capturedMinY += plannedTrim - clampedRows
                         if edgeBandH > 0 {
                             state.pendingHeaderRGBA = edgeBandData
                             state.pendingHeaderHeight = edgeBandH
                         }
                     } else {
-                        state.capturedMaxY += clampedRows
-                        state.pendingFooterRGBA = edgeBandData
-                        state.pendingFooterHeight = edgeBandH
+                        state.capturedMaxY += clampedRows - plannedTrim
+                        if edgeBandH > 0 {
+                            state.pendingFooterRGBA = edgeBandData
+                            state.pendingFooterHeight = edgeBandH
+                        }
                     }
                     finalizeStateUpdate(&state, viewportY: resolvedViewportY, newAnchor: newAnchor, refinedTop: refinedTop, refinedBottom: refinedBottom, topStreak: nextTopStreak, bottomStreak: nextBottomStreak, opaqueTopStreak: nextOpaqueTopStreak, opaqueBottomStreak: nextOpaqueBottomStreak, relaxTop: finalRelaxTop, relaxBottom: finalRelaxBottom, frameHeight: height, rawDeltaY: rawDeltaY, confidence: confidence, commitBand: false)
                     let totalH = state.pendingHeaderHeight + staging.totalHeight + state.pendingFooterHeight
@@ -1050,7 +1100,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
         }
     }
 
-    nonisolated func inferProvisionalSafeBand(alignedResiduals: [(curRow: Int, mad: Double)], height: Int, fallbackTop: Int, fallbackBottom: Int) -> (top: Int, bottom: Int) {
+    nonisolated func inferProvisionalSafeBand(alignedResiduals: [(curRow: Int, mad: Double, p75: Double)], height: Int, fallbackTop: Int, fallbackBottom: Int) -> (top: Int, bottom: Int) {
         guard !alignedResiduals.isEmpty else { return (fallbackTop, fallbackBottom) }
         let maxMargin = Int(Double(height) * 0.35)
         var topBand = 0

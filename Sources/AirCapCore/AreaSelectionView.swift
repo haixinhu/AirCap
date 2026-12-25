@@ -859,6 +859,7 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         }
         textSession.close()
         interactionEngine.reset(clearFreehandMemory: true)
+        editor?.resetInteractiveDrag()
         editor?.onCommitInlineText = nil
         editor?.onCancelInlineText = nil
         editor?.onUndoInlineText = nil

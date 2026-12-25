@@ -146,6 +146,7 @@ public final class DelayedCaptureCoordinator {
     private var isSessionActive = false
     private var isCountdownActive = false
     private var cancelled = false
+    private var sessionToken: UInt64 = 0
 
     private nonisolated static let escapeHotKeySignature = OSType(0x41434443)
     private nonisolated static let escapeHotKeyID: UInt32 = 1
@@ -204,6 +205,8 @@ public final class DelayedCaptureCoordinator {
         guard !isSessionActive else { throw CaptureError.sessionAlreadyActive }
         guard seconds > 0 else { throw CaptureError.invalidDelay }
         isSessionActive = true
+        sessionToken &+= 1
+        let activeToken = sessionToken
         defer { isSessionActive = false }
         cleanupPanelsAndMonitor()
         cancelled = false
@@ -224,30 +227,46 @@ public final class DelayedCaptureCoordinator {
         let targetDisplayID = displayID
             ?? ((screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0)
 
-        do {
-            for rem in stride(from: seconds, through: 1, by: -1) {
-                if cancelled { throw CaptureError.cancelled }
-                panel.updateRemaining(rem)
-                let stepSleep = Task { try await Task.sleep(for: .seconds(1)) }
-                sleepTask = stepSleep
-                do {
-                    try await stepSleep.value
-                } catch {
+        return try await withTaskCancellationHandler {
+            do {
+                for rem in stride(from: seconds, through: 1, by: -1) {
+                    if cancelled || Task.isCancelled { throw CaptureError.cancelled }
+                    panel.updateRemaining(rem)
+                    let stepSleep = Task { try await Task.sleep(for: .seconds(1)) }
+                    sleepTask = stepSleep
+                    do {
+                        try await stepSleep.value
+                    } catch {
+                        sleepTask = nil
+                        if cancelled || Task.isCancelled || error is CancellationError {
+                            throw CaptureError.cancelled
+                        }
+                        throw error
+                    }
                     sleepTask = nil
-                    if cancelled { throw CaptureError.cancelled }
-                    throw error
                 }
-                sleepTask = nil
+                if cancelled || Task.isCancelled { throw CaptureError.cancelled }
+                cleanupPanelsAndMonitor()
+                try await Task.sleep(for: .milliseconds(200))
+                if cancelled || Task.isCancelled { throw CaptureError.cancelled }
+                return try await CaptureService.captureDisplayRegion(id: targetDisplayID, localRect: localRect)
+            } catch is CancellationError {
+                cleanupPanelsAndMonitor()
+                throw CaptureError.cancelled
+            } catch {
+                cleanupPanelsAndMonitor()
+                throw error
             }
-            if cancelled { throw CaptureError.cancelled }
-            cleanupPanelsAndMonitor()
-            try await Task.sleep(for: .milliseconds(200))
-            if cancelled { throw CaptureError.cancelled }
-            return try await CaptureService.captureDisplayRegion(id: targetDisplayID, localRect: localRect)
-        } catch {
-            cleanupPanelsAndMonitor()
-            throw error
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelIfMatching(token: activeToken)
+            }
         }
+    }
+
+    private func cancelIfMatching(token: UInt64) {
+        guard sessionToken == token, isSessionActive else { return }
+        cancel()
     }
 
     @discardableResult

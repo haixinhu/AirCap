@@ -827,7 +827,7 @@ extension ScrollingStitcher {
         return (fullColMeanMAD, inlierCount, inlierFraction, inlierZNCC, inlierFullColMAD, outlierBandCount, textInlierFraction)
     }
 
-    nonisolated func computeAlignedRowMADs(prevSamples: [UInt8], curSamples: [UInt8], safeTop: Int, safeBottom: Int, deltaY: Int, out: inout [(curRow: Int, mad: Double)]) {
+    nonisolated func computeAlignedRowMADs(prevSamples: [UInt8], curSamples: [UInt8], safeTop: Int, safeBottom: Int, deltaY: Int, out: inout [(curRow: Int, mad: Double, p75: Double)]) {
         out.removeAll(keepingCapacity: true)
         let overlap = (safeBottom - safeTop) - abs(deltaY)
         guard overlap > 0 else { return }
@@ -846,13 +846,17 @@ extension ScrollingStitcher {
                         c += 2
                     }
                     scratch.rowSamples[0..<count].sort()
-                    out.append((cRowStart + rowOffset, Double(scratch.rowSamples[count / 2])))
+                    out.append((
+                        cRowStart + rowOffset,
+                        Double(scratch.rowSamples[count / 2]),
+                        Double(scratch.rowSamples[(count * 3) / 4])
+                    ))
                 }
             }
         }
     }
 
-    nonisolated func percentileMADs(_ residuals: [(curRow: Int, mad: Double)]) -> (p25: Double, p60: Double, p85: Double) {
+    nonisolated func percentileMADs(_ residuals: [(curRow: Int, mad: Double, p75: Double)]) -> (p25: Double, p60: Double, p85: Double) {
         guard !residuals.isEmpty else { return (999, 999, 999) }
         let sorted = residuals.map(\.mad).sorted()
         return (sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.25))],
@@ -860,19 +864,17 @@ extension ScrollingStitcher {
                 sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.85))])
     }
 
-    nonisolated func updateTranslucentPersistenceGate(
-        alignedResiduals: [(curRow: Int, mad: Double)], safeTop: Int, safeBottom: Int, height: Int,
-        prevPersistentTop: Int, prevPersistentBottom: Int, topStreak: Int, bottomStreak: Int
-    ) -> (top: Int, bottom: Int, nextTopStreak: Int, nextBottomStreak: Int) {
-        guard !alignedResiduals.isEmpty else { return (max(safeTop, prevPersistentTop), min(safeBottom, prevPersistentBottom), 0, 0) }
-        let maxGlassMargin = Int(Double(height) * 0.25)
+    nonisolated func scanTranslucentEdgeElevations(
+        alignedResiduals: [(curRow: Int, mad: Double, p75: Double)],
+        maxGlassMargin: Int
+    ) -> (topElevated: Int, bottomElevated: Int) {
+        let scanLimit = min(maxGlassMargin, alignedResiduals.count)
         var topElevated = 0, topGap = 0
         for (idx, entry) in alignedResiduals.prefix(maxGlassMargin).enumerated() {
             if entry.mad > 3.0 {
                 topElevated = idx + 1
                 topGap = 0
-            }
-            else {
+            } else {
                 topGap += 1
                 if topElevated == 0 && topGap >= 20 { break }
                 if topElevated > 0 && topGap > 24 { break }
@@ -883,13 +885,78 @@ extension ScrollingStitcher {
             if entry.mad > 3.0 {
                 bottomElevated = idx + 1
                 bottomGap = 0
-            }
-            else {
+            } else {
                 bottomGap += 1
                 if bottomElevated == 0 && bottomGap >= 20 { break }
                 if bottomElevated > 0 && bottomGap > 24 { break }
             }
         }
+        // Refine confirmed translucent edge boundaries using p75 (O(1) from already-sorted rowSamples)
+        // so narrow (<50% width) bars/text right at the glass edge don't leak past the median check.
+        if topElevated >= 12 {
+            var idx = topElevated
+            var gap = 0
+            while idx < scanLimit {
+                if alignedResiduals[idx].p75 > 3.0 {
+                    topElevated = idx + 1
+                    gap = 0
+                } else {
+                    gap += 1
+                    if gap > 16 { break }
+                }
+                idx += 1
+            }
+        }
+        if bottomElevated >= 12 {
+            var idx = bottomElevated
+            var gap = 0
+            while idx < scanLimit {
+                if alignedResiduals[alignedResiduals.count - 1 - idx].p75 > 3.0 {
+                    bottomElevated = idx + 1
+                    gap = 0
+                } else {
+                    gap += 1
+                    if gap > 16 { break }
+                }
+                idx += 1
+            }
+        }
+        return (topElevated, bottomElevated)
+    }
+
+    nonisolated func detectCandidateTranslucentEdgeBands(
+        alignedResiduals: [(curRow: Int, mad: Double, p75: Double)],
+        safeTop: Int,
+        safeBottom: Int,
+        height: Int
+    ) -> (top: Int, bottom: Int) {
+        guard !alignedResiduals.isEmpty else { return (safeTop, safeBottom) }
+        let maxGlassMargin = Int(Double(height) * 0.25)
+        let (topElevated, bottomElevated) = scanTranslucentEdgeElevations(
+            alignedResiduals: alignedResiduals,
+            maxGlassMargin: maxGlassMargin
+        )
+        var outTop = safeTop
+        var outBottom = safeBottom
+        if topElevated >= 12 { outTop = min(maxGlassMargin, max(outTop, safeTop + topElevated)) }
+        if bottomElevated >= 12 { outBottom = max(height - maxGlassMargin, min(outBottom, safeBottom - bottomElevated)) }
+        let minSafeH = max(48, Int(Double(height) * 0.50))
+        if outBottom - outTop < minSafeH {
+            return (safeTop, safeBottom)
+        }
+        return (outTop, outBottom)
+    }
+
+    nonisolated func updateTranslucentPersistenceGate(
+        alignedResiduals: [(curRow: Int, mad: Double, p75: Double)], safeTop: Int, safeBottom: Int, height: Int,
+        prevPersistentTop: Int, prevPersistentBottom: Int, topStreak: Int, bottomStreak: Int
+    ) -> (top: Int, bottom: Int, nextTopStreak: Int, nextBottomStreak: Int) {
+        guard !alignedResiduals.isEmpty else { return (max(safeTop, prevPersistentTop), min(safeBottom, prevPersistentBottom), 0, 0) }
+        let maxGlassMargin = Int(Double(height) * 0.25)
+        let (topElevated, bottomElevated) = scanTranslucentEdgeElevations(
+            alignedResiduals: alignedResiduals,
+            maxGlassMargin: maxGlassMargin
+        )
         let nextTopStreak = topElevated >= 12 ? topStreak + 1 : 0
         let nextBottomStreak = bottomElevated >= 12 ? bottomStreak + 1 : 0
         var outTop = max(safeTop, prevPersistentTop), outBottom = min(safeBottom, prevPersistentBottom)

@@ -272,3 +272,78 @@ func straightArrowCrossingPreservesWestAndNorthAnchorsWithoutFlipping() {
     #expect(northWestCrossed.start.x < northWestCrossed.end.x)
     #expect(northWestCrossed.start.y > northWestCrossed.end.y)
 }
+
+@Test("Degenerate snapped line resize, text width reflow, and true 2-pass dual shadow ambient proof")
+func degenerateSnappedLineResizeAndTextWidthReflowAndDualShadowAmbientProof() throws {
+    let hLine = Annotation(
+        kind: .freehand,
+        start: CGPoint(x: 100, y: 200),
+        end: CGPoint(x: 300, y: 200),
+        points: [CGPoint(x: 100, y: 200), CGPoint(x: 300, y: 200)],
+        freehandStyle: .crispPolyline
+    )
+    let eastResized = AnnotationResizeGeometry.resize(hLine, handle: .east, to: CGPoint(x: 400, y: 200))
+    let southResized = AnnotationResizeGeometry.resize(hLine, handle: .south, to: CGPoint(x: 200, y: 250))
+    let ptMaxY = southResized.points.map(\.y).max() ?? -1
+    let diverge = abs(southResized.bounds.maxY - ptMaxY)
+    #expect(eastResized.bounds.height == 0)
+    #expect(eastResized.bounds.width == 300)
+    #expect(diverge == 0)
+    #expect(southResized.start.y == 250 && southResized.end.y == 250)
+
+    let vLine = Annotation(
+        kind: .freehand,
+        start: CGPoint(x: 150, y: 80),
+        end: CGPoint(x: 150, y: 280),
+        points: [CGPoint(x: 150, y: 80), CGPoint(x: 150, y: 280)],
+        freehandStyle: .crispPolyline
+    )
+    let vSouth = AnnotationResizeGeometry.resize(vLine, handle: .south, to: CGPoint(x: 150, y: 360))
+    let vEast = AnnotationResizeGeometry.resize(vLine, handle: .east, to: CGPoint(x: 210, y: 180))
+    #expect(vSouth.bounds.width == 0 && vSouth.bounds.height == 280)
+    #expect(abs(vEast.bounds.maxX - (vEast.points.map(\.x).max() ?? -1)) == 0)
+
+    let longText = Annotation(
+        kind: .text,
+        start: CGPoint(x: 50, y: 50),
+        end: CGPoint(x: 370, y: 84),
+        text: "这是一段需要自动换行的长文本测试内容用于验证宽度拖拽重排",
+        textSize: 20
+    )
+    let narrowText = AnnotationResizeGeometry.resize(longText, handle: .east, to: CGPoint(x: 160, y: 67))
+    #expect(abs(narrowText.bounds.width - 110.0) < 0.01)
+    #expect(narrowText.bounds.height > 60.0)
+    #expect(narrowText.textSize == 20.0)
+
+    let narrowWest = AnnotationResizeGeometry.resize(longText, handle: .west, to: CGPoint(x: 260, y: 67))
+    #expect(abs(narrowWest.bounds.maxX - 370.0) < 0.01)
+    #expect(narrowWest.bounds.height > 60.0)
+    #expect(narrowWest.textSize == 20.0)
+
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let ctx = try #require(CGContext(
+        data: nil, width: 300, height: 180, bitsPerComponent: 8, bytesPerRow: 300 * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 300, height: 180))
+    let pill = Annotation(
+        kind: .text,
+        start: CGPoint(x: 80, y: 60),
+        end: CGPoint(x: 220, y: 94),
+        color: RGBAColor(red: 0.9, green: 0.2, blue: 0.2, alpha: 1),
+        text: "SHADOW",
+        textSize: 20,
+        textBackground: RGBAColor(red: 0.9, green: 0.2, blue: 0.2, alpha: 1)
+    )
+    AnnotationRenderer.drawTextAnnotation(pill, canvasRect: CGRect(x: 0, y: 0, width: 300, height: 180), cg: ctx, zoom: 1.0)
+    let img = try #require(ctx.makeImage())
+    let ptr = try #require(CFDataGetBytePtr(try #require(img.dataProvider?.data)))
+    let sampleY = Int((pill.visualBounds.maxY + 7.0).rounded())
+    let off = sampleY * img.bytesPerRow + 150 * 4
+    let drop = 255 - Int(ptr[off])
+    #expect(drop > 0)
+
+    print(String(format: "[root-cause-after] hline_east_height=%.2f hline_south_bounds_vs_pts_diverge=%.2f text_east_width=%.1f height=%.1f textSize=%.1f dual_shadow_7pt_luma_drop=%d",
+                 eastResized.bounds.height, diverge, narrowText.bounds.width, narrowText.bounds.height, narrowText.textSize, drop))
+}

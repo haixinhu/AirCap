@@ -186,6 +186,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         let height: Int
         let overlapRows: Data?
         let featherRows: Int
+        let pendingTrimCount: Int
     }
 
     struct RowSpan {
@@ -366,13 +367,13 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     }
 
     public var isPurged: Bool { lock.withLock { $0.isPurged } }
-    public var totalHeight: Int { lock.withLock { $0.totalHeight + $0.provisionalQueue.reduce(0) { $0 + $1.height } } }
+    public var totalHeight: Int { lock.withLock { $0.totalHeight + $0.provisionalQueue.reduce(0) { $0 + $1.height - $1.pendingTrimCount } } }
     public var committedHeight: Int { lock.withLock { $0.totalHeight } }
     public var stripCount: Int { lock.withLock { $0.headStrips.count + $0.tailStrips.count } }
     public var firstStripHeight: Int? { lock.withLock { $0.headStrips.last?.height ?? $0.tailStrips.first?.height } }
     public var lastStripHeight: Int? { lock.withLock { $0.tailStrips.last?.height ?? $0.headStrips.first?.height } }
     public var hasProvisionalStrips: Bool { lock.withLock { !$0.provisionalQueue.isEmpty } }
-    public var provisionalHeight: Int { lock.withLock { $0.provisionalQueue.reduce(0) { $0 + $1.height } } }
+    public var provisionalHeight: Int { lock.withLock { $0.provisionalQueue.reduce(0) { $0 + $1.height - $1.pendingTrimCount } } }
     public var hasSpilledToDisk: Bool { spilledStripCount > 0 }
     public var spilledStripCount: Int {
         lock.withLock { state in
@@ -514,7 +515,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
         }
     }
 
-    public func stageProvisionalStrip(isHead: Bool, rgbaPixels: Data, height: Int, overlapRows: Data? = nil, featherRows: Int = 0) throws {
+    public func stageProvisionalStrip(isHead: Bool, rgbaPixels: Data, height: Int, overlapRows: Data? = nil, featherRows: Int = 0, pendingTrimCount: Int = 0) throws {
         guard height > 0, rgbaPixels.count == height * bytesPerRow else {
             throw StripStagingError.invalidDimensions
         }
@@ -525,7 +526,8 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
                 rgbaPixels: rgbaPixels,
                 height: height,
                 overlapRows: overlapRows,
-                featherRows: featherRows
+                featherRows: featherRows,
+                pendingTrimCount: max(0, pendingTrimCount)
             ))
         }
     }
@@ -538,6 +540,9 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
             return items
         }
         for item in queued {
+            if item.pendingTrimCount > 0 {
+                _ = try trimEdgeRows(item.pendingTrimCount, fromTop: item.isHead)
+            }
             if let overlap = item.overlapRows, item.featherRows > 0 {
                 _ = try? blendEdgeRows(with: overlap, rowCount: item.featherRows, atHead: item.isHead)
             }

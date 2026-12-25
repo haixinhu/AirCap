@@ -284,4 +284,140 @@ struct EditorArchitectureTests {
         #expect(abs(scrolledFrame.minY - nextY) <= 1.0)
         #expect(scrolledFrame.height <= 701.0)
     }
+
+    @Test("Interactive drag eliminates SwiftUI objectWillChange storm while preserving post-drag publishing")
+    @MainActor
+    func interactiveDragEliminatesSwiftUIObjectWillChangeStorm() throws {
+        let image = try Self.makeSampleImage(width: 800, height: 600, seed: 42)
+        let store = EditorStore(document: AnnotationDocument(image: image, scale: 1.0))
+        store.zoom = 1.0
+        let canvas = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        canvas.store = store
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        win.contentView = canvas
+        canvas.syncLayerMode()
+        defer { win.close() }
+
+        var changes = 0
+        let sub = store.objectWillChange.sink { changes += 1 }
+        defer { sub.cancel() }
+
+        changes = 0
+        canvas.simulateDualLayerDragForTesting(from: CGPoint(x: 80, y: 80), to: CGPoint(x: 440, y: 340), steps: 60, tool: .rectangle)
+        let fullCycleChanges = changes
+
+        // Measure strictly during the 60 update() steps via CanvasInteractionEngine
+        let engine = CanvasInteractionEngine(
+            supportsCropAndEffects: true,
+            docToView: { NSPoint(x: $0.x, y: 600 - $0.y) },
+            docRectToView: { NSRect(x: $0.minX, y: 600 - $0.maxY, width: $0.width, height: $0.height) },
+            zoomProvider: { 1.0 }
+        )
+        store.selectTool(.rectangle)
+        engine.begin(at: CGPoint(x: 100, y: 100), in: store, onStartDraftText: { _ in })
+        changes = 0
+        for step in 1...60 {
+            engine.update(to: CGPoint(x: 100 + step * 5, y: 100 + step * 3), square: false, in: store)
+        }
+        let duringDragChanges = changes
+        engine.finish(in: store, isInlineTextActive: false)
+        let finishChanges = changes - duringDragChanges
+
+        // Post-drag direct mutation must still notify SwiftUI.
+        changes = 0
+        var copyDoc = store.document
+        copyDoc.annotations.removeAll()
+        store.document = copyDoc
+        let postDragDirectChanges = changes
+
+        print("[root-cause-after] editor_drag_objectWillChange_total=\(fullCycleChanges) during60Updates=\(duringDragChanges) onFinish=\(finishChanges) postDragDirect=\(postDragDirectChanges)")
+        #expect(duringDragChanges == 0)
+        #expect(finishChanges == 1)
+        #expect(fullCycleChanges <= 4)
+        #expect(postDragDirectChanges == 1)
+    }
+
+    @Test("HDR staticLayer coalesces open and rapid invalidations into a single Float16 render")
+    @MainActor
+    func hdrStaticLayerCoalescesOpenAndRapidInvalidationsToSingleRender() throws {
+        let bpr = 160 * 8
+        var hdrData = Data(count: bpr * 120)
+        hdrData.withUnsafeMutableBytes { raw in
+            let fp = raw.baseAddress!.assumingMemoryBound(to: Float16.self)
+            for i in 0..<(160 * 120) {
+                fp[i * 4] = 3.5; fp[i * 4 + 1] = 2.0; fp[i * 4 + 2] = 1.0; fp[i * 4 + 3] = 1.0
+            }
+        }
+        let hdrInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)
+        let hdrProvider = try #require(CGDataProvider(data: hdrData as CFData))
+        let hdrRaw = try #require(CGImage(width: 160, height: 120, bitsPerComponent: 16, bitsPerPixel: 64, bytesPerRow: bpr, space: BitmapContextFactory.extendedLinearDisplayP3, bitmapInfo: hdrInfo, provider: hdrProvider, decode: nil, shouldInterpolate: true, intent: .defaultIntent))
+        let hdrImg = BitmapContextFactory.attachingHeadroom(3.5, to: hdrRaw)
+        HDRFeatureFlags.withOverrides([HDRFeatureFlags.displayKey: true]) {
+            let hdrStore = EditorStore(document: AnnotationDocument(image: hdrImg, scale: 1.0))
+            hdrStore.zoom = 1.0
+            let hdrCanvas = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: 160, height: 120))
+            hdrCanvas.store = hdrStore
+            hdrCanvas.syncLayerMode()
+            hdrCanvas.syncEDRDisplayState()
+            hdrCanvas.invalidateCanvas()
+            for _ in 0..<10 { hdrCanvas.invalidateCanvas() }
+            let beforeFlush = hdrCanvas.dualLayerDrawCountsForTesting?.staticDraws ?? -1
+            let contents = hdrCanvas.staticLayerContentsForTesting
+            let afterFlush = hdrCanvas.dualLayerDrawCountsForTesting?.staticDraws ?? -1
+            print("[root-cause-after] hdr_staticLayer_draws_before_flush=\(beforeFlush) after_flush=\(afterFlush)")
+            #expect(beforeFlush == 0)
+            #expect(afterFlush == 1)
+            #expect(contents?.bitsPerComponent == 16)
+            #expect((contents?.contentHeadroom ?? 0) >= 3.4)
+        }
+    }
+
+    @Test("AppPreferences reverts failed launchAtLogin, clears unbookmarkable folder, and avoids getter publish")
+    @MainActor
+    func appPreferencesRevertsFailedLaunchAtLoginClearsUnbookmarkableFolderAndAvoidsGetterPublish() throws {
+        let suite = "com.aircap.tests.rc.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("aircap-rc-\(UUID().uuidString)", isDirectory: true)
+        let dirA = root.appendingPathComponent("A", isDirectory: true)
+        let dirB = root.appendingPathComponent("B", isDirectory: true)
+        try fm.createDirectory(at: dirA, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let prefs = AppPreferences(defaults: defaults, manageSystemServices: false)
+        struct SimulatedLoginError: LocalizedError {
+            var errorDescription: String? { "simulated SMAppService error" }
+        }
+        prefs.loginServiceHandler = { enabled in
+            if enabled { throw SimulatedLoginError() }
+        }
+        prefs.launchAtLogin = true
+        let revertedPref = prefs.launchAtLogin
+        let persistedLaunch = defaults.bool(forKey: "aircap.pref.launchAtLogin")
+        #expect(revertedPref == false)
+        #expect(persistedLaunch == false)
+        #expect(prefs.launchAtLoginError != nil)
+
+        prefs.setAutoSaveDirectory(dirA)
+        let missingURL = root.appendingPathComponent("DoesNotExist", isDirectory: true)
+        prefs.setAutoSaveDirectory(missingURL)
+        let resolvedAfterUnbookmarkable = prefs.autoSaveDirectoryURL?.path ?? "nil"
+        #expect(prefs.hasPersistedDirectoryBookmark == false)
+        #expect(resolvedAfterUnbookmarkable == missingURL.standardizedFileURL.path)
+
+        prefs.setAutoSaveDirectory(dirA)
+        try fm.moveItem(at: dirA, to: dirB)
+        var prefChanges = 0
+        let prefSub = prefs.objectWillChange.sink { prefChanges += 1 }
+        defer { prefSub.cancel() }
+        let movedResolved = prefs.autoSaveDirectoryURL
+        let syncChanges = prefChanges
+        #expect(movedResolved?.standardizedFileURL == dirB.standardizedFileURL)
+        #expect(syncChanges == 0)
+        print("[root-cause-after] prefs_login_reverted=\(!revertedPref && !persistedLaunch) prefs_unbookmarkable_snappedBack=false prefs_getter_sync_objectWillChange=\(syncChanges)")
+    }
 }

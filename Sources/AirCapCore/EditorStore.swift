@@ -74,7 +74,16 @@ public final class EditorOverlayUIState {
 public final class EditorStore: ObservableObject {
     public enum ActiveMode { case backdrop, liveText, translation }
 
-    @Published public var document: AnnotationDocument
+    private var interactiveDragDepth = 0
+    var isInteractiveDragActive: Bool { interactiveDragDepth > 0 }
+
+    public var document: AnnotationDocument {
+        willSet {
+            if interactiveDragDepth == 0 {
+                objectWillChange.send()
+            }
+        }
+    }
     public private(set) var sdrReferenceImage: CGImage?
     public private(set) var hdrMetadata: HDRSurfaceMetadata
     public let isHDRDisplayEnabled: Bool
@@ -274,16 +283,18 @@ public final class EditorStore: ObservableObject {
             isSyncingOverlayMode = false
             syncOverlayUIState()
         }
-        overlayMode = mode
-        isBackdropPanelActive = (mode == .backdrop)
+        if overlayMode != mode { overlayMode = mode }
+        let nextBackdrop = (mode == .backdrop)
+        if isBackdropPanelActive != nextBackdrop { isBackdropPanelActive = nextBackdrop }
         if mode != .liveText {
-            isLiveTextActive = false
-            liveTextSelectedText = ""
-            isLiveTextAnalyzing = false
+            if isLiveTextActive { isLiveTextActive = false }
+            if !liveTextSelectedText.isEmpty { liveTextSelectedText = "" }
+            if isLiveTextAnalyzing { isLiveTextAnalyzing = false }
         } else {
-            isLiveTextActive = true
+            if !isLiveTextActive { isLiveTextActive = true }
         }
-        isTranslationActive = (mode == .translation)
+        let nextTranslation = (mode == .translation)
+        if isTranslationActive != nextTranslation { isTranslationActive = nextTranslation }
     }
 
     func handleOverlayFlagChanged(for target: EditorOverlayMode, value: Bool) {
@@ -354,7 +365,16 @@ public final class EditorStore: ObservableObject {
     public func multiplyZoom(by factor: Double) { setZoom(zoom * factor) }
     func reapplyAutoFitIfNeeded() { if isAutoFitZoom, lastViewportSize.width > 40, lastViewportSize.height > 40 { updateAutoFit(for: lastViewportSize) } }
 
-    func beginGesture() { gestureStart = document }
+    func beginInteractiveDrag() { interactiveDragDepth += 1 }
+    func endInteractiveDrag() {
+        if interactiveDragDepth > 0 { interactiveDragDepth -= 1 }
+    }
+    func resetInteractiveDrag() { interactiveDragDepth = 0 }
+
+    func beginGesture() {
+        gestureStart = document
+        interactiveDragDepth += 1
+    }
     func endGesture(changed: Bool, intermediateUndoSnapshot: AnnotationDocument? = nil) {
         if changed, let gestureStart {
             history.push(gestureStart)
@@ -364,6 +384,7 @@ public final class EditorStore: ObservableObject {
         }
         lastNudge = nil
         gestureStart = nil
+        interactiveDragDepth = 0
         bumpRevision()
     }
     public func straightenArrow(id: UUID) {
@@ -402,7 +423,7 @@ public final class EditorStore: ObservableObject {
 
     func clearSelectionAndRestorePresets(forceRestore: Bool = false) {
         let hadSelection = selectedID != nil
-        selectedID = nil
+        if hadSelection { selectedID = nil }
         styleEditStart = nil
         lastNudge = nil
         if hadSelection || forceRestore {
@@ -413,11 +434,13 @@ public final class EditorStore: ObservableObject {
     }
 
     func deselectAfterCancelledDraft() {
+        resetInteractiveDrag()
         clearSelectionAndRestorePresets(forceRestore: true)
         bumpRevision()
     }
 
     public func selectTool(_ newTool: EditorTool) {
+        resetInteractiveDrag()
         if isEditingInlineText && newTool != .text { commitPendingInlineTextIfNeeded() }
         let oldTool = tool
         if selectedID == nil {
@@ -434,7 +457,7 @@ public final class EditorStore: ObservableObject {
             }
         }
         deactivateModes()
-        tool = newTool
+        if tool != newTool { tool = newTool }
         if !(newTool == .text && isEditingInlineText) {
             let needsHighlighterSync = selectedID == nil && ((oldTool == .highlighter) != (newTool == .highlighter))
             clearSelectionAndRestorePresets(forceRestore: needsHighlighterSync)
@@ -442,7 +465,7 @@ public final class EditorStore: ObservableObject {
         if newTool == .highlighter {
             preloadTextLayoutIfNeeded()
         }
-        if newTool != .crop { pendingCrop = nil }
+        if newTool != .crop, pendingCrop != nil { pendingCrop = nil }
         bumpRevision()
     }
 
@@ -577,6 +600,7 @@ public final class EditorStore: ObservableObject {
         sdrReferenceImage: CGImage? = nil,
         hdrMetadata: HDRSurfaceMetadata = .sdr
     ) {
+        resetInteractiveDrag()
         history.clear()
         backdropEditStart = nil
         inlineEditSession = nil
@@ -670,6 +694,7 @@ public final class EditorStore: ObservableObject {
 
 
     public func undo() {
+        resetInteractiveDrag()
         lastNudge = nil
         if isEditingInlineText {
             if onUndoInlineText?() == true {
@@ -686,6 +711,7 @@ public final class EditorStore: ObservableObject {
     }
 
     func redo() {
+        resetInteractiveDrag()
         lastNudge = nil
         if isEditingInlineText { commitPendingInlineTextIfNeeded() }
         if let next = history.redo(current: document) {
@@ -745,6 +771,7 @@ public final class EditorStore: ObservableObject {
     }
     func rgbaColor() -> RGBAColor { let c = srgbComponents(of: color, fallback: .red); return RGBAColor(red: c.red, green: c.green, blue: c.blue, alpha: c.alpha) }
     func commit(_ mutation: () throws -> Void) {
+        resetInteractiveDrag()
         lastNudge = nil
         let prev = document
         do {

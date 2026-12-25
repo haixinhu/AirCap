@@ -943,3 +943,74 @@ func backpressureDropWithZeroOverlapPausesInsteadOfAppendingAcrossGap() throws {
     #expect(paused.isPaused)
     #expect(paused.totalHeight == 620)
 }
+
+@Test("ProvisionalSafeBand trims initial sticky footer without ghost bar and supports clean rollback")
+func provisionalSafeBandTrimsInitialStickyFooterWithoutGhostBarAndSupportsCleanRollback() throws {
+    let width = 480
+    let viewportH = 1000
+    let footerH = 80
+    let master = try makeRichPageMaster(width: width, height: 1800)
+
+    func overlayTranslucentFooter(_ base: CGImage, height footerH: Int) throws -> CGImage {
+        let w = base.width, h = base.height
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = try #require(CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.draw(base, in: CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.setFillColor(CGColor(srgbRed: 0.95, green: 0.96, blue: 0.98, alpha: 0.72))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: footerH))
+        return try #require(ctx.makeImage())
+    }
+
+    let f0 = try overlayTranslucentFooter(try cropTopDown(master, y: 0, height: viewportH), height: footerH)
+    let f1 = try overlayTranslucentFooter(try cropTopDown(master, y: 200, height: viewportH), height: footerH)
+    let f2 = try overlayTranslucentFooter(try cropTopDown(master, y: 400, height: viewportH), height: footerH)
+
+    // 1. Promotion path: f1 enters provisionalMode and trims Frame 0's 80px sticky footer on promotion.
+    let stitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 1, minCommitStridePixels: 0))
+    defer { stitcher.cancel() }
+    let p0 = try stitcher.append(image: f0)
+    let p1 = try stitcher.append(image: f1)
+    let p2 = try stitcher.append(image: f2)
+    let result = try stitcher.finalize()
+    let masterData = try #require(master.dataProvider?.data)
+    let mPtr = try #require(CFDataGetBytePtr(masterData))
+    let resData = try #require(result.dataProvider?.data)
+    let rPtr = try #require(CFDataGetBytePtr(resData))
+    var diffSum = 0.0
+    var diffCount = 0
+    for y in 920..<1000 {
+        for x in stride(from: 20, to: width - 20, by: 4) {
+            let mOff = y * master.bytesPerRow + x * 4
+            let rOff = y * result.bytesPerRow + x * 4
+            diffSum += abs(Double(rPtr[rOff]) - Double(mPtr[mOff]))
+                + abs(Double(rPtr[rOff + 1]) - Double(mPtr[mOff + 1]))
+                + abs(Double(rPtr[rOff + 2]) - Double(mPtr[mOff + 2]))
+            diffCount += 3
+        }
+    }
+    let mad = diffSum / Double(max(1, diffCount))
+    #expect(p1.isProvisional)
+    #expect(stitcher.telemetry.provisionalPromotions == 1)
+    #expect(result.height == 1400)
+    #expect(mad < 1.0)
+
+    // 2. Rollback path: invalid Frame 2 restores exact Frame 0 height 1000 with untouched sticky footer.
+    let rbStitcher = ScrollingStitcher(config: ScrollingStitchConfig(scale: 1, minCommitStridePixels: 0))
+    defer { rbStitcher.cancel() }
+    _ = try rbStitcher.append(image: f0)
+    let rb1 = try rbStitcher.append(image: f1)
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let blankCtx = try #require(CGContext(data: nil, width: width, height: viewportH, bitsPerComponent: 8, bytesPerRow: width * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    blankCtx.setFillColor(CGColor(srgbRed: 0.5, green: 0.5, blue: 0.5, alpha: 1))
+    blankCtx.fill(CGRect(x: 0, y: 0, width: width, height: viewportH))
+    let blank = try #require(blankCtx.makeImage())
+    _ = try rbStitcher.append(image: blank)
+    let rbResult = try rbStitcher.finalize()
+    #expect(rb1.isProvisional)
+    #expect(rbStitcher.telemetry.provisionalRollbacks == 1)
+    #expect(rbResult.height == viewportH)
+
+    print(String(format: "[root-cause-after] provisional_footer_finalH=%d expected=1400 rows920_999_mad=%.2f p0=%d p1=%d p2=%d rollbackH=%d p1Prov=%d prom=%d rb=%d",
+                 result.height, mad, p0.totalHeight, p1.totalHeight, p2.totalHeight, rbResult.height,
+                 p1.isProvisional ? 1 : 0, stitcher.telemetry.provisionalPromotions, rbStitcher.telemetry.provisionalRollbacks))
+}

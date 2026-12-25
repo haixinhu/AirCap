@@ -792,6 +792,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         }
         store.pendingCrop = nil
         interactionEngine.dragRect = nil
+        store.resetInteractiveDrag()
         if store.selectedID != nil {
             store.selectAnnotation(id: nil)
             invalidateCanvas()

@@ -127,6 +127,7 @@ final class CanvasInteractionEngine {
             }
             store.endGesture(changed: false)
             draggingID = store.addCounter(at: point).id; creating = true
+            store.beginInteractiveDrag()
         case .crop:
             if supportsCropAndEffects { dragRect = CGRect(origin: point, size: .zero) }
         case .freehand:
@@ -246,8 +247,12 @@ final class CanvasInteractionEngine {
         if let h = activeResizeHandle, let origin = resizeOriginAnnotation, let draggingID, let i = store.document.annotations.firstIndex(where: { $0.id == draggingID }) {
             let resized = AnnotationResizeGeometry.resizeFromVisualPoint(origin, handle: h, to: point)
             store.document.annotations[i] = resized
-            if resized.kind == .text { store.textSize = resized.textSize }
-            else if resized.kind == .counter { store.counterDiameter = max(24, min(64, resized.bounds.width)) }
+            if resized.kind == .text, abs(store.textSize - resized.textSize) > 0.001 {
+                store.textSize = resized.textSize
+            } else if resized.kind == .counter {
+                let d = max(24, min(64, resized.bounds.width))
+                if abs(store.counterDiameter - d) > 0.001 { store.counterDiameter = d }
+            }
             changed = true; return
         }
         guard let draggingID, let i = store.document.annotations.firstIndex(where: { $0.id == draggingID }) else { return }
@@ -258,7 +263,8 @@ final class CanvasInteractionEngine {
                 let r = max(12.0, min(48.0, dist))
                 store.document.annotations[i].start = CGPoint(x: dragStart.x - r, y: dragStart.y - r)
                 store.document.annotations[i].end = CGPoint(x: dragStart.x + r, y: dragStart.y + r)
-                store.counterDiameter = max(24.0, min(64.0, r * 2.0))
+                let nextDiam = max(24.0, min(64.0, r * 2.0))
+                if abs(store.counterDiameter - nextDiam) > 0.001 { store.counterDiameter = nextDiam }
             }
             return
         }

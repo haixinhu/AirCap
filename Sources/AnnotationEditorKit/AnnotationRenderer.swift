@@ -1193,6 +1193,21 @@ public enum AnnotationRenderer {
         return path
     }
 
+    public static func wrappedTextHeight(text: String, textSize: Double, constrainedWidth: Double) -> Double {
+        let content = text.isEmpty ? " " : text
+        let nsFont = NSFont.systemFont(ofSize: textSize, weight: .semibold)
+        let attrStr = NSAttributedString(string: content, attributes: [.font: nsFont])
+        let framesetter = CTFramesetterCreateWithAttributedString(attrStr)
+        let fitSize = CTFramesetterSuggestFrameSizeWithConstraints(
+            framesetter,
+            CFRange(location: 0, length: 0),
+            nil,
+            CGSize(width: max(1.0, constrainedWidth), height: .greatestFiniteMagnitude),
+            nil
+        )
+        return max(ceil(textSize * 1.28), ceil(fitSize.height) + 4.0)
+    }
+
     public static func fittedTextBounds(text: String, textSize: Double, origin: CGPoint, maxWidth: Double = 600) -> CGRect {
         let content = text.isEmpty ? " " : text
         let measured = (content as NSString).boundingRect(
@@ -1244,9 +1259,8 @@ public enum AnnotationRenderer {
     }
 
     static func withDualShadow(cg: CGContext, zoom: Double, _ draw: () -> Void) {
-        withShadow(cg: cg, blur: max(6.0, 10.0 * zoom), offsetY: -max(2.0, 3.0 * zoom), opacity: 0.14) {
-            withShadow(cg: cg, blur: max(2.0, 2.5 * zoom), offsetY: -max(0.75, 1.0 * zoom), opacity: 0.16, draw)
-        }
+        withShadow(cg: cg, blur: max(6.0, 10.0 * zoom), offsetY: -max(2.0, 3.0 * zoom), opacity: 0.14, draw)
+        withShadow(cg: cg, blur: max(2.0, 2.5 * zoom), offsetY: -max(0.75, 1.0 * zoom), opacity: 0.16, draw)
     }
 
     static func withShadow(cg: CGContext, blur: CGFloat, offsetY: CGFloat, opacity: CGFloat, _ draw: () -> Void) {

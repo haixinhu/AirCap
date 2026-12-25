@@ -11,10 +11,40 @@ final class DualLayerCanvasHostView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+nonisolated private final class CanvasStaticLayer: CALayer {
+    @MainActor var onDisplayHDR: ((CanvasStaticLayer) -> Void)?
+    @MainActor var isHDRDisplayActive = false
+
+    override init() {
+        super.init()
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+    }
+
+    override func display() {
+        nonisolated(unsafe) let layerRef = self
+        let shouldHandleHDR = MainActor.assumeIsolated { layerRef.isHDRDisplayActive }
+        if shouldHandleHDR {
+            MainActor.assumeIsolated {
+                layerRef.onDisplayHDR?(layerRef)
+            }
+        } else {
+            super.display()
+        }
+    }
+}
+
 @MainActor
 final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
     let hostView: DualLayerCanvasHostView
-    let staticLayer = CALayer()
+    private let staticCanvasLayer = CanvasStaticLayer()
+    var staticLayer: CALayer { staticCanvasLayer }
     let overlayLayer = CALayer()
 
     var drawStatic: ((NSRect, CGContext) -> Void)?
@@ -36,6 +66,9 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
     var staticLayerHeadroomForTesting: CGFloat { staticLayer.contentsHeadroom }
     var overlayLayerDynamicRangeForTesting: CALayer.DynamicRange { overlayLayer.preferredDynamicRange }
     var staticLayerContentsForTesting: CGImage? {
+        if isEDRActive {
+            staticLayer.displayIfNeeded()
+        }
         guard let obj = staticLayer.contents else { return nil }
         let ref = obj as CFTypeRef
         guard CFGetTypeID(ref) == CGImage.typeID else { return nil }
@@ -52,6 +85,9 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
         hostView.layer?.backgroundColor = NSColor.clear.cgColor
         hostView.layer?.actions = ["bounds": NSNull(), "position": NSNull(), "contents": NSNull()]
 
+        staticCanvasLayer.onDisplayHDR = { [weak self] _ in
+            self?.refreshStaticHDRContents()
+        }
         configureLayer(staticLayer, opaque: true)
         configureLayer(overlayLayer, opaque: false)
 
@@ -84,6 +120,7 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
         drawStatic = nil
         renderStaticHDRImage = nil
         drawOverlay = nil
+        staticCanvasLayer.onDisplayHDR = nil
         staticLayer.contents = nil
         staticLayer.delegate = nil
         overlayLayer.delegate = nil
@@ -130,11 +167,7 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
         lastStaticOpaque = isOpaqueStatic
 
         if originChanged || sizeChanged || scaleChanged || opaqueChanged {
-            if isEDRActive {
-                refreshStaticHDRContents()
-            } else {
-                staticLayer.setNeedsDisplay()
-            }
+            staticLayer.setNeedsDisplay()
             overlayLayer.setNeedsDisplay()
         }
     }
@@ -199,7 +232,7 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
             activeEDRHeadroom = headroom
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            staticLayer.delegate = nil
+            staticCanvasLayer.isHDRDisplayActive = true
             HDRDisplaySurfaceConfig.apply(
                 to: staticLayer,
                 isHDR: true,
@@ -209,16 +242,16 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
             )
             CATransaction.commit()
             lastEDRState = nextState
-            refreshStaticHDRContents()
+            staticLayer.setNeedsDisplay()
         } else {
             let wasActive = isEDRActive
             isEDRActive = false
             activeEDRHeadroom = 1.0
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            staticCanvasLayer.isHDRDisplayActive = false
             if wasActive {
                 staticLayer.contents = nil
-                staticLayer.delegate = self
             }
             HDRDisplaySurfaceConfig.apply(
                 to: staticLayer,
@@ -242,18 +275,12 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
     }
 
     func invalidateBoth() {
-        if isEDRActive {
-            refreshStaticHDRContents()
-        } else {
-            staticLayer.setNeedsDisplay()
-        }
+        staticLayer.setNeedsDisplay()
         overlayLayer.setNeedsDisplay()
     }
 
     func displayIfNeededForTesting() {
-        if !isEDRActive {
-            staticLayer.displayIfNeeded()
-        }
+        staticLayer.displayIfNeeded()
         overlayLayer.displayIfNeeded()
     }
 

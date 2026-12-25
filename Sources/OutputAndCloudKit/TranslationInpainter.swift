@@ -28,10 +28,11 @@ enum TranslationInpainter {
         guard let roi = image.cropping(to: cropRect), roi.width >= 2, roi.height >= 2 else { return nil }
 
         // Keep retained patch strictly within cache budget and at 1x for normal text blocks.
-        // Large ROIs (> 400k px) match legacy half-resolution sizing so the 4.5 MB LRU budget evicts properly.
+        // Large ROIs (> 400k px) use at most 0.5 downscale (so 2K matches legacy 2.71 MB sizing)
+        // and further cap 4K/5K full-screen ROIs under the 4.5 MB cache budget.
         let maxPixels = 400_000.0
         let rawPixels = Double(roi.width * roi.height)
-        let downscale: Double = rawPixels <= maxPixels ? 1.0 : 0.5
+        let downscale: Double = rawPixels <= maxPixels ? 1.0 : min(0.5, sqrt(800_000.0 / rawPixels))
         let width = max(2, Int((Double(roi.width) * downscale).rounded()))
         let height = max(2, Int((Double(roi.height) * downscale).rounded()))
 

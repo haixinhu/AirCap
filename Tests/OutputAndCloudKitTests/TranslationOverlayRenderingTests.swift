@@ -641,3 +641,27 @@ func bgraDarkSurfaceSamplingComplexFallbackAndHDRInsetComposite() throws {
                      hdrOut.bitsPerComponent, hdrOut.contentHeadroom))
     }
 }
+
+@Test("Ultra-large 4K complex block fits within patch cache budget")
+func ultraLarge4KComplexBlockFitsWithinPatchCacheBudget() throws {
+    try TranslationOverlayRenderer.$patchCacheOverride.withValue(BoundedPatchCache(maxCount: 256, maxBytes: 4_500_000)) {
+        TranslationOverlayRenderer.clearLayoutCache()
+        let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let image = try stage51Image(width: 3840, height: 2160, space: space) {
+            $0.setFillColor(CGColor(gray: 0.45, alpha: 1))
+            $0.fill(CGRect(x: 0, y: 0, width: 3840, height: 2160))
+        }
+        let rect = CGRect(x: 0.05, y: 0.05, width: 0.90, height: 0.90)
+        let block = stage51Block(rect: rect, p3: false, complex: true)
+        let t0 = ContinuousClock.now
+        TranslationOverlayRenderer.prewarmSurfacePatches(image: image, blocks: [block], scale: 1.0)
+        let dur = t0.duration(to: .now)
+        let ms = Double(dur.components.seconds) * 1000.0 + Double(dur.components.attoseconds) / 1e15
+        let count = TranslationOverlayRenderer.surfacePatchCacheEntryCount
+        let bytes = TranslationOverlayRenderer.surfacePatchCacheRetainedBytes(for: [block])
+        print(String(format: "[root-cause-after] 4k_patch_count=%d bytes=%d ms=%.1f", count, bytes, ms))
+        #expect(count == 1)
+        #expect(bytes <= 4_500_000)
+        TranslationOverlayRenderer.clearLayoutCache()
+    }
+}
