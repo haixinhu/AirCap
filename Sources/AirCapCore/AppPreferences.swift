@@ -121,10 +121,13 @@ public struct HotKeyBinding: Codable, Sendable, Equatable, Hashable {
 public final class AppPreferences: ObservableObject {
     public static let shared = AppPreferences()
 
+    public static let hdrEnabledStorageKey = "aircap.pref.hdrEnabled"
+
     private enum Keys {
         static let hideDockIcon = "aircap.pref.hideDockIcon"
         static let launchAtLogin = "aircap.pref.launchAtLogin"
         static let showQuickOCRToast = "aircap.pref.showQuickOCRToast"
+        static let hdrEnabled = AppPreferences.hdrEnabledStorageKey
         static let exportFormat = "aircap.pref.exportFormat"
         static let exportQuality = "aircap.pref.exportQuality"
         static let autoSaveEnabled = "aircap.pref.autoSaveEnabled"
@@ -161,6 +164,14 @@ public final class AppPreferences: ObservableObject {
         didSet {
             guard !isInitializing else { return }
             defaults.set(showQuickOCRToast, forKey: Keys.showQuickOCRToast)
+        }
+    }
+
+    @Published public var hdrEnabled: Bool {
+        didSet {
+            guard !isInitializing else { return }
+            defaults.set(hdrEnabled, forKey: Keys.hdrEnabled)
+            onHDREnabledChanged?(hdrEnabled)
         }
     }
 
@@ -213,6 +224,7 @@ public final class AppPreferences: ObservableObject {
     @Published public var hotKeyStatuses: [HotKeyAction: OSStatus] = [:]
 
     var onDockVisibilityChanged: ((Bool) -> Void)?
+    public var onHDREnabledChanged: ((Bool) -> Void)?
     var onHotKeysChanged: (() -> Void)?
     var onHotKeyRecordingChanged: ((Bool) -> Void)?
     var hotKeyConflictProbe: ((HotKeyAction, HotKeyBinding) -> OSStatus)?
@@ -242,6 +254,7 @@ public final class AppPreferences: ObservableObject {
             self.launchAtLogin = defaults.bool(forKey: Keys.launchAtLogin)
         }
         self.showQuickOCRToast = defaults.bool(forKey: Keys.showQuickOCRToast)
+        self.hdrEnabled = defaults.object(forKey: Keys.hdrEnabled) as? Bool ?? true
 
         let resolvedFormat: ImageExportFormat
         let migratedLegacyFormat: Bool

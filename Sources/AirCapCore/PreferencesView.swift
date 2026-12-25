@@ -310,6 +310,7 @@ public struct CaptureExportSettingsView: View {
             }
 
             Section {
+                Toggle("高动态范围（HDR）截图", isOn: $preferences.hdrEnabled)
                 Picker("图片格式", selection: $preferences.exportFormat) {
                     ForEach(ImageExportFormat.allCases) { format in
                         Text(format.displayName).tag(format)
@@ -321,6 +322,8 @@ public struct CaptureExportSettingsView: View {
             } footer: {
                 if HDRFeatureFlags.exportEnabled {
                     Text("HDR 截图支持以 ISO 21496-1 Gain Map（HEIC / JPEG）或 16-bit PQ（PNG）保存；复制到剪贴板自动色调映射为 SDR Display P3")
+                } else {
+                    Text("关闭后截图、预览与导出均使用 8-bit SDR Display P3 管线")
                 }
             }
 

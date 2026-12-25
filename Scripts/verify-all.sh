@@ -23,6 +23,8 @@ AIRCAP_SKIP_VERIFY_BUILD=1 Scripts/verify-phaseb.sh
 sleep 1
 AIRCAP_SKIP_VERIFY_BUILD=1 Scripts/verify-scrolling.sh
 sleep 1
+AIRCAP_SKIP_VERIFY_BUILD=1 Scripts/verify-hdr.sh
+sleep 1
 
 # Always rebuild clean non-verify production app and verify strict signature
 Scripts/build-app.sh

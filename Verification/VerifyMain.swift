@@ -36,6 +36,9 @@ struct AirCapVerifyApp: App {
             } else if arguments.contains("--scrolling-benchmark") {
                 Task { await CaptureStore.shared.runScrollingBenchmarkSelfTest() }
                 return true
+            } else if arguments.contains("--hdr-self-test") {
+                Task { await CaptureStore.shared.runHDRPipelineSelfTest() }
+                return true
             } else if arguments.contains("--strip-sigkill-helper") {
                 Task { await runStripSigkillHelper() }
                 return true

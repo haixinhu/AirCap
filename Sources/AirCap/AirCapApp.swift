@@ -8,6 +8,7 @@ struct AirCapApp: App {
     @MainActor
     init() {
         DockIconManager.shared.apply(dockIconStyle)
+        AirCapAppBootstrap.shared.configureProductionHDRRuntime()
         AirCapAppBootstrap.shared.start()
     }
 

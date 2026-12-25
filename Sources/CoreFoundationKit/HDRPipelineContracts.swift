@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import os
 
 public enum HDRFeatureFlags: Sendable {
     public static let pipelineKey = "AIRCAP_HDR_PIPELINE"
@@ -11,23 +12,39 @@ public enum HDRFeatureFlags: Sendable {
 
     @TaskLocal public static var overrides: [String: Bool] = [:]
 
+    private static let runtimeDefaultsLock = OSAllocatedUnfairLock(initialState: [String: Bool]())
+
+    public static func setRuntimeDefault(_ value: Bool?, forKey key: String) {
+        runtimeDefaultsLock.withLock { state in
+            if let value {
+                state[key] = value
+            } else {
+                state.removeValue(forKey: key)
+            }
+        }
+    }
+
+    public static func clearRuntimeDefaults() {
+        runtimeDefaultsLock.withLock { $0.removeAll() }
+    }
+
     private static func flagValue(_ key: String) -> Bool? {
         if let overridden = overrides[key] {
             return overridden
         }
-        guard let raw = ProcessInfo.processInfo.environment[key]?
+        if let raw = ProcessInfo.processInfo.environment[key]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased() else {
-            return nil
+            .lowercased() {
+            switch raw {
+            case "1", "true", "yes":
+                return true
+            case "0", "false", "no":
+                return false
+            default:
+                break
+            }
         }
-        switch raw {
-        case "1", "true", "yes":
-            return true
-        case "0", "false", "no":
-            return false
-        default:
-            return nil
-        }
+        return runtimeDefaultsLock.withLock { $0[key] }
     }
 
     public static var pipelineEnabled: Bool { flagValue(pipelineKey) ?? false }

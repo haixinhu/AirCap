@@ -1,7 +1,9 @@
 import AppKit
 import CaptureKitEngine
 import Carbon.HIToolbox
+import CoreFoundationKit
 import ImageProcessingKit
+import OutputAndCloudKit
 import SwiftUI
 
 @MainActor
@@ -9,9 +11,23 @@ public final class AirCapAppBootstrap {
     public static let shared = AirCapAppBootstrap()
 
     private var hasStarted = false
+    private var isProductionHDRRuntimeConfigured = false
     private var didLaunchObserver: NSObjectProtocol?
 
     private init() {}
+
+    public func configureProductionHDRRuntime(defaults: UserDefaults = .standard) {
+        isProductionHDRRuntimeConfigured = true
+        let hdrEnabled = defaults.object(forKey: AppPreferences.hdrEnabledStorageKey) as? Bool ?? true
+        HDRFeatureFlags.setRuntimeDefault(hdrEnabled, forKey: HDRFeatureFlags.pipelineKey)
+        HDRFeatureFlags.setRuntimeDefault(true, forKey: HDRFeatureFlags.metalBackdropKey)
+        MetalRenderContext.shared.prewarmAsync()
+    }
+
+    internal func resetProductionHDRRuntimeForTesting() {
+        isProductionHDRRuntimeConfigured = false
+        HDRFeatureFlags.clearRuntimeDefaults()
+    }
 
     public func start(launchSelfTestHandler: (@MainActor @Sendable ([String]) -> Bool)? = nil) {
         guard !hasStarted else { return }
@@ -40,6 +56,16 @@ public final class AirCapAppBootstrap {
         NSApp.setActivationPolicy(prefs.hideDockIcon ? .accessory : .regular)
         prefs.onDockVisibilityChanged = { hide in
             NSApp.setActivationPolicy(hide ? .accessory : .regular)
+        }
+        if isProductionHDRRuntimeConfigured {
+            prefs.onHDREnabledChanged = { enabled in
+                HDRFeatureFlags.setRuntimeDefault(enabled, forKey: HDRFeatureFlags.pipelineKey)
+                if enabled {
+                    MetalRenderContext.shared.prewarmAsync()
+                } else if AppPreferences.shared.exportFormat == .heic {
+                    AppPreferences.shared.exportFormat = .jpeg
+                }
+            }
         }
         prefs.onHotKeysChanged = {
             CaptureStore.shared.registerHotKeys()
