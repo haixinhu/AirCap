@@ -6,12 +6,12 @@ import CoreFoundationKit
 import CoreGraphics
 import Foundation
 import ImageProcessingKit
-import os
 @testable import OutputAndCloudKit
 import Testing
 @testable import VisionIntelKit
+import os
 
-private struct Phase4PRNG {
+private struct EditorArchitecturePRNG {
     private var state: UInt64
     init(seed: UInt64) { self.state = seed }
     mutating func next() -> UInt64 {
@@ -23,8 +23,8 @@ private struct Phase4PRNG {
     }
 }
 
-@Suite("Phase4ArchitectureTests", .serialized)
-struct Phase4ArchitectureTests {
+@Suite("EditorArchitectureTests", .serialized)
+struct EditorArchitectureTests {
     private static func makeSampleImage(width: Int, height: Int, seed: UInt8 = 17) throws -> CGImage {
         let cs = CGColorSpace(name: CGColorSpace.sRGB)!
         let ctx = try #require(CGContext(
@@ -145,7 +145,7 @@ struct Phase4ArchitectureTests {
     func observableUIStateEnforcesMutualExclusionAndPreservesCombineBridge() throws {
         let img = try Self.makeSampleImage(width: 400, height: 300, seed: 51)
         let store = EditorStore(document: AnnotationDocument(image: img, scale: 2.0))
-        var rng = Phase4PRNG(seed: 0x4A0B)
+        var rng = EditorArchitecturePRNG(seed: 0x4A0B)
 
         for _ in 0..<500 {
             switch rng.next() % 9 {

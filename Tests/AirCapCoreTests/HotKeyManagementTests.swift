@@ -1,9 +1,9 @@
+@testable import AirCapCore
 import AppKit
 import Carbon.HIToolbox
 import Foundation
 import SwiftUI
 import Testing
-@testable import AirCapCore
 
 private struct HotKeySplitMix64 {
     private var state: UInt64
@@ -37,7 +37,7 @@ private struct HotKeySplitMix64 {
 extension UIInvariantTests {
     @Suite(.serialized)
     @MainActor
-    struct Wave3HotKeyConflictTests {
+    struct HotKeyConflictTests {
     private final class KeyHotKeyTestPanel: NSPanel {
         override var canBecomeKey: Bool { true }
     }
