@@ -1503,11 +1503,3 @@ func runTranslationScorecard(
         streaming: streamingMetrics
     )
 }
-
-@MainActor
-func runStage50VisualProbe() async {
-    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-    let outputDirectory = root.appendingPathComponent("Build/Stage50VisualProbe", isDirectory: true)
-    _ = await runTranslationScorecard(includeStreaming: true, includeRealInputs: true, outputDirectory: outputDirectory)
-    NSApp.terminate(nil)
-}

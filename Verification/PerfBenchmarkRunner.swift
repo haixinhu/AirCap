@@ -2120,35 +2120,3 @@ func runPerfBenchmark() async {
     }
     NSApp.terminate(nil)
 }
-
-@MainActor
-func runScrollingMemoryAuditCLI() async {
-    let mem = await runScrollingMemoryAudit()
-    print(String(format: "SUMMARY modeA_growth=%.2fMiB modeB_growth=%.2fMiB modeC_growth=%.2fMiB fdDelta=%d",
-                 mem.modeAGrowthMiB, mem.modeBGrowthMiB, mem.modeCGrowthMiB, mem.fdDelta))
-    let proc = Process()
-    let pipe = Pipe()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/vmmap")
-    proc.arguments = ["-summary", "\(getpid())"]
-    proc.standardOutput = pipe
-    proc.standardError = pipe
-    do {
-        try proc.run()
-        let outData = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        if let text = String(data: outData, encoding: .utf8) {
-            let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-            if let headerIdx = lines.firstIndex(where: { $0.contains("REGION TYPE") }) {
-                print("\n--- vmmap -summary (top region lines) ---")
-                let slice = lines[headerIdx...].prefix(26)
-                for line in slice { print(line) }
-            } else {
-                print("\n--- vmmap -summary (tail) ---")
-                for line in lines.suffix(20) { print(line) }
-            }
-        }
-    } catch {
-        print("vmmap invocation failed: \(error)")
-    }
-    NSApp.terminate(nil)
-}

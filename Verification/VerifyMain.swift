@@ -9,15 +9,6 @@ struct AirCapVerifyApp: App {
             if arguments.contains("--perf-benchmark") {
                 Task { await runPerfBenchmark() }
                 return true
-            } else if arguments.contains("--scrolling-memory-audit") {
-                Task { await runScrollingMemoryAuditCLI() }
-                return true
-            } else if arguments.contains("--build-real-corpus") {
-                Task { await runBuildRealCorpus() }
-                return true
-            } else if arguments.contains("--translation-stage50-probe") {
-                Task { await runStage50VisualProbe() }
-                return true
             } else if arguments.contains("--phaseb-self-test") {
                 Task { await CaptureStore.shared.runPhaseBSelfTest() }
                 return true
