@@ -7,6 +7,80 @@ import Foundation
 import os
 import Security
 
+final class SerialDiskWriterThread: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var queue: [@Sendable () -> Void] = []
+    private var queueHead = 0
+    private var started = false
+    private var shuttingDown = false
+
+    func async(_ work: @escaping @Sendable () -> Void) {
+        condition.lock()
+        if shuttingDown {
+            condition.unlock()
+            return
+        }
+        queue.append(work)
+        if !started {
+            started = true
+            let thread = Thread { [self] in
+                self.runLoop()
+            }
+            thread.name = "com.aircap.DiskWriterThread"
+            thread.qualityOfService = .utility
+            thread.start()
+        }
+        condition.signal()
+        condition.unlock()
+    }
+
+    func drainBarrier(_ completion: @escaping @Sendable () -> Void) {
+        condition.lock()
+        if (!started && queueHead >= queue.count) || shuttingDown {
+            condition.unlock()
+            completion()
+            return
+        }
+        queue.append(completion)
+        condition.signal()
+        condition.unlock()
+    }
+
+    func shutdown() {
+        condition.lock()
+        shuttingDown = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    private func runLoop() {
+        while true {
+            condition.lock()
+            while queueHead >= queue.count && !shuttingDown {
+                condition.wait()
+            }
+            if queueHead >= queue.count && shuttingDown {
+                condition.unlock()
+                return
+            }
+            let work = queue[queueHead]
+            queue[queueHead] = {}
+            queueHead += 1
+            if queueHead >= queue.count {
+                queue.removeAll(keepingCapacity: true)
+                queueHead = 0
+            } else if queueHead >= 64 {
+                queue.removeFirst(queueHead)
+                queueHead = 0
+            }
+            condition.unlock()
+            autoreleasepool {
+                work()
+            }
+        }
+    }
+}
+
 public final class StripDiskStagingBuffer: @unchecked Sendable {
     static let gcmTagByteCount = 16
     static let sessionSaltByteCount = 16
@@ -182,7 +256,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
     let beforeWriteHandler: (@Sendable () -> Void)?
     let lock: OSAllocatedUnfairLock<State>
     let assemblyLock = OSAllocatedUnfairLock(initialState: ())
-    let diskWriterQueue = DispatchQueue(label: "com.aircap.DiskWriterQueue", qos: .utility)
+    let diskWriter = SerialDiskWriterThread()
 
     public convenience init(
         width: Int,
@@ -243,6 +317,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     deinit {
         purge()
+        diskWriter.shutdown()
     }
 
     public static func cleanupLegacyStagingDirectories(
@@ -335,7 +410,7 @@ public final class StripDiskStagingBuffer: @unchecked Sendable {
 
     internal func waitForWritesToDrain() async {
         await withCheckedContinuation { continuation in
-            diskWriterQueue.async {
+            diskWriter.drainBarrier {
                 continuation.resume()
             }
         }

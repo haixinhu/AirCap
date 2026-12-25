@@ -676,7 +676,7 @@ extension StripDiskStagingBuffer {
 
     func scheduleSpillSnapshots(_ snapshots: [SpillSnapshot]) {
         for snapshot in snapshots {
-            diskWriterQueue.async {
+            diskWriter.async {
                 self.processSpillSnapshot(snapshot)
             }
         }
@@ -949,7 +949,6 @@ extension StripDiskStagingBuffer {
             let wrote = record.withUnsafeBytes { recRaw -> Bool in
                 guard let base = recRaw.baseAddress else { return false }
                 beforeWriteHandler?()
-                ScrollingBaselineProbe.beforeWrite()
                 return Self.pwriteAll(fd: fd, buffer: base, count: record.count, offset: writeCursor)
             }
             guard wrote else {

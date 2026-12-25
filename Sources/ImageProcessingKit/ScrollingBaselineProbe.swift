@@ -33,30 +33,15 @@ public struct ScrollingBaselineEvent: Sendable {
 
 public enum ScrollingBaselineProbe {
     public typealias Handler = @Sendable (ScrollingBaselineEvent) -> Void
-    public typealias BeforeWriteHandler = @Sendable () -> Void
 
     private struct HandlerState: Sendable {
         var handler: Handler?
     }
 
-    private struct BeforeWriteState: Sendable {
-        var handler: BeforeWriteHandler?
-    }
-
     private static let handlerLock = OSAllocatedUnfairLock(initialState: HandlerState())
-    private static let beforeWriteLock = OSAllocatedUnfairLock(initialState: BeforeWriteState())
 
     public static func setHandler(_ handler: Handler?) {
         handlerLock.withLock { $0.handler = handler }
-    }
-
-    public static func setBeforeWriteHandler(_ handler: BeforeWriteHandler?) {
-        beforeWriteLock.withLock { $0.handler = handler }
-    }
-
-    static func beforeWrite() {
-        let handler = beforeWriteLock.withLock { $0.handler }
-        handler?()
     }
 
     public static func currentThreadID() -> UInt64 {
