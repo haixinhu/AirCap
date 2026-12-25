@@ -431,4 +431,171 @@ struct ZeroLeakRedactionTests {
             #expect(coldMs >= 0 && warmMs >= 0)
         }
     }
+
+    @Test("outlier banner and avatar reject cross-row color bleed and corner notches")
+    func outlierBannerAndAvatarRejectCrossRowColorBleedAndCornerNotches() throws {
+        let w = 560, h = 240
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        // #EEEEF0 light list background
+        ctx.setFillColor(CGColor(srgbRed: 238.0 / 255.0, green: 238.0 / 255.0, blue: 240.0 / 255.0, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        // Bright green banner directly above top-down y: 0..<48 -> CGContext y: 192..<240
+        ctx.setFillColor(CGColor(srgbRed: 81.0 / 255.0, green: 169.0 / 255.0, blue: 118.0 / 255.0, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: h - 48, width: w, height: 48))
+        // Dark/green avatar block immediately left of redactRect (top-down x: 40..<98, y: 65..<155)
+        ctx.setFillColor(CGColor(srgbRed: 27.0 / 255.0, green: 42.0 / 255.0, blue: 24.0 / 255.0, alpha: 1))
+        ctx.fill(CGRect(x: 40, y: h - 155, width: 58, height: 90))
+        let img = try #require(ctx.makeImage())
+
+        let redactRect = CGRect(x: 100, y: 50, width: 400, height: 120)
+        func pixel(_ image: CGImage, x: Int, y: Int) throws -> (r: Int, g: Int, b: Int) {
+            let data = try #require(image.dataProvider?.data)
+            let ptr = try #require(CFDataGetBytePtr(data))
+            let off = y * image.bytesPerRow + x * 4
+            return (Int(ptr[off]), Int(ptr[off + 1]), Int(ptr[off + 2]))
+        }
+        func greenExcess(_ p: (r: Int, g: Int, b: Int)) -> Double {
+            abs(Double(p.g) - 0.5 * Double(p.r + p.b))
+        }
+        func maxChannelDiff(_ a: (r: Int, g: Int, b: Int), _ b: (r: Int, g: Int, b: Int)) -> Int {
+            max(abs(a.r - b.r), max(abs(a.g - b.g), abs(a.b - b.b)))
+        }
+
+        // 1. cleanMatte: zero green bleed across top/mid/bot rows and zero corner notches
+        let matteAnn = Annotation(
+            kind: .blur,
+            start: redactRect.origin,
+            end: CGPoint(x: redactRect.maxX, y: redactRect.maxY),
+            blurIntensity: 1.0,
+            blurStyle: .cleanMatte
+        )
+        let matteImg = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: img, scale: 1.0, annotations: [matteAnn])))
+        for y in [58, 110, 162] {
+            for x in stride(from: 112, to: 490, by: 24) {
+                let p = try pixel(matteImg, x: x, y: y)
+                #expect(greenExcess(p) < 10.0, "cleanMatte leaked green banner at (\(x),\(y)): \(p)")
+            }
+        }
+        let matteCornerPairs: [((Int, Int), (Int, Int))] = [
+            ((100, 50), (116, 66)),
+            ((499, 50), (483, 66)),
+            ((100, 169), (116, 153)),
+            ((499, 169), (483, 153))
+        ]
+        for (c, inner) in matteCornerPairs {
+            let cp = try pixel(matteImg, x: c.0, y: c.1)
+            let ip = try pixel(matteImg, x: inner.0, y: inner.1)
+            #expect(maxChannelDiff(cp, ip) <= 8, "cleanMatte corner notch at \(c): \(cp) vs \(ip)")
+        }
+
+        // 2. syntheticMosaic: zero green banner contamination and exact corner-to-tile match
+        let mosaicAnn = Annotation(
+            kind: .blur,
+            start: redactRect.origin,
+            end: CGPoint(x: redactRect.maxX, y: redactRect.maxY),
+            blurIntensity: 1.0,
+            blurStyle: .syntheticMosaic,
+            redactionNonce: 0x1234_5678_9ABC_DEF0
+        )
+        let mosaicImg = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: img, scale: 1.0, annotations: [mosaicAnn])))
+        var topExcessValues: [Double] = []
+        for x in stride(from: 107, to: 498, by: 14) {
+            topExcessValues.append(greenExcess(try pixel(mosaicImg, x: x, y: 57)))
+        }
+        topExcessValues.sort()
+        let topMedianExcess = topExcessValues[topExcessValues.count / 2]
+        #expect(topMedianExcess < 10.0, "syntheticMosaic leaked green banner, top median excess=\(topMedianExcess)")
+
+        // With 400x120 at scale=1.0, intensity=1.0 (tilePx=14), corner ±2px lies inside the exact same tile
+        let mosaicCornerPairs: [((Int, Int), (Int, Int))] = [
+            ((100, 50), (102, 52)),
+            ((499, 50), (497, 52)),
+            ((100, 169), (102, 167)),
+            ((499, 169), (497, 167))
+        ]
+        for (c, inner) in mosaicCornerPairs {
+            let cp = try pixel(mosaicImg, x: c.0, y: c.1)
+            let ip = try pixel(mosaicImg, x: inner.0, y: inner.1)
+            #expect(maxChannelDiff(cp, ip) == 0, "syntheticMosaic corner mismatch at \(c): \(cp) vs \(ip)")
+        }
+    }
+
+    @Test("pastel syntheticMosaic matches airy low-saturation distribution on light surface")
+    func pastelSyntheticMosaicMatchesAiryLowSaturationDistributionOnLightSurface() throws {
+        // 1000x360 px image at scale=2.0 -> 500x180 logical canvas so 400x80 region sits inside with margins
+        let w = 1000, h = 360
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        let img = try #require(ctx.makeImage())
+
+        let logicalRect = CGRect(x: 50, y: 50, width: 400, height: 80)
+        let ann = Annotation(
+            kind: .blur,
+            start: logicalRect.origin,
+            end: CGPoint(x: logicalRect.maxX, y: logicalRect.maxY),
+            blurIntensity: 1.0,
+            blurStyle: .syntheticMosaic,
+            redactionNonce: 0x1234_5678_9ABC_DEF0
+        )
+        let rendered = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: img, scale: 2.0, annotations: [ann])))
+        let data = try #require(rendered.dataProvider?.data)
+        let ptr = try #require(CFDataGetBytePtr(data))
+        let bpr = rendered.bytesPerRow
+
+        // At scale=2.0, intensity=1.0 -> tilePx = round((8 + 16 * 0.75/1.95) * 2) = 28px
+        let tilePx = 28
+        let pxMinX = 100, pxMinY = 100, pxW = 800, pxH = 160
+        var lumas: [Double] = []
+        var sats: [Double] = []
+        var chromas: [Double] = []
+        var ty = 0
+        while ty * tilePx < pxH {
+            let cy = pxMinY + min(pxH - 1, ty * tilePx + min(tilePx / 2, (pxH - ty * tilePx) / 2))
+            var tx = 0
+            while tx * tilePx < pxW {
+                let cx = pxMinX + min(pxW - 1, tx * tilePx + min(tilePx / 2, (pxW - tx * tilePx) / 2))
+                let off = cy * bpr + cx * 4
+                let r = Double(ptr[off])
+                let g = Double(ptr[off + 1])
+                let b = Double(ptr[off + 2])
+                let mx = max(r, max(g, b))
+                let mn = min(r, min(g, b))
+                lumas.append(0.2126 * r + 0.7152 * g + 0.0722 * b)
+                sats.append(mx > 0 ? (mx - mn) / mx : 0.0)
+                chromas.append(mx - mn)
+                tx += 1
+            }
+            ty += 1
+        }
+        lumas.sort(); sats.sort(); chromas.sort()
+        let medianLuma = lumas[lumas.count / 2]
+        let medianSat = sats[sats.count / 2]
+        let maxSat = sats.last ?? 0.0
+        let medianChroma = chromas[chromas.count / 2]
+
+        print(String(format: "[phase1-pastel] tiles=%d medianLuma=%.1f medianSat=%.1f%% maxSat=%.1f%% medianChroma=%.1f",
+                     lumas.count, medianLuma, medianSat * 100.0, maxSat * 100.0, medianChroma))
+        #expect(medianLuma >= 230.0)
+        #expect(medianSat >= 0.015 && medianSat <= 0.070 && maxSat <= 0.11)
+        #expect(medianChroma >= 4.0 && medianChroma <= 18.0)
+    }
 }

@@ -191,8 +191,8 @@ extension AnnotationRenderer {
             return (med(&rs), med(&gs), med(&bs))
         }
 
-        let horizontalSteps = 6
-        let verticalSteps = 6
+        let horizontalSteps = 8
+        let verticalSteps = 8
         var topCoords: [(Int, Int)] = []
         var botCoords: [(Int, Int)] = []
         var leftCoords: [(Int, Int)] = []
@@ -219,24 +219,82 @@ extension AnnotationRenderer {
             }
         }
 
-        let topSamples = samplePoints(topCoords)
-        let botSamples = samplePoints(botCoords)
-        let leftSamples = samplePoints(leftCoords)
-        let rightSamples = samplePoints(rightCoords)
-        let allSamples = topSamples + botSamples + leftSamples + rightSamples
+        let topMed = medianColor(samplePoints(topCoords))
+        let botMed = medianColor(samplePoints(botCoords))
+        let leftMed = medianColor(samplePoints(leftCoords))
+        let rightMed = medianColor(samplePoints(rightCoords))
+        let validEdges = [topMed, botMed, leftMed, rightMed].compactMap { $0 }
         let fallback = (r: 0.16, g: 0.17, b: 0.20)
-        let hasSamples = !allSamples.isEmpty
-        let med = medianColor(allSamples) ?? fallback
-        let isLinear = hasSamples && (float16PixelInfo?.isLinear ?? false)
+        let isLinear = !validEdges.isEmpty && (float16PixelInfo?.isLinear ?? false)
+        let maxV: Double = isLinear
+            ? max(1.0, validEdges.map { max($0.r, max($0.g, $0.b)) }.max() ?? 1.0)
+            : 1.0
+
+        @inline(__always)
+        func colorDist(_ a: (r: Double, g: Double, b: Double), _ b: (r: Double, g: Double, b: Double)) -> Double {
+            let dr = (a.r - b.r) / maxV
+            let dg = (a.g - b.g) / maxV
+            let db = (a.b - b.b) / maxV
+            return (dr * dr + dg * dg + db * db).squareRoot()
+        }
+
+        // Agreeing-edge consensus prevents adjacent banners/avatars from flipping surface mode or bleeding across rows.
+        let consensus: (r: Double, g: Double, b: Double) = {
+            guard validEdges.count >= 2 else { return validEdges.first ?? fallback }
+            var bestI = 0
+            var bestJ = 1
+            var bestD = Double.infinity
+            for i in 0..<validEdges.count {
+                for j in (i + 1)..<validEdges.count {
+                    let d = colorDist(validEdges[i], validEdges[j])
+                    if d < bestD {
+                        bestD = d
+                        bestI = i
+                        bestJ = j
+                    }
+                }
+            }
+            let seed = (
+                r: (validEdges[bestI].r + validEdges[bestJ].r) * 0.5,
+                g: (validEdges[bestI].g + validEdges[bestJ].g) * 0.5,
+                b: (validEdges[bestI].b + validEdges[bestJ].b) * 0.5
+            )
+            let matched = validEdges.filter { colorDist($0, seed) <= 0.14 }
+            let cluster = matched.isEmpty ? [validEdges[bestI], validEdges[bestJ]] : matched
+            let inv = 1.0 / Double(cluster.count)
+            var sr = 0.0, sg = 0.0, sb = 0.0
+            for c in cluster { sr += c.r; sg += c.g; sb += c.b }
+            return (sr * inv, sg * inv, sb * inv)
+        }()
+
+        // Symmetric pair-outlier damping pulls single-sided foreign chrome smoothly back to consensus.
+        func dampPair(
+            _ a: (r: Double, g: Double, b: Double),
+            _ b: (r: Double, g: Double, b: Double)
+        ) -> ((r: Double, g: Double, b: Double), (r: Double, g: Double, b: Double)) {
+            let da = colorDist(a, consensus)
+            let db = colorDist(b, consensus)
+            let excessA = max(0.0, da - max(db * 1.5, 0.10))
+            let excessB = max(0.0, db - max(da * 1.5, 0.10))
+            let wa = exp(-pow(excessA / 0.14, 2.0))
+            let wb = exp(-pow(excessB / 0.14, 2.0))
+            return (
+                (consensus.r + (a.r - consensus.r) * wa, consensus.g + (a.g - consensus.g) * wa, consensus.b + (a.b - consensus.b) * wa),
+                (consensus.r + (b.r - consensus.r) * wb, consensus.g + (b.g - consensus.g) * wb, consensus.b + (b.b - consensus.b) * wb)
+            )
+        }
+
+        let (dampedTop, dampedBot) = dampPair(topMed ?? consensus, botMed ?? consensus)
+        let (dampedLeft, dampedRight) = dampPair(leftMed ?? consensus, rightMed ?? consensus)
         let lum = isLinear
-            ? (0.2126 * med.r + 0.7152 * med.g + 0.0722 * med.b)
-            : PixelColorSampler.relativeLuminance(red: med.r, green: med.g, blue: med.b)
+            ? (0.2126 * consensus.r + 0.7152 * consensus.g + 0.0722 * consensus.b)
+            : PixelColorSampler.relativeLuminance(red: consensus.r, green: consensus.g, blue: consensus.b)
         return ExteriorEdgeColors(
-            top: medianColor(topSamples) ?? med,
-            bottom: medianColor(botSamples) ?? med,
-            left: medianColor(leftSamples) ?? med,
-            right: medianColor(rightSamples) ?? med,
-            median: med,
+            top: dampedTop,
+            bottom: dampedBot,
+            left: dampedLeft,
+            right: dampedRight,
+            median: consensus,
             luminance: lum,
             isLinear: isLinear
         )
@@ -294,21 +352,6 @@ extension AnnotationRenderer {
         let clampedIntensity = min(2.5, max(0.25, intensity))
         let t = min(1.0, max(0.0, (clampedIntensity - 0.25) / 1.95))
         let effectiveScale = max(1.0, scale)
-        let cr = min((style == .cleanMatte ? 6.0 : 5.0) * effectiveScale, min(Double(outW), Double(outH)) * 0.26)
-        let hx = Double(outW) * 0.5
-        let hy = Double(outH) * 0.5
-        let innerX = hx - cr
-        let innerY = hy - cr
-
-        @inline(__always)
-        func cornerMask(_ x: Int, _ y: Int) -> Double {
-            guard cr > 0.5 else { return 1.0 }
-            let dx = abs(Double(x) + 0.5 - hx) - innerX
-            let dy = abs(Double(y) + 0.5 - hy) - innerY
-            guard dx > 0.0 && dy > 0.0 else { return 1.0 }
-            let dist = hypot(dx, dy) - cr
-            return min(1.0, max(0.0, 0.5 - dist))
-        }
 
         @inline(__always)
         func exteriorBilinear(_ u: Double, _ v: Double) -> (r: Double, g: Double, b: Double) {
@@ -324,43 +367,40 @@ extension AnnotationRenderer {
         // Precompute style parameters
         let target: (r: Double, g: Double, b: Double) = {
             if !isHDR {
-                if lum >= 0.45 { return (0.46, 0.48, 0.52) }
-                if lum < 0.12 { return (0.34, 0.36, 0.40) }
+                if lum >= 0.45 { return (0.58, 0.60, 0.64) }
+                if lum < 0.06 { return (0.30, 0.32, 0.36) }
                 return (0.14, 0.15, 0.18)
             }
             if lum >= 0.45 {
-                let base = 0.20 * max(1.0, lum * 0.65)
-                return (base * 0.96, base * 1.0, base * 1.06)
+                let base = 0.28 * max(1.0, lum * 0.65)
+                return (base * 0.97, base * 1.0, base * 1.05)
             }
-            if lum < 0.12 { return (0.095, 0.105, 0.130) }
+            if lum < 0.06 { return (0.095, 0.105, 0.130) }
             return (0.018, 0.020, 0.027)
         }()
         let matteMix = 0.16 + 0.66 * t
-        let sheenAmp = isHDR ? max(0.02, lum * 0.04) : 0.035
+        let sheenAmp = isHDR ? max(0.015, lum * 0.03) : 0.025
 
         var tilePx = 1
         var tilesX = 1
         var mosaicTiles: [(r: Double, g: Double, b: Double)] = []
         if style == .syntheticMosaic {
-            func hashUnit(_ seed: UInt64, _ x: Int, _ y: Int) -> Double {
+            @inline(__always)
+            func hashBits(_ seed: UInt64, _ x: Int, _ y: Int) -> UInt64 {
                 var z = seed
                     ^ (UInt64(x) &* 0x9E3779B97F4A7C15)
                     ^ (UInt64(y) &* 0xBF58476D1CE4E5B9)
                 z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
                 z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
-                z = z ^ (z >> 31)
-                return Double(z & 0xFFFF) / 65535.0 - 0.5
+                return z ^ (z >> 31)
             }
-            tilePx = max(6, Int(((6.0 + 12.0 * t) * effectiveScale).rounded()))
+            tilePx = max(8, Int(((8.0 + 16.0 * t) * effectiveScale).rounded()))
             tilesX = (outW + tilePx - 1) / tilePx
             let tilesY = (outH + tilePx - 1) / tilePx
             let seed = nonce == 0 ? 1 : nonce
-            let isLightSurface = lum >= 0.45
-            let exteriorBlend = 0.78
-            let targetNeutral: Double = isHDR
-                ? (isLightSurface ? 0.78 * max(1.0, lum * 0.85) : 0.05)
-                : (isLightSurface ? 0.90 : 0.24)
-            let stepAmp: Double = isHDR ? max(0.025, lum * 0.045) : 0.032
+            let hdrAmp = isHDR ? max(1.0, lum * 0.55) : 1.0
+            let chromaSpan = isHDR ? 0.036 : 0.038
+            let lumaSpan = isHDR ? 0.045 : 0.056
 
             mosaicTiles.reserveCapacity(tilesX * tilesY)
             for ty in 0..<tilesY {
@@ -368,13 +408,39 @@ extension AnnotationRenderer {
                 for tx in 0..<tilesX {
                     let tu = tilesX > 1 ? Double(tx) / Double(tilesX - 1) : 0.5
                     let ext = exteriorBilinear(tu, tv)
-                    let baseR = ext.r * exteriorBlend + targetNeutral * (1.0 - exteriorBlend)
-                    let baseG = ext.g * exteriorBlend + targetNeutral * (1.0 - exteriorBlend)
-                    let baseB = ext.b * exteriorBlend + targetNeutral * (1.0 - exteriorBlend)
-                    let rawJitter = hashUnit(seed, tx, ty) * 0.70 + hashUnit(seed ^ 0x517CC1B727220A95, tx / 2, ty / 2) * 0.30
-                    let bucket = min(3, max(0, Int(((rawJitter + 0.5) * 4.0).rounded(.down))))
-                    let delta = (Double(bucket) - 1.5) * stepAmp
-                    mosaicTiles.append((max(0.0, baseR + delta), max(0.0, baseG + delta), max(0.0, baseB + delta)))
+                    let baseR: Double, baseG: Double, baseB: Double
+                    if !isHDR {
+                        if lum >= 0.45 {
+                            baseR = ext.r * 0.945; baseG = ext.g * 0.945; baseB = ext.b * 0.945
+                        } else if lum < 0.06 {
+                            baseR = ext.r * 0.88 + 0.085; baseG = ext.g * 0.88 + 0.085; baseB = ext.b * 0.88 + 0.085
+                        } else {
+                            baseR = ext.r * 0.92 + 0.04; baseG = ext.g * 0.92 + 0.04; baseB = ext.b * 0.92 + 0.04
+                        }
+                    } else {
+                        if lum >= 0.45 {
+                            baseR = ext.r * 0.88; baseG = ext.g * 0.88; baseB = ext.b * 0.88
+                        } else if lum < 0.06 {
+                            baseR = ext.r * 0.88 + 0.025; baseG = ext.g * 0.88 + 0.025; baseB = ext.b * 0.88 + 0.025
+                        } else {
+                            baseR = ext.r * 0.90 + 0.012; baseG = ext.g * 0.90 + 0.012; baseB = ext.b * 0.90 + 0.012
+                        }
+                    }
+                    let h1 = hashBits(seed, tx, ty)
+                    let h2 = hashBits(seed ^ 0x517CC1B727220A95, tx, ty)
+                    let hue = (Double(h1 & 0xFFFF) / 65535.0) * (2.0 * .pi)
+                    let chromaU = Double((h1 >> 16) & 0xFFFF) / 65535.0
+                    let lumaU = (Double(h2 & 0xFFFF) / 65535.0) - 0.5
+                    let chroma = (0.004 + chromaSpan * chromaU) * hdrAmp
+                    let lumaDelta = lumaU * lumaSpan * hdrAmp
+                    let tintR = cos(hue) * chroma
+                    let tintG = cos(hue - 2.09439510239) * chroma
+                    let tintB = cos(hue + 2.09439510239) * chroma
+                    mosaicTiles.append((
+                        max(0.0, baseR + tintR + lumaDelta),
+                        max(0.0, baseG + tintG + lumaDelta),
+                        max(0.0, baseB + tintB + lumaDelta)
+                    ))
                 }
             }
         }
@@ -382,62 +448,69 @@ extension AnnotationRenderer {
         let invW = outW > 1 ? 1.0 / Double(outW - 1) : 0.0
         let invH = outH > 1 ? 1.0 / Double(outH - 1) : 0.0
 
-        @inline(__always)
-        func interiorColor(x: Int, y: Int, u: Double, v: Double, ext: (r: Double, g: Double, b: Double)) -> (r: Double, g: Double, b: Double) {
-            switch style {
-            case .cleanMatte:
-                let sheen = (0.5 - v) * sheenAmp
-                return (
-                    ext.r * (1.0 - matteMix) + target.r * matteMix + sheen,
-                    ext.g * (1.0 - matteMix) + target.g * matteMix + sheen,
-                    ext.b * (1.0 - matteMix) + target.b * matteMix + sheen
-                )
-            case .syntheticMosaic:
-                return mosaicTiles[(y / tilePx) * tilesX + (x / tilePx)]
-            }
-        }
-
         if isHDR {
             let rowWords = ctx.bytesPerRow / 2
             let outWords = rawData.assumingMemoryBound(to: UInt16.self)
             let alphaBits = Float16(1.0).bitPattern
             for y in 0..<outH {
-                let v = outH > 1 ? Double(y) * invH : 0.5
                 let rowOff = y &* rowWords
-                for x in 0..<outW {
-                    let u = outW > 1 ? Double(x) * invW : 0.5
-                    let ext = exteriorBilinear(u, v)
-                    let pill = interiorColor(x: x, y: y, u: u, v: v, ext: ext)
-                    let mask = cornerMask(x, y)
-                    let r = max(0.0, ext.r * (1.0 - mask) + pill.r * mask)
-                    let g = max(0.0, ext.g * (1.0 - mask) + pill.g * mask)
-                    let b = max(0.0, ext.b * (1.0 - mask) + pill.b * mask)
-                    let off = rowOff &+ x &* 4
-                    outWords[off] = Float16(r).bitPattern
-                    outWords[off &+ 1] = Float16(g).bitPattern
-                    outWords[off &+ 2] = Float16(b).bitPattern
-                    outWords[off &+ 3] = alphaBits
+                if style == .syntheticMosaic {
+                    let tileRow = (y / tilePx) &* tilesX
+                    for x in 0..<outW {
+                        let c = mosaicTiles[tileRow &+ (x / tilePx)]
+                        let off = rowOff &+ x &* 4
+                        outWords[off] = Float16(max(0.0, c.r)).bitPattern
+                        outWords[off &+ 1] = Float16(max(0.0, c.g)).bitPattern
+                        outWords[off &+ 2] = Float16(max(0.0, c.b)).bitPattern
+                        outWords[off &+ 3] = alphaBits
+                    }
+                } else {
+                    let v = outH > 1 ? Double(y) * invH : 0.5
+                    let sheen = (0.5 - v) * sheenAmp
+                    for x in 0..<outW {
+                        let u = outW > 1 ? Double(x) * invW : 0.5
+                        let ext = exteriorBilinear(u, v)
+                        let r = max(0.0, ext.r * (1.0 - matteMix) + target.r * matteMix + sheen)
+                        let g = max(0.0, ext.g * (1.0 - matteMix) + target.g * matteMix + sheen)
+                        let b = max(0.0, ext.b * (1.0 - matteMix) + target.b * matteMix + sheen)
+                        let off = rowOff &+ x &* 4
+                        outWords[off] = Float16(r).bitPattern
+                        outWords[off &+ 1] = Float16(g).bitPattern
+                        outWords[off &+ 2] = Float16(b).bitPattern
+                        outWords[off &+ 3] = alphaBits
+                    }
                 }
             }
         } else {
             let bpr = ctx.bytesPerRow
             let outBytes = rawData.assumingMemoryBound(to: UInt8.self)
             for y in 0..<outH {
-                let v = outH > 1 ? Double(y) * invH : 0.5
                 let rowOff = y &* bpr
-                for x in 0..<outW {
-                    let u = outW > 1 ? Double(x) * invW : 0.5
-                    let ext = exteriorBilinear(u, v)
-                    let pill = interiorColor(x: x, y: y, u: u, v: v, ext: ext)
-                    let mask = cornerMask(x, y)
-                    let r = ext.r * (1.0 - mask) + pill.r * mask
-                    let g = ext.g * (1.0 - mask) + pill.g * mask
-                    let b = ext.b * (1.0 - mask) + pill.b * mask
-                    let off = rowOff &+ x &* 4
-                    outBytes[off] = UInt8(min(255.0, max(0.0, (r * 255.0).rounded())))
-                    outBytes[off &+ 1] = UInt8(min(255.0, max(0.0, (g * 255.0).rounded())))
-                    outBytes[off &+ 2] = UInt8(min(255.0, max(0.0, (b * 255.0).rounded())))
-                    outBytes[off &+ 3] = 255
+                if style == .syntheticMosaic {
+                    let tileRow = (y / tilePx) &* tilesX
+                    for x in 0..<outW {
+                        let c = mosaicTiles[tileRow &+ (x / tilePx)]
+                        let off = rowOff &+ x &* 4
+                        outBytes[off] = UInt8(min(255.0, max(0.0, (c.r * 255.0).rounded())))
+                        outBytes[off &+ 1] = UInt8(min(255.0, max(0.0, (c.g * 255.0).rounded())))
+                        outBytes[off &+ 2] = UInt8(min(255.0, max(0.0, (c.b * 255.0).rounded())))
+                        outBytes[off &+ 3] = 255
+                    }
+                } else {
+                    let v = outH > 1 ? Double(y) * invH : 0.5
+                    let sheen = (0.5 - v) * sheenAmp
+                    for x in 0..<outW {
+                        let u = outW > 1 ? Double(x) * invW : 0.5
+                        let ext = exteriorBilinear(u, v)
+                        let r = ext.r * (1.0 - matteMix) + target.r * matteMix + sheen
+                        let g = ext.g * (1.0 - matteMix) + target.g * matteMix + sheen
+                        let b = ext.b * (1.0 - matteMix) + target.b * matteMix + sheen
+                        let off = rowOff &+ x &* 4
+                        outBytes[off] = UInt8(min(255.0, max(0.0, (r * 255.0).rounded())))
+                        outBytes[off &+ 1] = UInt8(min(255.0, max(0.0, (g * 255.0).rounded())))
+                        outBytes[off &+ 2] = UInt8(min(255.0, max(0.0, (b * 255.0).rounded())))
+                        outBytes[off &+ 3] = 255
+                    }
                 }
             }
         }
