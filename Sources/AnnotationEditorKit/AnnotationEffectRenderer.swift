@@ -21,7 +21,7 @@ extension AnnotationRenderer {
         guard pixelRect.width > 0, pixelRect.height > 0 else { return nil }
         let style = annotation.blurStyle
         let precision = BitmapContextFactory.resolvedPrecision(for: document.image)
-        let cacheNonce: UInt64 = annotation.redactionNonce
+        let cacheNonce: UInt64 = style == .syntheticMosaic ? annotation.redactionNonce : 0
         guard let outputImage = SharedRenderResources.cachedBlurImage(
             for: document.image,
             fingerprint: imageFingerprint,
@@ -43,18 +43,12 @@ extension AnnotationRenderer {
         return (pixelRect, outputImage)
     }
 
-    private struct BlockMedianResult {
-        let tiles: [(r: Double, g: Double, b: Double)]
-        let isMultiColorPhoto: Bool
-        let isLinear: Bool
-    }
-
     private static func computeBlockMedianColors(
         from image: CGImage,
         pixelRect: CGRect,
         cols: Int,
         rows: Int
-    ) -> BlockMedianResult {
+    ) -> (tiles: [(r: Double, g: Double, b: Double)], isLinear: Bool) {
         let outW = max(1, Int(pixelRect.width.rounded()))
         let outH = max(1, Int(pixelRect.height.rounded()))
         let imgW = image.width
@@ -128,28 +122,6 @@ extension AnnotationRenderer {
             }
         }
 
-        func detectMultiColorPhoto(isLinear: Bool) -> Bool {
-            guard tiles.count >= 2 else { return false }
-            var maxBlockSpread = 0.0
-            var maxTileLuma = 1.0
-            if isLinear {
-                for tile in tiles {
-                    let tl = 0.2126 * tile.r + 0.7152 * tile.g + 0.0722 * tile.b
-                    if tl > maxTileLuma { maxTileLuma = tl }
-                }
-            }
-            for i in 0..<tiles.count {
-                for j in (i + 1)..<tiles.count {
-                    let d = max(
-                        abs(tiles[i].r - tiles[j].r),
-                        max(abs(tiles[i].g - tiles[j].g), abs(tiles[i].b - tiles[j].b))
-                    )
-                    if d > maxBlockSpread { maxBlockSpread = d }
-                }
-            }
-            return (maxBlockSpread / maxTileLuma) >= 0.22
-        }
-
         // Fast Path A: 8-bit RGB 32-bpp RGBA/BGRA (single-pass block medians; zero sparse pixel reads)
         if image.bitsPerComponent == 8,
            image.bitsPerPixel == 32,
@@ -165,7 +137,7 @@ extension AnnotationRenderer {
                CFDataGetLength(data) >= (imgH - 1) * image.bytesPerRow + imgW * 4 {
                 fillHistogramMedians(ptr: ptr, bpr: image.bytesPerRow, isBGRA: isBGRA, originX: baseX, originY: baseY, srcW: imgW, srcH: imgH)
                 _ = data
-                return BlockMedianResult(tiles: tiles, isMultiColorPhoto: detectMultiColorPhoto(isLinear: false), isLinear: false)
+                return (tiles, false)
             }
         }
 
@@ -239,7 +211,7 @@ extension AnnotationRenderer {
                     }
                 }
                 _ = data
-                return BlockMedianResult(tiles: tiles, isMultiColorPhoto: detectMultiColorPhoto(isLinear: isLinear), isLinear: isLinear)
+                return (tiles, isLinear)
             }
         }
 
@@ -266,10 +238,10 @@ extension AnnotationRenderer {
                 srcW: outW,
                 srcH: outH
             )
-            return BlockMedianResult(tiles: tiles, isMultiColorPhoto: detectMultiColorPhoto(isLinear: false), isLinear: false)
+            return (tiles, false)
         }
 
-        return BlockMedianResult(tiles: Array(repeating: fallback, count: cols * rows), isMultiColorPhoto: false, isLinear: false)
+        return (Array(repeating: fallback, count: cols * rows), false)
     }
 
     static func makeZeroLeakRedactionImage(
@@ -355,18 +327,9 @@ extension AnnotationRenderer {
         }
 
         @inline(__always)
-        func smoothNoise(_ seed: UInt64, _ x: Double, _ y: Double) -> Double {
-            let ix = Int(floor(x))
-            let iy = Int(floor(y))
-            var fx = x - Double(ix)
-            var fy = y - Double(iy)
-            fx = fx * fx * (3.0 - 2.0 * fx)
-            fy = fy * fy * (3.0 - 2.0 * fy)
-            let n00 = hash2D(seed, ix, iy)
-            let n10 = hash2D(seed, ix + 1, iy)
-            let n01 = hash2D(seed, ix, iy + 1)
-            let n11 = hash2D(seed, ix + 1, iy + 1)
-            return (n00 * (1.0 - fx) + n10 * fx) * (1.0 - fy) + (n01 * (1.0 - fx) + n11 * fx) * fy
+        func smoothstep(_ e0: Double, _ e1: Double, _ x: Double) -> Double {
+            let u = min(1.0, max(0.0, (x - e0) / (e1 - e0)))
+            return u * u * (3.0 - 2.0 * u)
         }
 
         @inline(__always)
@@ -380,34 +343,6 @@ extension AnnotationRenderer {
             let x = min(cols - 1, max(0, Int(floor(u * Double(cols)))))
             let y = min(rows - 1, max(0, Int(floor(v * Double(rows)))))
             return field[y * cols + x]
-        }
-
-        // Pure bg-derived contrast tone: reads ZERO sparse secret pixels (0.000 bits from text ink/color/existence).
-        @inline(__always)
-        func derivedContrastTone(for bg: (r: Double, g: Double, b: Double)) -> (r: Double, g: Double, b: Double) {
-            let lum = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b
-            let chroma = max(bg.r, max(bg.g, bg.b)) - min(bg.r, min(bg.g, bg.b))
-            if isHDR {
-                let scaleNorm = max(1.0, lum)
-                let achromatic = max(0.0, min(1.0, 1.0 - (chroma / scaleNorm) / 0.24))
-                if lum < 0.04 && achromatic > 0.3 {
-                    let lift = 0.10 * achromatic
-                    return (bg.r + lift, bg.g + lift, bg.b + lift)
-                } else if lum > 0.30 && achromatic > 0.3 {
-                    return (bg.r * 0.52, bg.g * 0.52, bg.b * 0.52)
-                } else {
-                    return (bg.r * 0.62, bg.g * 0.62, bg.b * 0.62)
-                }
-            }
-            let achromatic = max(0.0, min(1.0, 1.0 - chroma / 0.24))
-            if lum < 0.22 && achromatic > 0.3 {
-                let lift = 0.36 * achromatic
-                return (min(1.0, bg.r + lift), min(1.0, bg.g + lift), min(1.0, bg.b + lift))
-            } else if lum > 0.58 && achromatic > 0.3 {
-                return (bg.r * 0.56, bg.g * 0.56, bg.b * 0.56)
-            } else {
-                return (bg.r * 0.64, bg.g * 0.64, bg.b * 0.64)
-            }
         }
 
         // Shared text-invariant coarse block-median grid (floor guarantees >= 30pt on non-compact regions
@@ -468,48 +403,31 @@ extension AnnotationRenderer {
             let yEdges = buildCenteredEdges(length: outH, step: displayTilePx)
             let seed = nonce == 0 ? 1 : nonce
 
+            // Pure C-infinity zero-cliff mosaic: smoothstep rail pull/push with zero luminance inversion.
             @inline(__always)
             func shadeMosaicTile(u: Double, v: Double, xi: Int, yi: Int) -> (r: Double, g: Double, b: Double) {
-                let bg = sampled.isMultiColorPhoto
-                    ? sampleNearest(grid, cols: cols, rows: rows, u: u, v: v)
-                    : sampleBilinear(grid, cols: cols, rows: rows, u: u, v: v)
+                let bg = sampleNearest(grid, cols: cols, rows: rows, u: u, v: v)
                 let h = hash2D(seed, xi, yi)
-                if sampled.isMultiColorPhoto {
-                    let bLum = isHDR
-                        ? (0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b)
-                        : PixelColorSampler.relativeLuminance(red: bg.r, green: bg.g, blue: bg.b)
-                    if !isHDR {
-                        if bLum < 0.06 {
-                            let delta = h * 0.042
-                            return (
-                                max(0.0, bg.r * 0.90 + 0.06 + delta),
-                                max(0.0, bg.g * 0.90 + 0.06 + delta),
-                                max(0.0, bg.b * 0.90 + 0.06 + delta)
-                            )
-                        } else {
-                            let factor = 0.96 * (1.0 + h * 0.06)
-                            return (bg.r * factor, bg.g * factor, bg.b * factor)
-                        }
-                    } else {
-                        if bLum < 0.015 {
-                            let delta = h * 0.010
-                            return (
-                                max(0.0, bg.r * 0.90 + 0.015 + delta),
-                                max(0.0, bg.g * 0.90 + 0.015 + delta),
-                                max(0.0, bg.b * 0.90 + 0.015 + delta)
-                            )
-                        } else {
-                            let factor = 0.95 * (1.0 + h * 0.06)
-                            return (max(0.0, bg.r * factor), max(0.0, bg.g * factor), max(0.0, bg.b * factor))
-                        }
-                    }
+                let lum = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b
+                if isHDR {
+                    let hiPull = smoothstep(0.55, 1.0, lum)
+                    let loPush = smoothstep(0.03, 0.0, lum)
+                    let scaleFactor = 1.0 - 0.08 * hiPull + h * (0.068 + 0.015 * hiPull)
+                    let neutralLift = (0.014 + h * 0.009) * loPush
+                    return (
+                        max(0.0, bg.r * scaleFactor + neutralLift),
+                        max(0.0, bg.g * scaleFactor + neutralLift),
+                        max(0.0, bg.b * scaleFactor + neutralLift)
+                    )
                 }
-                let ink = derivedContrastTone(for: bg)
-                let mix = 0.28 + 0.18 * h
+                let hiPull = smoothstep(0.72, 1.0, lum)
+                let loPush = smoothstep(0.18, 0.0, lum)
+                let scaleFactor = 1.0 - 0.10 * hiPull + h * (0.068 + 0.018 * hiPull)
+                let neutralLift = (0.055 + h * 0.035) * loPush
                 return (
-                    max(0.0, bg.r * (1.0 - mix) + ink.r * mix),
-                    max(0.0, bg.g * (1.0 - mix) + ink.g * mix),
-                    max(0.0, bg.b * (1.0 - mix) + ink.b * mix)
+                    max(0.0, bg.r * scaleFactor + neutralLift),
+                    max(0.0, bg.g * scaleFactor + neutralLift),
+                    max(0.0, bg.b * scaleFactor + neutralLift)
                 )
             }
 
@@ -570,8 +488,9 @@ extension AnnotationRenderer {
             return BitmapContextFactory.makeCGImage(from: ctx, headroom: headroom)
         }
 
-        // .cleanMatte (磨砂模糊): soft sigma=0.90 gradient on avatars/photos + silky creamy frost on text/UI.
-        let sigma = 0.90
+        // .cleanMatte (无痕抹除): pure C-infinity block-median Gaussian (sigma=1.05) + subtle satin grain.
+        // Zero synthetic clouds, zero luminance thresholds, zero border halos.
+        let sigma = 1.05
         let rad = max(1, Int(ceil(sigma * 2.5)))
         var weights: [Double] = []
         weights.reserveCapacity(rad * 2 + 1)
@@ -612,15 +531,9 @@ extension AnnotationRenderer {
             }
         }
 
-        let cloudScalePt = 26.0
-        let cloudFreq = 1.0 / (cloudScalePt * effectiveScale)
-        let cloudAmp = 0.14
-        let veilBase = 0.20
         let grainStep = max(1, Int(effectiveScale.rounded()))
         let grainSeed: UInt64 = 0xA5A5_1F1F_7E3D_9C2B
-        let grainAmp = 0.006
-        let seed: UInt64 = (nonce == 0) ? 0x2468_ACE1_1357_9BDF : nonce
-        let seed2 = seed ^ 0x517CC1B727220A95
+        let grainAmp = 0.005
 
         if isHDR {
             let rowWords = ctx.bytesPerRow / 2
@@ -630,34 +543,18 @@ extension AnnotationRenderer {
                 let rowOff = y &* rowWords
                 let gy = y / grainStep
                 let v = (Double(y) + 0.5) * invOutH
-                let bandY = 0.65 + 0.35 * sin(min(1.0, max(0.0, v)) * .pi)
-                let pyCloud = Double(y) * cloudFreq * 1.45
                 for x in 0..<outW {
                     let u = (Double(x) + 0.5) * invOutW
                     let bg = sampleBilinear(smooth, cols: cols, rows: rows, u: u, v: v)
                     let cLum = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b
                     let scaleNorm = max(1.0, cLum)
-                    let sheen = (0.5 - v) * max(0.008, cLum * 0.018)
+                    let sheen = (0.5 - v) * max(0.004, cLum * 0.010)
                     let grain = hash2D(grainSeed, x / grainStep, gy) * grainAmp
-                    var r = bg.r, g = bg.g, b = bg.b
-
-                    if !sampled.isMultiColorPhoto {
-                        let ink = derivedContrastTone(for: bg)
-                        let bandX = 0.80 + 0.20 * sin(min(1.0, max(0.0, u)) * .pi)
-                        let pxCloud = Double(x) * cloudFreq
-                        let n = 0.72 * smoothNoise(seed, pxCloud, pyCloud)
-                            + 0.28 * smoothNoise(seed2, pxCloud * 2.1 + 13.7, pyCloud * 2.1 - 7.3)
-                        let alpha = max(0.0, min(0.60, (veilBase + (0.45 + 0.55 * n) * cloudAmp * 0.65) * bandY * bandX))
-                        r = r * (1.0 - alpha) + ink.r * alpha
-                        g = g * (1.0 - alpha) + ink.g * alpha
-                        b = b * (1.0 - alpha) + ink.b * alpha
-                    }
-
                     let lift = sheen + grain * scaleNorm
                     let off = rowOff &+ x &* 4
-                    outWords[off] = Float16(max(0.0, r + lift)).bitPattern
-                    outWords[off &+ 1] = Float16(max(0.0, g + lift)).bitPattern
-                    outWords[off &+ 2] = Float16(max(0.0, b + lift)).bitPattern
+                    outWords[off] = Float16(max(0.0, bg.r + lift)).bitPattern
+                    outWords[off &+ 1] = Float16(max(0.0, bg.g + lift)).bitPattern
+                    outWords[off &+ 2] = Float16(max(0.0, bg.b + lift)).bitPattern
                     outWords[off &+ 3] = alphaBits
                 }
             }
@@ -668,32 +565,16 @@ extension AnnotationRenderer {
                 let rowOff = y &* bpr
                 let gy = y / grainStep
                 let v = (Double(y) + 0.5) * invOutH
-                let bandY = 0.65 + 0.35 * sin(min(1.0, max(0.0, v)) * .pi)
-                let sheen = (0.5 - v) * 0.014
-                let pyCloud = Double(y) * cloudFreq * 1.45
+                let sheen = (0.5 - v) * 0.012
                 for x in 0..<outW {
                     let u = (Double(x) + 0.5) * invOutW
                     let bg = sampleBilinear(smooth, cols: cols, rows: rows, u: u, v: v)
                     let grain = hash2D(grainSeed, x / grainStep, gy) * grainAmp
-                    var r = bg.r, g = bg.g, b = bg.b
-
-                    if !sampled.isMultiColorPhoto {
-                        let ink = derivedContrastTone(for: bg)
-                        let bandX = 0.80 + 0.20 * sin(min(1.0, max(0.0, u)) * .pi)
-                        let pxCloud = Double(x) * cloudFreq
-                        let n = 0.72 * smoothNoise(seed, pxCloud, pyCloud)
-                            + 0.28 * smoothNoise(seed2, pxCloud * 2.1 + 13.7, pyCloud * 2.1 - 7.3)
-                        let alpha = max(0.0, min(0.60, (veilBase + (0.45 + 0.55 * n) * cloudAmp * 0.65) * bandY * bandX))
-                        r = r * (1.0 - alpha) + ink.r * alpha
-                        g = g * (1.0 - alpha) + ink.g * alpha
-                        b = b * (1.0 - alpha) + ink.b * alpha
-                    }
-
                     let lift = sheen + grain
                     let off = rowOff &+ x &* 4
-                    outBytes[off] = UInt8(min(255.0, max(0.0, ((r + lift) * 255.0).rounded())))
-                    outBytes[off &+ 1] = UInt8(min(255.0, max(0.0, ((g + lift) * 255.0).rounded())))
-                    outBytes[off &+ 2] = UInt8(min(255.0, max(0.0, ((b + lift) * 255.0).rounded())))
+                    outBytes[off] = UInt8(min(255.0, max(0.0, ((bg.r + lift) * 255.0).rounded())))
+                    outBytes[off &+ 1] = UInt8(min(255.0, max(0.0, ((bg.g + lift) * 255.0).rounded())))
+                    outBytes[off &+ 2] = UInt8(min(255.0, max(0.0, ((bg.b + lift) * 255.0).rounded())))
                     outBytes[off &+ 3] = 255
                 }
             }

@@ -760,7 +760,7 @@ struct ZeroLeakRedactionTests {
             annotations: [Annotation(kind: .blur, start: rectPt.origin, end: CGPoint(x: rectPt.maxX, y: rectPt.maxY), blurStyle: .cleanMatte, redactionNonce: fixedNonce)]
         )))
         let matteStats = lumaStats(try Self.regionBytes(matteOut, rect: rectPx))
-        #expect(matteStats.mean >= 210.0 && matteStats.std <= 6.0, "Expected silky clean white frosted blur (mean>=210, std<=6), got \(matteStats)")
+        #expect(matteStats.mean >= 225.0 && matteStats.std <= 4.0, "Expected seamless clean white erase (mean>=225, std<=4), got \(matteStats)")
 
         let mosaicOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(
             image: sampleImg,
@@ -803,7 +803,76 @@ struct ZeroLeakRedactionTests {
             #expect(st.greenExcess >= 55.0, "\(style) lost emerald green hue: greenExcess=\(st.greenExcess)")
         }
 
+        // 4. Chrome Dark Mode #35363A + 4 dark shortcut icons anti-cliff & anti-halo regression (media_1798202924637_342608f7.jpg)
+        let cw = 640, ch = 220
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let cctx = try #require(CGContext(
+            data: nil, width: cw, height: ch, bitsPerComponent: 8, bytesPerRow: cw * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        cctx.setFillColor(CGColor(srgbRed: 53.0 / 255.0, green: 54.0 / 255.0, blue: 58.0 / 255.0, alpha: 1))
+        cctx.fill(CGRect(x: 0, y: 0, width: cw, height: ch))
+        let iconColors: [(CGFloat, CGFloat, CGFloat)] = [(0.9, 0.25, 0.25), (0.2, 0.55, 0.95), (0.2, 0.75, 0.45), (0.95, 0.65, 0.15)]
+        let iconNames = ["YouTube", "GitHub", "Gmail", "Notion"]
+        for i in 0..<4 {
+            let cx = CGFloat(130 + i * 125)
+            cctx.setFillColor(CGColor(srgbRed: 40.0 / 255.0, green: 40.0 / 255.0, blue: 42.0 / 255.0, alpha: 1))
+            cctx.fillEllipse(in: CGRect(x: cx - 32, y: 76, width: 64, height: 64))
+            cctx.setFillColor(CGColor(srgbRed: iconColors[i].0, green: iconColors[i].1, blue: iconColors[i].2, alpha: 1))
+            cctx.fillEllipse(in: CGRect(x: cx - 14, y: 94, width: 28, height: 28))
+            let attr = NSAttributedString(string: iconNames[i], attributes: [.font: NSFont.systemFont(ofSize: 18), .foregroundColor: NSColor.white])
+            let line = CTLineCreateWithAttributedString(attr)
+            cctx.textMatrix = .identity
+            cctx.textPosition = CGPoint(x: cx - 32, y: 42)
+            CTLineDraw(line, cctx)
+        }
+        let chromeImg = try #require(cctx.makeImage())
+        let chromeBoxPt = CGRect(x: 35, y: 18, width: 250, height: 75)
+        let chromeBoxPx = CGRect(x: 70, y: 36, width: 500, height: 150)
+
+        func jumpMetrics(_ image: CGImage, box: CGRect) throws -> (maxInternal1pxJump: Int, topBorderHaloJump: Int) {
+            let ptr = try #require(CFDataGetBytePtr(try #require(image.dataProvider?.data)))
+            let bpr = image.bytesPerRow
+            let x0 = Int(box.minX), y0 = Int(box.minY), x1 = Int(box.maxX), y1 = Int(box.maxY)
+            var maxJ = 0
+            for y in (y0 + 1)..<y1 {
+                for x in (x0 + 1)..<x1 {
+                    let o = y * bpr + x * 4
+                    let ol = o - 4
+                    let ou = o - bpr
+                    let jl = max(abs(Int(ptr[o]) - Int(ptr[ol])), max(abs(Int(ptr[o + 1]) - Int(ptr[ol + 1])), abs(Int(ptr[o + 2]) - Int(ptr[ol + 2]))))
+                    let ju = max(abs(Int(ptr[o]) - Int(ptr[ou])), max(abs(Int(ptr[o + 1]) - Int(ptr[ou + 1])), abs(Int(ptr[o + 2]) - Int(ptr[ou + 2]))))
+                    maxJ = max(maxJ, max(jl, ju))
+                }
+            }
+            let bx = Int(box.midX)
+            let ob = max(0, y0 - 4) * bpr + bx * 4
+            let op = (y0 + 2) * bpr + bx * 4
+            let bJ = max(abs(Int(ptr[op]) - Int(ptr[ob])), max(abs(Int(ptr[op + 1]) - Int(ptr[ob + 1])), abs(Int(ptr[op + 2]) - Int(ptr[ob + 2]))))
+            return (maxJ, bJ)
+        }
+
+        let chromeMatte = try #require(AnnotationRenderer.render(document: AnnotationDocument(
+            image: chromeImg,
+            scale: 2.0,
+            annotations: [Annotation(kind: .blur, start: chromeBoxPt.origin, end: CGPoint(x: chromeBoxPt.maxX, y: chromeBoxPt.maxY), blurStyle: .cleanMatte, redactionNonce: fixedNonce)]
+        )))
+        let cmJump = try jumpMetrics(chromeMatte, box: chromeBoxPx)
+        #expect(cmJump.maxInternal1pxJump <= 5, "cleanMatte dark contour cliff detected: maxInternal1pxJump=\(cmJump.maxInternal1pxJump)")
+        #expect(cmJump.topBorderHaloJump <= 5, "cleanMatte dark border halo detected: topBorderHaloJump=\(cmJump.topBorderHaloJump)")
+
+        let chromeMosaic = try #require(AnnotationRenderer.render(document: AnnotationDocument(
+            image: chromeImg,
+            scale: 2.0,
+            annotations: [Annotation(kind: .blur, start: chromeBoxPt.origin, end: CGPoint(x: chromeBoxPt.maxX, y: chromeBoxPt.maxY), blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
+        )))
+        let czJump = try jumpMetrics(chromeMosaic, box: chromeBoxPx)
+        #expect(czJump.maxInternal1pxJump <= 16, "syntheticMosaic dark contour cliff detected: maxInternal1pxJump=\(czJump.maxInternal1pxJump)")
+        #expect(czJump.topBorderHaloJump <= 10, "syntheticMosaic dark border glare detected: topBorderHaloJump=\(czJump.topBorderHaloJump)")
+
         print(String(format: "[phase1-adaptive] cleanMatte mean=%.1f std=%.2f | syntheticMosaic std=%.2f nickColors=%d avatarColors=%d | minGreenExcess=%.1f | security=7x2 ALL 1/N maxL2=0.00",
                      matteStats.mean, matteStats.std, mosaicStats.std, nickColors, avColors, minGreenExcess))
+        print(String(format: "[phase1-chrome-dark] cleanMatte maxJump=%d haloJump=%d | syntheticMosaic maxJump=%d haloJump=%d",
+                     cmJump.maxInternal1pxJump, cmJump.topBorderHaloJump, czJump.maxInternal1pxJump, czJump.topBorderHaloJump))
     }
 }
