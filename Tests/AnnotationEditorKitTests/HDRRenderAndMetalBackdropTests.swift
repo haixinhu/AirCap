@@ -190,19 +190,7 @@ struct HDRRenderAndMetalBackdropTests {
             #expect(meta.isHDR)
             #expect(meta.peakLinear >= 3.9)
 
-            // Verify cleanMatte never leaks solid interior 4.0 HDR hot patch on SDR exterior
-            let matteSdrExtPatch = try #require(AnnotationRenderer.makeZeroLeakRedactionImage(
-                for: src,
-                pixelRect: CGRect(x: 14, y: 14, width: 16, height: 16),
-                scale: 1.0,
-                intensity: 0.5,
-                style: .cleanMatte,
-                nonce: 42
-            ))
-            #expect(matteSdrExtPatch.bitsPerComponent == 16)
-            #expect(HDRImageInspector.inspect(matteSdrExtPatch).peakLinear < 1.0)
-
-            // Verify syntheticMosaic (block median) never leaks sparse 4.0 HDR text strokes (<30% coverage)
+            // Verify BOTH frosted blur and block-median mosaic never leak sparse 4.0 HDR strokes (<30% coverage)
             var sparseHDRStrokes: [(x: Int, y: Int, r: Float16, g: Float16, b: Float16)] = []
             var sparseDarkStrokes: [(x: Int, y: Int, r: Float16, g: Float16, b: Float16)] = []
             for y in 20..<60 {
@@ -218,45 +206,6 @@ struct HDRRenderAndMetalBackdropTests {
                 hotPixels: sparseHDRStrokes,
                 headroom: 4.0
             )
-            let mosaicSparsePatch = try #require(AnnotationRenderer.makeZeroLeakRedactionImage(
-                for: sdrWithSparseHDR,
-                pixelRect: CGRect(x: 20, y: 20, width: 40, height: 40),
-                scale: 1.0,
-                intensity: 0.8,
-                style: .syntheticMosaic,
-                nonce: 42
-            ))
-            #expect(mosaicSparsePatch.bitsPerComponent == 16)
-            #expect(HDRImageInspector.inspect(mosaicSparsePatch).peakLinear < 1.0)
-
-            // Verify cleanMatte synthesizes > 1.0 linear HDR exterior when exterior is HDR
-            var darkInterior: [(x: Int, y: Int, r: Float16, g: Float16, b: Float16)] = []
-            darkInterior.reserveCapacity(40 * 40)
-            for y in 20..<60 {
-                for x in 20..<60 {
-                    darkInterior.append((x: x, y: y, r: 0.0, g: 0.0, b: 0.0))
-                }
-            }
-            let hdrExtSrc = Self.makeFloat16P3(
-                width: 80,
-                height: 80,
-                fill: (3.0, 1.8, 1.2, 1.0),
-                hotPixels: darkInterior,
-                headroom: 4.0
-            )
-            let matteHdrExtPatch = try #require(AnnotationRenderer.makeZeroLeakRedactionImage(
-                for: hdrExtSrc,
-                pixelRect: CGRect(x: 20, y: 20, width: 40, height: 40),
-                scale: 1.0,
-                intensity: 0.8,
-                style: .cleanMatte,
-                nonce: 42
-            ))
-            #expect(matteHdrExtPatch.bitsPerComponent == 16)
-            #expect(matteHdrExtPatch.contentHeadroom >= 3.9)
-            #expect(HDRImageInspector.inspect(matteHdrExtPatch).peakLinear > 1.5)
-
-            // Verify syntheticMosaic preserves HDR headroom/peaks on HDR surface with sparse dark strokes
             let hdrWithSparseDark = Self.makeFloat16P3(
                 width: 80,
                 height: 80,
@@ -264,17 +213,30 @@ struct HDRRenderAndMetalBackdropTests {
                 hotPixels: sparseDarkStrokes,
                 headroom: 4.0
             )
-            let mosaicHdrPatch = try #require(AnnotationRenderer.makeZeroLeakRedactionImage(
-                for: hdrWithSparseDark,
-                pixelRect: CGRect(x: 20, y: 20, width: 40, height: 40),
-                scale: 1.0,
-                intensity: 0.8,
-                style: .syntheticMosaic,
-                nonce: 42
-            ))
-            #expect(mosaicHdrPatch.bitsPerComponent == 16)
-            #expect(mosaicHdrPatch.contentHeadroom >= 3.9)
-            #expect(HDRImageInspector.inspect(mosaicHdrPatch).peakLinear > 1.5)
+            for style in BlurStyle.allCases {
+                let sparsePatch = try #require(AnnotationRenderer.makeZeroLeakRedactionImage(
+                    for: sdrWithSparseHDR,
+                    pixelRect: CGRect(x: 20, y: 20, width: 40, height: 40),
+                    scale: 1.0,
+                    intensity: 0.8,
+                    style: style,
+                    nonce: 42
+                ))
+                #expect(sparsePatch.bitsPerComponent == 16)
+                #expect(HDRImageInspector.inspect(sparsePatch).peakLinear < 1.0)
+
+                let hdrPatch = try #require(AnnotationRenderer.makeZeroLeakRedactionImage(
+                    for: hdrWithSparseDark,
+                    pixelRect: CGRect(x: 20, y: 20, width: 40, height: 40),
+                    scale: 1.0,
+                    intensity: 0.8,
+                    style: style,
+                    nonce: 42
+                ))
+                #expect(hdrPatch.bitsPerComponent == 16)
+                #expect(hdrPatch.contentHeadroom >= 3.9)
+                #expect(HDRImageInspector.inspect(hdrPatch).peakLinear > 1.5)
+            }
 
             // Verify rotateClockwise preserves exact pixel coordinate: (x=10, y=5) -> (newX = srcH - 1 - y = 84, newY = 10)
             var rotDoc = AnnotationDocument(image: src, scale: 1.0)

@@ -46,260 +46,6 @@ extension AnnotationRenderer {
         return (pixelRect, outputImage)
     }
 
-    struct ExteriorEdgeColors {
-        let top: (r: Double, g: Double, b: Double)
-        let bottom: (r: Double, g: Double, b: Double)
-        let left: (r: Double, g: Double, b: Double)
-        let right: (r: Double, g: Double, b: Double)
-        let median: (r: Double, g: Double, b: Double)
-        let luminance: Double
-        let isLinear: Bool
-    }
-
-    static func sampleExteriorEdgeColors(
-        from image: CGImage,
-        excluding pixelRect: CGRect
-    ) -> ExteriorEdgeColors {
-        let imgW = image.width
-        let imgH = image.height
-        let guardMinX = Int(floor(pixelRect.minX)) - 1
-        let guardMinY = Int(floor(pixelRect.minY)) - 1
-        let guardMaxX = Int(ceil(pixelRect.maxX)) + 1
-        let guardMaxY = Int(ceil(pixelRect.maxY)) + 1
-
-        func isStrictlyExterior(_ px: Int, _ py: Int) -> Bool {
-            guard px >= 0, px < imgW, py >= 0, py < imgH else { return false }
-            let insideGuard = px >= guardMinX && px < guardMaxX && py >= guardMinY && py < guardMaxY
-            return !insideGuard
-        }
-
-        let startX = max(0, min(imgW - 1, Int(floor(pixelRect.minX))))
-        let endX = max(startX, min(imgW - 1, Int(ceil(pixelRect.maxX)) - 1))
-        let startY = max(0, min(imgH - 1, Int(floor(pixelRect.minY))))
-        let endY = max(startY, min(imgH - 1, Int(ceil(pixelRect.maxY)) - 1))
-
-        let csName = image.colorSpace?.name
-        let rawPixelInfo: (ptr: UnsafePointer<UInt8>, bpr: Int, isBGRA: Bool, data: CFData)? = {
-            guard image.bitsPerComponent == 8,
-                  image.bitsPerPixel == 32,
-                  csName == CGColorSpace.sRGB || csName == CGColorSpace.displayP3 else {
-                return nil
-            }
-            let order = image.bitmapInfo.intersection(.byteOrderMask)
-            let alpha = image.alphaInfo
-            let isBGRA = (order == .byteOrder32Little) && (alpha == .premultipliedFirst || alpha == .first || alpha == .noneSkipFirst)
-            let isRGBA = (order.isEmpty || order == .byteOrder32Big) && (alpha == .premultipliedLast || alpha == .last || alpha == .noneSkipLast)
-            guard isBGRA || isRGBA,
-                  let data = image.dataProvider?.data,
-                  let ptr = CFDataGetBytePtr(data),
-                  imgH > 0, imgW > 0 else {
-                return nil
-            }
-            let bpr = image.bytesPerRow
-            let needed = (imgH - 1) * bpr + imgW * 4
-            guard CFDataGetLength(data) >= needed else { return nil }
-            return (ptr, bpr, isBGRA, data)
-        }()
-
-        let float16PixelInfo: (ptr: UnsafeRawPointer, bpr: Int, isPremultiplied: Bool, isLinear: Bool, data: CFData)? = {
-            guard rawPixelInfo == nil,
-                  image.bitsPerComponent == 16,
-                  image.bitsPerPixel == 64,
-                  image.bitmapInfo.contains(.floatComponents),
-                  image.bitmapInfo.intersection(.byteOrderMask) == .byteOrder16Little else {
-                return nil
-            }
-            let alpha = image.alphaInfo
-            guard alpha == .premultipliedLast || alpha == .last || alpha == .noneSkipLast,
-                  let data = image.dataProvider?.data,
-                  let ptr = CFDataGetBytePtr(data),
-                  imgH > 0, imgW > 0 else {
-                return nil
-            }
-            let bpr = image.bytesPerRow
-            let needed = (imgH - 1) * bpr + imgW * 8
-            guard CFDataGetLength(data) >= needed else { return nil }
-            let isLinear = (csName == CGColorSpace.extendedLinearDisplayP3 || csName == CGColorSpace.extendedLinearSRGB)
-            return (UnsafeRawPointer(ptr), bpr, alpha == .premultipliedLast, isLinear, data)
-        }()
-
-        func samplePoints(_ coords: [(Int, Int)]) -> [(r: Double, g: Double, b: Double)] {
-            var result: [(r: Double, g: Double, b: Double)] = []
-            result.reserveCapacity(coords.count)
-            if let raw = rawPixelInfo {
-                let ptr = raw.ptr
-                let bpr = raw.bpr
-                let isBGRA = raw.isBGRA
-                for (px, py) in coords where isStrictlyExterior(px, py) {
-                    let off = py &* bpr &+ px &* 4
-                    if isBGRA {
-                        result.append((Double(ptr[off + 2]) / 255.0, Double(ptr[off + 1]) / 255.0, Double(ptr[off]) / 255.0))
-                    } else {
-                        result.append((Double(ptr[off]) / 255.0, Double(ptr[off + 1]) / 255.0, Double(ptr[off + 2]) / 255.0))
-                    }
-                }
-                _ = raw.data
-                return result
-            }
-            if let f16 = float16PixelInfo {
-                let rawPtr = f16.ptr
-                let bpr = f16.bpr
-                let isPremul = f16.isPremultiplied
-                @inline(__always)
-                func loadChannel(_ base: Int, _ c: Int) -> Double {
-                    let bits = rawPtr.loadUnaligned(fromByteOffset: base &+ c &* 2, as: UInt16.self)
-                    let v = Double(Float(Float16(bitPattern: bits)))
-                    return v.isFinite ? max(0.0, v) : 0.0
-                }
-                for (px, py) in coords where isStrictlyExterior(px, py) {
-                    let off = py &* bpr &+ px &* 8
-                    var r = loadChannel(off, 0)
-                    var g = loadChannel(off, 1)
-                    var b = loadChannel(off, 2)
-                    if isPremul {
-                        let a = loadChannel(off, 3)
-                        if a > 0.001, a < 0.999 {
-                            let invA = 1.0 / a
-                            r *= invA
-                            g *= invA
-                            b *= invA
-                        }
-                    }
-                    result.append((r, g, b))
-                }
-                _ = f16.data
-                return result
-            }
-            for (px, py) in coords where isStrictlyExterior(px, py) {
-                if let sample = PixelColorSampler.sample(from: image, pixelX: px, pixelY: py) {
-                    result.append((Double(sample.red) / 255.0, Double(sample.green) / 255.0, Double(sample.blue) / 255.0))
-                }
-            }
-            return result
-        }
-
-        func medianColor(_ list: [(r: Double, g: Double, b: Double)]) -> (r: Double, g: Double, b: Double)? {
-            guard !list.isEmpty else { return nil }
-            func med(_ values: inout [Double]) -> Double {
-                values.sort()
-                let mid = values.count / 2
-                return values.count.isMultiple(of: 2) ? (values[mid - 1] + values[mid]) * 0.5 : values[mid]
-            }
-            var rs = list.map(\.r)
-            var gs = list.map(\.g)
-            var bs = list.map(\.b)
-            return (med(&rs), med(&gs), med(&bs))
-        }
-
-        let horizontalSteps = 8
-        let verticalSteps = 8
-        var topCoords: [(Int, Int)] = []
-        var botCoords: [(Int, Int)] = []
-        var leftCoords: [(Int, Int)] = []
-        var rightCoords: [(Int, Int)] = []
-        topCoords.reserveCapacity(horizontalSteps * 2)
-        botCoords.reserveCapacity(horizontalSteps * 2)
-        leftCoords.reserveCapacity(verticalSteps * 2)
-        rightCoords.reserveCapacity(verticalSteps * 2)
-
-        for i in 0..<horizontalSteps {
-            let t = Double(i) / Double(horizontalSteps - 1)
-            let px = Int((Double(startX) + t * Double(endX - startX)).rounded())
-            for offset in [2, 4] {
-                topCoords.append((px, Int(floor(pixelRect.minY)) - offset))
-                botCoords.append((px, Int(ceil(pixelRect.maxY)) - 1 + offset))
-            }
-        }
-        for i in 0..<verticalSteps {
-            let t = Double(i) / Double(verticalSteps - 1)
-            let py = Int((Double(startY) + t * Double(endY - startY)).rounded())
-            for offset in [2, 4] {
-                leftCoords.append((Int(floor(pixelRect.minX)) - offset, py))
-                rightCoords.append((Int(ceil(pixelRect.maxX)) - 1 + offset, py))
-            }
-        }
-
-        let topMed = medianColor(samplePoints(topCoords))
-        let botMed = medianColor(samplePoints(botCoords))
-        let leftMed = medianColor(samplePoints(leftCoords))
-        let rightMed = medianColor(samplePoints(rightCoords))
-        let validEdges = [topMed, botMed, leftMed, rightMed].compactMap { $0 }
-        let fallback = (r: 0.16, g: 0.17, b: 0.20)
-        let isLinear = !validEdges.isEmpty && (float16PixelInfo?.isLinear ?? false)
-        let maxV: Double = isLinear
-            ? max(1.0, validEdges.map { max($0.r, max($0.g, $0.b)) }.max() ?? 1.0)
-            : 1.0
-
-        @inline(__always)
-        func colorDist(_ a: (r: Double, g: Double, b: Double), _ b: (r: Double, g: Double, b: Double)) -> Double {
-            let dr = (a.r - b.r) / maxV
-            let dg = (a.g - b.g) / maxV
-            let db = (a.b - b.b) / maxV
-            return (dr * dr + dg * dg + db * db).squareRoot()
-        }
-
-        // Agreeing-edge consensus prevents adjacent banners/avatars from flipping surface mode or bleeding across rows.
-        let consensus: (r: Double, g: Double, b: Double) = {
-            guard validEdges.count >= 2 else { return validEdges.first ?? fallback }
-            var bestI = 0
-            var bestJ = 1
-            var bestD = Double.infinity
-            for i in 0..<validEdges.count {
-                for j in (i + 1)..<validEdges.count {
-                    let d = colorDist(validEdges[i], validEdges[j])
-                    if d < bestD {
-                        bestD = d
-                        bestI = i
-                        bestJ = j
-                    }
-                }
-            }
-            let seed = (
-                r: (validEdges[bestI].r + validEdges[bestJ].r) * 0.5,
-                g: (validEdges[bestI].g + validEdges[bestJ].g) * 0.5,
-                b: (validEdges[bestI].b + validEdges[bestJ].b) * 0.5
-            )
-            let matched = validEdges.filter { colorDist($0, seed) <= 0.14 }
-            let cluster = matched.isEmpty ? [validEdges[bestI], validEdges[bestJ]] : matched
-            let inv = 1.0 / Double(cluster.count)
-            var sr = 0.0, sg = 0.0, sb = 0.0
-            for c in cluster { sr += c.r; sg += c.g; sb += c.b }
-            return (sr * inv, sg * inv, sb * inv)
-        }()
-
-        // Symmetric pair-outlier damping pulls single-sided foreign chrome smoothly back to consensus.
-        func dampPair(
-            _ a: (r: Double, g: Double, b: Double),
-            _ b: (r: Double, g: Double, b: Double)
-        ) -> ((r: Double, g: Double, b: Double), (r: Double, g: Double, b: Double)) {
-            let da = colorDist(a, consensus)
-            let db = colorDist(b, consensus)
-            let excessA = max(0.0, da - max(db * 1.5, 0.10))
-            let excessB = max(0.0, db - max(da * 1.5, 0.10))
-            let wa = exp(-pow(excessA / 0.14, 2.0))
-            let wb = exp(-pow(excessB / 0.14, 2.0))
-            return (
-                (consensus.r + (a.r - consensus.r) * wa, consensus.g + (a.g - consensus.g) * wa, consensus.b + (a.b - consensus.b) * wa),
-                (consensus.r + (b.r - consensus.r) * wb, consensus.g + (b.g - consensus.g) * wb, consensus.b + (b.b - consensus.b) * wb)
-            )
-        }
-
-        let (dampedTop, dampedBot) = dampPair(topMed ?? consensus, botMed ?? consensus)
-        let (dampedLeft, dampedRight) = dampPair(leftMed ?? consensus, rightMed ?? consensus)
-        let lum = isLinear
-            ? (0.2126 * consensus.r + 0.7152 * consensus.g + 0.0722 * consensus.b)
-            : PixelColorSampler.relativeLuminance(red: consensus.r, green: consensus.g, blue: consensus.b)
-        return ExteriorEdgeColors(
-            top: dampedTop,
-            bottom: dampedBot,
-            left: dampedLeft,
-            right: dampedRight,
-            median: consensus,
-            luminance: lum,
-            isLinear: isLinear
-        )
-    }
-
     private static func computeBlockMedianColors(
         from image: CGImage,
         pixelRect: CGRect,
@@ -640,42 +386,92 @@ extension AnnotationRenderer {
             return BitmapContextFactory.makeCGImage(from: ctx, headroom: headroom)
         }
 
-        // .cleanMatte: strictly exterior-only sampling (0 interior pixels ever read).
-        let rawEdges = sampleExteriorEdgeColors(from: image, excluding: pixelRect)
-        let top = convertColor(rawEdges.top, sourceLinear: rawEdges.isLinear)
-        let bottom = convertColor(rawEdges.bottom, sourceLinear: rawEdges.isLinear)
-        let left = convertColor(rawEdges.left, sourceLinear: rawEdges.isLinear)
-        let right = convertColor(rawEdges.right, sourceLinear: rawEdges.isLinear)
-        let lum = rawEdges.luminance
-
-        @inline(__always)
-        func exteriorBilinear(_ u: Double, _ v: Double) -> (r: Double, g: Double, b: Double) {
-            let hR = left.r * (1.0 - u) + right.r * u
-            let hG = left.g * (1.0 - u) + right.g * u
-            let hB = left.b * (1.0 - u) + right.b * u
-            let vR = top.r * (1.0 - v) + bottom.r * v
-            let vG = top.g * (1.0 - v) + bottom.g * v
-            let vB = top.b * (1.0 - v) + bottom.b * v
-            return ((hR + vR) * 0.5, (hG + vG) * 0.5, (hB + vB) * 0.5)
+        // .cleanMatte (磨砂模糊): separable Gaussian-smoothed coarse block-median field + hue-preserving frosted satin.
+        let baseTilePx = 30.0 * effectiveScale
+        let logW = Double(outW) / effectiveScale
+        let logH = Double(outH) / effectiveScale
+        let minDim = min(logW, logH)
+        let maxDim = max(logW, logH)
+        let isCompactSquare = (minDim >= 32.0 && maxDim / max(1.0, minDim) <= 1.65)
+        var cols = max(1, Int((Double(outW) / baseTilePx).rounded()))
+        var rows = max(1, Int((Double(outH) / baseTilePx).rounded()))
+        if isCompactSquare {
+            cols = max(2, cols)
+            rows = max(2, rows)
         }
 
-        let target: (r: Double, g: Double, b: Double) = {
-            if !isHDR {
-                if lum >= 0.45 { return (0.58, 0.60, 0.64) }
-                if lum < 0.06 { return (0.30, 0.32, 0.36) }
-                return (0.14, 0.15, 0.18)
+        let sampled = computeBlockMedianColors(from: image, pixelRect: pixelRect, cols: cols, rows: rows)
+        let grid: [(r: Double, g: Double, b: Double)] = sampled.tiles.map {
+            convertColor($0, sourceLinear: sampled.isLinear)
+        }
+
+        // Intensity-scaled separable Gaussian smoothing over the text-invariant coarse median grid.
+        let sigma = 0.20 + 2.40 * pow(t, 1.4)
+        let rad = max(1, Int(ceil(sigma * 2.5)))
+        var weights: [Double] = []
+        weights.reserveCapacity(rad * 2 + 1)
+        var wSum = 0.0
+        for k in (-rad)...rad {
+            let w = exp(-0.5 * Double(k * k) / (sigma * sigma))
+            weights.append(w)
+            wSum += w
+        }
+        let invWSum = 1.0 / wSum
+        for i in 0..<weights.count { weights[i] *= invWSum }
+
+        var tmp = grid
+        for y in 0..<rows {
+            let rowBase = y * cols
+            for x in 0..<cols {
+                var sr = 0.0, sg = 0.0, sb = 0.0
+                for k in (-rad)...rad {
+                    let sx = min(cols - 1, max(0, x + k))
+                    let w = weights[k + rad]
+                    let c = grid[rowBase + sx]
+                    sr += c.r * w; sg += c.g * w; sb += c.b * w
+                }
+                tmp[rowBase + x] = (sr, sg, sb)
             }
-            if lum >= 0.45 {
-                let base = 0.28 * max(1.0, lum * 0.65)
-                return (base * 0.97, base * 1.0, base * 1.05)
+        }
+        var smooth = tmp
+        for y in 0..<rows {
+            for x in 0..<cols {
+                var sr = 0.0, sg = 0.0, sb = 0.0
+                for k in (-rad)...rad {
+                    let sy = min(rows - 1, max(0, y + k))
+                    let w = weights[k + rad]
+                    let c = tmp[sy * cols + x]
+                    sr += c.r * w; sg += c.g * w; sb += c.b * w
+                }
+                smooth[y * cols + x] = (sr, sg, sb)
             }
-            if lum < 0.06 { return (0.095, 0.105, 0.130) }
-            return (0.018, 0.020, 0.027)
-        }()
-        let matteMix = 0.16 + 0.66 * t
-        let sheenAmp = isHDR ? max(0.015, lum * 0.03) : 0.025
-        let invW = outW > 1 ? 1.0 / Double(outW - 1) : 0.0
-        let invH = outH > 1 ? 1.0 / Double(outH - 1) : 0.0
+        }
+
+        @inline(__always)
+        func sampleSmooth(_ u: Double, _ v: Double) -> (r: Double, g: Double, b: Double) {
+            let gx = u * Double(cols) - 0.5
+            let gy = v * Double(rows) - 0.5
+            let x0 = min(cols - 1, max(0, Int(floor(gx))))
+            let y0 = min(rows - 1, max(0, Int(floor(gy))))
+            let x1 = min(cols - 1, x0 + 1)
+            let y1 = min(rows - 1, y0 + 1)
+            var fx = min(1.0, max(0.0, gx - Double(x0)))
+            var fy = min(1.0, max(0.0, gy - Double(y0)))
+            fx = fx * fx * (3.0 - 2.0 * fx)
+            fy = fy * fy * (3.0 - 2.0 * fy)
+            let c00 = smooth[y0 * cols + x0]
+            let c10 = smooth[y0 * cols + x1]
+            let c01 = smooth[y1 * cols + x0]
+            let c11 = smooth[y1 * cols + x1]
+            let r = (c00.r * (1.0 - fx) + c10.r * fx) * (1.0 - fy) + (c01.r * (1.0 - fx) + c11.r * fx) * fy
+            let g = (c00.g * (1.0 - fx) + c10.g * fx) * (1.0 - fy) + (c01.g * (1.0 - fx) + c11.g * fx) * fy
+            let b = (c00.b * (1.0 - fx) + c10.b * fx) * (1.0 - fy) + (c01.b * (1.0 - fx) + c11.b * fx) * fy
+            return (r, g, b)
+        }
+
+        let veil = 0.08 + 0.22 * t
+        let invOutW = 1.0 / Double(outW)
+        let invOutH = 1.0 / Double(outH)
 
         if isHDR {
             let rowWords = ctx.bytesPerRow / 2
@@ -683,14 +479,33 @@ extension AnnotationRenderer {
             let alphaBits = Float16(1.0).bitPattern
             for y in 0..<outH {
                 let rowOff = y &* rowWords
-                let v = outH > 1 ? Double(y) * invH : 0.5
-                let sheen = (0.5 - v) * sheenAmp
+                let v = (Double(y) + 0.5) * invOutH
                 for x in 0..<outW {
-                    let u = outW > 1 ? Double(x) * invW : 0.5
-                    let ext = exteriorBilinear(u, v)
-                    let r = max(0.0, ext.r * (1.0 - matteMix) + target.r * matteMix + sheen)
-                    let g = max(0.0, ext.g * (1.0 - matteMix) + target.g * matteMix + sheen)
-                    let b = max(0.0, ext.b * (1.0 - matteMix) + target.b * matteMix + sheen)
+                    let u = (Double(x) + 0.5) * invOutW
+                    let c = sampleSmooth(u, v)
+                    let cLum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+                    let chroma = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b))
+                    let scaleNorm = max(1.0, cLum)
+                    let achromatic = max(0.0, min(1.0, 1.0 - (chroma / scaleNorm) / 0.22))
+                    let sheen = (0.5 - v) * max(0.012, cLum * 0.025)
+                    let r: Double, g: Double, b: Double
+                    if cLum > 0.60 {
+                        let k = veil * 0.65 * achromatic
+                        let frost = cLum * 0.85
+                        r = max(0.0, c.r * (1.0 - k) + (frost * 0.97) * k + sheen)
+                        g = max(0.0, c.g * (1.0 - k) + frost * k + sheen)
+                        b = max(0.0, c.b * (1.0 - k) + (frost * 1.04) * k + sheen)
+                    } else if cLum < 0.02 {
+                        let k = veil * achromatic
+                        r = max(0.0, c.r * (1.0 - k) + 0.06 * k + sheen)
+                        g = max(0.0, c.g * (1.0 - k) + 0.065 * k + sheen)
+                        b = max(0.0, c.b * (1.0 - k) + 0.075 * k + sheen)
+                    } else {
+                        let factor = 0.95 - 0.03 * t
+                        r = max(0.0, c.r * factor + sheen)
+                        g = max(0.0, c.g * factor + sheen)
+                        b = max(0.0, c.b * factor + sheen)
+                    }
                     let off = rowOff &+ x &* 4
                     outWords[off] = Float16(r).bitPattern
                     outWords[off &+ 1] = Float16(g).bitPattern
@@ -703,14 +518,31 @@ extension AnnotationRenderer {
             let outBytes = rawData.assumingMemoryBound(to: UInt8.self)
             for y in 0..<outH {
                 let rowOff = y &* bpr
-                let v = outH > 1 ? Double(y) * invH : 0.5
-                let sheen = (0.5 - v) * sheenAmp
+                let v = (Double(y) + 0.5) * invOutH
+                let sheen = (0.5 - v) * 0.018
                 for x in 0..<outW {
-                    let u = outW > 1 ? Double(x) * invW : 0.5
-                    let ext = exteriorBilinear(u, v)
-                    let r = ext.r * (1.0 - matteMix) + target.r * matteMix + sheen
-                    let g = ext.g * (1.0 - matteMix) + target.g * matteMix + sheen
-                    let b = ext.b * (1.0 - matteMix) + target.b * matteMix + sheen
+                    let u = (Double(x) + 0.5) * invOutW
+                    let c = sampleSmooth(u, v)
+                    let cLum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+                    let chroma = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b))
+                    let achromatic = max(0.0, min(1.0, 1.0 - chroma / 0.22))
+                    let r: Double, g: Double, b: Double
+                    if cLum > 0.78 {
+                        let k = veil * achromatic
+                        r = c.r * (1.0 - k) + 0.78 * k + sheen
+                        g = c.g * (1.0 - k) + 0.80 * k + sheen
+                        b = c.b * (1.0 - k) + 0.84 * k + sheen
+                    } else if cLum < 0.12 {
+                        let k = veil * achromatic
+                        r = c.r * (1.0 - k) + 0.28 * k + sheen
+                        g = c.g * (1.0 - k) + 0.30 * k + sheen
+                        b = c.b * (1.0 - k) + 0.34 * k + sheen
+                    } else {
+                        let factor = 0.965 - 0.03 * t
+                        r = c.r * factor + sheen
+                        g = c.g * factor + sheen
+                        b = c.b * factor + sheen
+                    }
                     let off = rowOff &+ x &* 4
                     outBytes[off] = UInt8(min(255.0, max(0.0, (r * 255.0).rounded())))
                     outBytes[off &+ 1] = UInt8(min(255.0, max(0.0, (g * 255.0).rounded())))

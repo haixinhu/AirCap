@@ -128,7 +128,7 @@ struct ZeroLeakRedactionTests {
         return diff
     }
 
-    @Test("cleanMatte has 0-byte leakage on color blocks and syntheticMosaic has 0-byte text leakage across compositions")
+    @Test("All BlurStyle cases have 0-byte text leakage across 20 tokens and 4 compositions")
     func zeroLeakSyntheticMosaicHasZeroBitLeakageAcrossSecrets() throws {
         let fixedNonce: UInt64 = 0xDEAD_BEEF_CAFE_BABE
         let tokens = [
@@ -137,25 +137,20 @@ struct ZeroLeakRedactionTests {
             "OP68QR", "ST79UV", "WX80YZ", "AZ91BY", "CX02DW",
             "EV14FU", "GT25HS", "IR36JQ", "KP47LO", "MN58PK"
         ]
+        let redactRect = CGRect(x: 48, y: 34, width: 160, height: 44)
+        let magStart = CGPoint(x: 70, y: 38)
+        let magEnd = CGPoint(x: 185, y: 74)
+        let hlStart = CGPoint(x: 20, y: 56)
+        let hlEnd = CGPoint(x: 240, y: 56)
 
         for style in BlurStyle.allCases {
-            let redactRect = style == .cleanMatte
-                ? CGRect(x: 40, y: 26, width: 280, height: 68)
-                : CGRect(x: 48, y: 34, width: 160, height: 44)
-            let magStart = style == .cleanMatte ? CGPoint(x: 90, y: 34) : CGPoint(x: 70, y: 38)
-            let magEnd = style == .cleanMatte ? CGPoint(x: 270, y: 86) : CGPoint(x: 185, y: 74)
-            let hlStart = style == .cleanMatte ? CGPoint(x: 20, y: 60) : CGPoint(x: 20, y: 56)
-            let hlEnd = style == .cleanMatte ? CGPoint(x: 340, y: 60) : CGPoint(x: 240, y: 56)
-
             var directRef: [UInt8]?
             var backdropRef: [UInt8]?
             var magnifierRef: [UInt8]?
             var highlighterRef: [UInt8]?
 
             for variant in 0..<20 {
-                let img = style == .cleanMatte
-                    ? try Self.makePatternSecretImage(variant: variant)
-                    : try Self.makeTokenImage(token: tokens[variant])
+                let img = try Self.makeTokenImage(token: tokens[variant])
                 let blur = Annotation(
                     kind: .blur,
                     start: redactRect.origin,
@@ -331,7 +326,7 @@ struct ZeroLeakRedactionTests {
         let mosaicRandRes = try evaluateAttack(style: .syntheticMosaic, nonce: nil, intensity: 1.0)
 
         let extremeTokens = ["IIIIII", "LLLLLL", "111111", "777777", "OOOOOO", "888888", "MMMMMM", "WWWWWW", "......", "######"]
-        func evaluateExtremeBold() throws -> (top1Hits: Int, distinctTemplates: Int, maxTemplateL2: Double) {
+        func evaluateExtremeBold(style: BlurStyle) throws -> (top1Hits: Int, distinctTemplates: Int, maxTemplateL2: Double) {
             var templates: [[UInt8]] = []
             for tok in extremeTokens {
                 let img = try Self.makeTokenImage(token: tok, fontSize: 24, bold: true)
@@ -340,7 +335,7 @@ struct ZeroLeakRedactionTests {
                     start: redactRect.origin,
                     end: CGPoint(x: redactRect.maxX, y: redactRect.maxY),
                     blurIntensity: 1.0,
-                    blurStyle: .syntheticMosaic,
+                    blurStyle: style,
                     redactionNonce: fixedNonce
                 )
                 let doc = AnnotationDocument(image: img, scale: 1.0, annotations: [ann])
@@ -356,23 +351,26 @@ struct ZeroLeakRedactionTests {
             }
             return (maxDist > 0 ? extremeTokens.count : 0, unique.count, maxDist)
         }
-        let extremeBoldRes = try evaluateExtremeBold()
+        let matteExtremeRes = try evaluateExtremeBold(style: .cleanMatte)
+        let mosaicExtremeRes = try evaluateExtremeBold(style: .syntheticMosaic)
 
         print("""
         [phase1-attack] Known-Font Dictionary Attack (n=\(tokens.count), Menlo 18pt + Bold 24pt extreme):
           | Mode | Top-1 Recovery | Unique Templates | Max Template L2 |
           |---|---|---|---|
           | conventional Gaussian blur (radius=2.5, baseline) | \(gaussianRes.top1Hits)/\(tokens.count) (\(String(format: "%.1f%%", gaussianRate * 100))) | \(gaussianRes.distinctTemplates) | \(String(format: "%.2f", gaussianRes.maxTemplateL2)) |
-          | cleanMatte (default) | \(matteRes.top1Hits)/\(tokens.count) (0.0%) | \(matteRes.distinctTemplates) | \(String(format: "%.2f", matteRes.maxTemplateL2)) |
+          | cleanMatte (frosted blur, 18pt Regular) | \(matteRes.top1Hits)/\(tokens.count) (0.0%) | \(matteRes.distinctTemplates) | \(String(format: "%.2f", matteRes.maxTemplateL2)) |
+          | cleanMatte (frosted blur, Bold 24pt extreme) | \(matteExtremeRes.top1Hits)/\(extremeTokens.count) (\(String(format: "%.1f%%", Double(matteExtremeRes.top1Hits) / Double(extremeTokens.count) * 100))) | \(matteExtremeRes.distinctTemplates) | \(String(format: "%.2f", matteExtremeRes.maxTemplateL2)) |
           | syntheticMosaic (fixed nonce, 18pt Regular) | \(mosaicFixedRes.top1Hits)/\(tokens.count) (0.0%) | \(mosaicFixedRes.distinctTemplates) | \(String(format: "%.2f", mosaicFixedRes.maxTemplateL2)) |
           | syntheticMosaic (random nonce, 18pt Regular) | \(mosaicRandRes.top1Hits)/\(tokens.count) (\(String(format: "%.1f%%", Double(mosaicRandRes.top1Hits) / Double(tokens.count) * 100))) | \(mosaicRandRes.distinctTemplates) | \(String(format: "%.2f", mosaicRandRes.maxTemplateL2)) |
-          | syntheticMosaic (fixed nonce, Bold 24pt extreme) | \(extremeBoldRes.top1Hits)/\(extremeTokens.count) (\(String(format: "%.1f%%", Double(extremeBoldRes.top1Hits) / Double(extremeTokens.count) * 100))) | \(extremeBoldRes.distinctTemplates) | \(String(format: "%.2f", extremeBoldRes.maxTemplateL2)) |
+          | syntheticMosaic (fixed nonce, Bold 24pt extreme) | \(mosaicExtremeRes.top1Hits)/\(extremeTokens.count) (\(String(format: "%.1f%%", Double(mosaicExtremeRes.top1Hits) / Double(extremeTokens.count) * 100))) | \(mosaicExtremeRes.distinctTemplates) | \(String(format: "%.2f", mosaicExtremeRes.maxTemplateL2)) |
         """)
 
         #expect(gaussianRate >= 0.80, "Expected conventional Gaussian blur baseline to be empirically vulnerable (>=80%), got \(gaussianRate)")
         #expect(matteRes.distinctTemplates == 1 && matteRes.maxTemplateL2 == 0 && matteRes.top1Hits == 0)
+        #expect(matteExtremeRes.distinctTemplates == 1 && matteExtremeRes.maxTemplateL2 == 0 && matteExtremeRes.top1Hits == 0)
         #expect(mosaicFixedRes.distinctTemplates == 1 && mosaicFixedRes.maxTemplateL2 == 0 && mosaicFixedRes.top1Hits == 0)
-        #expect(extremeBoldRes.distinctTemplates == 1 && extremeBoldRes.maxTemplateL2 == 0 && extremeBoldRes.top1Hits == 0)
+        #expect(mosaicExtremeRes.distinctTemplates == 1 && mosaicExtremeRes.maxTemplateL2 == 0 && mosaicExtremeRes.top1Hits == 0)
         // Random nonce produces distinct random noise per render, strictly uncorrelated with secret text (chance ~1/20 = 5%)
         #expect(mosaicRandRes.top1Hits <= 4, "Random nonce should stay near chance (<=20%), got \(mosaicRandRes.top1Hits)/\(tokens.count)")
     }
@@ -413,7 +411,7 @@ struct ZeroLeakRedactionTests {
 
     @Test("blurStyle and redactionNonce survive crop, nested crop, resetCrop, 4 rotations, and duplicate")
     func blurStyleAndNonceSurviveCropResetCropRotationAndDuplicate() throws {
-        #expect(BlurStyle.cleanMatte.isZeroLeak && !BlurStyle.syntheticMosaic.isZeroLeak && BlurStyle.allCases.allSatisfy { $0.resistsTextDictionaryAttack })
+        #expect(BlurStyle.allCases.allSatisfy { $0.resistsTextDictionaryAttack })
         let img = try Self.makePatternSecretImage(variant: 3, width: 400, height: 300)
         let fixedNonce: UInt64 = 0x0F0E_0D0C_0B0A_0908
         let blur = Annotation(
@@ -479,31 +477,9 @@ struct ZeroLeakRedactionTests {
         }
     }
 
-    @Test("outlier banner and avatar reject cross-row color bleed and corner notches")
+    @Test("identical exterior edges with opposite interiors: white row stays white, green row stays green")
     func outlierBannerAndAvatarRejectCrossRowColorBleedAndCornerNotches() throws {
-        let w = 560, h = 240
         let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-        let ctx = try #require(CGContext(
-            data: nil,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w * 4,
-            space: cs,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ))
-        // #EEEEF0 light list background
-        ctx.setFillColor(CGColor(srgbRed: 238.0 / 255.0, green: 238.0 / 255.0, blue: 240.0 / 255.0, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-        // Bright green banner directly above top-down y: 0..<48 -> CGContext y: 192..<240
-        ctx.setFillColor(CGColor(srgbRed: 81.0 / 255.0, green: 169.0 / 255.0, blue: 118.0 / 255.0, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: h - 48, width: w, height: 48))
-        // Dark/green avatar block immediately left of redactRect (top-down x: 40..<98, y: 65..<155)
-        ctx.setFillColor(CGColor(srgbRed: 27.0 / 255.0, green: 42.0 / 255.0, blue: 24.0 / 255.0, alpha: 1))
-        ctx.fill(CGRect(x: 40, y: h - 155, width: 58, height: 90))
-        let img = try #require(ctx.makeImage())
-
-        let redactRect = CGRect(x: 100, y: 50, width: 400, height: 120)
         func pixel(_ image: CGImage, x: Int, y: Int) throws -> (r: Int, g: Int, b: Int) {
             let data = try #require(image.dataProvider?.data)
             let ptr = try #require(CFDataGetBytePtr(data))
@@ -511,68 +487,75 @@ struct ZeroLeakRedactionTests {
             return (Int(ptr[off]), Int(ptr[off + 1]), Int(ptr[off + 2]))
         }
         func greenExcess(_ p: (r: Int, g: Int, b: Int)) -> Double {
-            abs(Double(p.g) - 0.5 * Double(p.r + p.b))
+            Double(p.g) - 0.5 * Double(p.r + p.b)
         }
         func maxChannelDiff(_ a: (r: Int, g: Int, b: Int), _ b: (r: Int, g: Int, b: Int)) -> Int {
             max(abs(a.r - b.r), max(abs(a.g - b.g), abs(a.b - b.b)))
         }
 
-        // 1. cleanMatte: zero green bleed across top/mid/bot rows and zero corner notches
-        let matteAnn = Annotation(
-            kind: .blur,
-            start: redactRect.origin,
-            end: CGPoint(x: redactRect.maxX, y: redactRect.maxY),
-            blurIntensity: 1.0,
-            blurStyle: .cleanMatte
-        )
-        let matteImg = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: img, scale: 1.0, annotations: [matteAnn])))
-        for y in [58, 110, 162] {
-            for x in stride(from: 112, to: 490, by: 24) {
-                let p = try pixel(matteImg, x: x, y: y)
-                #expect(greenExcess(p) < 10.0, "cleanMatte leaked green banner at (\(x),\(y)): \(p)")
+        // Scene A (Screenshot 1): white #EEEEF0 row right below bright green banner + left avatar
+        let w = 560, h = 240
+        let ctxA = try #require(CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctxA.setFillColor(CGColor(srgbRed: 238.0 / 255.0, green: 238.0 / 255.0, blue: 240.0 / 255.0, alpha: 1))
+        ctxA.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctxA.setFillColor(CGColor(srgbRed: 81.0 / 255.0, green: 169.0 / 255.0, blue: 118.0 / 255.0, alpha: 1))
+        ctxA.fill(CGRect(x: 0, y: h - 48, width: w, height: 48))
+        ctxA.setFillColor(CGColor(srgbRed: 27.0 / 255.0, green: 42.0 / 255.0, blue: 24.0 / 255.0, alpha: 1))
+        ctxA.fill(CGRect(x: 40, y: h - 155, width: 58, height: 90))
+        let imgWhiteRow = try #require(ctxA.makeImage())
+        let rectA = CGRect(x: 100, y: 50, width: 400, height: 120)
+
+        // Scene B (Screenshot 3): identical exterior chrome (green top, avatar left, white bottom/right),
+        // but 90.7% of the interior is the green banner RGB(81,169,118) with white overshoot along bottom/right.
+        let ctxB = try #require(CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctxB.setFillColor(CGColor(srgbRed: 241.0 / 255.0, green: 241.0 / 255.0, blue: 243.0 / 255.0, alpha: 1))
+        ctxB.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        // Green row spans top-down y: 15..<158 (overlaps 90%+ of rectA y: 50..<170) and x: 30..<490
+        ctxB.setFillColor(CGColor(srgbRed: 81.0 / 255.0, green: 169.0 / 255.0, blue: 118.0 / 255.0, alpha: 1))
+        ctxB.fill(CGRect(x: 30, y: h - 158, width: 460, height: 143))
+        ctxB.setFillColor(CGColor(srgbRed: 27.0 / 255.0, green: 42.0 / 255.0, blue: 24.0 / 255.0, alpha: 1))
+        ctxB.fill(CGRect(x: 40, y: h - 155, width: 58, height: 90))
+        let imgGreenRow = try #require(ctxB.makeImage())
+
+        for style in BlurStyle.allCases {
+            // Scene A: must stay clean neutral white (zero green banner bleed, zero corner notch)
+            let annA = Annotation(kind: .blur, start: rectA.origin, end: CGPoint(x: rectA.maxX, y: rectA.maxY), blurIntensity: 1.0, blurStyle: style, redactionNonce: 0x1234_5678_9ABC_DEF0)
+            let outA = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: imgWhiteRow, scale: 1.0, annotations: [annA])))
+            for y in [58, 110, 162] {
+                for x in stride(from: 112, to: 490, by: 24) {
+                    let p = try pixel(outA, x: x, y: y)
+                    #expect(abs(greenExcess(p)) < 5.0, "\(style) Scene A leaked green at (\(x),\(y)): \(p)")
+                }
             }
-        }
-        let matteCornerPairs: [((Int, Int), (Int, Int))] = [
-            ((100, 50), (116, 66)),
-            ((499, 50), (483, 66)),
-            ((100, 169), (116, 153)),
-            ((499, 169), (483, 153))
-        ]
-        for (c, inner) in matteCornerPairs {
-            let cp = try pixel(matteImg, x: c.0, y: c.1)
-            let ip = try pixel(matteImg, x: inner.0, y: inner.1)
-            #expect(maxChannelDiff(cp, ip) <= 8, "cleanMatte corner notch at \(c): \(cp) vs \(ip)")
-        }
+            let cornerPairs: [((Int, Int), (Int, Int))] = [
+                ((100, 50), (102, 52)),
+                ((499, 50), (497, 52)),
+                ((100, 169), (102, 167)),
+                ((499, 169), (497, 167))
+            ]
+            for (c, inner) in cornerPairs {
+                let cp = try pixel(outA, x: c.0, y: c.1)
+                let ip = try pixel(outA, x: inner.0, y: inner.1)
+                #expect(maxChannelDiff(cp, ip) <= 2, "\(style) Scene A corner notch at \(c): \(cp) vs \(ip)")
+            }
 
-        // 2. syntheticMosaic: zero green banner contamination and exact corner-to-tile match
-        let mosaicAnn = Annotation(
-            kind: .blur,
-            start: redactRect.origin,
-            end: CGPoint(x: redactRect.maxX, y: redactRect.maxY),
-            blurIntensity: 1.0,
-            blurStyle: .syntheticMosaic,
-            redactionNonce: 0x1234_5678_9ABC_DEF0
-        )
-        let mosaicImg = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: img, scale: 1.0, annotations: [mosaicAnn])))
-        var topExcessValues: [Double] = []
-        for x in stride(from: 107, to: 498, by: 14) {
-            topExcessValues.append(greenExcess(try pixel(mosaicImg, x: x, y: 57)))
-        }
-        topExcessValues.sort()
-        let topMedianExcess = topExcessValues[topExcessValues.count / 2]
-        #expect(topMedianExcess < 10.0, "syntheticMosaic leaked green banner, top median excess=\(topMedianExcess)")
-
-        // With 400x120 at scale=1.0, intensity=1.0 (tilePx=14), corner ±2px lies inside the exact same tile
-        let mosaicCornerPairs: [((Int, Int), (Int, Int))] = [
-            ((100, 50), (102, 52)),
-            ((499, 50), (497, 52)),
-            ((100, 169), (102, 167)),
-            ((499, 169), (497, 167))
-        ]
-        for (c, inner) in mosaicCornerPairs {
-            let cp = try pixel(mosaicImg, x: c.0, y: c.1)
-            let ip = try pixel(mosaicImg, x: inner.0, y: inner.1)
-            #expect(maxChannelDiff(cp, ip) == 0, "syntheticMosaic corner mismatch at \(c): \(cp) vs \(ip)")
+            // Scene B: must preserve vibrant green row (NO dead gray slab!)
+            let annB = Annotation(kind: .blur, start: rectA.origin, end: CGPoint(x: rectA.maxX, y: rectA.maxY), blurIntensity: 1.0, blurStyle: style, redactionNonce: 0x1234_5678_9ABC_DEF0)
+            let outB = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: imgGreenRow, scale: 1.0, annotations: [annB])))
+            let midGreen = try pixel(outB, x: 260, y: 105)
+            let topGreen = try pixel(outB, x: 260, y: 65)
+            #expect(greenExcess(midGreen) > 55.0, "\(style) Scene B turned green row gray at mid: \(midGreen)")
+            #expect(greenExcess(topGreen) > 55.0, "\(style) Scene B turned green row gray at top: \(topGreen)")
+            print(String(format: "[phase1-dual-scene] %@ whiteMid=%@ whiteGE=%+.1f | greenMid=%@ greenGE=%+.1f",
+                         style.rawValue,
+                         "\(try pixel(outA, x: 260, y: 105))", greenExcess(try pixel(outA, x: 260, y: 105)),
+                         "\(midGreen)", greenExcess(midGreen)))
         }
     }
 
@@ -627,6 +610,16 @@ struct ZeroLeakRedactionTests {
             let p = try pixel(greenOut, x: x, y: 44)
             #expect(p.g > p.r + 60 && p.g > p.b + 60, "Expected pure green bubble mosaic at x=\(x), got \(p)")
         }
+        let greenMatteAnn = Annotation(
+            kind: .blur,
+            start: greenRect.origin,
+            end: CGPoint(x: greenRect.maxX, y: greenRect.maxY),
+            blurIntensity: 1.0,
+            blurStyle: .cleanMatte
+        )
+        let greenMatteOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: greenImg, scale: 1.0, annotations: [greenMatteAnn])))
+        let gm = try pixel(greenMatteOut, x: 100, y: 44)
+        #expect(gm.g > gm.r + 55 && gm.g > gm.b + 55, "Expected pure green bubble frosted blur, got \(gm)")
 
         // 3. Compact 80x80@2x 4-quadrant avatar -> 2x2 distinct coarse blocks preserving layout
         let avW = 160, avH = 160

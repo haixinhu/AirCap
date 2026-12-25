@@ -113,8 +113,8 @@ struct AnnotationAttributesBar: View {
 
             case .blur:
                 FloatingToolbarButton(
-                    symbol: "rectangle.fill",
-                    help: "干净遮盖（绝对零泄漏 · 推荐）",
+                    symbol: "drop.halffull",
+                    help: "磨砂模糊（粗块中位数 · 抗字体反推）",
                     isSelected: store.blurStyle == .cleanMatte,
                     width: 28,
                     height: 26,
@@ -138,9 +138,9 @@ struct AnnotationAttributesBar: View {
                 LiquidGlassCompactSlider(
                     value: $store.blurIntensity,
                     range: 0.25...2.2,
-                    symbol: store.blurStyle == .cleanMatte ? "circle.lefthalf.filled" : "square.grid.2x2",
+                    symbol: store.blurStyle == .cleanMatte ? "drop.halffull" : "square.grid.2x2",
                     sliderWidth: compact ? 86 : 104,
-                    help: store.blurStyle == .cleanMatte ? "遮盖深浅" : "马赛克粒度",
+                    help: store.blurStyle == .cleanMatte ? "模糊强度" : "马赛克粒度",
                     readoutText: "\(Int(((store.blurIntensity - 0.25) / 1.95 * 99 + 1).rounded()))%"
                 ) {
                     store.applyLiveBlurIntensity(isEditing: $0)
