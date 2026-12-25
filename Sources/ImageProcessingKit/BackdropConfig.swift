@@ -344,23 +344,7 @@ public enum BackdropRenderer {
     }
 
     private static func resolvedColorSpace(for image: CGImage) -> CGColorSpace {
-        let deviceName = CGColorSpaceCreateDeviceRGB().name
-        if let cs = image.colorSpace, cs.model == .rgb, cs.supportsOutput, cs.name != deviceName {
-            if let name = cs.name as String? {
-                if name == (CGColorSpace.extendedLinearDisplayP3 as String)
-                    || name == (CGColorSpace.extendedDisplayP3 as String)
-                    || name == (CGColorSpace.itur_2100_PQ as String)
-                    || name == (CGColorSpace.itur_2100_HLG as String) {
-                    return CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
-                }
-                if name == (CGColorSpace.extendedLinearSRGB as String)
-                    || name == (CGColorSpace.extendedSRGB as String) {
-                    return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-                }
-            }
-            return cs
-        }
-        return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        BitmapContextFactory.resolvedSDRColorSpace(for: image)
     }
 
     private static func renderCompositeOffscreen(
@@ -677,6 +661,25 @@ public enum BackdropRenderer {
             targetCtx.restoreGState()
         }
 
+        let drawDirectBackdropAndContent = {
+            drawGradientAndGlows(config: config, in: rect, cg: cg, srgbSpace: srgbSpace)
+            guard hasContent else { return }
+            if hasShadow {
+                cg.saveGState()
+                cg.setShadow(
+                    offset: CGSize(width: 0, height: -config.shadowRadius * zoom * 0.28),
+                    blur: config.shadowRadius * zoom * 1.15,
+                    color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: config.shadowOpacity)
+                )
+                cg.beginTransparencyLayer(auxiliaryInfo: nil)
+                drawImageClipped(cg, .high)
+                cg.endTransparencyLayer()
+                cg.restoreGState()
+            } else {
+                drawImageClipped(cg, .high)
+            }
+        }
+
         if useDownscaledBackdrop {
             let bgScale = min(0.25, 1024.0 / max(devW, devH))
             let bw = max(16, Int((devW * bgScale).rounded()))
@@ -723,6 +726,16 @@ public enum BackdropRenderer {
                     let shadowBlur = baseBlur * (CGFloat(bw) / devW)
                     let shadowOffsetY = baseOffsetY * (CGFloat(bh) / devH)
                     let isOpaqueImage = isImageEffectivelyOpaque(image)
+                    let drawShadowViaTransparencyLayer = {
+                        sctx.beginTransparencyLayer(auxiliaryInfo: nil)
+                        drawImageClipped(sctx, .medium)
+                        sctx.endTransparencyLayer()
+                        sctx.restoreGState()
+                        sctx.saveGState()
+                        sctx.setBlendMode(.destinationOut)
+                        drawImageClipped(sctx, .medium)
+                        sctx.restoreGState()
+                    }
                     sctx.saveGState()
                     sctx.setShadow(
                         offset: CGSize(width: 0, height: shadowOffsetY),
@@ -760,24 +773,10 @@ public enum BackdropRenderer {
                             sctx.draw(maskImage, in: rect)
                             sctx.restoreGState()
                         } else {
-                            sctx.beginTransparencyLayer(auxiliaryInfo: nil)
-                            drawImageClipped(sctx, .medium)
-                            sctx.endTransparencyLayer()
-                            sctx.restoreGState()
-                            sctx.saveGState()
-                            sctx.setBlendMode(.destinationOut)
-                            drawImageClipped(sctx, .medium)
-                            sctx.restoreGState()
+                            drawShadowViaTransparencyLayer()
                         }
                     } else {
-                        sctx.beginTransparencyLayer(auxiliaryInfo: nil)
-                        drawImageClipped(sctx, .medium)
-                        sctx.endTransparencyLayer()
-                        sctx.restoreGState()
-                        sctx.saveGState()
-                        sctx.setBlendMode(.destinationOut)
-                        drawImageClipped(sctx, .medium)
-                        sctx.restoreGState()
+                        drawShadowViaTransparencyLayer()
                     }
                     if let shadowImage = sctx.makeImage() {
                         bgCtx.saveGState()
@@ -836,40 +835,10 @@ public enum BackdropRenderer {
                 guard hasContent else { return }
                 drawImageClipped(cg, .high)
             } else {
-                drawGradientAndGlows(config: config, in: rect, cg: cg, srgbSpace: srgbSpace)
-                guard hasContent else { return }
-                if hasShadow {
-                    cg.saveGState()
-                    cg.setShadow(
-                        offset: CGSize(width: 0, height: -config.shadowRadius * zoom * 0.28),
-                        blur: config.shadowRadius * zoom * 1.15,
-                        color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: config.shadowOpacity)
-                    )
-                    cg.beginTransparencyLayer(auxiliaryInfo: nil)
-                    drawImageClipped(cg, .high)
-                    cg.endTransparencyLayer()
-                    cg.restoreGState()
-                } else {
-                    drawImageClipped(cg, .high)
-                }
+                drawDirectBackdropAndContent()
             }
         } else {
-            drawGradientAndGlows(config: config, in: rect, cg: cg, srgbSpace: srgbSpace)
-            guard hasContent else { return }
-            if hasShadow {
-                cg.saveGState()
-                cg.setShadow(
-                    offset: CGSize(width: 0, height: -config.shadowRadius * zoom * 0.28),
-                    blur: config.shadowRadius * zoom * 1.15,
-                    color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: config.shadowOpacity)
-                )
-                cg.beginTransparencyLayer(auxiliaryInfo: nil)
-                drawImageClipped(cg, .high)
-                cg.endTransparencyLayer()
-                cg.restoreGState()
-            } else {
-                drawImageClipped(cg, .high)
-            }
+            drawDirectBackdropAndContent()
         }
 
         let hw = max(0.75, 1.0 * zoom)

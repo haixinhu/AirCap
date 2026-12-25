@@ -463,22 +463,145 @@ public final class MetalRenderContext: @unchecked Sendable {
         }
     }
 
-    private static func parallelMemcpy(dst: UnsafeMutableRawPointer, src: UnsafeRawPointer, count: Int) {
-        if count >= 2_000_000 {
-            let dAddr = UInt(bitPattern: dst)
-            let sAddr = UInt(bitPattern: src)
-            DispatchQueue.concurrentPerform(iterations: 8) { stripe in
-                let o0 = (stripe * count) / 8
-                let o1 = ((stripe + 1) * count) / 8
+    private func allocateAlignedOutputTexture(
+        device: MTLDevice,
+        pixelFormat: MTLPixelFormat,
+        width: Int,
+        height: Int,
+        bytesPerPixel: Int
+    ) -> (ptr: UnsafeMutableRawPointer, rawSize: Int, bytesPerRow: Int, buffer: MTLBuffer, texture: MTLTexture)? {
+        let pageSize = max(4096, Int(getpagesize()))
+        let align = max(16, device.minimumLinearTextureAlignment(for: pixelFormat))
+        let alignedBPR = ((width * bytesPerPixel + align - 1) / align) * align
+        let rawSize = alignedBPR * height
+        let allocSize = ((rawSize + pageSize - 1) / pageSize) * pageSize
+
+        var outPtrRaw: UnsafeMutableRawPointer?
+        guard posix_memalign(&outPtrRaw, pageSize, allocSize) == 0, let outPtr = outPtrRaw else {
+            return nil
+        }
+
+        let outDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: pixelFormat,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        outDesc.usage = [.shaderWrite]
+        outDesc.storageMode = .shared
+
+        guard let outBuf = device.makeBuffer(
+            bytesNoCopy: outPtr,
+            length: allocSize,
+            options: .storageModeShared,
+            deallocator: nil
+        ),
+        let outTex = outBuf.makeTexture(descriptor: outDesc, offset: 0, bytesPerRow: alignedBPR) else {
+            free(outPtr)
+            return nil
+        }
+        return (outPtr, rawSize, alignedBPR, outBuf, outTex)
+    }
+
+    private func withLinearSourceTexture(
+        device: MTLDevice,
+        pixelFormat: MTLPixelFormat,
+        width: Int,
+        height: Int,
+        rowBytes: Int,
+        sourcePtr: UnsafeRawPointer,
+        sourceBytesPerRow: Int,
+        sourceLength: Int,
+        work: (MTLTexture) -> Bool
+    ) -> Bool {
+        let pageSize = max(4096, Int(getpagesize()))
+        let align = max(16, device.minimumLinearTextureAlignment(for: pixelFormat))
+        let srcDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: pixelFormat,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        srcDesc.usage = [.shaderRead]
+        srcDesc.storageMode = .shared
+
+        let isZeroCopy = (Int(bitPattern: sourcePtr) % pageSize == 0)
+            && (sourceBytesPerRow % align == 0)
+            && (sourceLength % pageSize == 0)
+        if isZeroCopy,
+           let srcBuf = device.makeBuffer(
+               bytesNoCopy: UnsafeMutableRawPointer(mutating: sourcePtr),
+               length: sourceLength,
+               options: .storageModeShared,
+               deallocator: nil
+           ),
+           let srcTex = srcBuf.makeTexture(descriptor: srcDesc, offset: 0, bytesPerRow: sourceBytesPerRow) {
+            return work(srcTex)
+        }
+
+        let alignedBPR = ((rowBytes + align - 1) / align) * align
+        let neededBytes = alignedBPR * height
+        stagingLock.lock()
+        defer { stagingLock.unlock() }
+        let stagingBuf: MTLBuffer
+        if let existing = stagingBuffer, stagingCapacity >= neededBytes {
+            stagingBuf = existing
+        } else {
+            let allocLen = ((neededBytes + pageSize - 1) / pageSize) * pageSize
+            guard let created = device.makeBuffer(length: allocLen, options: .storageModeShared) else {
+                return false
+            }
+            stagingBuf = created
+            if allocLen <= Self.maxStagingBufferBytes {
+                stagingBuffer = created
+                stagingCapacity = allocLen
+            }
+        }
+        let dstBase = stagingBuf.contents()
+        if sourceBytesPerRow == alignedBPR {
+            BitmapContextFactory.parallelMemcpy(
+                dst: dstBase,
+                src: sourcePtr,
+                count: min(sourceLength, neededBytes)
+            )
+        } else {
+            for row in 0..<height {
                 memcpy(
-                    UnsafeMutableRawPointer(bitPattern: dAddr)!.advanced(by: o0),
-                    UnsafeRawPointer(bitPattern: sAddr)!.advanced(by: o0),
-                    o1 - o0
+                    dstBase.advanced(by: row * alignedBPR),
+                    sourcePtr.advanced(by: row * sourceBytesPerRow),
+                    rowBytes
                 )
             }
-        } else {
-            memcpy(dst, src, count)
         }
+        guard let srcTex = stagingBuf.makeTexture(descriptor: srcDesc, offset: 0, bytesPerRow: alignedBPR) else {
+            return false
+        }
+        return work(srcTex)
+    }
+
+    private func dispatchCompute(
+        commandQueue: MTLCommandQueue,
+        pipeline: MTLComputePipelineState,
+        width: Int,
+        height: Int,
+        configure: (MTLComputeCommandEncoder) -> Void
+    ) -> Bool {
+        guard let cmdBuffer = commandQueue.makeCommandBuffer(),
+              let encoder = cmdBuffer.makeComputeCommandEncoder() else {
+            return false
+        }
+        encoder.setComputePipelineState(pipeline)
+        configure(encoder)
+        let tgW = max(1, min(16, pipeline.threadExecutionWidth))
+        let tgH = max(1, min(16, pipeline.maxTotalThreadsPerThreadgroup / tgW))
+        encoder.dispatchThreads(
+            MTLSize(width: width, height: height, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgW, height: tgH, depth: 1)
+        )
+        encoder.endEncoding()
+        cmdBuffer.commit()
+        cmdBuffer.waitUntilCompleted()
+        return cmdBuffer.status == .completed
     }
 
     public func runFloat16Passthrough(
@@ -491,135 +614,54 @@ public final class MetalRenderContext: @unchecked Sendable {
         guard width > 0, height > 0, sourceBytesPerRow >= rowBytes,
               let device,
               let commandQueue,
-              let pipeline = computePipeline(named: "aircap_passthrough_half") else {
+              let pipeline = computePipeline(named: "aircap_passthrough_half"),
+              let out = allocateAlignedOutputTexture(
+                  device: device,
+                  pixelFormat: .rgba16Float,
+                  width: width,
+                  height: height,
+                  bytesPerPixel: 8
+              ) else {
             return nil
         }
 
-        let pageSize = max(4096, Int(getpagesize()))
-        let align = max(16, device.minimumLinearTextureAlignment(for: .rgba16Float))
-        let alignedBPR = ((rowBytes + align - 1) / align) * align
-        let outRawSize = alignedBPR * height
-        let outAllocSize = ((outRawSize + pageSize - 1) / pageSize) * pageSize
-
-        var outPtrRaw: UnsafeMutableRawPointer?
-        guard posix_memalign(&outPtrRaw, pageSize, outAllocSize) == 0, let outPtr = outPtrRaw else {
-            return nil
-        }
         var outOwnershipTransferred = false
         defer {
             if !outOwnershipTransferred {
-                free(outPtr)
+                free(out.ptr)
             }
-        }
-
-        let inDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba16Float,
-            width: width,
-            height: height,
-            mipmapped: false
-        )
-        inDesc.usage = [.shaderRead]
-        inDesc.storageMode = .shared
-
-        let outDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba16Float,
-            width: width,
-            height: height,
-            mipmapped: false
-        )
-        outDesc.usage = [.shaderWrite]
-        outDesc.storageMode = .shared
-
-        guard let outBuf = device.makeBuffer(
-            bytesNoCopy: outPtr,
-            length: outAllocSize,
-            options: .storageModeShared,
-            deallocator: nil
-        ),
-        let outTex = outBuf.makeTexture(descriptor: outDesc, offset: 0, bytesPerRow: alignedBPR) else {
-            return nil
         }
 
         let t0 = ContinuousClock.now
         let srcLen = (height - 1) * sourceBytesPerRow + rowBytes
-        let isZeroCopySrc = (Int(bitPattern: sourceBytes) % pageSize == 0)
-            && (sourceBytesPerRow % align == 0)
-            && (srcLen % pageSize == 0)
-
-        let dispatch: (MTLTexture) -> Bool = { inTex in
-            guard let cmdBuffer = commandQueue.makeCommandBuffer(),
-                  let encoder = cmdBuffer.makeComputeCommandEncoder() else {
-                return false
+        let ok = withLinearSourceTexture(
+            device: device,
+            pixelFormat: .rgba16Float,
+            width: width,
+            height: height,
+            rowBytes: rowBytes,
+            sourcePtr: sourceBytes,
+            sourceBytesPerRow: sourceBytesPerRow,
+            sourceLength: srcLen
+        ) { inTex in
+            dispatchCompute(commandQueue: commandQueue, pipeline: pipeline, width: width, height: height) { encoder in
+                encoder.setTexture(inTex, index: 0)
+                encoder.setTexture(out.texture, index: 1)
             }
-            encoder.setComputePipelineState(pipeline)
-            encoder.setTexture(inTex, index: 0)
-            encoder.setTexture(outTex, index: 1)
-            let tgW = max(1, min(16, pipeline.threadExecutionWidth))
-            let tgH = max(1, min(16, pipeline.maxTotalThreadsPerThreadgroup / tgW))
-            encoder.dispatchThreads(
-                MTLSize(width: width, height: height, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: tgW, height: tgH, depth: 1)
-            )
-            encoder.endEncoding()
-            cmdBuffer.commit()
-            cmdBuffer.waitUntilCompleted()
-            return cmdBuffer.status == .completed
-        }
-
-        let ok: Bool
-        if isZeroCopySrc,
-           let srcBuf = device.makeBuffer(
-               bytesNoCopy: UnsafeMutableRawPointer(mutating: sourceBytes),
-               length: srcLen,
-               options: .storageModeShared,
-               deallocator: nil
-           ),
-           let inTex = srcBuf.makeTexture(descriptor: inDesc, offset: 0, bytesPerRow: sourceBytesPerRow) {
-            ok = dispatch(inTex)
-        } else {
-            let neededBytes = alignedBPR * height
-            stagingLock.lock()
-            defer { stagingLock.unlock() }
-            let stagingBuf: MTLBuffer
-            if let existing = stagingBuffer, stagingCapacity >= neededBytes {
-                stagingBuf = existing
-            } else {
-                let allocLen = ((neededBytes + pageSize - 1) / pageSize) * pageSize
-                guard let created = device.makeBuffer(length: allocLen, options: .storageModeShared) else {
-                    return nil
-                }
-                stagingBuf = created
-                if allocLen <= Self.maxStagingBufferBytes {
-                    stagingBuffer = created
-                    stagingCapacity = allocLen
-                }
-            }
-            let dstBase = stagingBuf.contents()
-            if sourceBytesPerRow == alignedBPR {
-                Self.parallelMemcpy(dst: dstBase, src: sourceBytes, count: neededBytes)
-            } else {
-                for row in 0..<height {
-                    memcpy(dstBase.advanced(by: row * alignedBPR), sourceBytes.advanced(by: row * sourceBytesPerRow), rowBytes)
-                }
-            }
-            guard let inTex = stagingBuf.makeTexture(descriptor: inDesc, offset: 0, bytesPerRow: alignedBPR) else {
-                return nil
-            }
-            ok = dispatch(inTex)
         }
         guard ok else { return nil }
 
         let resultData: Data
-        if alignedBPR == rowBytes {
-            resultData = Data(bytesNoCopy: outPtr, count: outRawSize, deallocator: .free)
+        if out.bytesPerRow == rowBytes {
+            resultData = Data(bytesNoCopy: out.ptr, count: out.rawSize, deallocator: .free)
             outOwnershipTransferred = true
         } else {
             let packedSize = rowBytes * height
             guard let packed = malloc(packedSize) else { return nil }
             let pDst = packed.assumingMemoryBound(to: UInt8.self)
-            let pSrc = outPtr.assumingMemoryBound(to: UInt8.self)
+            let pSrc = out.ptr.assumingMemoryBound(to: UInt8.self)
             for row in 0..<height {
-                memcpy(pDst.advanced(by: row * rowBytes), pSrc.advanced(by: row * alignedBPR), rowBytes)
+                memcpy(pDst.advanced(by: row * rowBytes), pSrc.advanced(by: row * out.bytesPerRow), rowBytes)
             }
             resultData = Data(bytesNoCopy: packed, count: packedSize, deallocator: .free)
         }
@@ -726,41 +768,20 @@ public final class MetalRenderContext: @unchecked Sendable {
             return nil
         }
 
-        let pageSize = max(4096, Int(getpagesize()))
-        let srcAlign = max(16, device.minimumLinearTextureAlignment(for: srcPixelFormat))
-        let outAlign = max(16, device.minimumLinearTextureAlignment(for: outPixelFormat))
-
-        let outBPR = ((pixelWidth * outBytesPerPixel + outAlign - 1) / outAlign) * outAlign
-        let outRawSize = outBPR * pixelHeight
-        let outAllocSize = ((outRawSize + pageSize - 1) / pageSize) * pageSize
-
-        var outPtrRaw: UnsafeMutableRawPointer?
-        guard posix_memalign(&outPtrRaw, pageSize, outAllocSize) == 0, let outPtr = outPtrRaw else {
+        guard let out = allocateAlignedOutputTexture(
+            device: device,
+            pixelFormat: outPixelFormat,
+            width: pixelWidth,
+            height: pixelHeight,
+            bytesPerPixel: outBytesPerPixel
+        ) else {
             return nil
         }
         var outOwnershipTransferred = false
         defer {
             if !outOwnershipTransferred {
-                free(outPtr)
+                free(out.ptr)
             }
-        }
-
-        let outDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: outPixelFormat,
-            width: pixelWidth,
-            height: pixelHeight,
-            mipmapped: false
-        )
-        outDesc.usage = [.shaderWrite]
-        outDesc.storageMode = .shared
-        guard let outBuf = device.makeBuffer(
-            bytesNoCopy: outPtr,
-            length: outAllocSize,
-            options: .storageModeShared,
-            deallocator: nil
-        ),
-        let outTex = outBuf.makeTexture(descriptor: outDesc, offset: 0, bytesPerRow: outBPR) else {
-            return nil
         }
 
         let rectW = Double(pixelWidth)
@@ -814,92 +835,31 @@ public final class MetalRenderContext: @unchecked Sendable {
             dims: SIMD4<UInt32>(UInt32(pixelWidth), UInt32(pixelHeight), UInt32(config.glows.count), isLinearOutput)
         )
 
-        let srcDesc = MTLTextureDescriptor.texture2DDescriptor(
+        let srcLength = CFDataGetLength(srcCFData)
+        let succeeded = withLinearSourceTexture(
+            device: device,
             pixelFormat: srcPixelFormat,
             width: srcW,
             height: srcH,
-            mipmapped: false
-        )
-        srcDesc.usage = [.shaderRead]
-        srcDesc.storageMode = .shared
-
-        let srcLength = CFDataGetLength(srcCFData)
-        let isZeroCopySrc = (Int(bitPattern: srcPtr) % pageSize == 0)
-            && (srcBPR % srcAlign == 0)
-            && (srcLength % pageSize == 0)
-
-        let dispatchWithSrcTexture: (MTLTexture) -> Bool = { srcTex in
-            guard let cmdBuffer = commandQueue.makeCommandBuffer(),
-                  let encoder = cmdBuffer.makeComputeCommandEncoder() else {
-                return false
+            rowBytes: srcRowBytes,
+            sourcePtr: srcPtr,
+            sourceBytesPerRow: srcBPR,
+            sourceLength: srcLength
+        ) { srcTex in
+            dispatchCompute(commandQueue: commandQueue, pipeline: pipeline, width: pixelWidth, height: pixelHeight) { encoder in
+                encoder.setTexture(srcTex, index: 0)
+                encoder.setTexture(out.texture, index: 1)
+                encoder.setBytes(&params, length: MemoryLayout<BackdropMetalParams>.stride, index: 0)
             }
-            encoder.setComputePipelineState(pipeline)
-            encoder.setTexture(srcTex, index: 0)
-            encoder.setTexture(outTex, index: 1)
-            encoder.setBytes(&params, length: MemoryLayout<BackdropMetalParams>.stride, index: 0)
-            let tgW = max(1, min(16, pipeline.threadExecutionWidth))
-            let tgH = max(1, min(16, pipeline.maxTotalThreadsPerThreadgroup / tgW))
-            encoder.dispatchThreads(
-                MTLSize(width: pixelWidth, height: pixelHeight, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: tgW, height: tgH, depth: 1)
-            )
-            encoder.endEncoding()
-            cmdBuffer.commit()
-            cmdBuffer.waitUntilCompleted()
-            return cmdBuffer.status == .completed
         }
-
-        let succeeded: Bool
-        if isZeroCopySrc,
-           let srcBuf = device.makeBuffer(
-               bytesNoCopy: UnsafeMutableRawPointer(mutating: srcPtr),
-               length: srcLength,
-               options: .storageModeShared,
-               deallocator: nil
-           ),
-           let srcTex = srcBuf.makeTexture(descriptor: srcDesc, offset: 0, bytesPerRow: srcBPR) {
-            succeeded = dispatchWithSrcTexture(srcTex)
-            _ = srcCFData
-        } else {
-            let alignedSrcBPR = ((srcRowBytes + srcAlign - 1) / srcAlign) * srcAlign
-            let neededBytes = alignedSrcBPR * srcH
-            stagingLock.lock()
-            defer { stagingLock.unlock() }
-            let stagingBuf: MTLBuffer
-            if let existing = stagingBuffer, stagingCapacity >= neededBytes {
-                stagingBuf = existing
-            } else {
-                let allocLen = ((neededBytes + pageSize - 1) / pageSize) * pageSize
-                guard let created = device.makeBuffer(length: allocLen, options: .storageModeShared) else {
-                    return nil
-                }
-                stagingBuf = created
-                if allocLen <= Self.maxStagingBufferBytes {
-                    stagingBuffer = created
-                    stagingCapacity = allocLen
-                }
-            }
-            let dstBase = stagingBuf.contents()
-            if srcBPR == alignedSrcBPR {
-                Self.parallelMemcpy(dst: dstBase, src: srcPtr, count: srcBPR * srcH)
-            } else {
-                for row in 0..<srcH {
-                    memcpy(dstBase.advanced(by: row * alignedSrcBPR), srcPtr.advanced(by: row * srcBPR), srcRowBytes)
-                }
-            }
-            _ = srcCFData
-            guard let srcTex = stagingBuf.makeTexture(descriptor: srcDesc, offset: 0, bytesPerRow: alignedSrcBPR) else {
-                return nil
-            }
-            succeeded = dispatchWithSrcTexture(srcTex)
-        }
+        _ = srcCFData
 
         guard succeeded else { return nil }
 
         guard let provider = CGDataProvider(
-            dataInfo: outPtr,
-            data: outPtr,
-            size: outRawSize,
+            dataInfo: out.ptr,
+            data: out.ptr,
+            size: out.rawSize,
             releaseData: { info, _, _ in free(info) }
         ) else {
             return nil
@@ -929,7 +889,7 @@ public final class MetalRenderContext: @unchecked Sendable {
             height: pixelHeight,
             bitsPerComponent: outBPC,
             bitsPerPixel: outBPP,
-            bytesPerRow: outBPR,
+            bytesPerRow: out.bytesPerRow,
             space: outputColorSpace,
             bitmapInfo: outBitmapInfo,
             provider: provider,

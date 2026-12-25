@@ -171,9 +171,12 @@ final class CaptureSessionController {
     private var hoveredWindow: CaptureWindowDescriptor?
     private var activeAnnotatingView: AreaSelectionView?
     private var keyMonitor: Any?
-    private var globalEscapeMonitor: Any?
-    private var escapeHotKeyRef: EventHotKeyRef?
-    private var escapeEventHandler: EventHandlerRef?
+    private lazy var globalEscapeHotKey = GlobalEscapeHotKeyMonitor(
+        signature: Self.escapeHotKeySignature,
+        hotKeyID: Self.escapeHotKeyID
+    ) { [weak self] in
+        _ = self?.handleEscapeKeyEvent()
+    }
     private var keyWindowObservers: [NSObjectProtocol] = []
     private var useRGBColorFormat = false
     private var baseWindowIgnoreShadows = true
@@ -199,14 +202,12 @@ final class CaptureSessionController {
 
     var hasActiveEscapeMonitorsForTesting: Bool {
         keyMonitor != nil
-            || globalEscapeMonitor != nil
-            || escapeHotKeyRef != nil
-            || escapeEventHandler != nil
+            || globalEscapeHotKey.isActive
             || !keyWindowObservers.isEmpty
     }
 
     var hasActiveGlobalEscapeHotKeyForTesting: Bool {
-        escapeHotKeyRef != nil || globalEscapeMonitor != nil
+        globalEscapeHotKey.isActive
     }
 
     isolated deinit {
@@ -653,7 +654,7 @@ final class CaptureSessionController {
 
     func syncGlobalEscapeHotKeySuspension(assumeKeyWindowForTesting: Bool = false) {
         guard keyMonitor != nil else {
-            removeGlobalEscapeFallback()
+            globalEscapeHotKey.uninstall()
             return
         }
         let isEditingTextInKeyPanel: Bool
@@ -667,93 +668,9 @@ final class CaptureSessionController {
             // Yield global Esc while the capture panel is key and actively editing inline text/hex
             // so macOS IME candidate windows consume Esc natively; local keyMonitor + NSTextField
             // still handle Esc, and didResignKeyNotification restores global Esc if focus leaves.
-            removeGlobalEscapeFallback()
-        } else if escapeHotKeyRef == nil && globalEscapeMonitor == nil {
-            installGlobalEscapeFallback()
-        }
-    }
-
-    private func installGlobalEscapeFallback() {
-        var spec = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
-        var handlerRef: EventHandlerRef?
-        let installStatus = InstallEventHandler(
-            GetApplicationEventTarget(),
-            { _, event, ctx in
-                guard let ctx, let event else { return OSStatus(eventNotHandledErr) }
-                var hotKeyID = EventHotKeyID()
-                let paramStatus = GetEventParameter(
-                    event,
-                    EventParamName(kEventParamDirectObject),
-                    EventParamType(typeEventHotKeyID),
-                    nil,
-                    MemoryLayout<EventHotKeyID>.size,
-                    nil,
-                    &hotKeyID
-                )
-                guard paramStatus == noErr,
-                      hotKeyID.signature == CaptureSessionController.escapeHotKeySignature,
-                      hotKeyID.id == CaptureSessionController.escapeHotKeyID else {
-                    return OSStatus(eventNotHandledErr)
-                }
-                let owner = Unmanaged<CaptureSessionController>.fromOpaque(ctx).takeUnretainedValue()
-                Task { @MainActor [weak owner] in
-                    _ = owner?.handleEscapeKeyEvent()
-                }
-                return noErr
-            },
-            1,
-            &spec,
-            Unmanaged.passUnretained(self).toOpaque(),
-            &handlerRef
-        )
-
-        var hotKeyRef: EventHotKeyRef?
-        let regStatus: OSStatus
-        if installStatus == noErr {
-            let id = EventHotKeyID(signature: Self.escapeHotKeySignature, id: Self.escapeHotKeyID)
-            regStatus = RegisterEventHotKey(
-                UInt32(kVK_Escape),
-                0,
-                id,
-                GetApplicationEventTarget(),
-                0,
-                &hotKeyRef
-            )
-        } else {
-            regStatus = installStatus
-        }
-
-        if installStatus == noErr, regStatus == noErr, let hotKeyRef {
-            escapeEventHandler = handlerRef
-            escapeHotKeyRef = hotKeyRef
-        } else {
-            if let handlerRef {
-                RemoveEventHandler(handlerRef)
-            }
-            globalEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard event.keyCode == UInt16(kVK_Escape) else { return }
-                Task { @MainActor [weak self] in
-                    _ = self?.handleEscapeKeyEvent()
-                }
-            }
-        }
-    }
-
-    private func removeGlobalEscapeFallback() {
-        if let globalEscapeMonitor {
-            NSEvent.removeMonitor(globalEscapeMonitor)
-            self.globalEscapeMonitor = nil
-        }
-        if let escapeHotKeyRef {
-            UnregisterEventHotKey(escapeHotKeyRef)
-            self.escapeHotKeyRef = nil
-        }
-        if let escapeEventHandler {
-            RemoveEventHandler(escapeEventHandler)
-            self.escapeEventHandler = nil
+            globalEscapeHotKey.uninstall()
+        } else if !globalEscapeHotKey.isActive {
+            globalEscapeHotKey.install()
         }
     }
 
@@ -766,7 +683,7 @@ final class CaptureSessionController {
             NotificationCenter.default.removeObserver(observer)
         }
         keyWindowObservers.removeAll()
-        removeGlobalEscapeFallback()
+        globalEscapeHotKey.uninstall()
     }
 
     private func copyHoveredPixelColor() -> Bool {

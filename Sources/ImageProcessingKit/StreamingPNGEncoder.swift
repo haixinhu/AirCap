@@ -138,6 +138,112 @@ public enum StreamingPNGEncoder {
         var workerError: Error?
     }
 
+    private struct PNGChunkWriter {
+        let sink: OutputSink
+        private var lenBuf = [UInt8](repeating: 0, count: 4)
+        private var crcBuf = [UInt8](repeating: 0, count: 4)
+
+        init(sink: OutputSink) {
+            self.sink = sink
+        }
+
+        mutating func writeChunk(
+            type: [UInt8],
+            payload: UnsafeRawPointer?,
+            length: Int,
+            precomputedCRC: uLong? = nil
+        ) throws {
+            writeBE32(UInt32(length), into: &lenBuf, at: 0)
+            try lenBuf.withUnsafeBytes { try sink.write($0.baseAddress!, count: 4) }
+            try type.withUnsafeBytes { try sink.write($0.baseAddress!, count: 4) }
+            let crc: uLong
+            if let precomputedCRC {
+                if length > 0, let payload {
+                    try sink.write(payload, count: length)
+                }
+                crc = precomputedCRC
+            } else {
+                var computed = type.withUnsafeBufferPointer {
+                    zlib.crc32(zlib.crc32(0, nil, 0), $0.baseAddress, 4)
+                }
+                if length > 0, let payload {
+                    try sink.write(payload, count: length)
+                    computed = zlib.crc32(computed, payload.assumingMemoryBound(to: Bytef.self), uInt(length))
+                }
+                crc = computed
+            }
+            writeBE32(UInt32(crc & 0xFFFF_FFFF), into: &crcBuf, at: 0)
+            try crcBuf.withUnsafeBytes { try sink.write($0.baseAddress!, count: 4) }
+        }
+
+        mutating func writeHeader(
+            width: Int,
+            height: Int,
+            bitDepth: UInt8,
+            scale: Double,
+            iccProfileData: Data?,
+            cicp: (UInt8, UInt8, UInt8, UInt8)?
+        ) throws {
+            try pngSignature.withUnsafeBytes { try sink.write($0.baseAddress!, count: $0.count) }
+
+            var ihdr = [UInt8](repeating: 0, count: 13)
+            writeBE32(UInt32(width), into: &ihdr, at: 0)
+            writeBE32(UInt32(height), into: &ihdr, at: 4)
+            ihdr[8] = bitDepth
+            ihdr[9] = 6  // RGBA
+            ihdr[10] = 0
+            ihdr[11] = 0
+            ihdr[12] = 0
+            try ihdr.withUnsafeBytes { try writeChunk(type: [0x49, 0x48, 0x44, 0x52], payload: $0.baseAddress, length: 13) }
+
+            if let icc = iccProfileData, !icc.isEmpty, let iccp = cachedICCPPayload(for: icc) {
+                try iccp.withUnsafeBytes { try writeChunk(type: [0x69, 0x43, 0x43, 0x50], payload: $0.baseAddress, length: iccp.count) }
+            } else if cicp == nil {
+                let srgb: [UInt8] = [0]
+                try srgb.withUnsafeBytes { try writeChunk(type: [0x73, 0x52, 0x47, 0x42], payload: $0.baseAddress, length: 1) }
+            }
+
+            if let cicp {
+                let payload: [UInt8] = [cicp.0, cicp.1, cicp.2, cicp.3]
+                try payload.withUnsafeBytes { try writeChunk(type: [0x63, 0x49, 0x43, 0x50], payload: $0.baseAddress, length: 4) }
+            }
+
+            let ppm = UInt32(clamping: Int64((72.0 * max(1.0, scale) / 0.0254).rounded()))
+            var phys = [UInt8](repeating: 0, count: 9)
+            writeBE32(ppm, into: &phys, at: 0)
+            writeBE32(ppm, into: &phys, at: 4)
+            phys[8] = 1
+            try phys.withUnsafeBytes { try writeChunk(type: [0x70, 0x48, 0x59, 0x73], payload: $0.baseAddress, length: 9) }
+        }
+
+        mutating func writeCompressedBand(
+            _ band: CompressedBand,
+            isFirst: Bool,
+            combinedAdler: inout uLong
+        ) throws {
+            guard let ptr = band.payload else { return }
+            combinedAdler = isFirst
+                ? band.adler
+                : zlib.adler32_combine(combinedAdler, band.adler, CLong(band.uncompressedLen))
+            if band.isFinal {
+                let totalLen = band.length + 4
+                let a = UInt32(combinedAdler & 0xFFFF_FFFF)
+                ptr[band.length] = UInt8((a >> 24) & 0xFF)
+                ptr[band.length + 1] = UInt8((a >> 16) & 0xFF)
+                ptr[band.length + 2] = UInt8((a >> 8) & 0xFF)
+                ptr[band.length + 3] = UInt8(a & 0xFF)
+                let finalCRC = zlib.crc32(idatTypeCRC, ptr, uInt(totalLen))
+                try writeChunk(type: idatType, payload: ptr, length: totalLen, precomputedCRC: finalCRC)
+            } else if band.length > 0 {
+                try writeChunk(type: idatType, payload: ptr, length: band.length, precomputedCRC: band.crc)
+            }
+        }
+
+        mutating func writeIEND() throws {
+            try writeChunk(type: [0x49, 0x45, 0x4E, 0x44], payload: nil, length: 0)
+        }
+    }
+
     public static func writePNG(
         to url: URL,
         width: Int,
@@ -403,15 +509,18 @@ public enum StreamingPNGEncoder {
         )
     }
 
-    public static func encodeContiguousRGBA8Data(
+    private static func encodeParallelBands(
         width: Int,
         height: Int,
+        bitDepth: UInt8,
         scale: Double,
         bytesPerRow: Int,
+        rowBytes: Int,
         iccProfileData: Data?,
-        sourcePointer: UnsafePointer<UInt8>
+        cicp: (UInt8, UInt8, UInt8, UInt8)?,
+        sourcePointer: UnsafePointer<UInt8>,
+        filterBand: @Sendable (UnsafePointer<UInt8>, Int, Int, UnsafeMutablePointer<UInt8>) -> Void
     ) throws -> Data {
-        let rowBytes = width &* 4
         guard width > 0, height > 0, bytesPerRow >= rowBytes else {
             throw StripStagingError.invalidDimensions
         }
@@ -419,6 +528,7 @@ public enum StreamingPNGEncoder {
         let bands = min(8, max(1, height))
         let results = (0..<bands).map { _ in CompressedBand() }
         let srcAddr = UInt(bitPattern: sourcePointer)
+        let fStride = 1 &+ rowBytes
         let failed = OSAllocatedUnfairLock<Error?>(initialState: nil)
 
         DispatchQueue.concurrentPerform(iterations: bands) { b in
@@ -426,11 +536,11 @@ public enum StreamingPNGEncoder {
             let y1 = ((b + 1) * height) / bands
             let rows = y1 - y0
             guard rows > 0 else { return }
-            let filteredCount = rows &* (1 &+ rowBytes)
+            let filteredCount = rows &* fStride
             let filtered = UnsafeMutablePointer<UInt8>.allocate(capacity: filteredCount)
             defer { filtered.deallocate() }
             let base = UnsafePointer<UInt8>(bitPattern: srcAddr)!.advanced(by: y0 &* bytesPerRow)
-            filterBandSub(src: base, srcBytesPerRow: bytesPerRow, rowCount: rows, width: width, into: filtered)
+            filterBand(base, rows, bytesPerRow, filtered)
             do {
                 let band = try compressDeflateBuffer(
                     filtered: filtered,
@@ -458,12 +568,35 @@ public enum StreamingPNGEncoder {
         return try assemblePNGData(
             width: width,
             height: height,
-            bitDepth: 8,
+            bitDepth: bitDepth,
             scale: scale,
             iccProfileData: iccProfileData,
-            cicp: nil,
+            cicp: cicp,
             bands: results
         )
+    }
+
+    public static func encodeContiguousRGBA8Data(
+        width: Int,
+        height: Int,
+        scale: Double,
+        bytesPerRow: Int,
+        iccProfileData: Data?,
+        sourcePointer: UnsafePointer<UInt8>
+    ) throws -> Data {
+        try encodeParallelBands(
+            width: width,
+            height: height,
+            bitDepth: 8,
+            scale: scale,
+            bytesPerRow: bytesPerRow,
+            rowBytes: width &* 4,
+            iccProfileData: iccProfileData,
+            cicp: nil,
+            sourcePointer: sourcePointer
+        ) { base, rows, stride, filtered in
+            filterBandSub(src: base, srcBytesPerRow: stride, rowCount: rows, width: width, into: filtered)
+        }
     }
 
     public static func encodePNG16Data(
@@ -478,28 +611,20 @@ public enum StreamingPNGEncoder {
         sourcePointer: UnsafePointer<UInt8>
     ) throws -> Data {
         let rowBytes = width &* 8
-        guard width > 0, height > 0, bytesPerRow >= rowBytes else {
-            throw StripStagingError.invalidDimensions
-        }
-
-        let bands = min(8, max(1, height))
-        let results = (0..<bands).map { _ in CompressedBand() }
-        let srcAddr = UInt(bitPattern: sourcePointer)
         let fStride = 1 &+ rowBytes
-        let failed = OSAllocatedUnfairLock<Error?>(initialState: nil)
-
-        DispatchQueue.concurrentPerform(iterations: bands) { b in
-            let y0 = (b * height) / bands
-            let y1 = ((b + 1) * height) / bands
-            let rows = y1 - y0
-            guard rows > 0 else { return }
-            let filteredCount = rows &* fStride
-            let filtered = UnsafeMutablePointer<UInt8>.allocate(capacity: filteredCount)
-            defer { filtered.deallocate() }
-            let base = UnsafePointer<UInt8>(bitPattern: srcAddr)!
-
+        return try encodeParallelBands(
+            width: width,
+            height: height,
+            bitDepth: 16,
+            scale: scale,
+            bytesPerRow: bytesPerRow,
+            rowBytes: rowBytes,
+            iccProfileData: iccProfileData,
+            cicp: cicp,
+            sourcePointer: sourcePointer
+        ) { base, rows, stride, filtered in
             for r in 0..<rows {
-                let sRow = UnsafeRawPointer(base.advanced(by: (y0 &+ r) &* bytesPerRow))
+                let sRow = UnsafeRawPointer(base.advanced(by: r &* stride))
                 let dRow = filtered.advanced(by: r &* fStride)
                 dRow[0] = 1 // PNG Sub filter (bpp = 8 bytes)
                 let s16 = sRow.assumingMemoryBound(to: UInt16.self)
@@ -556,40 +681,7 @@ public enum StreamingPNGEncoder {
                     }
                 }
             }
-
-            do {
-                let band = try compressDeflateBuffer(
-                    filtered: filtered,
-                    filteredCount: filteredCount,
-                    bandIndex: b,
-                    isFinal: (b == bands - 1)
-                )
-                let slot = results[b]
-                slot.payload = band.payload
-                slot.capacity = band.capacity
-                slot.length = band.length
-                slot.adler = band.adler
-                slot.uncompressedLen = band.uncompressedLen
-                slot.crc = band.crc
-                slot.isFinal = band.isFinal
-                band.payload = nil
-            } catch {
-                failed.withLock { if $0 == nil { $0 = error } }
-            }
         }
-        if let err = failed.withLock({ $0 }) {
-            throw err
-        }
-
-        return try assemblePNGData(
-            width: width,
-            height: height,
-            bitDepth: 16,
-            scale: scale,
-            iccProfileData: iccProfileData,
-            cicp: cicp,
-            bands: results
-        )
     }
 
     private static func assemblePNGData(
@@ -603,85 +695,22 @@ public enum StreamingPNGEncoder {
     ) throws -> Data {
         let estSize = bands.reduce(4096) { $0 + $1.length + 16 }
         let sink = OutputSink(reserveCapacity: estSize)
-        var lenBuf = [UInt8](repeating: 0, count: 4)
-        var crcBuf = [UInt8](repeating: 0, count: 4)
-
-        func writeChunk(type: [UInt8], payload: UnsafeRawPointer?, length: Int, precomputedCRC: uLong? = nil) throws {
-            writeBE32(UInt32(length), into: &lenBuf, at: 0)
-            try lenBuf.withUnsafeBytes { try sink.write($0.baseAddress!, count: 4) }
-            try type.withUnsafeBytes { try sink.write($0.baseAddress!, count: 4) }
-            let crc: uLong
-            if let precomputedCRC {
-                if length > 0, let payload {
-                    try sink.write(payload, count: length)
-                }
-                crc = precomputedCRC
-            } else {
-                var computed = type.withUnsafeBufferPointer {
-                    zlib.crc32(zlib.crc32(0, nil, 0), $0.baseAddress, 4)
-                }
-                if length > 0, let payload {
-                    try sink.write(payload, count: length)
-                    computed = zlib.crc32(computed, payload.assumingMemoryBound(to: Bytef.self), uInt(length))
-                }
-                crc = computed
-            }
-            writeBE32(UInt32(crc & 0xFFFF_FFFF), into: &crcBuf, at: 0)
-            try crcBuf.withUnsafeBytes { try sink.write($0.baseAddress!, count: 4) }
-        }
-
-        try pngSignature.withUnsafeBytes { try sink.write($0.baseAddress!, count: $0.count) }
-
-        var ihdr = [UInt8](repeating: 0, count: 13)
-        writeBE32(UInt32(width), into: &ihdr, at: 0)
-        writeBE32(UInt32(height), into: &ihdr, at: 4)
-        ihdr[8] = bitDepth
-        ihdr[9] = 6  // RGBA
-        ihdr[10] = 0
-        ihdr[11] = 0
-        ihdr[12] = 0
-        try ihdr.withUnsafeBytes { try writeChunk(type: [0x49, 0x48, 0x44, 0x52], payload: $0.baseAddress, length: 13) }
-
-        if let icc = iccProfileData, !icc.isEmpty, let iccp = cachedICCPPayload(for: icc) {
-            try iccp.withUnsafeBytes { try writeChunk(type: [0x69, 0x43, 0x43, 0x50], payload: $0.baseAddress, length: iccp.count) }
-        } else if cicp == nil {
-            let srgb: [UInt8] = [0]
-            try srgb.withUnsafeBytes { try writeChunk(type: [0x73, 0x52, 0x47, 0x42], payload: $0.baseAddress, length: 1) }
-        }
-
-        if let cicp {
-            let payload: [UInt8] = [cicp.0, cicp.1, cicp.2, cicp.3]
-            try payload.withUnsafeBytes { try writeChunk(type: [0x63, 0x49, 0x43, 0x50], payload: $0.baseAddress, length: 4) }
-        }
-
-        let ppm = UInt32(clamping: Int64((72.0 * max(1.0, scale) / 0.0254).rounded()))
-        var phys = [UInt8](repeating: 0, count: 9)
-        writeBE32(ppm, into: &phys, at: 0)
-        writeBE32(ppm, into: &phys, at: 4)
-        phys[8] = 1
-        try phys.withUnsafeBytes { try writeChunk(type: [0x70, 0x48, 0x59, 0x73], payload: $0.baseAddress, length: 9) }
-
+        var writer = PNGChunkWriter(sink: sink)
+        try writer.writeHeader(
+            width: width,
+            height: height,
+            bitDepth: bitDepth,
+            scale: scale,
+            iccProfileData: iccProfileData,
+            cicp: cicp
+        )
         var combinedAdler = zlib.adler32(0, nil, 0)
-        for (idx, band) in bands.enumerated() where band.uncompressedLen > 0 {
-            combinedAdler = (idx == 0)
-                ? band.adler
-                : zlib.adler32_combine(combinedAdler, band.adler, CLong(band.uncompressedLen))
-            guard let ptr = band.payload else { continue }
-            if band.isFinal {
-                let totalLen = band.length + 4
-                let a = UInt32(combinedAdler & 0xFFFF_FFFF)
-                ptr[band.length] = UInt8((a >> 24) & 0xFF)
-                ptr[band.length + 1] = UInt8((a >> 16) & 0xFF)
-                ptr[band.length + 2] = UInt8((a >> 8) & 0xFF)
-                ptr[band.length + 3] = UInt8(a & 0xFF)
-                let finalCRC = zlib.crc32(idatTypeCRC, ptr, uInt(totalLen))
-                try writeChunk(type: idatType, payload: ptr, length: totalLen, precomputedCRC: finalCRC)
-            } else if band.length > 0 {
-                try writeChunk(type: idatType, payload: ptr, length: band.length, precomputedCRC: band.crc)
-            }
+        var hasBand = false
+        for band in bands where band.uncompressedLen > 0 {
+            try writer.writeCompressedBand(band, isFirst: !hasBand, combinedAdler: &combinedAdler)
+            hasBand = true
         }
-
-        try writeChunk(type: [0x49, 0x45, 0x4E, 0x44], payload: nil, length: 0)
+        try writer.writeIEND()
         return sink.data ?? Data()
     }
 
@@ -694,67 +723,15 @@ public enum StreamingPNGEncoder {
         sink: OutputSink,
         streamBands: (Int, (Int, Int, UnsafeBufferPointer<UInt8>) throws -> Void) throws -> Void
     ) throws {
-        var lenBuf = [UInt8](repeating: 0, count: 4)
-        var crcBuf = [UInt8](repeating: 0, count: 4)
-
-        func writeChunk(type: [UInt8], payload: UnsafeRawPointer?, length: Int, precomputedCRC: uLong? = nil) throws {
-            writeBE32(UInt32(length), into: &lenBuf, at: 0)
-            try lenBuf.withUnsafeBytes { try sink.write($0.baseAddress!, count: 4) }
-            try type.withUnsafeBytes { try sink.write($0.baseAddress!, count: 4) }
-            let crc: uLong
-            if let precomputedCRC {
-                if length > 0, let payload {
-                    try sink.write(payload, count: length)
-                }
-                crc = precomputedCRC
-            } else {
-                var computed = type.withUnsafeBufferPointer {
-                    zlib.crc32(zlib.crc32(0, nil, 0), $0.baseAddress, 4)
-                }
-                if length > 0, let payload {
-                    try sink.write(payload, count: length)
-                    computed = zlib.crc32(computed, payload.assumingMemoryBound(to: Bytef.self), uInt(length))
-                }
-                crc = computed
-            }
-            writeBE32(UInt32(crc & 0xFFFF_FFFF), into: &crcBuf, at: 0)
-            try crcBuf.withUnsafeBytes { try sink.write($0.baseAddress!, count: 4) }
-        }
-
-        // Signature
-        try pngSignature.withUnsafeBytes { try sink.write($0.baseAddress!, count: $0.count) }
-
-        // IHDR: 8-bit RGBA, non-interlaced
-        var ihdr = [UInt8](repeating: 0, count: 13)
-        writeBE32(UInt32(width), into: &ihdr, at: 0)
-        writeBE32(UInt32(height), into: &ihdr, at: 4)
-        ihdr[8] = 8  // bit depth
-        ihdr[9] = 6  // color type RGBA
-        ihdr[10] = 0 // compression deflate
-        ihdr[11] = 0 // filter method 0
-        ihdr[12] = 0 // interlace none
-        try ihdr.withUnsafeBytes { try writeChunk(type: [0x49, 0x48, 0x44, 0x52], payload: $0.baseAddress, length: 13) }
-
-        if let icc = iccProfileData, !icc.isEmpty {
-            if let iccp = cachedICCPPayload(for: icc) {
-                try iccp.withUnsafeBytes { try writeChunk(type: [0x69, 0x43, 0x43, 0x50], payload: $0.baseAddress, length: iccp.count) }
-            } else {
-                let srgb: [UInt8] = [0]
-                try srgb.withUnsafeBytes { try writeChunk(type: [0x73, 0x52, 0x47, 0x42], payload: $0.baseAddress, length: 1) }
-            }
-        } else {
-            // sRGB perceptual intent
-            let srgb: [UInt8] = [0]
-            try srgb.withUnsafeBytes { try writeChunk(type: [0x73, 0x52, 0x47, 0x42], payload: $0.baseAddress, length: 1) }
-        }
-
-        // pHYs (pixels per meter matching 72 * scale DPI)
-        let ppm = UInt32(clamping: Int64((72.0 * max(1.0, scale) / 0.0254).rounded()))
-        var phys = [UInt8](repeating: 0, count: 9)
-        writeBE32(ppm, into: &phys, at: 0)
-        writeBE32(ppm, into: &phys, at: 4)
-        phys[8] = 1 // meter
-        try phys.withUnsafeBytes { try writeChunk(type: [0x70, 0x48, 0x59, 0x73], payload: $0.baseAddress, length: 9) }
+        var writer = PNGChunkWriter(sink: sink)
+        try writer.writeHeader(
+            width: width,
+            height: height,
+            bitDepth: 8,
+            scale: scale,
+            iccProfileData: iccProfileData,
+            cicp: nil
+        )
 
         let rowBytes = width &* 4
         let effectiveBandHeight = max(32, min(max(1, bandHeight), max(64, (1024 * 1024) / max(1, rowBytes))))
@@ -776,7 +753,7 @@ public enum StreamingPNGEncoder {
                 guard idatBuffered > 0 else { return }
                 let count = idatBuffered
                 try deflateOut.withUnsafeBytes {
-                    try writeChunk(type: idatType, payload: $0.baseAddress, length: count)
+                    try writer.writeChunk(type: idatType, payload: $0.baseAddress, length: count)
                 }
                 idatBuffered = 0
             }
@@ -883,28 +860,13 @@ public enum StreamingPNGEncoder {
                     if let err {
                         throw err
                     }
-                    guard let band = ready, let ptr = band.payload else {
+                    guard let band = ready, band.payload != nil else {
                         return
                     }
 
                     let bandIndex = nextWriteIndex
                     nextWriteIndex += 1
-                    combinedAdler = (bandIndex == 0)
-                        ? band.adler
-                        : zlib.adler32_combine(combinedAdler, band.adler, CLong(band.uncompressedLen))
-
-                    if band.isFinal {
-                        let totalLen = band.length + 4
-                        let a = UInt32(combinedAdler & 0xFFFF_FFFF)
-                        ptr[band.length] = UInt8((a >> 24) & 0xFF)
-                        ptr[band.length + 1] = UInt8((a >> 16) & 0xFF)
-                        ptr[band.length + 2] = UInt8((a >> 8) & 0xFF)
-                        ptr[band.length + 3] = UInt8(a & 0xFF)
-                        let finalCRC = zlib.crc32(idatTypeCRC, ptr, uInt(totalLen))
-                        try writeChunk(type: idatType, payload: ptr, length: totalLen, precomputedCRC: finalCRC)
-                    } else if band.length > 0 {
-                        try writeChunk(type: idatType, payload: ptr, length: band.length, precomputedCRC: band.crc)
-                    }
+                    try writer.writeCompressedBand(band, isFirst: bandIndex == 0, combinedAdler: &combinedAdler)
 
                     state.condition.lock()
                     state.inFlight -= 1
@@ -981,7 +943,6 @@ public enum StreamingPNGEncoder {
             try writeReadyBands(waitForAll: true)
         }
 
-        // IEND
-        try writeChunk(type: [0x49, 0x45, 0x4E, 0x44], payload: nil, length: 0)
+        try writer.writeIEND()
     }
 }

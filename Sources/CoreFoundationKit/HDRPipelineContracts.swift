@@ -237,4 +237,41 @@ public enum BitmapContextFactory {
         }
         return raw
     }
+
+    public static func resolvedSDRColorSpace(for image: CGImage) -> CGColorSpace {
+        if let cs = image.colorSpace, cs.model == .rgb, cs.supportsOutput, (cs.name as String?) != deviceRGBName {
+            if let name = cs.name as String? {
+                if name == (CGColorSpace.extendedLinearDisplayP3 as String)
+                    || name == (CGColorSpace.extendedDisplayP3 as String)
+                    || name == (CGColorSpace.itur_2100_PQ as String)
+                    || name == (CGColorSpace.itur_2100_HLG as String) {
+                    return CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+                }
+                if name == (CGColorSpace.extendedLinearSRGB as String)
+                    || name == (CGColorSpace.extendedSRGB as String) {
+                    return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+                }
+            }
+            return cs
+        }
+        return srgbSpace
+    }
+
+    public static func parallelMemcpy(dst: UnsafeMutableRawPointer, src: UnsafeRawPointer, count: Int) {
+        if count >= 2_000_000 {
+            let dAddr = UInt(bitPattern: dst)
+            let sAddr = UInt(bitPattern: src)
+            DispatchQueue.concurrentPerform(iterations: 8) { stripe in
+                let o0 = (stripe * count) / 8
+                let o1 = ((stripe + 1) * count) / 8
+                memcpy(
+                    UnsafeMutableRawPointer(bitPattern: dAddr)!.advanced(by: o0),
+                    UnsafeRawPointer(bitPattern: sAddr)!.advanced(by: o0),
+                    o1 - o0
+                )
+            }
+        } else {
+            memcpy(dst, src, count)
+        }
+    }
 }

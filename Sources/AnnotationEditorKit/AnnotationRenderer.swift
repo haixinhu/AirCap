@@ -196,23 +196,7 @@ public enum AnnotationRenderer {
     public static var tileCacheEntryCount: Int { SharedRenderResources.tileEntryCount }
 
     public static func resolvedOutputColorSpace(for image: CGImage) -> CGColorSpace {
-        let deviceName = CGColorSpaceCreateDeviceRGB().name
-        if let cs = image.colorSpace, cs.model == .rgb, cs.supportsOutput, cs.name != deviceName {
-            if let name = cs.name as String? {
-                if name == (CGColorSpace.extendedLinearDisplayP3 as String)
-                    || name == (CGColorSpace.extendedDisplayP3 as String)
-                    || name == (CGColorSpace.itur_2100_PQ as String)
-                    || name == (CGColorSpace.itur_2100_HLG as String) {
-                    return CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
-                }
-                if name == (CGColorSpace.extendedLinearSRGB as String)
-                    || name == (CGColorSpace.extendedSRGB as String) {
-                    return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-                }
-            }
-            return cs
-        }
-        return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        BitmapContextFactory.resolvedSDRColorSpace(for: image)
     }
 
     public static func clearRenderCaches() {
@@ -226,22 +210,124 @@ public enum AnnotationRenderer {
         return image
     }
 
-    private static func parallelMemcpy(dst: UnsafeMutableRawPointer, src: UnsafeRawPointer, count: Int) {
-        if count >= 2_000_000 {
-            let dAddr = UInt(bitPattern: dst)
-            let sAddr = UInt(bitPattern: src)
-            DispatchQueue.concurrentPerform(iterations: 8) { stripe in
-                let o0 = (stripe * count) / 8
-                let o1 = ((stripe + 1) * count) / 8
-                memcpy(
-                    UnsafeMutableRawPointer(bitPattern: dAddr)!.advanced(by: o0),
-                    UnsafeRawPointer(bitPattern: sAddr)!.advanced(by: o0),
-                    o1 - o0
-                )
-            }
-        } else {
-            memcpy(dst, src, count)
+    private static func renderDirectCopyFastPath(
+        document: AnnotationDocument,
+        pixelW: Int,
+        pixelH: Int,
+        precision: BitmapPixelPrecision,
+        outSpace: CGColorSpace,
+        headroom: Float?
+    ) -> CGImage? {
+        guard document.backdrop == nil,
+              document.image.width == pixelW,
+              document.image.height == pixelH else {
+            return nil
         }
+        let image = document.image
+        let order = image.bitmapInfo.intersection(.byteOrderMask)
+        let bpc: Int
+        let bpp: Int
+        let bytesPerPixel: Int
+        let bitmapInfoRaw: UInt32
+        switch precision {
+        case .hdrFloat16:
+            guard image.bitsPerComponent == 16,
+                  image.bitsPerPixel == 64,
+                  image.bitmapInfo.contains(.floatComponents),
+                  image.alphaInfo == .premultipliedLast,
+                  (order.isEmpty || order == .byteOrder16Little),
+                  (image.colorSpace?.name as String?) == (CGColorSpace.extendedLinearDisplayP3 as String) else {
+                return nil
+            }
+            bpc = 16
+            bpp = 64
+            bytesPerPixel = 8
+            bitmapInfoRaw = CGImageAlphaInfo.premultipliedLast.rawValue
+                | CGBitmapInfo.floatComponents.rawValue
+                | CGBitmapInfo.byteOrder16Little.rawValue
+        case .sdr8Bit:
+            guard image.bitsPerComponent == 8,
+                  image.bitsPerPixel == 32,
+                  image.alphaInfo == .premultipliedLast,
+                  (order.isEmpty || order == .byteOrder32Big),
+                  image.colorSpace?.name == outSpace.name else {
+                return nil
+            }
+            bpc = 8
+            bpp = 32
+            bytesPerPixel = 4
+            bitmapInfoRaw = CGImageAlphaInfo.premultipliedLast.rawValue
+        }
+        guard let data = image.dataProvider?.data,
+              let srcPtr = CFDataGetBytePtr(data) else {
+            return nil
+        }
+        let srcBPR = image.bytesPerRow
+        let dstBPR = pixelW * bytesPerPixel
+        let minNeeded = (pixelH - 1) * srcBPR + dstBPR
+        guard srcBPR >= dstBPR, CFDataGetLength(data) >= minNeeded else {
+            return nil
+        }
+        let totalBytes = dstBPR * pixelH
+        let buf = UnsafeMutableRawPointer.allocate(byteCount: totalBytes, alignment: 64)
+        if srcBPR == dstBPR {
+            BitmapContextFactory.parallelMemcpy(dst: buf, src: srcPtr, count: totalBytes)
+        } else {
+            for row in 0..<pixelH {
+                memcpy(buf.advanced(by: row * dstBPR), srcPtr.advanced(by: row * srcBPR), dstBPR)
+            }
+        }
+        let drewOverlay: Bool = {
+            guard let fastCG = CGContext(
+                data: buf,
+                width: pixelW,
+                height: pixelH,
+                bitsPerComponent: bpc,
+                bytesPerRow: dstBPR,
+                space: outSpace,
+                bitmapInfo: bitmapInfoRaw
+            ) else {
+                return false
+            }
+            fastCG.interpolationQuality = .high
+            drawVectorOverlay(
+                document: document,
+                in: CGRect(x: 0, y: 0, width: pixelW, height: pixelH),
+                cg: fastCG,
+                zoom: document.scale,
+                selectedID: nil
+            )
+            return true
+        }()
+        guard drewOverlay else {
+            buf.deallocate()
+            return nil
+        }
+        guard let provider = CGDataProvider(
+            dataInfo: buf,
+            data: buf,
+            size: totalBytes,
+            releaseData: { info, _, _ in info?.deallocate() }
+        ) else {
+            buf.deallocate()
+            return nil
+        }
+        guard let raw = CGImage(
+            width: pixelW,
+            height: pixelH,
+            bitsPerComponent: bpc,
+            bitsPerPixel: bpp,
+            bytesPerRow: dstBPR,
+            space: outSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: bitmapInfoRaw),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        ) else {
+            return nil
+        }
+        return headroom.map { BitmapContextFactory.attachingHeadroom($0, to: raw) } ?? raw
     }
 
     public static func render(document: AnnotationDocument) -> CGImage? {
@@ -276,164 +362,15 @@ public enum AnnotationRenderer {
             let headroom: Float? = (precision == .hdrFloat16 && document.image.contentHeadroom > 1.001)
                 ? document.image.contentHeadroom
                 : nil
-            if precision == .hdrFloat16,
-               document.backdrop == nil,
-               document.image.width == pixelW,
-               document.image.height == pixelH {
-                let order = document.image.bitmapInfo.intersection(.byteOrderMask)
-                let isMatchingFloat16 = document.image.bitsPerComponent == 16
-                    && document.image.bitsPerPixel == 64
-                    && document.image.bitmapInfo.contains(.floatComponents)
-                    && document.image.alphaInfo == .premultipliedLast
-                    && (order.isEmpty || order == .byteOrder16Little)
-                    && (document.image.colorSpace?.name as String?) == (CGColorSpace.extendedLinearDisplayP3 as String)
-                if isMatchingFloat16,
-                   let data = document.image.dataProvider?.data,
-                   let srcPtr = CFDataGetBytePtr(data) {
-                    let srcBPR = document.image.bytesPerRow
-                    let dstBPR = pixelW * 8
-                    let minNeeded = (pixelH - 1) * srcBPR + dstBPR
-                    if srcBPR >= dstBPR && CFDataGetLength(data) >= minNeeded {
-                        let totalBytes = dstBPR * pixelH
-                        let buf = UnsafeMutableRawPointer.allocate(byteCount: totalBytes, alignment: 64)
-                        if srcBPR == dstBPR {
-                            parallelMemcpy(dst: buf, src: srcPtr, count: totalBytes)
-                        } else {
-                            for row in 0..<pixelH {
-                                memcpy(buf.advanced(by: row * dstBPR), srcPtr.advanced(by: row * srcBPR), dstBPR)
-                            }
-                        }
-                        let f16Info = CGImageAlphaInfo.premultipliedLast.rawValue
-                            | CGBitmapInfo.floatComponents.rawValue
-                            | CGBitmapInfo.byteOrder16Little.rawValue
-                        let drewOverlay: Bool = {
-                            guard let fastCG = CGContext(
-                                data: buf,
-                                width: pixelW,
-                                height: pixelH,
-                                bitsPerComponent: 16,
-                                bytesPerRow: dstBPR,
-                                space: outSpace,
-                                bitmapInfo: f16Info
-                            ) else {
-                                return false
-                            }
-                            fastCG.interpolationQuality = .high
-                            drawVectorOverlay(
-                                document: document,
-                                in: CGRect(x: 0, y: 0, width: pixelW, height: pixelH),
-                                cg: fastCG,
-                                zoom: document.scale,
-                                selectedID: nil
-                            )
-                            return true
-                        }()
-                        if drewOverlay {
-                            guard let provider = CGDataProvider(
-                                dataInfo: buf,
-                                data: buf,
-                                size: totalBytes,
-                                releaseData: { info, _, _ in info?.deallocate() }
-                            ) else {
-                                buf.deallocate()
-                                return nil
-                            }
-                            guard let raw = CGImage(
-                                width: pixelW,
-                                height: pixelH,
-                                bitsPerComponent: 16,
-                                bitsPerPixel: 64,
-                                bytesPerRow: dstBPR,
-                                space: outSpace,
-                                bitmapInfo: CGBitmapInfo(rawValue: f16Info),
-                                provider: provider,
-                                decode: nil,
-                                shouldInterpolate: true,
-                                intent: .defaultIntent
-                            ) else {
-                                return nil
-                            }
-                            return headroom.map { BitmapContextFactory.attachingHeadroom($0, to: raw) } ?? raw
-                        }
-                        buf.deallocate()
-                    }
-                }
-            }
-            if precision == .sdr8Bit,
-               document.backdrop == nil,
-               document.image.width == pixelW,
-               document.image.height == pixelH {
-                let order = document.image.bitmapInfo.intersection(.byteOrderMask)
-                let isMatchingRGBA = document.image.bitsPerComponent == 8
-                    && document.image.bitsPerPixel == 32
-                    && document.image.alphaInfo == .premultipliedLast
-                    && (order.isEmpty || order == .byteOrder32Big)
-                    && document.image.colorSpace?.name == outSpace.name
-                if isMatchingRGBA,
-                   let data = document.image.dataProvider?.data,
-                   let srcPtr = CFDataGetBytePtr(data) {
-                    let srcBPR = document.image.bytesPerRow
-                    let dstBPR = pixelW * 4
-                    let minNeeded = (pixelH - 1) * srcBPR + dstBPR
-                    if srcBPR >= dstBPR && CFDataGetLength(data) >= minNeeded {
-                        let totalBytes = dstBPR * pixelH
-                        let buf = UnsafeMutableRawPointer.allocate(byteCount: totalBytes, alignment: 64)
-                        if srcBPR == dstBPR {
-                            parallelMemcpy(dst: buf, src: srcPtr, count: totalBytes)
-                        } else {
-                            for row in 0..<pixelH {
-                                memcpy(buf.advanced(by: row * dstBPR), srcPtr.advanced(by: row * srcBPR), dstBPR)
-                            }
-                        }
-                        let drewOverlay: Bool = {
-                            guard let fastCG = CGContext(
-                                data: buf,
-                                width: pixelW,
-                                height: pixelH,
-                                bitsPerComponent: 8,
-                                bytesPerRow: dstBPR,
-                                space: outSpace,
-                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                            ) else {
-                                return false
-                            }
-                            fastCG.interpolationQuality = .high
-                            drawVectorOverlay(
-                                document: document,
-                                in: CGRect(x: 0, y: 0, width: pixelW, height: pixelH),
-                                cg: fastCG,
-                                zoom: document.scale,
-                                selectedID: nil
-                            )
-                            return true
-                        }()
-                        if drewOverlay {
-                            guard let provider = CGDataProvider(
-                                dataInfo: buf,
-                                data: buf,
-                                size: totalBytes,
-                                releaseData: { info, _, _ in info?.deallocate() }
-                            ) else {
-                                buf.deallocate()
-                                return nil
-                            }
-                            return CGImage(
-                                width: pixelW,
-                                height: pixelH,
-                                bitsPerComponent: 8,
-                                bitsPerPixel: 32,
-                                bytesPerRow: dstBPR,
-                                space: outSpace,
-                                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                                provider: provider,
-                                decode: nil,
-                                shouldInterpolate: true,
-                                intent: .defaultIntent
-                            )
-                        }
-                        buf.deallocate()
-                    }
-                }
+            if let fast = renderDirectCopyFastPath(
+                document: document,
+                pixelW: pixelW,
+                pixelH: pixelH,
+                precision: precision,
+                outSpace: outSpace,
+                headroom: headroom
+            ) {
+                return fast
             }
             guard let cg = BitmapContextFactory.makeContext(
                 width: pixelW,
