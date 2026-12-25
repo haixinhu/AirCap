@@ -230,7 +230,7 @@ public enum BackdropRenderer {
         pixelWidth: Int,
         pixelHeight: Int
     ) -> Bool {
-        guard HDRFeatureFlags.metalBackdropEnabled,
+        guard HDRPolicy.current.allowsMetalBackdrop,
               MetalRenderContext.shared.isMetalAvailable,
               pixelWidth <= 8192,
               pixelHeight <= 8192,

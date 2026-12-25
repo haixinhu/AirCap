@@ -92,7 +92,7 @@ public enum CaptureService {
 
     public static func shouldCaptureHDR(
         currentEDR: Double,
-        captureEnabled: Bool = HDRFeatureFlags.captureEnabled
+        captureEnabled: Bool = HDRPolicy.current.allowsCapture
     ) -> Bool {
         guard captureEnabled else { return false }
         return currentEDR.isFinite && currentEDR > 1.02
@@ -143,7 +143,7 @@ public enum CaptureService {
             try ensurePermission()
             let content = try await sharedContent()
             let own = ownApplications(in: content)
-            let edrMap = HDRFeatureFlags.captureEnabled ? await currentDisplayEDRMap() : [:]
+            let edrMap = HDRPolicy.current.allowsCapture ? await currentDisplayEDRMap() : [:]
             var out: [DisplaySnapshot] = []
             for display in content.displays {
                 let currentEDR = edrMap[display.displayID]?.currentEDR ?? 1.0
@@ -260,7 +260,7 @@ public enum CaptureService {
         try ensurePermission()
         let content = try await sharedContent()
         guard let display = content.displays.first(where: { $0.displayID == id }) else { throw CaptureError.displayNotFound }
-        let edrMap = HDRFeatureFlags.captureEnabled ? await currentDisplayEDRMap() : [:]
+        let edrMap = HDRPolicy.current.allowsCapture ? await currentDisplayEDRMap() : [:]
         let currentEDR = edrMap[display.displayID]?.currentEDR ?? 1.0
         let snap = try await snapshot(
             display: display,
@@ -317,7 +317,7 @@ public enum CaptureService {
         let content = try await sharedContent()
         guard let window = content.windows.first(where: { $0.windowID == id }) else { throw CaptureError.windowNotFound }
         let currentEDR: Double
-        if HDRFeatureFlags.captureEnabled {
+        if HDRPolicy.current.allowsCapture {
             let edrMap = await currentDisplayEDRMap()
             currentEDR = bestMatchingEDR(for: window.frame, in: content.displays, edrMap: edrMap)
         } else {

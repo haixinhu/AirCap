@@ -202,7 +202,7 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
         isHDR: Bool,
         headroom: Float,
         previewAsSDR: Bool,
-        displayEnabled: Bool = HDRFeatureFlags.displayEnabled
+        displayEnabled: Bool = HDRPolicy.current.allowsDisplay
     ) {
         HDRDisplaySurfaceConfig.apply(
             to: overlayLayer,

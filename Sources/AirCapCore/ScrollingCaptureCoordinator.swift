@@ -4,7 +4,7 @@ import Carbon.HIToolbox
 import CoreFoundationKit
 import Foundation
 import ImageProcessingKit
-import OutputAndCloudKit
+import IntelligenceOverlayKit
 import SwiftUI
 
 public enum ScrollingCaptureOutcome: Sendable {

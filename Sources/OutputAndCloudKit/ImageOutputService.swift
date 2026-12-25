@@ -11,7 +11,7 @@ public enum ImageExportFormat: String, Sendable, Equatable, CaseIterable, Identi
     case png, jpeg, heic
 
     public static var allCases: [ImageExportFormat] {
-        HDRFeatureFlags.exportEnabled ? [.png, .jpeg, .heic] : [.png, .jpeg]
+        HDRPolicy.current.allowsExport ? [.png, .jpeg, .heic] : [.png, .jpeg]
     }
 
     public var id: String { rawValue }
@@ -132,17 +132,7 @@ public enum ImageExportRoutingPolicy {
     }
 }
 
-public enum ImageOutputError: LocalizedError {
-    case encodingFailed(format: String), compositionFailed, saveCancelled, pasteboardWriteFailed
-    public var errorDescription: String? {
-        switch self {
-        case .encodingFailed(let format): "无法编码 \(format) 图像"
-        case .compositionFailed: "无法合成图像"
-        case .saveCancelled: "已取消保存"
-        case .pasteboardWriteFailed: "系统剪贴板拒绝写入"
-        }
-    }
-}
+public typealias ImageOutputError = CoreFoundationKit.ImageOutputError
 
 public struct PasteboardEncodedPayload: Sendable {
     public let pngData: Data
@@ -409,7 +399,7 @@ public enum ImageOutputService {
         if BitmapContextFactory.isHDRCandidate(workingImage) {
             let meta = HDRImageInspector.inspect(workingImage)
             let headroom = HDRExportEncoder.effectiveSourceHeadroom(for: workingImage, inspected: meta)
-            if HDRFeatureFlags.exportEnabled && meta.isHDR {
+            if HDRPolicy.current.allowsExport && meta.isHDR {
                 switch route.effectiveFormat {
                 case .heic, .jpeg:
                     if let data = HDRExportEncoder.encodeISOGainMap(
@@ -563,7 +553,7 @@ public enum ImageOutputService {
 
     public static func downscaleTo1xIfNeeded(image: CGImage, scale: Double) -> (image: CGImage, scale: Double) {
         guard scale > 1.0 else { return (image, scale) }
-        if HDRFeatureFlags.exportEnabled && BitmapContextFactory.isHDRCandidate(image) {
+        if HDRPolicy.current.allowsExport && BitmapContextFactory.isHDRCandidate(image) {
             return HDRExportEncoder.downscaleHDRTo1xIfNeeded(image: image, scale: scale)
         }
         let target = downscaledDimensions(width: image.width, height: image.height, scale: scale)

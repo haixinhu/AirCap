@@ -1,7 +1,7 @@
 import AppKit
 import CoreFoundationKit
 import Foundation
-@testable import OutputAndCloudKit
+@testable import IntelligenceOverlayKit
 import SwiftUI
 import Testing
 import TranslationKit

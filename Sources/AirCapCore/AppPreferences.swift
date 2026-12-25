@@ -260,7 +260,7 @@ public final class AppPreferences: ObservableObject {
         let resolvedFormat: ImageExportFormat
         let migratedLegacyFormat: Bool
         if let rawFmt = defaults.string(forKey: Keys.exportFormat) {
-            if rawFmt == ImageExportFormat.heic.rawValue && !HDRFeatureFlags.exportEnabled {
+            if rawFmt == ImageExportFormat.heic.rawValue && !HDRPolicy.current.allowsExport {
                 resolvedFormat = .jpeg
                 defaults.set(ImageExportFormat.jpeg.rawValue, forKey: Keys.exportFormat)
                 migratedLegacyFormat = true

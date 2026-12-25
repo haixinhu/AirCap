@@ -4,6 +4,7 @@ import CoreGraphics
 import os
 import Testing
 import VisionIntelKit
+@testable import IntelligenceOverlayKit
 @testable import OutputAndCloudKit
 
 @Test @MainActor

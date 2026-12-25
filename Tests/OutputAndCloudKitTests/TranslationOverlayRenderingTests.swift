@@ -3,7 +3,7 @@ import CoreFoundationKit
 import CoreGraphics
 import Foundation
 import ImageProcessingKit
-@testable import OutputAndCloudKit
+@testable import IntelligenceOverlayKit
 import Testing
 @testable import TranslationKit
 import VisionIntelKit

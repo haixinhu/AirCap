@@ -2,7 +2,7 @@ import AnnotationEditorKit
 import AppKit
 import CoreFoundationKit
 import Foundation
-import OutputAndCloudKit
+import IntelligenceOverlayKit
 import VisionKit
 
 struct AnnotationCanvasGeometry: Equatable {

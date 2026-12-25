@@ -1,5 +1,5 @@
 import AnnotationEditorKit
-import OutputAndCloudKit
+import IntelligenceOverlayKit
 import SwiftUI
 
 enum AnnotationContextKind: Equatable {

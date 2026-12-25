@@ -1,7 +1,7 @@
 import AnnotationEditorKit
 import CoreFoundationKit
 import ImageProcessingKit
-import OutputAndCloudKit
+import IntelligenceOverlayKit
 import SwiftUI
 import TranslationKit
 

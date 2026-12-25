@@ -9,6 +9,7 @@ let package = Package(
         .library(name: "CaptureKitEngine", targets: ["CaptureKitEngine"]),
         .library(name: "VisionIntelKit", targets: ["VisionIntelKit"]),
         .library(name: "TranslationKit", targets: ["TranslationKit"]),
+        .library(name: "IntelligenceOverlayKit", targets: ["IntelligenceOverlayKit"]),
         .library(name: "OutputAndCloudKit", targets: ["OutputAndCloudKit"]),
         .library(name: "AnnotationEditorKit", targets: ["AnnotationEditorKit"]),
         .library(name: "ImageProcessingKit", targets: ["ImageProcessingKit"]),
@@ -20,7 +21,11 @@ let package = Package(
         .target(name: "CaptureKitEngine", dependencies: ["CoreFoundationKit", "ImageProcessingKit"]),
         .target(name: "VisionIntelKit", dependencies: ["CoreFoundationKit"]),
         .target(name: "TranslationKit", dependencies: ["CoreFoundationKit"]),
-        .target(name: "OutputAndCloudKit", dependencies: ["CoreFoundationKit", "VisionIntelKit", "TranslationKit", "ImageProcessingKit"]),
+        .target(
+            name: "IntelligenceOverlayKit",
+            dependencies: ["CoreFoundationKit", "VisionIntelKit", "TranslationKit", "ImageProcessingKit"]
+        ),
+        .target(name: "OutputAndCloudKit", dependencies: ["CoreFoundationKit", "ImageProcessingKit"]),
         .target(
             name: "ImageProcessingKit",
             dependencies: ["CoreFoundationKit"],
@@ -34,6 +39,7 @@ let package = Package(
                 "CaptureKitEngine",
                 "VisionIntelKit",
                 "TranslationKit",
+                "IntelligenceOverlayKit",
                 "OutputAndCloudKit",
                 "AnnotationEditorKit",
                 "ImageProcessingKit"
@@ -53,6 +59,7 @@ let package = Package(
                 "CaptureKitEngine",
                 "VisionIntelKit",
                 "TranslationKit",
+                "IntelligenceOverlayKit",
                 "OutputAndCloudKit",
                 "AnnotationEditorKit",
                 "ImageProcessingKit"
@@ -70,7 +77,7 @@ let package = Package(
         ),
         .testTarget(
             name: "OutputAndCloudKitTests",
-            dependencies: ["OutputAndCloudKit", "CoreFoundationKit", "ImageProcessingKit"]
+            dependencies: ["OutputAndCloudKit", "IntelligenceOverlayKit", "CoreFoundationKit", "ImageProcessingKit"]
         ),
         .testTarget(
             name: "AnnotationEditorKitTests",
@@ -94,6 +101,7 @@ let package = Package(
                 "AirCapCore",
                 "AnnotationEditorKit",
                 "CoreFoundationKit",
+                "IntelligenceOverlayKit",
                 "OutputAndCloudKit",
                 "ImageProcessingKit",
                 "VisionIntelKit",

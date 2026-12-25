@@ -4,6 +4,7 @@ import AnnotationEditorKit
 import CoreFoundationKit
 import CoreGraphics
 import os
+import IntelligenceOverlayKit
 import OutputAndCloudKit
 import SwiftUI
 import Testing

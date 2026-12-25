@@ -26,7 +26,7 @@
 
 ## 模块架构
 
-工程配置见 [Package.swift](Package.swift)，按职责划分为 9 个原生 SwiftPM 目标：
+工程配置见 [Package.swift](Package.swift)，按职责划分为 10 个原生 SwiftPM 目标：
 
 - [Sources/CoreFoundationKit](Sources/CoreFoundationKit)：HDR 契约、色域与并行内存工具、`CaptureSessionContext`、安全书签、采样与几何基础。
 - [Sources/CaptureKitEngine](Sources/CaptureKitEngine)：ScreenCaptureKit 采集、滚动帧环、全局 `Esc` 监护与延时截图协调器。
@@ -34,7 +34,8 @@
 - [Sources/AnnotationEditorKit](Sources/AnnotationEditorKit)：不可变标注文档模型、几何算法、零泄漏打码与 HDR/SDR 渲染器。
 - [Sources/VisionIntelKit](Sources/VisionIntelKit)：离线 OCR、文档 OOD 图标过滤、分栏排版分析与 Live Text 服务。
 - [Sources/TranslationKit](Sources/TranslationKit)：系统离线翻译封装、术语占位符保护、语言方向判定与语言包下载协调。
-- [Sources/OutputAndCloudKit](Sources/OutputAndCloudKit)：ISO Gain Map HEIC/JPEG 与 PQ16 PNG 导出、剪贴板载荷、置顶贴图窗、原图翻译擦除/排版/渲染引擎与共享浮条 UI。
+- [Sources/IntelligenceOverlayKit](Sources/IntelligenceOverlayKit)：原图翻译擦除/排版/渲染引擎、翻译检查器面板、Live Text 覆盖控制器与共享浮条 UI。
+- [Sources/OutputAndCloudKit](Sources/OutputAndCloudKit)：ISO Gain Map HEIC/JPEG 与 PQ16 PNG 导出、剪贴板载荷与置顶贴图窗。
 - [Sources/AirCapCore](Sources/AirCapCore)：主状态机、双层画布编辑器、菜单栏/设置界面、快捷键管理、滚动 HUD 与启动引导。
 - [Sources/AirCap](Sources/AirCap)：应用入口。
 

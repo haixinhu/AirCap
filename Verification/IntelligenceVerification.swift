@@ -2,7 +2,7 @@ import AirCapCore
 import AppKit
 import CoreImage
 import Foundation
-import OutputAndCloudKit
+import IntelligenceOverlayKit
 import TranslationKit
 import VisionIntelKit
 

@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 import CaptureKitEngine
 import CoreFoundationKit
 import Foundation
+import IntelligenceOverlayKit
 import OutputAndCloudKit
 import QuartzCore
 import SwiftUI

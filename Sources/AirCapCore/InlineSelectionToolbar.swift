@@ -1,6 +1,6 @@
 import AnnotationEditorKit
 import CoreFoundationKit
-import OutputAndCloudKit
+import IntelligenceOverlayKit
 import SwiftUI
 
 @MainActor

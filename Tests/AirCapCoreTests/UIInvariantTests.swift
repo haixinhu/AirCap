@@ -8,6 +8,7 @@ import Foundation
 import ImageIO
 import ImageProcessingKit
 import os
+@testable import IntelligenceOverlayKit
 @testable import OutputAndCloudKit
 import SwiftUI
 import Testing

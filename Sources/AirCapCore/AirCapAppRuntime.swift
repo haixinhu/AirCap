@@ -19,14 +19,16 @@ public final class AirCapAppBootstrap {
     public func configureProductionHDRRuntime(defaults: UserDefaults = .standard) {
         isProductionHDRRuntimeConfigured = true
         let hdrEnabled = defaults.object(forKey: AppPreferences.hdrEnabledStorageKey) as? Bool ?? true
-        HDRFeatureFlags.setRuntimeDefault(hdrEnabled, forKey: HDRFeatureFlags.pipelineKey)
-        HDRFeatureFlags.setRuntimeDefault(true, forKey: HDRFeatureFlags.metalBackdropKey)
-        MetalRenderContext.shared.prewarmAsync()
+        HDRPolicy.setRuntimeEnabled(hdrEnabled)
+        HDRPolicy.setRuntimeMetalBackdropEnabled(true)
+        if HDRPolicy.current.allowsMetalBackdrop {
+            MetalRenderContext.shared.prewarmAsync()
+        }
     }
 
     internal func resetProductionHDRRuntimeForTesting() {
         isProductionHDRRuntimeConfigured = false
-        HDRFeatureFlags.clearRuntimeDefaults()
+        HDRPolicy.clearRuntimeDefaults()
     }
 
     public func start(launchSelfTestHandler: (@MainActor @Sendable ([String]) -> Bool)? = nil) {
@@ -59,10 +61,10 @@ public final class AirCapAppBootstrap {
         }
         if isProductionHDRRuntimeConfigured {
             prefs.onHDREnabledChanged = { enabled in
-                HDRFeatureFlags.setRuntimeDefault(enabled, forKey: HDRFeatureFlags.pipelineKey)
-                if enabled {
+                HDRPolicy.setRuntimeEnabled(enabled)
+                if enabled && HDRPolicy.current.allowsMetalBackdrop {
                     MetalRenderContext.shared.prewarmAsync()
-                } else if AppPreferences.shared.exportFormat == .heic {
+                } else if !enabled && AppPreferences.shared.exportFormat == .heic {
                     AppPreferences.shared.exportFormat = .jpeg
                 }
             }

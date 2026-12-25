@@ -320,7 +320,7 @@ public struct CaptureExportSettingsView: View {
             } header: {
                 Text("导出格式")
             } footer: {
-                if HDRFeatureFlags.exportEnabled {
+                if HDRPolicy.current.allowsExport {
                     Text("保存为 HEIC、JPEG 或 PNG 时保留 HDR；复制到剪贴板自动兼容标准色彩")
                 } else {
                     Text("关闭后按标准动态范围（SDR）截图与导出")

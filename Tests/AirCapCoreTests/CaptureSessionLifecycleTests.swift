@@ -6,6 +6,7 @@ import Carbon.HIToolbox
 import CoreFoundationKit
 import CoreGraphics
 import Foundation
+import IntelligenceOverlayKit
 import OutputAndCloudKit
 import Testing
 @testable import TranslationKit

@@ -4,7 +4,7 @@ import AppKit
 import CoreFoundationKit
 import CoreGraphics
 import Foundation
-@testable import OutputAndCloudKit
+@testable import IntelligenceOverlayKit
 import SwiftUI
 import Testing
 import TranslationKit

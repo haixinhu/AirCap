@@ -2,6 +2,7 @@ import AppKit
 import AnnotationEditorKit
 import CaptureKitEngine
 import CoreGraphics
+import IntelligenceOverlayKit
 import OutputAndCloudKit
 import os
 import Testing

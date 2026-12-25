@@ -126,10 +126,31 @@ struct PinnedOverlayHUDView: View {
         }
     }
 
+    private func hudButton(
+        symbol: String,
+        help: String,
+        tint: Color? = nil,
+        width: CGFloat,
+        height: CGFloat,
+        iconSize: CGFloat,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: iconSize, weight: .medium))
+                .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.primary))
+                .frame(width: width, height: height)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(help)
+    }
+
     var body: some View {
         if model.isCompactCloseOnly {
-            FloatingToolbar(spacing: 0, horizontalPadding: 2, verticalPadding: 1) {
-                FloatingToolbarButton(
+            HStack(spacing: 0) {
+                hudButton(
                     symbol: "xmark",
                     help: "关闭 (Esc / 双击)",
                     width: 18,
@@ -138,10 +159,13 @@ struct PinnedOverlayHUDView: View {
                     action: onClose
                 )
             }
+            .padding(.horizontal, 2)
+            .padding(.vertical, 1)
+            .glassEffect(.regular, in: .capsule)
             .fixedSize()
         } else {
-            FloatingToolbar(spacing: 2, horizontalPadding: 4, verticalPadding: 3) {
-                FloatingToolbarButton(
+            HStack(spacing: 2) {
+                hudButton(
                     symbol: "xmark",
                     help: "关闭 (Esc / 双击)",
                     width: 24,
@@ -149,8 +173,10 @@ struct PinnedOverlayHUDView: View {
                     iconSize: 10.5,
                     action: onClose
                 )
-                FloatingToolbarDivider(height: 14, horizontalPadding: 2)
-                FloatingToolbarButton(
+                Divider()
+                    .frame(height: 14)
+                    .padding(.horizontal, 2)
+                hudButton(
                     symbol: copySymbol,
                     help: copyHelp,
                     tint: copyTint,
@@ -166,6 +192,9 @@ struct PinnedOverlayHUDView: View {
                         .padding(.horizontal, 5)
                 }
             }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+            .glassEffect(.regular, in: .capsule)
             .padding(4)
             .fixedSize()
         }
@@ -214,7 +243,7 @@ final class PinnedImageContentView: NSView {
         onAction: @escaping (Action) -> Void
     ) {
         self.image = image
-        let isHDR = HDRFeatureFlags.displayEnabled && BitmapContextFactory.isHDRCandidate(cgImage)
+        let isHDR = HDRPolicy.current.allowsDisplay && BitmapContextFactory.isHDRCandidate(cgImage)
         let headroom = isHDR ? HDRDisplaySurfaceConfig.effectiveHeadroom(for: cgImage) : 1.0
         if isHDR && headroom > HDRSurfaceMetadata.hdrPeakThreshold {
             let hostView = PinnedPassthroughView(frame: .zero)

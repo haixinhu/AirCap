@@ -23,13 +23,13 @@ ban_pattern "Disallowed gray Stepper( in Sources (use LiquidGlassCounterStepper)
 ban_pattern "Disallowed .buttonStyle(.bordered) in accessory/floating bars" '\.buttonStyle\(\.bordered\)' \
     Sources/AirCapCore/EditorView.swift \
     Sources/AirCapCore/AnnotationAttributesBar.swift \
-    Sources/OutputAndCloudKit/SharedIntelligenceUI.swift \
+    Sources/IntelligenceOverlayKit/SharedIntelligenceUI.swift \
     Sources/AirCapCore/InlineSelectionToolbar.swift
 ban_pattern "Disallowed raw Slider( outside LiquidGlassStyles.swift (use LiquidGlassCompactSlider)" '\bSlider\(' \
     Sources/AirCapCore/EditorView.swift \
     Sources/AirCapCore/AnnotationAttributesBar.swift \
     Sources/AirCapCore/InlineSelectionToolbar.swift \
-    Sources/OutputAndCloudKit/SharedIntelligenceUI.swift \
+    Sources/IntelligenceOverlayKit/SharedIntelligenceUI.swift \
     Sources/OutputAndCloudKit/PinnedWindowManager.swift
 ban_pattern "Disallowed HoverMenuRow or NSColorPanel in Sources" 'HoverMenuRow|NSColorPanel' Sources
 
@@ -42,7 +42,7 @@ fi
 # 3. Unified Text Intelligence flow (no legacy split/duplicate controls)
 ban_pattern "Disallowed legacy intelligence symbols (eye.slash, photo.on.rectangle, finishQuickOCR)" \
     'eye\.slash|photo\.on\.rectangle|finishQuickOCR' \
-    Sources/OutputAndCloudKit/SharedIntelligenceUI.swift \
+    Sources/IntelligenceOverlayKit/SharedIntelligenceUI.swift \
     Sources/AirCapCore/EditorView.swift \
     Sources/AirCapCore/InlineSelectionToolbar.swift \
     Sources/AirCapCore/CaptureSessionController.swift
@@ -90,7 +90,7 @@ ban_pattern "Disallowed .glassEffect or .buttonStyle(.glass in Settings/Onboardi
     '\.glassEffect\(|\.buttonStyle\(\.glass' \
     Sources/AirCapCore/PreferencesView.swift \
     Sources/AirCapCore/PermissionOnboardingWindowController.swift \
-    Sources/OutputAndCloudKit/TranslationInspectorPanelController.swift
+    Sources/IntelligenceOverlayKit/TranslationInspectorPanelController.swift
 ban_pattern "Disallowed nested .buttonStyle(.glass inside CountdownHUD" \
     '\.buttonStyle\(\.glass' \
     Sources/CaptureKitEngine/DelayedCaptureCoordinator.swift
@@ -138,6 +138,21 @@ if [[ "${editor_canvas_loc:-0}" -gt 620 ]]; then
     printf '[LINT FAIL] EditorCanvasView.swift LOC regressed: %s (ratchet max: 620)\n' "$editor_canvas_loc" >&2
     fail=1
 fi
+
+# 12. Step 4 HDRPolicy + module split ratchet: ban HDRFeatureFlags. outside HDRPipelineContracts.swift, keep OutputAndCloudKit free of translation/intelligence files & imports
+hdr_flag_refs=$(grep -rnE 'HDRFeatureFlags\.' Sources 2>/dev/null | grep -v '^Sources/CoreFoundationKit/HDRPipelineContracts\.swift:' || true)
+if [[ -n "$hdr_flag_refs" ]]; then
+    printf '[LINT FAIL] Disallowed HDRFeatureFlags. outside HDRPipelineContracts.swift (use HDRPolicy.current / HDRPolicy.withKillSwitch):\n%s\n' "$hdr_flag_refs" >&2
+    fail=1
+fi
+output_intel_files=$(find Sources/OutputAndCloudKit -maxdepth 2 -type f \( -name '*Translation*' -o -name '*Intelligence*' \) 2>/dev/null || true)
+if [[ -n "$output_intel_files" ]]; then
+    printf '[LINT FAIL] Translation/Intelligence files must live in Sources/IntelligenceOverlayKit, not Sources/OutputAndCloudKit:\n%s\n' "$output_intel_files" >&2
+    fail=1
+fi
+ban_pattern "Disallowed TranslationKit/VisionIntelKit/IntelligenceOverlayKit import in OutputAndCloudKit" \
+    '^import (TranslationKit|VisionIntelKit|IntelligenceOverlayKit)\b' \
+    Sources/OutputAndCloudKit
 
 if [[ "$fail" -ne 0 ]]; then
     exit 1

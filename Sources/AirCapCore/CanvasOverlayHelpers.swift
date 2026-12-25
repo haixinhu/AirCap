@@ -1,6 +1,6 @@
 import AppKit
 import Foundation
-import OutputAndCloudKit
+import IntelligenceOverlayKit
 
 @MainActor
 enum TranslationHoverHelper {

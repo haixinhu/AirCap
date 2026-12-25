@@ -1,4 +1,4 @@
-import OutputAndCloudKit
+import IntelligenceOverlayKit
 import SwiftUI
 
 struct LiquidGlassOptionPreset {

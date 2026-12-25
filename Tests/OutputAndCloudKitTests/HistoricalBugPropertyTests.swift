@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 import Testing
-@testable import OutputAndCloudKit
+@testable import IntelligenceOverlayKit
 
 @Suite("HistoricalBugPropertyTests.OutputAndCloudKit", .serialized)
 struct OutputAndCloudHistoricalBugPropertyTests {

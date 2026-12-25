@@ -12,6 +12,7 @@ import ImageIO
 import ImageProcessingKit
 import IOSurface
 import os
+import IntelligenceOverlayKit
 import OutputAndCloudKit
 import QuartzCore
 import UniformTypeIdentifiers

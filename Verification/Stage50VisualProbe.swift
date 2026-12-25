@@ -4,7 +4,7 @@ import CoreGraphics
 import CoreText
 import Foundation
 import ImageIO
-import OutputAndCloudKit
+import IntelligenceOverlayKit
 @preconcurrency import Translation
 import TranslationKit
 import UniformTypeIdentifiers

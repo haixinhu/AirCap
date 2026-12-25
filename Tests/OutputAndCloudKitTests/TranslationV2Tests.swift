@@ -4,7 +4,7 @@ import CoreGraphics
 import Foundation
 import os
 import Testing
-@testable import OutputAndCloudKit
+@testable import IntelligenceOverlayKit
 @testable import TranslationKit
 import VisionIntelKit
 

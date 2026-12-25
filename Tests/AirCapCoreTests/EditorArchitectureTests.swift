@@ -6,7 +6,9 @@ import Combine
 import CoreFoundationKit
 import CoreGraphics
 import Foundation
+import ImageIO
 import ImageProcessingKit
+@testable import IntelligenceOverlayKit
 @testable import OutputAndCloudKit
 import SwiftUI
 import Testing
@@ -810,5 +812,176 @@ struct EditorArchitectureTests {
         #expect(rollbackKeptHoverOnExit)
 
         print("[arch-step2-after] parity_openHand=true parity_outOfSelection_safe=true parity_translation_mouseExited_hide=true parity_liveText_clear=true parity_hex_escape=true parity_keyboard=true rollback_legacy_verified=true")
+    }
+
+    @Test("HDRPolicy kill switch atomically disables all 5 HDR stages end-to-end and restores cleanly when disengaged")
+    @MainActor
+    func hdrPolicyKillSwitchAtomicallyDisablesAllFiveStagesEndToEnd() throws {
+        let suiteName = "com.aircap.tests.step4.hdrpolicy.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer {
+            AirCapAppBootstrap.shared.resetProductionHDRRuntimeForTesting()
+            HDRPolicy.clearRuntimeDefaults()
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        // Synthesize a 4.0x Float16 Extended Linear Display P3 image.
+        let w = 96, h = 64
+        let bpr = w * 8
+        var data = Data(count: bpr * h)
+        data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let fp = base.assumingMemoryBound(to: Float16.self)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let off = (y * w + x) * 4
+                    let hot = (x >= 20 && x < 48 && y >= 16 && y < 40)
+                    fp[off] = hot ? 4.0 : 0.35
+                    fp[off + 1] = hot ? 2.5 : 0.35
+                    fp[off + 2] = hot ? 1.5 : 0.35
+                    fp[off + 3] = 1.0
+                }
+            }
+        }
+        let info = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.premultipliedLast.rawValue
+                | CGBitmapInfo.floatComponents.rawValue
+                | CGBitmapInfo.byteOrder16Little.rawValue
+        )
+        let provider = try #require(CGDataProvider(data: data as CFData))
+        let rawHDR = try #require(CGImage(
+            width: w,
+            height: h,
+            bitsPerComponent: 16,
+            bitsPerPixel: 64,
+            bytesPerRow: bpr,
+            space: BitmapContextFactory.extendedLinearDisplayP3,
+            bitmapInfo: info,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        ))
+        let hdrImage = BitmapContextFactory.attachingHeadroom(4.0, to: rawHDR)
+
+        // Configure production HDR runtime (HDR enabled + Metal backdrop enabled).
+        AirCapAppBootstrap.shared.configureProductionHDRRuntime(defaults: defaults)
+        let backdropCfg = BackdropPalette.config(for: .oceanTeal, padding: 16, logicalSize: CGSize(width: w, height: h))
+        let doc = AnnotationDocument(image: hdrImage, scale: 1.0, backdrop: backdropCfg)
+
+        // Baseline (kill switch off): all 5 stages active.
+        let onPolicy = HDRPolicy.current
+        #expect(onPolicy.isEnabled && onPolicy.allowsCapture && onPolicy.allowsRender && onPolicy.allowsDisplay && onPolicy.allowsExport && onPolicy.allowsMetalBackdrop)
+        let onCapture = CaptureService.shouldCaptureHDR(currentEDR: 4.0)
+        let onRender = try #require(AnnotationRenderer.render(document: doc))
+        let onStore = EditorStore(document: AnnotationDocument(image: hdrImage, scale: 1.0))
+        let onPanel = PinnedImagePanel(image: hdrImage, scale: 1.0)
+        let onArea = AreaSelectionView(
+            snapshot: nil,
+            image: hdrImage,
+            scale: 1.0,
+            cgFrame: ScreenRect(x: 0, y: 0, width: Double(w), height: Double(h)),
+            displayID: 1,
+            mode: .interactiveArea
+        )
+        let onFormats = ImageExportFormat.allCases
+        let onPNG = try ImageOutputService.encodedData(image: hdrImage, scale: 1.0, format: .png, quality: 1.0)
+        let onPNGSrc = try #require(CGImageSourceCreateWithData(onPNG.data as CFData, nil))
+        let onPNGImg = try #require(CGImageSourceCreateImageAtIndex(onPNGSrc, 0, nil))
+        let onBackdrop = try #require(BackdropRenderer.renderedImage(
+            image: hdrImage,
+            logicalSize: CGSize(width: w, height: h),
+            config: backdropCfg,
+            pixelWidth: w + 32,
+            pixelHeight: h + 32,
+            zoom: 1.0
+        ))
+        #expect(onCapture == true)
+        #expect(onRender.bitsPerComponent == 16)
+        #expect(onStore.isHDRDisplayEnabled == true)
+        #expect(onPanel.isEDRActiveForTesting == true)
+        #expect(onArea.snapshotLayerDynamicRangeForTesting == .high)
+        #expect(onFormats == [.png, .jpeg, .heic])
+        #expect(onPNGImg.bitsPerComponent == 16)
+        #expect(onBackdrop.bitsPerComponent == 16)
+
+        // Persist .heic while enabled so we can verify downgrade under kill switch.
+        defaults.set(ImageExportFormat.heic.rawValue, forKey: "aircap.pref.exportFormat")
+
+        // Engage AIRCAP_HDR_KILL_SWITCH=1: atomically disables all 5 stages even with runtime defaults + legacy overrides.
+        var killedStageCount = 0
+        try HDRPolicy.withKillSwitch(true) {
+            try HDRFeatureFlags.withOverrides([
+                HDRFeatureFlags.pipelineKey: true,
+                HDRFeatureFlags.captureKey: true,
+                HDRFeatureFlags.renderKey: true,
+                HDRFeatureFlags.displayKey: true,
+                HDRFeatureFlags.exportKey: true,
+                HDRFeatureFlags.metalBackdropKey: true
+            ]) {
+                BackdropRenderer.clearCache()
+                let killedPolicy = HDRPolicy.current
+                #expect(killedPolicy == .disabled)
+                #expect(!HDRFeatureFlags.pipelineEnabled)
+
+                let kCapture = CaptureService.shouldCaptureHDR(currentEDR: 4.0)
+                let kRender = try #require(AnnotationRenderer.render(document: doc))
+                let kStore = EditorStore(document: AnnotationDocument(image: hdrImage, scale: 1.0))
+                let kPanel = PinnedImagePanel(image: hdrImage, scale: 1.0)
+                let kArea = AreaSelectionView(
+                    snapshot: nil,
+                    image: hdrImage,
+                    scale: 1.0,
+                    cgFrame: ScreenRect(x: 0, y: 0, width: Double(w), height: Double(h)),
+                    displayID: 1,
+                    mode: .interactiveArea
+                )
+                let kFormats = ImageExportFormat.allCases
+                let kPNG = try ImageOutputService.encodedData(image: hdrImage, scale: 1.0, format: .png, quality: 1.0)
+                let kPNGSrc = try #require(CGImageSourceCreateWithData(kPNG.data as CFData, nil))
+                let kPNGImg = try #require(CGImageSourceCreateImageAtIndex(kPNGSrc, 0, nil))
+                let kPrefs = AppPreferences(defaults: defaults, manageSystemServices: false)
+                let kBackdrop = try #require(BackdropRenderer.renderedImage(
+                    image: hdrImage,
+                    logicalSize: CGSize(width: w, height: h),
+                    config: backdropCfg,
+                    pixelWidth: w + 32,
+                    pixelHeight: h + 32,
+                    zoom: 1.0
+                ))
+
+                #expect(kCapture == false)
+                #expect(kRender.bitsPerComponent == 8)
+                #expect(kStore.isHDRDisplayEnabled == false)
+                #expect(kPanel.isEDRActiveForTesting == false)
+                #expect(kArea.snapshotLayerDynamicRangeForTesting == .standard)
+                #expect(kFormats == [.png, .jpeg])
+                #expect(kPNGImg.bitsPerComponent == 8)
+                #expect(kPrefs.exportFormat == .jpeg)
+                #expect(!killedPolicy.allowsMetalBackdrop)
+                #expect(kBackdrop.bitsPerComponent == 8)
+
+                if !kCapture { killedStageCount += 1 }
+                if kRender.bitsPerComponent == 8 { killedStageCount += 1 }
+                if !kStore.isHDRDisplayEnabled && !kPanel.isEDRActiveForTesting && kArea.snapshotLayerDynamicRangeForTesting == .standard { killedStageCount += 1 }
+                if kFormats == [.png, .jpeg] && kPNGImg.bitsPerComponent == 8 { killedStageCount += 1 }
+                if !killedPolicy.allowsMetalBackdrop && kBackdrop.bitsPerComponent == 8 { killedStageCount += 1 }
+            }
+        }
+        #expect(killedStageCount == 5)
+
+        // Disengage kill switch (=0 / unset): all 5 stages restore cleanly.
+        let restored = try HDRPolicy.withKillSwitch(false) { () throws -> HDRPolicy in
+            let p = HDRPolicy.current
+            #expect(p.isEnabled && p.allowsCapture && p.allowsRender && p.allowsDisplay && p.allowsExport && p.allowsMetalBackdrop)
+            #expect(CaptureService.shouldCaptureHDR(currentEDR: 4.0) == true)
+            #expect(ImageExportFormat.allCases == [.png, .jpeg, .heic])
+            let rImg = try #require(AnnotationRenderer.render(document: doc))
+            #expect(rImg.bitsPerComponent == 16)
+            return p
+        }
+        #expect(restored.isEnabled)
+
+        print("[arch-step4-after] kill_switch_stages_disabled=\(killedStageCount)/5 restored_all5=\(restored.allowsCapture && restored.allowsRender && restored.allowsDisplay && restored.allowsExport && restored.allowsMetalBackdrop) onRenderBPC=\(onRender.bitsPerComponent) onPNGBPC=\(onPNGImg.bitsPerComponent) onBackdropBPC=\(onBackdrop.bitsPerComponent)")
     }
 }

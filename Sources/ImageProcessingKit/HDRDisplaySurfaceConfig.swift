@@ -27,7 +27,7 @@ public enum HDRDisplaySurfaceConfig {
         isHDR: Bool,
         headroom: Float,
         previewAsSDR: Bool = false,
-        displayEnabled: Bool = HDRFeatureFlags.displayEnabled
+        displayEnabled: Bool = HDRPolicy.current.allowsDisplay
     ) {
         let enableEDR = displayEnabled
             && isHDR

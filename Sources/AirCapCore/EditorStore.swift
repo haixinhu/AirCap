@@ -3,6 +3,7 @@ import Combine
 import CoreFoundationKit
 import CoreGraphics
 import ImageProcessingKit
+import IntelligenceOverlayKit
 import OutputAndCloudKit
 import SwiftUI
 import VisionIntelKit
@@ -468,7 +469,7 @@ public final class EditorStore: ObservableObject {
         let defaultBlurStyle: BlurStyle = .cleanMatte
         self.inspectorState = EditorToolInspectorState(blurStyle: defaultBlurStyle)
         self.pendingBlurStyle = defaultBlurStyle
-        let displayEnabled = HDRFeatureFlags.displayEnabled
+        let displayEnabled = HDRPolicy.current.allowsDisplay
         self.isHDRDisplayEnabled = displayEnabled
         if !hdrMetadata.isHDR,
            displayEnabled,

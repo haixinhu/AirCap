@@ -6,6 +6,7 @@ import CoreFoundationKit
 import CoreImage
 import Foundation
 import ImageProcessingKit
+import IntelligenceOverlayKit
 import OutputAndCloudKit
 import QuartzCore
 import SwiftUI
@@ -119,7 +120,7 @@ final class AreaSelectionView: NSView {
         snapshotLayerView.layer?.contents = image
         snapshotLayerView.layer?.contentsScale = CGFloat(max(1.0, scale))
         snapshotLayerView.layer?.contentsGravity = .resize
-        if HDRFeatureFlags.displayEnabled, let layer = snapshotLayerView.layer {
+        if HDRPolicy.current.allowsDisplay, let layer = snapshotLayerView.layer {
             let headroom = HDRDisplaySurfaceConfig.effectiveHeadroom(for: image, metadata: snapshot?.hdrMetadata)
             HDRDisplaySurfaceConfig.apply(to: layer, isHDR: headroom > HDRSurfaceMetadata.hdrPeakThreshold, headroom: headroom, previewAsSDR: false)
         }

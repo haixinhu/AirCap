@@ -6,7 +6,7 @@ import Combine
 import CoreFoundationKit
 import CoreImage
 import Foundation
-import OutputAndCloudKit
+import IntelligenceOverlayKit
 import QuartzCore
 import SwiftUI
 import VisionIntelKit

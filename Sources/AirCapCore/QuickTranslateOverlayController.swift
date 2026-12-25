@@ -1,6 +1,7 @@
 import AppKit
 import CaptureKitEngine
 import Foundation
+import IntelligenceOverlayKit
 import OutputAndCloudKit
 import SwiftUI
 
