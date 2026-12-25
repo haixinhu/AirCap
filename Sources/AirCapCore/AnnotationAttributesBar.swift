@@ -114,7 +114,7 @@ struct AnnotationAttributesBar: View {
             case .blur:
                 FloatingToolbarButton(
                     symbol: "rectangle.fill",
-                    help: "干净遮盖（零像素泄露 · 推荐）",
+                    help: "干净遮盖（绝对零泄漏 · 推荐）",
                     isSelected: store.blurStyle == .cleanMatte,
                     width: 28,
                     height: 26,
@@ -125,7 +125,7 @@ struct AnnotationAttributesBar: View {
                 }
                 FloatingToolbarButton(
                     symbol: "square.grid.2x2.fill",
-                    help: "几何马赛克（零像素泄露）",
+                    help: "安全马赛克（粗块中位数 · 抗字体反推）",
                     isSelected: store.blurStyle == .syntheticMosaic,
                     width: 28,
                     height: 26,

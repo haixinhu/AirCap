@@ -300,6 +300,198 @@ extension AnnotationRenderer {
         )
     }
 
+    private static func computeBlockMedianColors(
+        from image: CGImage,
+        pixelRect: CGRect,
+        cols: Int,
+        rows: Int
+    ) -> (tiles: [(r: Double, g: Double, b: Double)], isLinear: Bool) {
+        let outW = max(1, Int(pixelRect.width.rounded()))
+        let outH = max(1, Int(pixelRect.height.rounded()))
+        let imgW = image.width
+        let imgH = image.height
+        let baseX = Int(floor(pixelRect.minX))
+        let baseY = Int(floor(pixelRect.minY))
+        let fallback = (r: 0.16, g: 0.17, b: 0.20)
+        var tiles: [(r: Double, g: Double, b: Double)] = []
+        tiles.reserveCapacity(cols * rows)
+
+        func histogramMedian(_ hist: [Int], total: Int) -> Double {
+            guard total > 0 else { return 0.0 }
+            let target = total / 2
+            var acc = 0
+            for v in 0..<256 {
+                acc &+= hist[v]
+                if acc > target { return Double(v) / 255.0 }
+            }
+            return 1.0
+        }
+
+        func fillHistogramMedians(ptr: UnsafePointer<UInt8>, bpr: Int, isBGRA: Bool, originX: Int, originY: Int, srcW: Int, srcH: Int) {
+            var histR = [Int](repeating: 0, count: 256)
+            var histG = [Int](repeating: 0, count: 256)
+            var histB = [Int](repeating: 0, count: 256)
+            for ty in 0..<rows {
+                let y0 = max(0, originY + (ty * outH) / rows)
+                let y1 = min(srcH, originY + ((ty + 1) * outH) / rows)
+                for tx in 0..<cols {
+                    let x0 = max(0, originX + (tx * outW) / cols)
+                    let x1 = min(srcW, originX + ((tx + 1) * outW) / cols)
+                    for i in 0..<256 { histR[i] = 0; histG[i] = 0; histB[i] = 0 }
+                    var count = 0
+                    if y0 < y1, x0 < x1 {
+                        for py in y0..<y1 {
+                            let rowOff = py &* bpr
+                            for px in x0..<x1 {
+                                let off = rowOff &+ px &* 4
+                                if isBGRA {
+                                    histB[Int(ptr[off])] &+= 1
+                                    histG[Int(ptr[off &+ 1])] &+= 1
+                                    histR[Int(ptr[off &+ 2])] &+= 1
+                                } else {
+                                    histR[Int(ptr[off])] &+= 1
+                                    histG[Int(ptr[off &+ 1])] &+= 1
+                                    histB[Int(ptr[off &+ 2])] &+= 1
+                                }
+                                count &+= 1
+                            }
+                        }
+                    }
+                    if count > 0 {
+                        tiles.append((
+                            histogramMedian(histR, total: count),
+                            histogramMedian(histG, total: count),
+                            histogramMedian(histB, total: count)
+                        ))
+                    } else {
+                        tiles.append(fallback)
+                    }
+                }
+            }
+        }
+
+        // Fast Path A: 8-bit RGB 32-bpp RGBA/BGRA
+        if image.bitsPerComponent == 8,
+           image.bitsPerPixel == 32,
+           image.colorSpace?.model == .rgb,
+           imgW > 0, imgH > 0 {
+            let order = image.bitmapInfo.intersection(.byteOrderMask)
+            let alpha = image.alphaInfo
+            let isBGRA = (order == .byteOrder32Little) && (alpha == .premultipliedFirst || alpha == .first || alpha == .noneSkipFirst)
+            let isRGBA = (order.isEmpty || order == .byteOrder32Big) && (alpha == .premultipliedLast || alpha == .last || alpha == .noneSkipLast)
+            if (isBGRA || isRGBA),
+               let data = image.dataProvider?.data,
+               let ptr = CFDataGetBytePtr(data),
+               CFDataGetLength(data) >= (imgH - 1) * image.bytesPerRow + imgW * 4 {
+                fillHistogramMedians(ptr: ptr, bpr: image.bytesPerRow, isBGRA: isBGRA, originX: baseX, originY: baseY, srcW: imgW, srcH: imgH)
+                _ = data
+                return (tiles, false)
+            }
+        }
+
+        // Fast Path B: 16-bit Float16 HDR
+        if image.bitsPerComponent == 16,
+           image.bitsPerPixel == 64,
+           image.bitmapInfo.contains(.floatComponents),
+           image.bitmapInfo.intersection(.byteOrderMask) == .byteOrder16Little,
+           imgW > 0, imgH > 0 {
+            let alpha = image.alphaInfo
+            if (alpha == .premultipliedLast || alpha == .last || alpha == .noneSkipLast),
+               let data = image.dataProvider?.data,
+               let ptr = CFDataGetBytePtr(data),
+               CFDataGetLength(data) >= (imgH - 1) * image.bytesPerRow + imgW * 8 {
+                let rawPtr = UnsafeRawPointer(ptr)
+                let bpr = image.bytesPerRow
+                let isPremul = (alpha == .premultipliedLast)
+                let csName = image.colorSpace?.name
+                let isLinear = (csName == CGColorSpace.extendedLinearDisplayP3 || csName == CGColorSpace.extendedLinearSRGB)
+                @inline(__always)
+                func loadChannel(_ base: Int, _ c: Int) -> Double {
+                    let bits = rawPtr.loadUnaligned(fromByteOffset: base &+ c &* 2, as: UInt16.self)
+                    let v = Double(Float(Float16(bitPattern: bits)))
+                    return v.isFinite ? max(0.0, v) : 0.0
+                }
+                var rs: [Double] = []
+                var gs: [Double] = []
+                var bs: [Double] = []
+                for ty in 0..<rows {
+                    let y0 = max(0, baseY + (ty * outH) / rows)
+                    let y1 = min(imgH, baseY + ((ty + 1) * outH) / rows)
+                    for tx in 0..<cols {
+                        let x0 = max(0, baseX + (tx * outW) / cols)
+                        let x1 = min(imgW, baseX + ((tx + 1) * outW) / cols)
+                        rs.removeAll(keepingCapacity: true)
+                        gs.removeAll(keepingCapacity: true)
+                        bs.removeAll(keepingCapacity: true)
+                        if y0 < y1, x0 < x1 {
+                            let cellW = max(1, x1 - x0)
+                            let cellH = max(1, y1 - y0)
+                            let step = max(1, Int(sqrt(Double(cellW * cellH) / 256.0).rounded(.up)))
+                            var py = y0
+                            while py < y1 {
+                                let rowOff = py &* bpr
+                                var px = x0
+                                while px < x1 {
+                                    let off = rowOff &+ px &* 8
+                                    var r = loadChannel(off, 0)
+                                    var g = loadChannel(off, 1)
+                                    var b = loadChannel(off, 2)
+                                    if isPremul {
+                                        let a = loadChannel(off, 3)
+                                        if a > 0.001, a < 0.999 {
+                                            let invA = 1.0 / a
+                                            r *= invA; g *= invA; b *= invA
+                                        }
+                                    }
+                                    rs.append(r); gs.append(g); bs.append(b)
+                                    px &+= step
+                                }
+                                py &+= step
+                            }
+                        }
+                        if !rs.isEmpty {
+                            rs.sort(); gs.sort(); bs.sort()
+                            let mid = rs.count / 2
+                            tiles.append((rs[mid], gs[mid], bs[mid]))
+                        } else {
+                            tiles.append(fallback)
+                        }
+                    }
+                }
+                _ = data
+                return (tiles, isLinear)
+            }
+        }
+
+        // Fallback Path C: render crop into an 8-bit sRGB RGBA context and run histogram median.
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        if let crop = image.cropping(to: pixelRect),
+           let scratch = CGContext(
+               data: nil,
+               width: outW,
+               height: outH,
+               bitsPerComponent: 8,
+               bytesPerRow: outW * 4,
+               space: srgb,
+               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+           ),
+           let scratchData = scratch.data {
+            scratch.draw(crop, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+            fillHistogramMedians(
+                ptr: scratchData.assumingMemoryBound(to: UInt8.self),
+                bpr: scratch.bytesPerRow,
+                isBGRA: false,
+                originX: 0,
+                originY: 0,
+                srcW: outW,
+                srcH: outH
+            )
+            return (tiles, false)
+        }
+
+        return (Array(repeating: fallback, count: cols * rows), false)
+    }
+
     static func makeZeroLeakRedactionImage(
         for image: CGImage,
         pixelRect: CGRect,
@@ -312,7 +504,6 @@ extension AnnotationRenderer {
         let outH = max(1, Int(pixelRect.height.rounded()))
         let precision = BitmapContextFactory.resolvedPrecision(for: image)
         let isHDR = (precision == .hdrFloat16)
-        let rawEdges = sampleExteriorEdgeColors(from: image, excluding: pixelRect)
 
         @inline(__always)
         func srgbToLinear(_ c: Double) -> Double {
@@ -324,21 +515,15 @@ extension AnnotationRenderer {
             let v = min(1.0, max(0.0, c))
             return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1.0 / 2.4) - 0.055
         }
-        func convertColor(_ c: (r: Double, g: Double, b: Double)) -> (r: Double, g: Double, b: Double) {
-            if isHDR && !rawEdges.isLinear {
+        func convertColor(_ c: (r: Double, g: Double, b: Double), sourceLinear: Bool) -> (r: Double, g: Double, b: Double) {
+            if isHDR && !sourceLinear {
                 return (srgbToLinear(c.r), srgbToLinear(c.g), srgbToLinear(c.b))
             }
-            if !isHDR && rawEdges.isLinear {
+            if !isHDR && sourceLinear {
                 return (linearToSrgb(c.r), linearToSrgb(c.g), linearToSrgb(c.b))
             }
             return c
         }
-
-        let top = convertColor(rawEdges.top)
-        let bottom = convertColor(rawEdges.bottom)
-        let left = convertColor(rawEdges.left)
-        let right = convertColor(rawEdges.right)
-        let lum = rawEdges.luminance
 
         let colorSpace = isHDR ? BitmapContextFactory.extendedLinearDisplayP3 : resolvedOutputColorSpace(for: image)
         guard let ctx = BitmapContextFactory.makeContext(
@@ -353,6 +538,116 @@ extension AnnotationRenderer {
         let t = min(1.0, max(0.0, (clampedIntensity - 0.25) / 1.95))
         let effectiveScale = max(1.0, scale)
 
+        if style == .syntheticMosaic {
+            @inline(__always)
+            func hashBits(_ seed: UInt64, _ x: Int, _ y: Int) -> UInt64 {
+                var z = seed
+                    ^ (UInt64(x) &* 0x9E3779B97F4A7C15)
+                    ^ (UInt64(y) &* 0xBF58476D1CE4E5B9)
+                z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+                z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+                return z ^ (z >> 31)
+            }
+            let targetTilePx = max(18.0, (18.0 + 32.0 * t) * effectiveScale)
+            let logW = Double(outW) / effectiveScale
+            let logH = Double(outH) / effectiveScale
+            let minDim = min(logW, logH)
+            let maxDim = max(logW, logH)
+            let isCompactSquare = (minDim >= 32.0 && maxDim / max(1.0, minDim) <= 1.65)
+            var cols = max(1, Int((Double(outW) / targetTilePx).rounded()))
+            var rows = max(1, Int((Double(outH) / targetTilePx).rounded()))
+            if isCompactSquare {
+                cols = max(2, cols)
+                rows = max(2, rows)
+            }
+
+            let sampled = computeBlockMedianColors(from: image, pixelRect: pixelRect, cols: cols, rows: rows)
+            let seed = nonce == 0 ? 1 : nonce
+            var mosaicTiles: [(r: Double, g: Double, b: Double)] = []
+            mosaicTiles.reserveCapacity(cols * rows)
+
+            // Option A: pure monochromatic (same-hue) luminance step modulation over exact block medians.
+            for ty in 0..<rows {
+                for tx in 0..<cols {
+                    let med = convertColor(sampled.tiles[ty * cols + tx], sourceLinear: sampled.isLinear)
+                    let bLum = isHDR
+                        ? (0.2126 * med.r + 0.7152 * med.g + 0.0722 * med.b)
+                        : PixelColorSampler.relativeLuminance(red: med.r, green: med.g, blue: med.b)
+                    let h = hashBits(seed, tx, ty)
+                    let s = (Double(h & 0xFFFF) / 65535.0) * 2.0 - 1.0
+                    if !isHDR {
+                        if bLum < 0.06 {
+                            let delta = s * 0.036
+                            mosaicTiles.append((
+                                max(0.0, med.r * 0.90 + 0.06 + delta),
+                                max(0.0, med.g * 0.90 + 0.06 + delta),
+                                max(0.0, med.b * 0.90 + 0.06 + delta)
+                            ))
+                        } else {
+                            let factor = 0.945 * (1.0 + s * 0.048)
+                            mosaicTiles.append((med.r * factor, med.g * factor, med.b * factor))
+                        }
+                    } else {
+                        if bLum < 0.015 {
+                            let delta = s * 0.008
+                            mosaicTiles.append((
+                                max(0.0, med.r * 0.90 + 0.015 + delta),
+                                max(0.0, med.g * 0.90 + 0.015 + delta),
+                                max(0.0, med.b * 0.90 + 0.015 + delta)
+                            ))
+                        } else {
+                            let factor = 0.92 * (1.0 + s * 0.055)
+                            mosaicTiles.append((max(0.0, med.r * factor), max(0.0, med.g * factor), max(0.0, med.b * factor)))
+                        }
+                    }
+                }
+            }
+
+            if isHDR {
+                let rowWords = ctx.bytesPerRow / 2
+                let outWords = rawData.assumingMemoryBound(to: UInt16.self)
+                let alphaBits = Float16(1.0).bitPattern
+                for y in 0..<outH {
+                    let rowOff = y &* rowWords
+                    let tileRow = min(rows - 1, (y &* rows) / outH) &* cols
+                    for x in 0..<outW {
+                        let c = mosaicTiles[tileRow &+ min(cols - 1, (x &* cols) / outW)]
+                        let off = rowOff &+ x &* 4
+                        outWords[off] = Float16(max(0.0, c.r)).bitPattern
+                        outWords[off &+ 1] = Float16(max(0.0, c.g)).bitPattern
+                        outWords[off &+ 2] = Float16(max(0.0, c.b)).bitPattern
+                        outWords[off &+ 3] = alphaBits
+                    }
+                }
+            } else {
+                let bpr = ctx.bytesPerRow
+                let outBytes = rawData.assumingMemoryBound(to: UInt8.self)
+                for y in 0..<outH {
+                    let rowOff = y &* bpr
+                    let tileRow = min(rows - 1, (y &* rows) / outH) &* cols
+                    for x in 0..<outW {
+                        let c = mosaicTiles[tileRow &+ min(cols - 1, (x &* cols) / outW)]
+                        let off = rowOff &+ x &* 4
+                        outBytes[off] = UInt8(min(255.0, max(0.0, (c.r * 255.0).rounded())))
+                        outBytes[off &+ 1] = UInt8(min(255.0, max(0.0, (c.g * 255.0).rounded())))
+                        outBytes[off &+ 2] = UInt8(min(255.0, max(0.0, (c.b * 255.0).rounded())))
+                        outBytes[off &+ 3] = 255
+                    }
+                }
+            }
+
+            let headroom: Float? = (isHDR && image.contentHeadroom > 1.001) ? image.contentHeadroom : nil
+            return BitmapContextFactory.makeCGImage(from: ctx, headroom: headroom)
+        }
+
+        // .cleanMatte: strictly exterior-only sampling (0 interior pixels ever read).
+        let rawEdges = sampleExteriorEdgeColors(from: image, excluding: pixelRect)
+        let top = convertColor(rawEdges.top, sourceLinear: rawEdges.isLinear)
+        let bottom = convertColor(rawEdges.bottom, sourceLinear: rawEdges.isLinear)
+        let left = convertColor(rawEdges.left, sourceLinear: rawEdges.isLinear)
+        let right = convertColor(rawEdges.right, sourceLinear: rawEdges.isLinear)
+        let lum = rawEdges.luminance
+
         @inline(__always)
         func exteriorBilinear(_ u: Double, _ v: Double) -> (r: Double, g: Double, b: Double) {
             let hR = left.r * (1.0 - u) + right.r * u
@@ -364,7 +659,6 @@ extension AnnotationRenderer {
             return ((hR + vR) * 0.5, (hG + vG) * 0.5, (hB + vB) * 0.5)
         }
 
-        // Precompute style parameters
         let target: (r: Double, g: Double, b: Double) = {
             if !isHDR {
                 if lum >= 0.45 { return (0.58, 0.60, 0.64) }
@@ -380,71 +674,6 @@ extension AnnotationRenderer {
         }()
         let matteMix = 0.16 + 0.66 * t
         let sheenAmp = isHDR ? max(0.015, lum * 0.03) : 0.025
-
-        var tilePx = 1
-        var tilesX = 1
-        var mosaicTiles: [(r: Double, g: Double, b: Double)] = []
-        if style == .syntheticMosaic {
-            @inline(__always)
-            func hashBits(_ seed: UInt64, _ x: Int, _ y: Int) -> UInt64 {
-                var z = seed
-                    ^ (UInt64(x) &* 0x9E3779B97F4A7C15)
-                    ^ (UInt64(y) &* 0xBF58476D1CE4E5B9)
-                z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
-                z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
-                return z ^ (z >> 31)
-            }
-            tilePx = max(8, Int(((8.0 + 16.0 * t) * effectiveScale).rounded()))
-            tilesX = (outW + tilePx - 1) / tilePx
-            let tilesY = (outH + tilePx - 1) / tilePx
-            let seed = nonce == 0 ? 1 : nonce
-            let hdrAmp = isHDR ? max(1.0, lum * 0.55) : 1.0
-            let chromaSpan = isHDR ? 0.036 : 0.038
-            let lumaSpan = isHDR ? 0.045 : 0.056
-
-            mosaicTiles.reserveCapacity(tilesX * tilesY)
-            for ty in 0..<tilesY {
-                let tv = tilesY > 1 ? Double(ty) / Double(tilesY - 1) : 0.5
-                for tx in 0..<tilesX {
-                    let tu = tilesX > 1 ? Double(tx) / Double(tilesX - 1) : 0.5
-                    let ext = exteriorBilinear(tu, tv)
-                    let baseR: Double, baseG: Double, baseB: Double
-                    if !isHDR {
-                        if lum >= 0.45 {
-                            baseR = ext.r * 0.945; baseG = ext.g * 0.945; baseB = ext.b * 0.945
-                        } else if lum < 0.06 {
-                            baseR = ext.r * 0.88 + 0.085; baseG = ext.g * 0.88 + 0.085; baseB = ext.b * 0.88 + 0.085
-                        } else {
-                            baseR = ext.r * 0.92 + 0.04; baseG = ext.g * 0.92 + 0.04; baseB = ext.b * 0.92 + 0.04
-                        }
-                    } else {
-                        if lum >= 0.45 {
-                            baseR = ext.r * 0.88; baseG = ext.g * 0.88; baseB = ext.b * 0.88
-                        } else if lum < 0.06 {
-                            baseR = ext.r * 0.88 + 0.025; baseG = ext.g * 0.88 + 0.025; baseB = ext.b * 0.88 + 0.025
-                        } else {
-                            baseR = ext.r * 0.90 + 0.012; baseG = ext.g * 0.90 + 0.012; baseB = ext.b * 0.90 + 0.012
-                        }
-                    }
-                    let h1 = hashBits(seed, tx, ty)
-                    let h2 = hashBits(seed ^ 0x517CC1B727220A95, tx, ty)
-                    let hue = (Double(h1 & 0xFFFF) / 65535.0) * (2.0 * .pi)
-                    let chromaU = Double((h1 >> 16) & 0xFFFF) / 65535.0
-                    let lumaU = (Double(h2 & 0xFFFF) / 65535.0) - 0.5
-                    let chroma = (0.004 + chromaSpan * chromaU) * hdrAmp
-                    let lumaDelta = lumaU * lumaSpan * hdrAmp
-                    let tintR = cos(hue) * chroma
-                    let tintG = cos(hue - 2.09439510239) * chroma
-                    let tintB = cos(hue + 2.09439510239) * chroma
-                    mosaicTiles.append((
-                        max(0.0, baseR + tintR + lumaDelta),
-                        max(0.0, baseG + tintG + lumaDelta),
-                        max(0.0, baseB + tintB + lumaDelta)
-                    ))
-                }
-            }
-        }
-
         let invW = outW > 1 ? 1.0 / Double(outW - 1) : 0.0
         let invH = outH > 1 ? 1.0 / Double(outH - 1) : 0.0
 
@@ -454,31 +683,19 @@ extension AnnotationRenderer {
             let alphaBits = Float16(1.0).bitPattern
             for y in 0..<outH {
                 let rowOff = y &* rowWords
-                if style == .syntheticMosaic {
-                    let tileRow = (y / tilePx) &* tilesX
-                    for x in 0..<outW {
-                        let c = mosaicTiles[tileRow &+ (x / tilePx)]
-                        let off = rowOff &+ x &* 4
-                        outWords[off] = Float16(max(0.0, c.r)).bitPattern
-                        outWords[off &+ 1] = Float16(max(0.0, c.g)).bitPattern
-                        outWords[off &+ 2] = Float16(max(0.0, c.b)).bitPattern
-                        outWords[off &+ 3] = alphaBits
-                    }
-                } else {
-                    let v = outH > 1 ? Double(y) * invH : 0.5
-                    let sheen = (0.5 - v) * sheenAmp
-                    for x in 0..<outW {
-                        let u = outW > 1 ? Double(x) * invW : 0.5
-                        let ext = exteriorBilinear(u, v)
-                        let r = max(0.0, ext.r * (1.0 - matteMix) + target.r * matteMix + sheen)
-                        let g = max(0.0, ext.g * (1.0 - matteMix) + target.g * matteMix + sheen)
-                        let b = max(0.0, ext.b * (1.0 - matteMix) + target.b * matteMix + sheen)
-                        let off = rowOff &+ x &* 4
-                        outWords[off] = Float16(r).bitPattern
-                        outWords[off &+ 1] = Float16(g).bitPattern
-                        outWords[off &+ 2] = Float16(b).bitPattern
-                        outWords[off &+ 3] = alphaBits
-                    }
+                let v = outH > 1 ? Double(y) * invH : 0.5
+                let sheen = (0.5 - v) * sheenAmp
+                for x in 0..<outW {
+                    let u = outW > 1 ? Double(x) * invW : 0.5
+                    let ext = exteriorBilinear(u, v)
+                    let r = max(0.0, ext.r * (1.0 - matteMix) + target.r * matteMix + sheen)
+                    let g = max(0.0, ext.g * (1.0 - matteMix) + target.g * matteMix + sheen)
+                    let b = max(0.0, ext.b * (1.0 - matteMix) + target.b * matteMix + sheen)
+                    let off = rowOff &+ x &* 4
+                    outWords[off] = Float16(r).bitPattern
+                    outWords[off &+ 1] = Float16(g).bitPattern
+                    outWords[off &+ 2] = Float16(b).bitPattern
+                    outWords[off &+ 3] = alphaBits
                 }
             }
         } else {
@@ -486,31 +703,19 @@ extension AnnotationRenderer {
             let outBytes = rawData.assumingMemoryBound(to: UInt8.self)
             for y in 0..<outH {
                 let rowOff = y &* bpr
-                if style == .syntheticMosaic {
-                    let tileRow = (y / tilePx) &* tilesX
-                    for x in 0..<outW {
-                        let c = mosaicTiles[tileRow &+ (x / tilePx)]
-                        let off = rowOff &+ x &* 4
-                        outBytes[off] = UInt8(min(255.0, max(0.0, (c.r * 255.0).rounded())))
-                        outBytes[off &+ 1] = UInt8(min(255.0, max(0.0, (c.g * 255.0).rounded())))
-                        outBytes[off &+ 2] = UInt8(min(255.0, max(0.0, (c.b * 255.0).rounded())))
-                        outBytes[off &+ 3] = 255
-                    }
-                } else {
-                    let v = outH > 1 ? Double(y) * invH : 0.5
-                    let sheen = (0.5 - v) * sheenAmp
-                    for x in 0..<outW {
-                        let u = outW > 1 ? Double(x) * invW : 0.5
-                        let ext = exteriorBilinear(u, v)
-                        let r = ext.r * (1.0 - matteMix) + target.r * matteMix + sheen
-                        let g = ext.g * (1.0 - matteMix) + target.g * matteMix + sheen
-                        let b = ext.b * (1.0 - matteMix) + target.b * matteMix + sheen
-                        let off = rowOff &+ x &* 4
-                        outBytes[off] = UInt8(min(255.0, max(0.0, (r * 255.0).rounded())))
-                        outBytes[off &+ 1] = UInt8(min(255.0, max(0.0, (g * 255.0).rounded())))
-                        outBytes[off &+ 2] = UInt8(min(255.0, max(0.0, (b * 255.0).rounded())))
-                        outBytes[off &+ 3] = 255
-                    }
+                let v = outH > 1 ? Double(y) * invH : 0.5
+                let sheen = (0.5 - v) * sheenAmp
+                for x in 0..<outW {
+                    let u = outW > 1 ? Double(x) * invW : 0.5
+                    let ext = exteriorBilinear(u, v)
+                    let r = ext.r * (1.0 - matteMix) + target.r * matteMix + sheen
+                    let g = ext.g * (1.0 - matteMix) + target.g * matteMix + sheen
+                    let b = ext.b * (1.0 - matteMix) + target.b * matteMix + sheen
+                    let off = rowOff &+ x &* 4
+                    outBytes[off] = UInt8(min(255.0, max(0.0, (r * 255.0).rounded())))
+                    outBytes[off &+ 1] = UInt8(min(255.0, max(0.0, (g * 255.0).rounded())))
+                    outBytes[off &+ 2] = UInt8(min(255.0, max(0.0, (b * 255.0).rounded())))
+                    outBytes[off &+ 3] = 255
                 }
             }
         }

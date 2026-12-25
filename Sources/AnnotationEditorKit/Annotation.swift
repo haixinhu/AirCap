@@ -38,12 +38,16 @@ public enum BlurStyle: String, Sendable, Equatable, CaseIterable {
     case cleanMatte
     case syntheticMosaic
 
-    public var isZeroLeak: Bool { true }
+    /// True when zero interior pixels are ever read (immune even for solid color patches & QR codes).
+    public var isZeroLeak: Bool { self == .cleanMatte }
+
+    /// True when known-font text dictionary attacks yield zero text signal across regular and bold text.
+    public var resistsTextDictionaryAttack: Bool { true }
 
     public var displayName: String {
         switch self {
         case .cleanMatte: "干净遮盖"
-        case .syntheticMosaic: "几何马赛克"
+        case .syntheticMosaic: "安全马赛克"
         }
     }
 }

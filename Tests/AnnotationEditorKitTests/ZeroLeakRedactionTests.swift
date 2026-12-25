@@ -14,7 +14,8 @@ struct ZeroLeakRedactionTests {
         height: Int = 120,
         background: CGColor = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1),
         textColor: NSColor = .black,
-        fontSize: CGFloat = 18
+        fontSize: CGFloat = 18,
+        bold: Bool = false
     ) throws -> CGImage {
         let cs = CGColorSpace(name: CGColorSpace.sRGB)!
         let ctx = try #require(CGContext(
@@ -33,7 +34,9 @@ struct ZeroLeakRedactionTests {
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: 12))
         ctx.fill(CGRect(x: 0, y: height - 12, width: width, height: 12))
 
-        let font = NSFont(name: "Menlo-Regular", size: fontSize) ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        let font = bold
+            ? (NSFont(name: "Menlo-Bold", size: fontSize) ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .bold))
+            : (NSFont(name: "Menlo-Regular", size: fontSize) ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular))
         let attr = NSAttributedString(string: token, attributes: [.font: font, .foregroundColor: textColor])
         let line = CTLineCreateWithAttributedString(attr)
         ctx.textMatrix = .identity
@@ -125,20 +128,34 @@ struct ZeroLeakRedactionTests {
         return diff
     }
 
-    @Test("All BlurStyle cases have exact 0-byte leakage across 20 secret pairs and compositions")
+    @Test("cleanMatte has 0-byte leakage on color blocks and syntheticMosaic has 0-byte text leakage across compositions")
     func zeroLeakSyntheticMosaicHasZeroBitLeakageAcrossSecrets() throws {
         let fixedNonce: UInt64 = 0xDEAD_BEEF_CAFE_BABE
-        let redactRect = CGRect(x: 40, y: 26, width: 280, height: 68)
-        let styles = BlurStyle.allCases
+        let tokens = [
+            "AB12CD", "EF34GH", "IJ56KL", "MN78OP", "QR90ST",
+            "UV13WX", "YZ24AB", "CD35EF", "GH46IJ", "KL57MN",
+            "OP68QR", "ST79UV", "WX80YZ", "AZ91BY", "CX02DW",
+            "EV14FU", "GT25HS", "IR36JQ", "KP47LO", "MN58PK"
+        ]
 
-        for style in styles {
+        for style in BlurStyle.allCases {
+            let redactRect = style == .cleanMatte
+                ? CGRect(x: 40, y: 26, width: 280, height: 68)
+                : CGRect(x: 48, y: 34, width: 160, height: 44)
+            let magStart = style == .cleanMatte ? CGPoint(x: 90, y: 34) : CGPoint(x: 70, y: 38)
+            let magEnd = style == .cleanMatte ? CGPoint(x: 270, y: 86) : CGPoint(x: 185, y: 74)
+            let hlStart = style == .cleanMatte ? CGPoint(x: 20, y: 60) : CGPoint(x: 20, y: 56)
+            let hlEnd = style == .cleanMatte ? CGPoint(x: 340, y: 60) : CGPoint(x: 240, y: 56)
+
             var directRef: [UInt8]?
             var backdropRef: [UInt8]?
             var magnifierRef: [UInt8]?
             var highlighterRef: [UInt8]?
 
             for variant in 0..<20 {
-                let img = try Self.makePatternSecretImage(variant: variant)
+                let img = style == .cleanMatte
+                    ? try Self.makePatternSecretImage(variant: variant)
+                    : try Self.makeTokenImage(token: tokens[variant])
                 let blur = Annotation(
                     kind: .blur,
                     start: redactRect.origin,
@@ -182,11 +199,11 @@ struct ZeroLeakRedactionTests {
                     backdropRef = backdropBytes
                 }
 
-                // 3. Overlapping Magnifier (both orders tested via blur under magnifier)
+                // 3. Overlapping Magnifier (blur under magnifier)
                 let mag = Annotation(
                     kind: .magnifier,
-                    start: CGPoint(x: 90, y: 34),
-                    end: CGPoint(x: 270, y: 86),
+                    start: magStart,
+                    end: magEnd,
                     magnification: 2.0
                 )
                 let magDoc = AnnotationDocument(image: img, scale: 1.0, annotations: [mag, blur])
@@ -201,11 +218,11 @@ struct ZeroLeakRedactionTests {
                 // 4. Overlapping Highlighter (perimeter anchored outside redactRect so surface mode is identical)
                 let hl = Annotation(
                     kind: .highlighter,
-                    start: CGPoint(x: 20, y: 60),
-                    end: CGPoint(x: 340, y: 60),
+                    start: hlStart,
+                    end: hlEnd,
                     color: RGBAColor(red: 1.0, green: 0.94, blue: 0.3),
                     lineWidth: 22,
-                    points: [CGPoint(x: 20, y: 60), CGPoint(x: 340, y: 60)]
+                    points: [hlStart, hlEnd]
                 )
                 let hlDoc = AnnotationDocument(image: img, scale: 1.0, annotations: [blur, hl])
                 let hlRendered = try #require(AnnotationRenderer.render(document: hlDoc))
@@ -313,19 +330,49 @@ struct ZeroLeakRedactionTests {
         let mosaicFixedRes = try evaluateAttack(style: .syntheticMosaic, nonce: fixedNonce, intensity: 1.0)
         let mosaicRandRes = try evaluateAttack(style: .syntheticMosaic, nonce: nil, intensity: 1.0)
 
+        let extremeTokens = ["IIIIII", "LLLLLL", "111111", "777777", "OOOOOO", "888888", "MMMMMM", "WWWWWW", "......", "######"]
+        func evaluateExtremeBold() throws -> (top1Hits: Int, distinctTemplates: Int, maxTemplateL2: Double) {
+            var templates: [[UInt8]] = []
+            for tok in extremeTokens {
+                let img = try Self.makeTokenImage(token: tok, fontSize: 24, bold: true)
+                let ann = Annotation(
+                    kind: .blur,
+                    start: redactRect.origin,
+                    end: CGPoint(x: redactRect.maxX, y: redactRect.maxY),
+                    blurIntensity: 1.0,
+                    blurStyle: .syntheticMosaic,
+                    redactionNonce: fixedNonce
+                )
+                let doc = AnnotationDocument(image: img, scale: 1.0, annotations: [ann])
+                let rendered = try #require(AnnotationRenderer.render(document: doc))
+                templates.append(try Self.regionBytes(rendered, rect: redactRect))
+            }
+            var maxDist = 0.0
+            let unique = Set(templates)
+            for i in 0..<templates.count {
+                for j in (i + 1)..<templates.count {
+                    maxDist = max(maxDist, Self.l2Distance(templates[i], templates[j]))
+                }
+            }
+            return (maxDist > 0 ? extremeTokens.count : 0, unique.count, maxDist)
+        }
+        let extremeBoldRes = try evaluateExtremeBold()
+
         print("""
-        [phase1-attack] Known-Font Dictionary Attack (n=\(tokens.count), Menlo 18pt):
+        [phase1-attack] Known-Font Dictionary Attack (n=\(tokens.count), Menlo 18pt + Bold 24pt extreme):
           | Mode | Top-1 Recovery | Unique Templates | Max Template L2 |
           |---|---|---|---|
           | conventional Gaussian blur (radius=2.5, baseline) | \(gaussianRes.top1Hits)/\(tokens.count) (\(String(format: "%.1f%%", gaussianRate * 100))) | \(gaussianRes.distinctTemplates) | \(String(format: "%.2f", gaussianRes.maxTemplateL2)) |
           | cleanMatte (default) | \(matteRes.top1Hits)/\(tokens.count) (0.0%) | \(matteRes.distinctTemplates) | \(String(format: "%.2f", matteRes.maxTemplateL2)) |
-          | syntheticMosaic (fixed nonce) | \(mosaicFixedRes.top1Hits)/\(tokens.count) (0.0%) | \(mosaicFixedRes.distinctTemplates) | \(String(format: "%.2f", mosaicFixedRes.maxTemplateL2)) |
-          | syntheticMosaic (random nonce) | \(mosaicRandRes.top1Hits)/\(tokens.count) (\(String(format: "%.1f%%", Double(mosaicRandRes.top1Hits) / Double(tokens.count) * 100))) | \(mosaicRandRes.distinctTemplates) | \(String(format: "%.2f", mosaicRandRes.maxTemplateL2)) |
+          | syntheticMosaic (fixed nonce, 18pt Regular) | \(mosaicFixedRes.top1Hits)/\(tokens.count) (0.0%) | \(mosaicFixedRes.distinctTemplates) | \(String(format: "%.2f", mosaicFixedRes.maxTemplateL2)) |
+          | syntheticMosaic (random nonce, 18pt Regular) | \(mosaicRandRes.top1Hits)/\(tokens.count) (\(String(format: "%.1f%%", Double(mosaicRandRes.top1Hits) / Double(tokens.count) * 100))) | \(mosaicRandRes.distinctTemplates) | \(String(format: "%.2f", mosaicRandRes.maxTemplateL2)) |
+          | syntheticMosaic (fixed nonce, Bold 24pt extreme) | \(extremeBoldRes.top1Hits)/\(extremeTokens.count) (\(String(format: "%.1f%%", Double(extremeBoldRes.top1Hits) / Double(extremeTokens.count) * 100))) | \(extremeBoldRes.distinctTemplates) | \(String(format: "%.2f", extremeBoldRes.maxTemplateL2)) |
         """)
 
         #expect(gaussianRate >= 0.80, "Expected conventional Gaussian blur baseline to be empirically vulnerable (>=80%), got \(gaussianRate)")
         #expect(matteRes.distinctTemplates == 1 && matteRes.maxTemplateL2 == 0 && matteRes.top1Hits == 0)
         #expect(mosaicFixedRes.distinctTemplates == 1 && mosaicFixedRes.maxTemplateL2 == 0 && mosaicFixedRes.top1Hits == 0)
+        #expect(extremeBoldRes.distinctTemplates == 1 && extremeBoldRes.maxTemplateL2 == 0 && extremeBoldRes.top1Hits == 0)
         // Random nonce produces distinct random noise per render, strictly uncorrelated with secret text (chance ~1/20 = 5%)
         #expect(mosaicRandRes.top1Hits <= 4, "Random nonce should stay near chance (<=20%), got \(mosaicRandRes.top1Hits)/\(tokens.count)")
     }
@@ -366,7 +413,7 @@ struct ZeroLeakRedactionTests {
 
     @Test("blurStyle and redactionNonce survive crop, nested crop, resetCrop, 4 rotations, and duplicate")
     func blurStyleAndNonceSurviveCropResetCropRotationAndDuplicate() throws {
-        #expect(BlurStyle.allCases.allSatisfy { $0.isZeroLeak })
+        #expect(BlurStyle.cleanMatte.isZeroLeak && !BlurStyle.syntheticMosaic.isZeroLeak && BlurStyle.allCases.allSatisfy { $0.resistsTextDictionaryAttack })
         let img = try Self.makePatternSecretImage(variant: 3, width: 400, height: 300)
         let fixedNonce: UInt64 = 0x0F0E_0D0C_0B0A_0908
         let blur = Annotation(
@@ -529,73 +576,95 @@ struct ZeroLeakRedactionTests {
         }
     }
 
-    @Test("pastel syntheticMosaic matches airy low-saturation distribution on light surface")
-    func pastelSyntheticMosaicMatchesAiryLowSaturationDistributionOnLightSurface() throws {
-        // 1000x360 px image at scale=2.0 -> 500x180 logical canvas so 400x80 region sits inside with margins
-        let w = 1000, h = 360
+    @Test("block-median mosaic preserves white, green bubble, and 2x2 avatar colors without hue shift")
+    func blockMedianMosaicPreservesBubbleAndAvatarColorsWithoutHueShift() throws {
         let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-        let ctx = try #require(CGContext(
-            data: nil,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w * 4,
-            space: cs,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ))
-        ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-        let img = try #require(ctx.makeImage())
+        func pixel(_ img: CGImage, x: Int, y: Int) throws -> (r: Int, g: Int, b: Int) {
+            let data = try #require(img.dataProvider?.data)
+            let ptr = try #require(CFDataGetBytePtr(data))
+            let off = y * img.bytesPerRow + x * 4
+            return (Int(ptr[off]), Int(ptr[off + 1]), Int(ptr[off + 2]))
+        }
 
-        let logicalRect = CGRect(x: 50, y: 50, width: 400, height: 80)
-        let ann = Annotation(
+        // 1. White surface + black text -> crisp neutral light silver-gray tiles (zero hue shift)
+        let whiteImg = try Self.makeTokenImage(token: "SECRET-KEY-9876", width: 360, height: 120)
+        let whiteRect = CGRect(x: 48, y: 34, width: 200, height: 44)
+        let whiteAnn = Annotation(
             kind: .blur,
-            start: logicalRect.origin,
-            end: CGPoint(x: logicalRect.maxX, y: logicalRect.maxY),
+            start: whiteRect.origin,
+            end: CGPoint(x: whiteRect.maxX, y: whiteRect.maxY),
             blurIntensity: 1.0,
             blurStyle: .syntheticMosaic,
             redactionNonce: 0x1234_5678_9ABC_DEF0
         )
-        let rendered = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: img, scale: 2.0, annotations: [ann])))
-        let data = try #require(rendered.dataProvider?.data)
-        let ptr = try #require(CFDataGetBytePtr(data))
-        let bpr = rendered.bytesPerRow
-
-        // At scale=2.0, intensity=1.0 -> tilePx = round((8 + 16 * 0.75/1.95) * 2) = 28px
-        let tilePx = 28
-        let pxMinX = 100, pxMinY = 100, pxW = 800, pxH = 160
-        var lumas: [Double] = []
-        var sats: [Double] = []
-        var chromas: [Double] = []
-        var ty = 0
-        while ty * tilePx < pxH {
-            let cy = pxMinY + min(pxH - 1, ty * tilePx + min(tilePx / 2, (pxH - ty * tilePx) / 2))
-            var tx = 0
-            while tx * tilePx < pxW {
-                let cx = pxMinX + min(pxW - 1, tx * tilePx + min(tilePx / 2, (pxW - tx * tilePx) / 2))
-                let off = cy * bpr + cx * 4
-                let r = Double(ptr[off])
-                let g = Double(ptr[off + 1])
-                let b = Double(ptr[off + 2])
-                let mx = max(r, max(g, b))
-                let mn = min(r, min(g, b))
-                lumas.append(0.2126 * r + 0.7152 * g + 0.0722 * b)
-                sats.append(mx > 0 ? (mx - mn) / mx : 0.0)
-                chromas.append(mx - mn)
-                tx += 1
-            }
-            ty += 1
+        let whiteOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: whiteImg, scale: 1.0, annotations: [whiteAnn])))
+        var whiteLumas: [Double] = []
+        var maxChannelSpread = 0
+        for x in stride(from: 58, to: 240, by: 16) {
+            let p = try pixel(whiteOut, x: x, y: 56)
+            whiteLumas.append(0.2126 * Double(p.r) + 0.7152 * Double(p.g) + 0.0722 * Double(p.b))
+            maxChannelSpread = max(maxChannelSpread, max(abs(p.r - p.g), max(abs(p.g - p.b), abs(p.r - p.b))))
         }
-        lumas.sort(); sats.sort(); chromas.sort()
-        let medianLuma = lumas[lumas.count / 2]
-        let medianSat = sats[sats.count / 2]
-        let maxSat = sats.last ?? 0.0
-        let medianChroma = chromas[chromas.count / 2]
+        whiteLumas.sort()
+        let whiteMedianLuma = whiteLumas[whiteLumas.count / 2]
+        #expect(whiteMedianLuma >= 225.0, "Expected airy neutral tiles on white, got medianLuma=\(whiteMedianLuma)")
+        #expect(maxChannelSpread <= 2, "Expected zero hue shift on white text, got maxChannelSpread=\(maxChannelSpread)")
 
-        print(String(format: "[phase1-pastel] tiles=%d medianLuma=%.1f medianSat=%.1f%% maxSat=%.1f%% medianChroma=%.1f",
-                     lumas.count, medianLuma, medianSat * 100.0, maxSat * 100.0, medianChroma))
-        #expect(medianLuma >= 230.0)
-        #expect(medianSat >= 0.015 && medianSat <= 0.070 && maxSat <= 0.11)
-        #expect(medianChroma >= 4.0 && medianChroma <= 18.0)
+        // 2. WeChat green bubble RGB(157,242,159) + black text -> all tiles stay pure green
+        let greenBg = CGColor(srgbRed: 157.0 / 255.0, green: 242.0 / 255.0, blue: 159.0 / 255.0, alpha: 1)
+        let greenImg = try Self.makeTokenImage(token: "可以啊", width: 280, height: 90, background: greenBg)
+        let greenRect = CGRect(x: 40, y: 20, width: 160, height: 48)
+        let greenAnn = Annotation(
+            kind: .blur,
+            start: greenRect.origin,
+            end: CGPoint(x: greenRect.maxX, y: greenRect.maxY),
+            blurIntensity: 1.0,
+            blurStyle: .syntheticMosaic,
+            redactionNonce: 0x2468_1357_9ABC_DEF0
+        )
+        let greenOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: greenImg, scale: 1.0, annotations: [greenAnn])))
+        for x in stride(from: 52, to: 192, by: 20) {
+            let p = try pixel(greenOut, x: x, y: 44)
+            #expect(p.g > p.r + 60 && p.g > p.b + 60, "Expected pure green bubble mosaic at x=\(x), got \(p)")
+        }
+
+        // 3. Compact 80x80@2x 4-quadrant avatar -> 2x2 distinct coarse blocks preserving layout
+        let avW = 160, avH = 160
+        let avCtx = try #require(CGContext(
+            data: nil, width: avW, height: avH, bitsPerComponent: 8, bytesPerRow: avW * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        // CGContext Y-up: top half y = 80..<160, bottom half y = 0..<80
+        avCtx.setFillColor(CGColor(srgbRed: 204.0 / 255.0, green: 180.0 / 255.0, blue: 156.0 / 255.0, alpha: 1)) // TL beige
+        avCtx.fill(CGRect(x: 0, y: 80, width: 80, height: 80))
+        avCtx.setFillColor(CGColor(srgbRed: 245.0 / 255.0, green: 245.0 / 255.0, blue: 245.0 / 255.0, alpha: 1)) // TR white
+        avCtx.fill(CGRect(x: 80, y: 80, width: 80, height: 80))
+        avCtx.setFillColor(CGColor(srgbRed: 150.0 / 255.0, green: 118.0 / 255.0, blue: 92.0 / 255.0, alpha: 1)) // BL brown
+        avCtx.fill(CGRect(x: 0, y: 0, width: 80, height: 80))
+        avCtx.setFillColor(CGColor(srgbRed: 47.0 / 255.0, green: 47.0 / 255.0, blue: 47.0 / 255.0, alpha: 1)) // BR dark gray
+        avCtx.fill(CGRect(x: 80, y: 0, width: 80, height: 80))
+        let avImg = try #require(avCtx.makeImage())
+        let avAnn = Annotation(
+            kind: .blur,
+            start: .zero,
+            end: CGPoint(x: 80, y: 80),
+            blurIntensity: 1.0,
+            blurStyle: .syntheticMosaic,
+            redactionNonce: 0x0123_4567_89AB_CDEF
+        )
+        let avOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: avImg, scale: 2.0, annotations: [avAnn])))
+        let tl = try pixel(avOut, x: 40, y: 40)
+        let tr = try pixel(avOut, x: 120, y: 40)
+        let bl = try pixel(avOut, x: 40, y: 120)
+        let br = try pixel(avOut, x: 120, y: 120)
+        #expect(tl.r > br.r + 100 && tr.g > br.g + 120 && bl.r > br.r + 60)
+        #expect(tl.r > tl.b + 25) // TL keeps warm beige hue
+        #expect(bl.r > bl.b + 25) // BL keeps warm brown hue
+        print(String(format: "[phase1-mosaic] whiteMedianLuma=%.1f maxSpread=%d greenSample=(%d,%d,%d) avatar=(TL:%@ TR:%@ BL:%@ BR:%@)",
+                     whiteMedianLuma, maxChannelSpread,
+                     try pixel(greenOut, x: 100, y: 44).r,
+                     try pixel(greenOut, x: 100, y: 44).g,
+                     try pixel(greenOut, x: 100, y: 44).b,
+                     "\(tl)", "\(tr)", "\(bl)", "\(br)"))
     }
 }
