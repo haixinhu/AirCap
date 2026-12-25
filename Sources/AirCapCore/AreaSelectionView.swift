@@ -6,6 +6,7 @@ import Combine
 import CoreFoundationKit
 import CoreImage
 import Foundation
+import ImageProcessingKit
 import OutputAndCloudKit
 import QuartzCore
 import SwiftUI
@@ -160,6 +161,15 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         snapshotLayerView.layer?.contents = image
         snapshotLayerView.layer?.contentsScale = CGFloat(max(1.0, scale))
         snapshotLayerView.layer?.contentsGravity = .resize
+        if HDRFeatureFlags.displayEnabled, let layer = snapshotLayerView.layer {
+            let headroom = HDRDisplaySurfaceConfig.effectiveHeadroom(for: image, metadata: snapshot?.hdrMetadata)
+            HDRDisplaySurfaceConfig.apply(
+                to: layer,
+                isHDR: headroom > HDRSurfaceMetadata.hdrPeakThreshold,
+                headroom: headroom,
+                previewAsSDR: false
+            )
+        }
         snapshotLayerView.autoresizingMask = [.width, .height]
         addSubview(snapshotLayerView)
 
@@ -1075,6 +1085,13 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         host.isHidden = false
     }
 
+    internal var snapshotLayerDynamicRangeForTesting: CALayer.DynamicRange? {
+        snapshotLayerView.layer?.preferredDynamicRange
+    }
+    internal var snapshotLayerHeadroomForTesting: CGFloat? {
+        snapshotLayerView.layer?.contentsHeadroom
+    }
+
     private func updateLoupeOverlay() {
         guard CaptureSessionController.shouldShowLoupe(
             isAnnotating: isAnnotating,
@@ -1092,8 +1109,9 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         let px = Int((point.x * snapshotScale).rounded(.down))
         let py = Int(((snapshotCGFrame.height - point.y) * snapshotScale).rounded(.down))
         var patchImage: CGImage?
-        if let loupe = SelectionRectGeometry.loupeSample(pixelX: px, pixelY: py, imageWidth: snapshotImage.width, imageHeight: snapshotImage.height, radius: 5) {
-            patchImage = snapshotImage.cropping(to: CGRect(x: loupe.cropX, y: loupe.cropY, width: loupe.sampleWidth, height: loupe.sampleHeight))
+        let loupeSource = snapshot?.sdrImage ?? snapshotImage
+        if let loupe = SelectionRectGeometry.loupeSample(pixelX: px, pixelY: py, imageWidth: loupeSource.width, imageHeight: loupeSource.height, radius: 5) {
+            patchImage = loupeSource.cropping(to: CGRect(x: loupe.cropX, y: loupe.cropY, width: loupe.sampleWidth, height: loupe.sampleHeight))
         }
 
         loupeModel.patchImage = patchImage

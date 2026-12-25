@@ -195,6 +195,11 @@ struct HDRBenchSummary: Sendable, Codable {
     let backdropHDRPeakPreserved: Bool?
     let renderHDR4KAnnotationsMedianMs: Double?
     let rotateHDR4KMedianMs: Double?
+    let livePinnedEDRCapturedPeak: Float?
+    let livePinnedEDRCapturedBPC: Int?
+    let liveEditorCanvasEDRCapturedPeak: Float?
+    let liveEditorCanvasEDRCapturedBPC: Int?
+    let liveEditorCanvasSDRPreviewCapturedPeak: Float?
 }
 
 struct PerfBenchmarkReport: Sendable, Codable {
@@ -1385,6 +1390,11 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
     var edrWinHeadroom: Float? = nil
     var edrWinPeak: Float? = nil
     var edrWinSDRRefBPC: Int? = nil
+    var pinnedEDRPeak: Float? = nil
+    var pinnedEDRBPC: Int? = nil
+    var canvasEDRPeak: Float? = nil
+    var canvasEDRBPC: Int? = nil
+    var canvasSDRPreviewPeak: Float? = nil
 
     if CaptureService.preflight() {
         let targetScreen = NSScreen.screens.max(by: {
@@ -1476,6 +1486,96 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
                     edrBefore, potEDR, winID, String(describing: error)
                 ))
             }
+
+            // Close bare probe window before Step 3 surface probes so desktop EDR settles cleanly
+            testWindow.orderOut(nil)
+            testWindow.close()
+
+            func captureLiveWindowPeak(
+                windowNumber: Int,
+                screen: NSScreen,
+                label: String,
+                settleMinSteps: Int = 3
+            ) async -> (peak: Float, bpc: Int)? {
+                for step in 0..<20 {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    if step >= settleMinSteps && screen.maximumExtendedDynamicRangeColorComponentValue > 1.05 {
+                        break
+                    }
+                }
+                let wID = CGWindowID(windowNumber)
+                let curEDR = Double(screen.maximumExtendedDynamicRangeColorComponentValue)
+                do {
+                    let cap = try await HDRFeatureFlags.withOverrides(["AIRCAP_HDR_CAPTURE": true]) {
+                        try await CaptureService.captureWindow(id: wID, ignoreShadows: true)
+                    }
+                    print(String(
+                        format: "  [%@] curEDR=%.2f -> bpc=%d peak=%.2f headroom=%.2f isHDR=%@",
+                        label, curEDR, cap.image.bitsPerComponent, cap.hdrMetadata.peakLinear,
+                        cap.hdrMetadata.contentHeadroom, String(cap.isHDR)
+                    ))
+                    return (cap.hdrMetadata.peakLinear, cap.image.bitsPerComponent)
+                } catch {
+                    print(String(format: "  [%@] curEDR=%.2f winID=%u -> error=%@", label, curEDR, wID, String(describing: error)))
+                    return nil
+                }
+            }
+
+            // Step 3 Probe 1: Live PinnedImagePanel
+            let anchorRect = NSRect(origin: origin, size: NSSize(width: winSize, height: winSize))
+            let pinnedPanel = HDRFeatureFlags.withOverrides([HDRFeatureFlags.displayKey: true]) {
+                PinnedImagePanel(image: taggedPatch, scale: 1.0, anchorRect: anchorRect)
+            }
+            pinnedPanel.orderFrontRegardless()
+            pinnedPanel.displayIfNeeded()
+            CATransaction.flush()
+            if let res = await captureLiveWindowPeak(windowNumber: pinnedPanel.windowNumber, screen: targetScreen, label: "Step3 PinnedImagePanel EDR") {
+                pinnedEDRPeak = res.peak
+                pinnedEDRBPC = res.bpc
+            }
+            pinnedPanel.orderOut(nil)
+            pinnedPanel.close()
+
+            // Step 3 Probe 2: Live EditorCanvasView (HDR + SDR preview toggle)
+            let canvasWindow = NSWindow(
+                contentRect: anchorRect,
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            canvasWindow.title = "AirCapEditorCanvasEDRProbe"
+            canvasWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            canvasWindow.level = .floating
+            canvasWindow.isOpaque = true
+            canvasWindow.isReleasedWhenClosed = false
+            let (canvasStore, canvasView) = HDRFeatureFlags.withOverrides([HDRFeatureFlags.displayKey: true]) {
+                let s = EditorStore(document: AnnotationDocument(image: taggedPatch, scale: 1.0))
+                s.zoom = 1.0
+                let v = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: winSize, height: winSize))
+                v.configureForVerification(store: s)
+                canvasWindow.contentView = v
+                canvasWindow.orderFrontRegardless()
+                canvasWindow.displayIfNeeded()
+                CATransaction.flush()
+                return (s, v)
+            }
+            if let res = await captureLiveWindowPeak(windowNumber: canvasWindow.windowNumber, screen: targetScreen, label: "Step3 EditorCanvasView EDR") {
+                canvasEDRPeak = res.peak
+                canvasEDRBPC = res.bpc
+            }
+
+            HDRFeatureFlags.withOverrides([HDRFeatureFlags.displayKey: true]) {
+                canvasStore.isHDRPreviewEnabled = false
+                canvasView.refreshEDRForVerification()
+                canvasWindow.displayIfNeeded()
+                CATransaction.flush()
+            }
+            try? await Task.sleep(for: .milliseconds(250))
+            if let res = await captureLiveWindowPeak(windowNumber: canvasWindow.windowNumber, screen: targetScreen, label: "Step3 EditorCanvasView SDR preview", settleMinSteps: 1) {
+                canvasSDRPreviewPeak = res.peak
+            }
+            canvasWindow.orderOut(nil)
+            canvasWindow.close()
         }
     }
 
@@ -1628,7 +1728,12 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
         backdropHDRMetalMedianMs: backdropHDRMetal.medianMs,
         backdropHDRPeakPreserved: backdropHDRPeakPreserved,
         renderHDR4KAnnotationsMedianMs: renderHDR4KMs,
-        rotateHDR4KMedianMs: rotateHDR4KMs
+        rotateHDR4KMedianMs: rotateHDR4KMs,
+        livePinnedEDRCapturedPeak: pinnedEDRPeak,
+        livePinnedEDRCapturedBPC: pinnedEDRBPC,
+        liveEditorCanvasEDRCapturedPeak: canvasEDRPeak,
+        liveEditorCanvasEDRCapturedBPC: canvasEDRBPC,
+        liveEditorCanvasSDRPreviewCapturedPeak: canvasSDRPreviewPeak
     )
 }
 
@@ -1834,6 +1939,14 @@ func runPerfBenchmark() async {
             format: "Step2 HDR 4K Render+Rotate (3024x1964): annotatedRender=%@ | rotateClockwise=%@",
             h.renderHDR4KAnnotationsMedianMs.map { String(format: "%.3f ms", $0) } ?? "N/A",
             h.rotateHDR4KMedianMs.map { String(format: "%.3f ms", $0) } ?? "N/A"
+        ))
+        print(String(
+            format: "Step3 Live EDR Surfaces: pinnedPeak=%@ (bpc=%@) | canvasPeak=%@ (bpc=%@) | canvasSDRPreviewPeak=%@",
+            h.livePinnedEDRCapturedPeak.map { String(format: "%.2f", $0) } ?? "N/A",
+            h.livePinnedEDRCapturedBPC.map(String.init) ?? "N/A",
+            h.liveEditorCanvasEDRCapturedPeak.map { String(format: "%.2f", $0) } ?? "N/A",
+            h.liveEditorCanvasEDRCapturedBPC.map(String.init) ?? "N/A",
+            h.liveEditorCanvasSDRPreviewCapturedPeak.map { String(format: "%.2f", $0) } ?? "N/A"
         ))
     }
 

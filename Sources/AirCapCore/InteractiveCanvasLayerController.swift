@@ -1,4 +1,6 @@
 import AppKit
+import CoreFoundationKit
+import ImageProcessingKit
 import QuartzCore
 
 @MainActor
@@ -16,6 +18,7 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
     let overlayLayer = CALayer()
 
     var drawStatic: ((NSRect, CGContext) -> Void)?
+    var renderStaticHDRImage: ((NSRect, CGFloat) -> CGImage?)?
     var drawOverlay: ((NSRect, CGContext) -> Void)?
 
     public private(set) var staticLayerDrawCount = 0
@@ -25,6 +28,19 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
     private var lastBoundsSize: CGSize = .zero
     private var lastBackingScale: CGFloat = 0
     private var lastStaticOpaque: Bool?
+    private var lastEDRState: (active: Bool, previewAsSDR: Bool, headroomTenths: Int)?
+    private var isEDRActive = false
+    private var activeEDRHeadroom: Float = 1.0
+
+    var staticLayerDynamicRangeForTesting: CALayer.DynamicRange { staticLayer.preferredDynamicRange }
+    var staticLayerHeadroomForTesting: CGFloat { staticLayer.contentsHeadroom }
+    var overlayLayerDynamicRangeForTesting: CALayer.DynamicRange { overlayLayer.preferredDynamicRange }
+    var staticLayerContentsForTesting: CGImage? {
+        guard let obj = staticLayer.contents else { return nil }
+        let ref = obj as CFTypeRef
+        guard CFGetTypeID(ref) == CGImage.typeID else { return nil }
+        return unsafeDowncast(ref, to: CGImage.self)
+    }
 
     override init() {
         self.hostView = DualLayerCanvasHostView(frame: .zero)
@@ -53,7 +69,10 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
             "position": NSNull(),
             "contents": NSNull(),
             "contentsScale": NSNull(),
-            "opacity": NSNull()
+            "opacity": NSNull(),
+            "contentsFormat": NSNull(),
+            "preferredDynamicRange": NSNull(),
+            "contentsHeadroom": NSNull()
         ]
     }
 
@@ -63,7 +82,9 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
 
     func tearDown() {
         drawStatic = nil
+        renderStaticHDRImage = nil
         drawOverlay = nil
+        staticLayer.contents = nil
         staticLayer.delegate = nil
         overlayLayer.delegate = nil
         staticLayer.removeFromSuperlayer()
@@ -109,13 +130,115 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
         lastStaticOpaque = isOpaqueStatic
 
         if originChanged || sizeChanged || scaleChanged || opaqueChanged {
-            staticLayer.setNeedsDisplay()
+            if isEDRActive {
+                refreshStaticHDRContents()
+            } else {
+                staticLayer.setNeedsDisplay()
+            }
             overlayLayer.setNeedsDisplay()
         }
     }
 
+    private func refreshStaticHDRContents() {
+        guard isEDRActive,
+              staticLayer.bounds.width > 0.5,
+              staticLayer.bounds.height > 0.5 else {
+            return
+        }
+        let scale = max(1.0, lastBackingScale == 0 ? 2.0 : lastBackingScale)
+        guard let hdrImage = renderStaticHDRImage?(staticLayer.bounds, scale) else {
+            return
+        }
+        staticLayerDrawCount += 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        staticLayer.contents = hdrImage
+        staticLayer.contentsGravity = .resize
+        staticLayer.contentsScale = scale
+        HDRDisplaySurfaceConfig.apply(
+            to: staticLayer,
+            isHDR: true,
+            headroom: activeEDRHeadroom,
+            previewAsSDR: false,
+            displayEnabled: true
+        )
+        CATransaction.commit()
+    }
+
+    func syncDynamicRange(
+        isHDR: Bool,
+        headroom: Float,
+        previewAsSDR: Bool,
+        displayEnabled: Bool = HDRFeatureFlags.displayEnabled
+    ) {
+        HDRDisplaySurfaceConfig.apply(
+            to: overlayLayer,
+            isHDR: false,
+            headroom: 1.0,
+            previewAsSDR: true,
+            displayEnabled: false
+        )
+        let active = displayEnabled
+            && isHDR
+            && !previewAsSDR
+            && headroom.isFinite
+            && headroom > HDRSurfaceMetadata.hdrPeakThreshold
+        let nextState = (
+            active: active,
+            previewAsSDR: previewAsSDR,
+            headroomTenths: active ? Int((headroom * 10).rounded()) : 0
+        )
+        if let last = lastEDRState,
+           last.active == nextState.active,
+           last.previewAsSDR == nextState.previewAsSDR,
+           last.headroomTenths == nextState.headroomTenths {
+            return
+        }
+        if active {
+            isEDRActive = true
+            activeEDRHeadroom = headroom
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            staticLayer.delegate = nil
+            HDRDisplaySurfaceConfig.apply(
+                to: staticLayer,
+                isHDR: true,
+                headroom: headroom,
+                previewAsSDR: false,
+                displayEnabled: true
+            )
+            CATransaction.commit()
+            lastEDRState = nextState
+            refreshStaticHDRContents()
+        } else {
+            let wasActive = isEDRActive
+            isEDRActive = false
+            activeEDRHeadroom = 1.0
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if wasActive {
+                staticLayer.contents = nil
+                staticLayer.delegate = self
+            }
+            HDRDisplaySurfaceConfig.apply(
+                to: staticLayer,
+                isHDR: isHDR,
+                headroom: headroom,
+                previewAsSDR: previewAsSDR,
+                displayEnabled: displayEnabled
+            )
+            CATransaction.commit()
+            lastEDRState = nextState
+            staticLayer.setNeedsDisplay()
+        }
+    }
+
     func invalidateStaticLayer() {
-        staticLayer.setNeedsDisplay()
+        if isEDRActive {
+            refreshStaticHDRContents()
+        } else {
+            staticLayer.setNeedsDisplay()
+        }
     }
 
     func invalidateOverlayLayer(dirtyRect: NSRect? = nil) {
@@ -127,12 +250,18 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
     }
 
     func invalidateBoth() {
-        staticLayer.setNeedsDisplay()
+        if isEDRActive {
+            refreshStaticHDRContents()
+        } else {
+            staticLayer.setNeedsDisplay()
+        }
         overlayLayer.setNeedsDisplay()
     }
 
     func displayIfNeededForTesting() {
-        staticLayer.displayIfNeeded()
+        if !isEDRActive {
+            staticLayer.displayIfNeeded()
+        }
         overlayLayer.displayIfNeeded()
     }
 

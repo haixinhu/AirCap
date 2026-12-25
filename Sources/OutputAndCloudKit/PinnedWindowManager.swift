@@ -1,6 +1,13 @@
 import AppKit
+import CoreFoundationKit
 import Foundation
+import ImageProcessingKit
+import QuartzCore
 import SwiftUI
+
+private final class PinnedPassthroughView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
 
 public struct PinnedExportPreferences: Sendable {
     public let format: ImageExportFormat
@@ -177,6 +184,9 @@ final class PinnedImageContentView: NSView {
     }
 
     private let image: NSImage
+    private let edrImageHostView: PinnedPassthroughView?
+    var isEDRActive: Bool { edrImageHostView?.layer?.preferredDynamicRange == .high }
+    var edrHeadroom: CGFloat { edrImageHostView?.layer?.contentsHeadroom ?? 0 }
     private let hasOpenEditor: () -> Bool
     private let needsReset: () -> Bool
     private let hasMultiplePanels: () -> Bool
@@ -197,12 +207,33 @@ final class PinnedImageContentView: NSView {
 
     init(
         image: NSImage,
+        cgImage: CGImage,
         hasOpenEditor: @escaping () -> Bool,
         needsReset: @escaping () -> Bool,
         hasMultiplePanels: @escaping () -> Bool,
         onAction: @escaping (Action) -> Void
     ) {
         self.image = image
+        let isHDR = HDRFeatureFlags.displayEnabled && BitmapContextFactory.isHDRCandidate(cgImage)
+        let headroom = isHDR ? HDRDisplaySurfaceConfig.effectiveHeadroom(for: cgImage) : 1.0
+        if isHDR && headroom > HDRSurfaceMetadata.hdrPeakThreshold {
+            let hostView = PinnedPassthroughView(frame: .zero)
+            hostView.wantsLayer = true
+            hostView.autoresizingMask = [.width, .height]
+            if let layer = hostView.layer {
+                layer.contents = BitmapContextFactory.attachingHeadroom(headroom, to: cgImage)
+                layer.contentsGravity = .resize
+                HDRDisplaySurfaceConfig.apply(
+                    to: layer,
+                    isHDR: true,
+                    headroom: headroom,
+                    previewAsSDR: false
+                )
+            }
+            self.edrImageHostView = hostView
+        } else {
+            self.edrImageHostView = nil
+        }
         self.hasOpenEditor = hasOpenEditor
         self.needsReset = needsReset
         self.hasMultiplePanels = hasMultiplePanels
@@ -222,6 +253,9 @@ final class PinnedImageContentView: NSView {
         self.overlayHUDHost = host
         super.init(frame: .zero)
         pendingCopy = { [weak self] in self?.copyTapped() }
+        if let edrImageHostView {
+            addSubview(edrImageHostView)
+        }
         addSubview(overlayHUDHost)
         let topConstraint = overlayHUDHost.topAnchor.constraint(equalTo: topAnchor, constant: 6)
         let leadingConstraint = overlayHUDHost.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6)
@@ -265,6 +299,7 @@ final class PinnedImageContentView: NSView {
     }
 
     override func layout() {
+        edrImageHostView?.frame = bounds
         updateHUDLayoutMode()
         super.layout()
     }
@@ -313,8 +348,10 @@ final class PinnedImageContentView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSGraphicsContext.current?.imageInterpolation = .high
-        image.draw(in: bounds)
+        if edrImageHostView == nil {
+            NSGraphicsContext.current?.imageInterpolation = .high
+            image.draw(in: bounds)
+        }
         if isPointerInside && bounds.width >= 60 && bounds.height >= 40 {
             for (passColor, widthOffset) in [(NSColor.black.withAlphaComponent(0.28), CGFloat(2.2)), (NSColor.white.withAlphaComponent(0.85), CGFloat(1.2))] {
                 passColor.setStroke()
@@ -484,6 +521,13 @@ final class PinnedImageContentView: NSView {
 public final class PinnedImagePanel: NSPanel {
     public private(set) var state = PinnedImageState()
 
+    public var isEDRActiveForTesting: Bool {
+        (contentView as? PinnedImageContentView)?.isEDRActive ?? false
+    }
+    public var edrHeadroomForTesting: CGFloat {
+        (contentView as? PinnedImageContentView)?.edrHeadroom ?? 0
+    }
+
     private let baseContentSize: NSSize
     private let sourceImage: CGImage
     private let imageScale: Double
@@ -523,6 +567,7 @@ public final class PinnedImagePanel: NSPanel {
 
         let content = PinnedImageContentView(
             image: NSImage(cgImage: image, size: logical),
+            cgImage: image,
             hasOpenEditor: { [weak self] in self?.onOpenEditor != nil },
             needsReset: { [weak self] in
                 guard let self else { return false }

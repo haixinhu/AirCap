@@ -1,4 +1,5 @@
 import AnnotationEditorKit
+import CoreFoundationKit
 import ImageProcessingKit
 import OutputAndCloudKit
 import SwiftUI
@@ -189,8 +190,40 @@ struct EditorView: View {
             ZStack {
                 HStack(spacing: 0) {
                     let pw = max(1, Int((store.document.canvasSize.width * store.document.scale).rounded())), ph = max(1, Int((store.document.canvasSize.height * store.document.scale).rounded()))
-                    Text("\(pw) × \(ph) px").font(.system(size: 11, weight: .medium).monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize()
-                        .help(store.document.backdrop != nil ? "含背景美化的导出像素尺寸" : "导出像素尺寸")
+                    HStack(spacing: 8) {
+                        Text("\(pw) × \(ph) px").font(.system(size: 11, weight: .medium).monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+                            .help(store.document.backdrop != nil ? "含背景美化的导出像素尺寸" : "导出像素尺寸")
+                        if store.isHDRDisplayEnabled && store.isHDRDocument {
+                            let peak = store.hdrMetadata.peakLinear
+                            let ev = store.hdrMetadata.peakEV
+                            let labelText = store.isHDRPreviewEnabled
+                                ? String(format: "HDR %.1f×", peak)
+                                : "SDR 预览"
+                            Button {
+                                store.isHDRPreviewEnabled.toggle()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: store.isHDRPreviewEnabled ? "sun.max.fill" : "sun.min")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text(labelText)
+                                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                }
+                                .foregroundStyle(store.isHDRPreviewEnabled ? Color.orange : Color.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    (store.isHDRPreviewEnabled ? Color.orange.opacity(0.14) : Color.primary.opacity(0.07)),
+                                    in: Capsule()
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize()
+                            .help(String(
+                                format: "峰值亮度 %.2f× (+%.1f EV) · 当前屏幕最大 EDR %.1f× · 点击切换 HDR/SDR 预览",
+                                peak, ev, store.screenPotentialEDR
+                            ))
+                        }
+                    }
                     Spacer(minLength: 0)
                     FloatingToolbarMenu(title: "\(Int((store.zoom * 100).rounded()))%", help: "缩放比例") {
                         Button { store.resetZoomToFit() } label: {
@@ -211,8 +244,8 @@ struct EditorView: View {
                     if store.isTranslationActive {
                         ImageIntelligenceActionBar(
                             store: store.translationStore,
-                            onSelectDirection: { dir in Task { await store.translationStore.setDirection(dir, image: store.document.image) } },
-                            onDownloadLanguagePack: { Task { await store.translationStore.prepareTranslationDownload(image: store.document.image) } },
+                            onSelectDirection: { dir in Task { await store.translationStore.setDirection(dir, image: store.intelligenceImage) } },
+                            onDownloadLanguagePack: { Task { await store.translationStore.prepareTranslationDownload(image: store.intelligenceImage) } },
                             onClose: { withAnimation(motionAnimation) { store.setTranslationActive(false) } }
                         )
                     } else if store.isBackdropPanelActive && store.document.backdrop != nil { backdropControls }

@@ -406,6 +406,7 @@ extension EditorStore {
             } else {
                 nextCounterValue = next
             }
+            refreshHDRMetadataAfterBaseImageMutation()
             invalidateTextLineCache()
         }
         reapplyAutoFitIfNeeded()

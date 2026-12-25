@@ -77,7 +77,24 @@ public final class EditorStore: ObservableObject {
     @Published public var document: AnnotationDocument
     public private(set) var sdrReferenceImage: CGImage?
     public private(set) var hdrMetadata: HDRSurfaceMetadata
+    public let isHDRDisplayEnabled: Bool
+    @Published public var isHDRPreviewEnabled = true {
+        didSet {
+            if oldValue != isHDRPreviewEnabled {
+                bumpRevision()
+            }
+        }
+    }
+    @Published public var screenCurrentEDR = 1.0
+    @Published public var screenPotentialEDR = 1.0
     public var intelligenceImage: CGImage { sdrReferenceImage ?? document.image }
+    public var isHDRDocument: Bool { hdrMetadata.isHDR }
+    public var effectiveHDRHeadroom: Float {
+        hdrMetadata.isHDR ? max(hdrMetadata.contentHeadroom, hdrMetadata.peakLinear) : 1.0
+    }
+    public var displayBaseImage: CGImage {
+        (isHDRDocument && !isHDRPreviewEnabled) ? intelligenceImage : document.image
+    }
     @Published public var selectedID: UUID?
     @Published public var tool: EditorTool = .select
     @Published public var color = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
@@ -216,8 +233,24 @@ public final class EditorStore: ObservableObject {
         hdrMetadata: HDRSurfaceMetadata = .sdr
     ) {
         self.document = document
-        self.sdrReferenceImage = sdrReferenceImage
-        self.hdrMetadata = hdrMetadata
+        let displayEnabled = HDRFeatureFlags.displayEnabled
+        self.isHDRDisplayEnabled = displayEnabled
+        if !hdrMetadata.isHDR,
+           displayEnabled,
+           BitmapContextFactory.isHDRCandidate(document.image) {
+            let inspected = HDRImageInspector.inspect(document.image)
+            if inspected.isHDR {
+                self.hdrMetadata = inspected
+                self.sdrReferenceImage = sdrReferenceImage
+                    ?? HDRToneMapper.toneMapToSDRDisplayP3(document.image, sourceHeadroom: inspected.contentHeadroom)
+            } else {
+                self.sdrReferenceImage = sdrReferenceImage
+                self.hdrMetadata = hdrMetadata
+            }
+        } else {
+            self.sdrReferenceImage = sdrReferenceImage
+            self.hdrMetadata = hdrMetadata
+        }
         let defaultBlurStyle: BlurStyle = .syntheticMosaic
         self.blurStyle = defaultBlurStyle
         self.pendingBlurStyle = defaultBlurStyle
@@ -552,6 +585,7 @@ public final class EditorStore: ObservableObject {
         document = AnnotationDocument(image: image, scale: scale)
         self.sdrReferenceImage = sdrReferenceImage
         self.hdrMetadata = hdrMetadata
+        self.isHDRPreviewEnabled = true
         sessionContext.purge()
         sessionContext = CaptureSessionContext()
         invalidateTextLineCache()
@@ -661,6 +695,17 @@ public final class EditorStore: ObservableObject {
         }
     }
 
+    func refreshHDRMetadataAfterBaseImageMutation() {
+        guard hdrMetadata.isHDR || (isHDRDisplayEnabled && BitmapContextFactory.isHDRCandidate(document.image)) else {
+            return
+        }
+        let nextMeta = HDRImageInspector.inspect(document.image)
+        hdrMetadata = nextMeta
+        sdrReferenceImage = nextMeta.isHDR
+            ? HDRToneMapper.toneMapToSDRDisplayP3(document.image, sourceHeadroom: nextMeta.contentHeadroom)
+            : nil
+    }
+
     func syncAfterHistoryChange() {
         pendingCrop = nil
         backdropEditStart = nil
@@ -673,6 +718,7 @@ public final class EditorStore: ObservableObject {
         } else {
             isBackdropPanelActive = false
         }
+        refreshHDRMetadataAfterBaseImageMutation()
         invalidateTextLineCache()
         reapplyAutoFitIfNeeded()
         bumpRevision()

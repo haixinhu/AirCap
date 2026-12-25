@@ -1,6 +1,7 @@
 import AnnotationEditorKit
 import AppKit
 import CoreFoundationKit
+import ImageProcessingKit
 import OutputAndCloudKit
 import SwiftUI
 import VisionKit
@@ -50,7 +51,7 @@ struct EditorCanvasRepresentable: NSViewRepresentable {
             }
             clip.setBoundsOrigin(clip.constrainBoundsRect(prop).origin); scroll.reflectScrolledClipView(clip); clip.needsDisplay = true
         }
-        canvas.syncLayerMode(); canvas.syncLiveTextOverlay()
+        canvas.syncLayerMode(); canvas.syncEDRDisplayState(); canvas.syncLiveTextOverlay()
         if revisionChanged || frameChanged {
             canvas.invalidateCanvas()
         }
@@ -107,7 +108,22 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     private var activeDragVectorID: UUID?
     private var boundsObserver: NSObjectProtocol?
     private var frameObserver: NSObjectProtocol?
+    private var screenObserver: NSObjectProtocol?
+    private var screenParamsObserver: NSObjectProtocol?
     private var hasAppliedInitialTallScroll = false
+
+    internal var staticLayerDynamicRangeForTesting: CALayer.DynamicRange? {
+        dualLayerController?.staticLayerDynamicRangeForTesting
+    }
+    internal var staticLayerHeadroomForTesting: CGFloat? {
+        dualLayerController?.staticLayerHeadroomForTesting
+    }
+    internal var overlayLayerDynamicRangeForTesting: CALayer.DynamicRange? {
+        dualLayerController?.overlayLayerDynamicRangeForTesting
+    }
+    internal var staticLayerContentsForTesting: CGImage? {
+        dualLayerController?.staticLayerContentsForTesting
+    }
 
     internal var useDualLayerCanvasOverride: Bool? = nil
 
@@ -150,6 +166,12 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         if let frameObserver {
             NotificationCenter.default.removeObserver(frameObserver)
         }
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+        }
+        if let screenParamsObserver {
+            NotificationCenter.default.removeObserver(screenParamsObserver)
+        }
     }
 
     public override var acceptsFirstResponder: Bool { true }
@@ -167,15 +189,62 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
             let backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
             ctrl.syncViewportFrame(activeLayerFrame, backingScale: backingScale, isOpaqueStatic: store.document.backdrop == nil)
         }
+        syncEDRDisplayState()
     }
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
+        if let screenParamsObserver {
+            NotificationCenter.default.removeObserver(screenParamsObserver)
+            self.screenParamsObserver = nil
+        }
+        if let window {
+            screenObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeScreenNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncEDRDisplayState()
+                }
+            }
+            screenParamsObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncEDRDisplayState()
+                }
+            }
+        }
         syncViewportCanvas()
         if shouldUseDualLayerCanvas, let store, let ctrl = dualLayerController {
             let backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
             ctrl.syncViewportFrame(activeLayerFrame, backingScale: backingScale, isOpaqueStatic: store.document.backdrop == nil)
         }
+        syncEDRDisplayState()
+    }
+
+    func syncEDRDisplayState() {
+        guard let store else { return }
+        let info = HDRDisplaySurfaceConfig.screenEDRInfo(for: window)
+        if abs(store.screenCurrentEDR - info.currentEDR) > 0.01 {
+            store.screenCurrentEDR = info.currentEDR
+        }
+        if abs(store.screenPotentialEDR - info.potentialEDR) > 0.01 {
+            store.screenPotentialEDR = info.potentialEDR
+        }
+        dualLayerController?.syncDynamicRange(
+            isHDR: store.isHDRDocument,
+            headroom: store.effectiveHDRHeadroom,
+            previewAsSDR: !store.isHDRPreviewEnabled,
+            displayEnabled: store.isHDRDisplayEnabled
+        )
     }
 
     func observeScrollClipView(_ clip: NSClipView) {
@@ -212,8 +281,11 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
                 ctrl = existing
             } else {
                 let created = InteractiveCanvasLayerController()
-                created.drawStatic = { [weak self] rect, _ in
-                    self?.drawStaticCanvasLayer(in: rect)
+                created.drawStatic = { [weak self] rect, cg in
+                    self?.drawStaticCanvasLayer(in: rect, cg: cg)
+                }
+                created.renderStaticHDRImage = { [weak self] rect, backingScale in
+                    self?.renderStaticCanvasHDRImage(in: rect, backingScale: backingScale)
                 }
                 created.drawOverlay = { [weak self] rect, _ in
                     self?.drawOverlayCanvasLayer(in: rect)
@@ -225,6 +297,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
             applyInitialTallScrollIfNeeded()
             let backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
             ctrl.syncViewportFrame(activeLayerFrame, backingScale: backingScale, isOpaqueStatic: store.document.backdrop == nil)
+            syncEDRDisplayState()
         } else {
             dualLayerController?.tearDown()
             dualLayerController = nil
@@ -248,20 +321,88 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         }
     }
 
-    private func drawStaticCanvasLayer(in localBounds: NSRect) {
+    private func renderStaticCanvasHDRImage(in localBounds: NSRect, backingScale: CGFloat) -> CGImage? {
+        guard let store, localBounds.width > 0.5, localBounds.height > 0.5 else { return nil }
+        let headroom = store.effectiveHDRHeadroom
+        if store.document.backdrop == nil,
+           store.document.annotations.isEmpty,
+           !store.isTallImage,
+           activeDragVectorID == nil,
+           textSession.activeAnnotationID == nil {
+            return BitmapContextFactory.attachingHeadroom(headroom, to: store.document.image)
+        }
+        let pw = max(1, Int((localBounds.width * backingScale).rounded()))
+        let ph = max(1, Int((localBounds.height * backingScale).rounded()))
+        guard let cg = BitmapContextFactory.makeContext(width: pw, height: ph, precision: .hdrFloat16) else {
+            return nil
+        }
+        cg.interpolationQuality = .high
+        cg.scaleBy(x: CGFloat(pw) / localBounds.width, y: CGFloat(ph) / localBounds.height)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: false)
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        drawStaticCanvasLayer(in: localBounds, cg: cg)
+        return BitmapContextFactory.makeCGImage(from: cg, headroom: headroom)
+    }
+
+    private func drawStaticCanvasLayer(in localBounds: NSRect, cg explicitCG: CGContext? = nil) {
         guard let store else { return }
         let origin = dualLayerController?.hostView.frame.origin ?? .zero
         let canvasRect = NSRect(x: -origin.x, y: -origin.y, width: bounds.width, height: bounds.height)
-        if store.document.backdrop == nil { NSColor.white.setFill(); localBounds.fill() }
+        let cg = explicitCG ?? NSGraphicsContext.current?.cgContext
+        if store.document.backdrop == nil {
+            if let cg {
+                cg.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+                cg.fill(localBounds)
+            } else {
+                NSColor.white.setFill()
+                localBounds.fill()
+            }
+        }
         let hiddenID = textSession.activeAnnotationID ?? activeDragVectorID
-        AnnotationRenderer.draw(
-            document: store.document,
-            in: canvasRect,
-            zoom: store.zoom,
-            selectedID: nil,
-            hiddenID: hiddenID,
-            visibleRect: localBounds
-        )
+        if store.isHDRDisplayEnabled && store.isHDRDocument && !store.isHDRPreviewEnabled {
+            var previewDoc = store.document
+            previewDoc.image = store.intelligenceImage
+            if let cg {
+                AnnotationRenderer.draw(
+                    document: previewDoc,
+                    in: canvasRect,
+                    cg: cg,
+                    zoom: store.zoom,
+                    selectedID: nil,
+                    hiddenID: hiddenID,
+                    visibleRect: localBounds
+                )
+            } else {
+                AnnotationRenderer.draw(
+                    document: previewDoc,
+                    in: canvasRect,
+                    zoom: store.zoom,
+                    selectedID: nil,
+                    hiddenID: hiddenID,
+                    visibleRect: localBounds
+                )
+            }
+        } else if let cg {
+            AnnotationRenderer.draw(
+                document: store.document,
+                in: canvasRect,
+                cg: cg,
+                zoom: store.zoom,
+                selectedID: nil,
+                hiddenID: hiddenID,
+                visibleRect: localBounds
+            )
+        } else {
+            AnnotationRenderer.draw(
+                document: store.document,
+                in: canvasRect,
+                zoom: store.zoom,
+                selectedID: nil,
+                hiddenID: hiddenID,
+                visibleRect: localBounds
+            )
+        }
     }
 
     private func drawOverlayCanvasLayer(in localBounds: NSRect) {
@@ -342,12 +483,12 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         guard let store else { return }
         if store.document.image.height > AnnotationRenderer.metalTextureSafeLimit {
             if !store.liveTextSelectedText.isEmpty { store.liveTextSelectedText = "" }
-            liveTextController.sync(in: self, active: false, image: store.document.image, delegate: self) { _ in }
+            liveTextController.sync(in: self, active: false, image: store.intelligenceImage, delegate: self) { _ in }
             return
         }
         let active = store.isLiveTextActive || shouldEnablePassiveLiveText
         if !active && !store.liveTextSelectedText.isEmpty { store.liveTextSelectedText = "" }
-        liveTextController.sync(in: self, active: active, image: store.document.image, delegate: self) { [weak self] analyzing in
+        liveTextController.sync(in: self, active: active, image: store.intelligenceImage, delegate: self) { [weak self] analyzing in
             if self?.store?.isLiveTextAnalyzing != analyzing { self?.store?.isLiveTextAnalyzing = analyzing }
         }
     }
@@ -646,6 +787,15 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     }
 
     public func performVerificationDrag(from start: CGPoint, to end: CGPoint) { runVerificationStroke(from: start, to: end) }
+    public func configureForVerification(store: EditorStore) {
+        self.store = store
+        syncLayerMode()
+        syncEDRDisplayState()
+    }
+    public func refreshEDRForVerification() {
+        syncEDRDisplayState()
+        invalidateCanvas()
+    }
     public func performVerificationClick(at point: CGPoint) { runVerificationStroke(from: point, to: nil) }
     public func performVerificationResizeSouthEast(to point: CGPoint) {
         guard let sel = store.document.annotations.first(where: { $0.id == store.selectedID }) else { return }
