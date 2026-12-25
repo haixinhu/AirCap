@@ -3,8 +3,8 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import ImageProcessingKit
-import Testing
 @testable import OutputAndCloudKit
+import Testing
 
 private func makeSyntheticHDRImage(
     width: Int,

@@ -5,7 +5,7 @@ import Foundation
 import ImageProcessingKit
 import Testing
 
-struct HDRStep1DualTrackCaptureTests {
+struct HDRCaptureTests {
     private static func makeFloat16ExtendedLinearP3(
         width: Int,
         height: Int,

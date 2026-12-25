@@ -1,10 +1,10 @@
 import CoreFoundationKit
 import Foundation
-import os
 import Testing
+import os
 
-@Suite("Phase4FoundationTests")
-struct Phase4FoundationTests {
+@Suite("SessionContextAndBookmarkTests")
+struct SessionContextAndBookmarkTests {
     @Test("CaptureSessionContext enforces RAII deinit purge, idempotence, and namespace isolation")
     func sessionContextLifecycleAndIsolation() async {
         let cleanupHits = OSAllocatedUnfairLock(initialState: 0)

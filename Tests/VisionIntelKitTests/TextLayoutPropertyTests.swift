@@ -2,11 +2,11 @@ import CoreFoundationKit
 import CoreGraphics
 import Darwin
 import Foundation
-import os
 import Testing
 @testable import VisionIntelKit
+import os
 
-private struct Stage0VisionSplitMix64 {
+private struct TextLayoutSplitMix64 {
     private var state: UInt64
 
     init(seed: UInt64) {
@@ -81,17 +81,17 @@ private func stage0DeveloperDirectory() throws -> String {
     try process.run()
     process.waitUntilExit()
     guard process.terminationStatus == 0 else {
-        throw NSError(domain: "Stage0VisionPropertyTests", code: Int(process.terminationStatus))
+        throw NSError(domain: "TextLayoutPropertyTests", code: Int(process.terminationStatus))
     }
     return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         .trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 @Suite(.serialized)
-struct Stage0VisionPropertyTests {
+struct TextLayoutPropertyTests {
     @Test
     func c6DuplicateObservationsConserveSourceCountAndThinBlocksDoNotOverlap() {
-        var rng = Stage0VisionSplitMix64(seed: 0xC600)
+        var rng = TextLayoutSplitMix64(seed: 0xC600)
         var duplicateFailure: String?
         for count in 1...200 {
             let obs = OCRTextObservation(
@@ -138,7 +138,7 @@ struct Stage0VisionPropertyTests {
 
     @Test
     func n1CoalescedConfidenceUsesBothObservationsRatherThanMaximum() {
-        var rng = Stage0VisionSplitMix64(seed: 0xD100)
+        var rng = TextLayoutSplitMix64(seed: 0xD100)
         var failure: String?
         for iteration in 0..<200 {
             let leftConfidence = 0.05 + rng.unit() * 0.4

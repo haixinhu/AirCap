@@ -5,7 +5,7 @@ import Foundation
 @testable import ImageProcessingKit
 import Testing
 
-struct HDRStep2RenderAndMetalBackdropTests {
+struct HDRRenderAndMetalBackdropTests {
     private static func makeFloat16P3(
         width: Int,
         height: Int,

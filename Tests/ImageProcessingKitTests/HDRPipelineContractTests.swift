@@ -2,8 +2,8 @@ import CoreFoundationKit
 import CoreGraphics
 import CoreImage
 import Foundation
-import Testing
 @testable import ImageProcessingKit
+import Testing
 
 private func makeFloat16LinearImage(
     width: Int,
