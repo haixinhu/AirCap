@@ -9,7 +9,7 @@ import TranslationKit
 import VisionIntelKit
 @MainActor
 public final class ImageIntelligenceStore: ObservableObject {
-    public enum CopiedKind: Equatable { case fullSource, fullTranslation, translatedImage, block }
+    public enum CopiedKind: Equatable { case fullTranslation, block }
 
     @Published public var blocks: [TranslatedTextBlock] = []
     @Published public var recognizedText = ""
@@ -239,18 +239,8 @@ public final class ImageIntelligenceStore: ObservableObject {
         await task.value
     }
 
-    public func copyFullSourceText(from image: CGImage) async {
-        let text = recognizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? await extractFullText(from: image) : recognizedText
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            errorMessage = "未识别到文字"
-            return
-        }
-        copyToPasteboard(text, kind: .fullSource)
-    }
-
     public func copyFullTranslatedText() { copyToPasteboard(translatedText, kind: .fullTranslation) }
     public func copyBlock(_ block: TranslatedTextBlock) { copyToPasteboard(block.translatedText, kind: .block) }
-    public func markTranslatedImageCopied() { showCopiedFeedback(.translatedImage) }
 
     private func copyToPasteboard(_ text: String, kind: CopiedKind) {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }

@@ -149,10 +149,6 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         guard let ctrl = dualLayerController else { return nil }
         return (ctrl.staticLayerDrawCount, ctrl.overlayLayerDrawCount)
     }
-
-    internal func resetDualLayerDrawCountersForTesting() {
-        dualLayerController?.resetDrawCounters()
-    }
     private lazy var interactionEngine = CanvasInteractionEngine(supportsCropAndEffects: true, docToView: { [weak self] in self?.viewPoint($0) ?? .zero }, docRectToView: { [weak self] in self?.viewRect($0) ?? .zero }, zoomProvider: { [weak self] in self?.store?.zoom ?? 1.0 }, onCanvasNeedsDisplay: { [weak self] in self?.invalidateCanvas() })
     private lazy var textSession = InlineTextSession(hostView: self, storeProvider: { [weak self] in self?.store }, docToView: { [weak self] in self?.viewPoint($0) ?? .zero }, containerBounds: { [weak self] in self?.bounds ?? .zero }, zoomProvider: { [weak self] in self?.store?.zoom ?? 1.0 }, onNeedsDisplay: { [weak self] in self?.invalidateCanvas() })
 

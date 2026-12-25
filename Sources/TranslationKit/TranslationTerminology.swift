@@ -171,16 +171,6 @@ public enum TranslationTerminology {
         return "，。！？；：、（）《》「」『』【】“”‘’`".unicodeScalars.contains(scalar)
     }
 
-    public static func attributedSourceForTranslation(
-        _ text: String,
-        targetIsChinese: Bool
-    ) -> AttributedString? {
-        guard case .attributed(let source) = prepareTranslationSource(text, targetIsChinese: targetIsChinese) else {
-            return nil
-        }
-        return source.attributedText
-    }
-
     public static func restoreProtectedPlaceholders(
         in translated: String,
         placeholders: [ProtectedPlaceholder]

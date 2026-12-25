@@ -52,86 +52,6 @@ extension AnnotationRenderer {
         return (pixelRect, outputImage)
     }
 
-    /// Reads ONLY pixels strictly outside `[floor(minX)-1, ceil(maxX)+1) × [floor(minY)-1, ceil(maxY)+1)`.
-    /// Never crops or samples any interior pixel of the redacted region.
-    static func sampleExteriorBorderColor(
-        from image: CGImage,
-        excluding pixelRect: CGRect
-    ) -> (r: Double, g: Double, b: Double, luminance: Double) {
-        let imgW = image.width
-        let imgH = image.height
-        let guardMinX = Int(floor(pixelRect.minX)) - 1
-        let guardMinY = Int(floor(pixelRect.minY)) - 1
-        let guardMaxX = Int(ceil(pixelRect.maxX)) + 1
-        let guardMaxY = Int(ceil(pixelRect.maxY)) + 1
-
-        func isStrictlyExterior(_ px: Int, _ py: Int) -> Bool {
-            guard px >= 0, px < imgW, py >= 0, py < imgH else { return false }
-            let insideGuard = px >= guardMinX && px < guardMaxX && py >= guardMinY && py < guardMaxY
-            return !insideGuard
-        }
-
-        let startX = max(0, min(imgW - 1, Int(floor(pixelRect.minX))))
-        let endX = max(startX, min(imgW - 1, Int(ceil(pixelRect.maxX)) - 1))
-        let startY = max(0, min(imgH - 1, Int(floor(pixelRect.minY))))
-        let endY = max(startY, min(imgH - 1, Int(ceil(pixelRect.maxY)) - 1))
-
-        let horizontalSteps = 6
-        let verticalSteps = 6
-        var coords: [(Int, Int)] = []
-        coords.reserveCapacity(48)
-
-        for i in 0..<horizontalSteps {
-            let t = Double(i) / Double(horizontalSteps - 1)
-            let px = Int((Double(startX) + t * Double(endX - startX)).rounded())
-            for offset in [2, 4] {
-                let topY = Int(floor(pixelRect.minY)) - offset
-                let botY = Int(ceil(pixelRect.maxY)) - 1 + offset
-                if isStrictlyExterior(px, topY) { coords.append((px, topY)) }
-                if isStrictlyExterior(px, botY) { coords.append((px, botY)) }
-            }
-        }
-        for i in 0..<verticalSteps {
-            let t = Double(i) / Double(verticalSteps - 1)
-            let py = Int((Double(startY) + t * Double(endY - startY)).rounded())
-            for offset in [2, 4] {
-                let leftX = Int(floor(pixelRect.minX)) - offset
-                let rightX = Int(ceil(pixelRect.maxX)) - 1 + offset
-                if isStrictlyExterior(leftX, py) { coords.append((leftX, py)) }
-                if isStrictlyExterior(rightX, py) { coords.append((rightX, py)) }
-            }
-        }
-
-        var reds: [Double] = []
-        var greens: [Double] = []
-        var blues: [Double] = []
-        reds.reserveCapacity(coords.count)
-        greens.reserveCapacity(coords.count)
-        blues.reserveCapacity(coords.count)
-
-        for (px, py) in coords where isStrictlyExterior(px, py) {
-            if let sample = PixelColorSampler.sample(from: image, pixelX: px, pixelY: py) {
-                reds.append(Double(sample.red) / 255.0)
-                greens.append(Double(sample.green) / 255.0)
-                blues.append(Double(sample.blue) / 255.0)
-            }
-        }
-
-        guard !reds.isEmpty else {
-            return (r: 0.16, g: 0.17, b: 0.20, luminance: 0.024)
-        }
-        func median(_ values: inout [Double]) -> Double {
-            values.sort()
-            let mid = values.count / 2
-            return values.count.isMultiple(of: 2) ? (values[mid - 1] + values[mid]) * 0.5 : values[mid]
-        }
-        let mr = median(&reds)
-        let mg = median(&greens)
-        let mb = median(&blues)
-        let lum = PixelColorSampler.relativeLuminance(red: mr, green: mg, blue: mb)
-        return (r: mr, g: mg, b: mb, luminance: lum)
-    }
-
     struct ExteriorEdgeColors {
         let top: (r: Double, g: Double, b: Double)
         let bottom: (r: Double, g: Double, b: Double)
@@ -268,23 +188,6 @@ extension AnnotationRenderer {
             right: medianColor(rightSamples) ?? med,
             median: med,
             luminance: lum
-        )
-    }
-
-    static func redactionBaseMatteColor(
-        exterior: (r: Double, g: Double, b: Double, luminance: Double)
-    ) -> (r: Double, g: Double, b: Double) {
-        if exterior.luminance >= 0.45 {
-            return (
-                r: 0.82 * 0.11 + 0.18 * exterior.r,
-                g: 0.82 * 0.12 + 0.18 * exterior.g,
-                b: 0.82 * 0.14 + 0.18 * exterior.b
-            )
-        }
-        return (
-            r: 0.80 * 0.24 + 0.20 * exterior.r,
-            g: 0.80 * 0.25 + 0.20 * exterior.g,
-            b: 0.80 * 0.29 + 0.20 * exterior.b
         )
     }
 

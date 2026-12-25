@@ -665,15 +665,6 @@ public enum AnnotationRenderer {
         cg.restoreGState()
     }
 
-    public static func drawVerticalTileSlice(image: CGImage, startY: Int, height: Int, in tileRect: NSRect) {
-        guard let tile = SharedRenderResources.cachedVerticalTile(for: image, startY: startY, height: height),
-              let cg = NSGraphicsContext.current?.cgContext else { return }
-        cg.saveGState()
-        cg.interpolationQuality = .high
-        cg.draw(tile, in: tileRect)
-        cg.restoreGState()
-    }
-
     static func draw(
         _ annotation: Annotation,
         document: AnnotationDocument,
@@ -1275,38 +1266,6 @@ public enum AnnotationRenderer {
             attributes: [.font: NSFont.systemFont(ofSize: textSize, weight: .semibold)]
         )
         return CGRect(x: origin.x, y: origin.y, width: max(36.0, ceil(measured.width) + 6.0), height: max(ceil(textSize * 1.28), ceil(measured.height) + 4.0))
-    }
-
-    static func drawFilledWithContrastHalo(
-        _ path: CGPath,
-        color: RGBAColor,
-        cg: CGContext,
-        zoom: Double,
-        lineJoin: CGLineJoin = .round
-    ) {
-        let halo = contrastHaloStyle(for: color, zoom: zoom)
-        if halo.strokeWidth > 0 {
-            withShadow(cg: cg, blur: halo.shadowBlur, offsetY: halo.shadowOffsetY, opacity: halo.shadowOpacity) {
-                cg.addPath(path)
-                cg.setLineWidth(halo.strokeWidth * 2.0)
-                cg.setLineJoin(lineJoin)
-                cg.setLineCap(.round)
-                cg.setMiterLimit(2.5)
-                cg.setStrokeColor(cgColor(from: halo.strokeColor))
-                cg.strokePath()
-            }
-            cg.saveGState()
-            cg.addPath(path)
-            cg.setFillColor(cgColor(from: color))
-            cg.fillPath()
-            cg.restoreGState()
-        } else {
-            withDualShadow(cg: cg, zoom: zoom) {
-                cg.addPath(path)
-                cg.setFillColor(cgColor(from: color))
-                cg.fillPath()
-            }
-        }
     }
 
     static func drawStrokedWithContrastHalo(

@@ -233,14 +233,6 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
         }
     }
 
-    func invalidateStaticLayer() {
-        if isEDRActive {
-            refreshStaticHDRContents()
-        } else {
-            staticLayer.setNeedsDisplay()
-        }
-    }
-
     func invalidateOverlayLayer(dirtyRect: NSRect? = nil) {
         if let dirtyRect {
             overlayLayer.setNeedsDisplay(dirtyRect)
