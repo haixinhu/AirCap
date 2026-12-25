@@ -4,7 +4,6 @@ import CoreFoundationKit
 import ImageProcessingKit
 import OutputAndCloudKit
 import SwiftUI
-import VisionKit
 
 struct EditorCanvasRepresentable: NSViewRepresentable {
     let store: EditorStore
@@ -17,14 +16,14 @@ struct EditorCanvasRepresentable: NSViewRepresentable {
     let isEditingInlineText: Bool
 
     func makeNSView(context: Context) -> NSScrollView {
-        let canvas = EditorCanvasView(); canvas.clipsToBounds = true; canvas.store = store; wire(canvas)
+        let canvas = EditorCanvasView(); canvas.clipsToBounds = true; canvas.store = store
+        canvas.annotationController.bindInlineTextCallbacks(to: store)
         if CommandLine.arguments.contains("--editor-ui-test") || CommandLine.arguments.contains("--advanced-editor-self-test") {
             EditorCanvasView.verificationCanvas = canvas
         }
         let scroll = ZoomableScrollView(); scroll.editorStore = store
         let clip = CenteringClipView(); clip.drawsBackground = false; clip.automaticallyAdjustsContentInsets = false
-        clip.postsBoundsChangedNotifications = true
-        clip.postsFrameChangedNotifications = true
+        clip.postsBoundsChangedNotifications = true; clip.postsFrameChangedNotifications = true
         clip.contentInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12); scroll.contentView = clip
         scroll.automaticallyAdjustsContentInsets = false; scroll.contentInsets = clip.contentInsets
         scroll.borderType = .noBorder; scroll.scrollerStyle = .overlay; scroll.drawsBackground = false
@@ -37,7 +36,9 @@ struct EditorCanvasRepresentable: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         (scroll as? ZoomableScrollView)?.editorStore = store
         guard let canvas = scroll.documentView as? EditorCanvasView else { return }
-        canvas.store = store; wire(canvas); canvas.syncInlineEditorLifecycle()
+        canvas.store = store
+        canvas.annotationController.bindInlineTextCallbacks(to: store)
+        canvas.syncInlineEditorLifecycle()
         let revisionChanged = canvas.lastRenderedRevision != renderRevision
         canvas.lastRenderedRevision = renderRevision
         let size = canvasSize, target = NSRect(x: 0, y: 0, width: size.width * zoom, height: size.height * zoom)
@@ -48,10 +49,7 @@ struct EditorCanvasRepresentable: NSViewRepresentable {
             canvas.frame = target
             var prop = clip.bounds
             if isInitialSize && store.isTallImage {
-                prop.origin = NSPoint(
-                    x: target.width * 0.5 - prop.width / 2,
-                    y: max(0, target.height - prop.height + clip.contentInsets.top)
-                )
+                prop.origin = NSPoint(x: target.width * 0.5 - prop.width / 2, y: max(0, target.height - prop.height + clip.contentInsets.top))
             } else {
                 prop.origin = NSPoint(x: target.width * (old.width > 0 ? ob.midX / old.width : 0.5) - prop.width / 2, y: target.height * (old.height > 0 ? ob.midY / old.height : 0.5) - prop.height / 2)
             }
@@ -59,15 +57,7 @@ struct EditorCanvasRepresentable: NSViewRepresentable {
         }
         let _ = (isHDRPreviewEnabled, overlayMode, tool, isEditingInlineText)
         canvas.syncLayerMode(); canvas.syncEDRDisplayState(); canvas.syncLiveTextOverlay()
-        if revisionChanged || frameChanged {
-            canvas.invalidateCanvas()
-        }
-    }
-
-    private func wire(_ canvas: EditorCanvasView) {
-        store.onCommitInlineText = { [weak canvas] in canvas?.commitInlineTextEditing() }
-        store.onCancelInlineText = { [weak canvas] in canvas?.cancelInlineTextEditing() }
-        store.onUndoInlineText = { [weak canvas] in canvas?.undoInlineTextEditing() ?? false }
+        if revisionChanged || frameChanged { canvas.invalidateCanvas() }
     }
 }
 
@@ -102,15 +92,11 @@ private final class ZoomableScrollView: NSScrollView {
 }
 
 @MainActor
-public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
+public final class EditorCanvasView: NSView {
     public static weak var verificationCanvas: EditorCanvasView?
     var store: EditorStore!
     var lastRenderedRevision: Int?
-    private let liveTextController = LiveTextOverlayController()
-    private let translationInspector = TranslationInspectorPanelController()
-    private var hoveredTranslationBlockID: UUID?, hoverTrackingArea: NSTrackingArea?
-    private var hoveredHandleCursor: NSCursor?
-    private var hoveredAnnotationCursor = false
+    private var hoverTrackingArea: NSTrackingArea?
     private var dualLayerController: InteractiveCanvasLayerController?
     private var activeDragVectorID: UUID?
     private var boundsObserver: NSObjectProtocol?
@@ -118,6 +104,28 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     private var screenObserver: NSObjectProtocol?
     private var screenParamsObserver: NSObjectProtocol?
     private var hasAppliedInitialTallScroll = false
+    private var _annotationController: UnifiedAnnotationCanvasController?
+
+    internal var annotationController: UnifiedAnnotationCanvasController {
+        if let existing = _annotationController { return existing }
+        let created = UnifiedAnnotationCanvasController(
+            hostView: self,
+            config: .deepEditor,
+            storeProvider: { [weak self] in self?.store },
+            geometryProvider: { [weak self] in
+                guard let self, let store = self.store else { return nil }
+                return .deepEditor(bounds: self.bounds, document: store.document, zoom: store.zoom)
+            },
+            onInvalidateCanvas: { [weak self] rect in self?.invalidateCanvas(dirtyRect: rect) },
+            onInvalidateOverlay: { [weak self] rect in self?.invalidateInteractiveOverlay(dirtyRect: rect) },
+            onCursorStateChanged: { [weak self] in
+                guard let self else { return }
+                self.window?.invalidateCursorRects(for: self)
+            }
+        )
+        _annotationController = created
+        return created
+    }
 
     internal var staticLayerDynamicRangeForTesting: CALayer.DynamicRange? {
         dualLayerController?.staticLayerDynamicRangeForTesting
@@ -131,53 +139,38 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     internal var staticLayerContentsForTesting: CGImage? {
         dualLayerController?.staticLayerContentsForTesting
     }
+    internal var dualLayerFrameForTesting: NSRect? {
+        dualLayerController?.hostView.frame
+    }
+    internal var dualLayerDrawCountsForTesting: (staticDraws: Int, overlayDraws: Int)? {
+        guard let ctrl = dualLayerController else { return nil }
+        return (ctrl.staticLayerDrawCount, ctrl.overlayLayerDrawCount)
+    }
 
     private var activeLayerFrame: NSRect {
         guard store?.isTallImage == true else { return bounds }
         let vis = enclosingScrollView?.documentVisibleRect ?? bounds
         let clamped = vis.intersection(bounds)
-        if !clamped.isNull, clamped.width > 0, clamped.height > 0 {
-            return clamped
-        }
+        if !clamped.isNull, clamped.width > 0, clamped.height > 0 { return clamped }
         return bounds
     }
 
-    internal var dualLayerFrameForTesting: NSRect? {
-        dualLayerController?.hostView.frame
-    }
-
-    internal var dualLayerDrawCountsForTesting: (staticDraws: Int, overlayDraws: Int)? {
-        guard let ctrl = dualLayerController else { return nil }
-        return (ctrl.staticLayerDrawCount, ctrl.overlayLayerDrawCount)
-    }
-    private lazy var interactionEngine = CanvasInteractionEngine(supportsCropAndEffects: true, docToView: { [weak self] in self?.viewPoint($0) ?? .zero }, docRectToView: { [weak self] in self?.viewRect($0) ?? .zero }, zoomProvider: { [weak self] in self?.store?.zoom ?? 1.0 }, onCanvasNeedsDisplay: { [weak self] in self?.invalidateCanvas() })
-    private lazy var textSession = InlineTextSession(hostView: self, storeProvider: { [weak self] in self?.store }, docToView: { [weak self] in self?.viewPoint($0) ?? .zero }, containerBounds: { [weak self] in self?.bounds ?? .zero }, zoomProvider: { [weak self] in self?.store?.zoom ?? 1.0 }, onNeedsDisplay: { [weak self] in self?.invalidateCanvas() })
-
     isolated deinit {
-        translationInspector.close()
+        _annotationController?.closeForDeinit()
         dualLayerController?.tearDown()
         dualLayerController = nil
-        if let boundsObserver {
-            NotificationCenter.default.removeObserver(boundsObserver)
-        }
-        if let frameObserver {
-            NotificationCenter.default.removeObserver(frameObserver)
-        }
-        if let screenObserver {
-            NotificationCenter.default.removeObserver(screenObserver)
-        }
-        if let screenParamsObserver {
-            NotificationCenter.default.removeObserver(screenParamsObserver)
+        [boundsObserver, frameObserver, screenObserver, screenParamsObserver].compactMap { $0 }.forEach {
+            NotificationCenter.default.removeObserver($0)
         }
     }
 
     public override var acceptsFirstResponder: Bool { true }
     public override var isOpaque: Bool { store?.document.backdrop == nil && store?.isTallImage != true }
     public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    func syncInlineEditorLifecycle() { textSession.syncLifecycle() }
-    func commitInlineTextEditing() { textSession.commit() }
-    func cancelInlineTextEditing() { textSession.cancel() }
-    func undoInlineTextEditing() -> Bool { textSession.undoTyping() }
+    func syncInlineEditorLifecycle() { annotationController.syncInlineEditorLifecycle() }
+    func commitInlineTextEditing() { annotationController.commitInlineText() }
+    func cancelInlineTextEditing() { annotationController.cancelInlineText() }
+    func undoInlineTextEditing() -> Bool { annotationController.undoInlineText() }
 
     public override func layout() {
         super.layout()
@@ -191,32 +184,14 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let screenObserver {
-            NotificationCenter.default.removeObserver(screenObserver)
-            self.screenObserver = nil
-        }
-        if let screenParamsObserver {
-            NotificationCenter.default.removeObserver(screenParamsObserver)
-            self.screenParamsObserver = nil
-        }
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver); self.screenObserver = nil }
+        if let screenParamsObserver { NotificationCenter.default.removeObserver(screenParamsObserver); self.screenParamsObserver = nil }
         if let window {
-            screenObserver = NotificationCenter.default.addObserver(
-                forName: NSWindow.didChangeScreenNotification,
-                object: window,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.syncEDRDisplayState()
-                }
+            screenObserver = NotificationCenter.default.addObserver(forName: NSWindow.didChangeScreenNotification, object: window, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.syncEDRDisplayState() }
             }
-            screenParamsObserver = NotificationCenter.default.addObserver(
-                forName: NSApplication.didChangeScreenParametersNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.syncEDRDisplayState()
-                }
+            screenParamsObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.syncEDRDisplayState() }
             }
         }
         syncViewportCanvas()
@@ -230,12 +205,8 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     func syncEDRDisplayState() {
         guard let store else { return }
         let info = HDRDisplaySurfaceConfig.screenEDRInfo(for: window)
-        if abs(store.screenCurrentEDR - info.currentEDR) > 0.01 {
-            store.screenCurrentEDR = info.currentEDR
-        }
-        if abs(store.screenPotentialEDR - info.potentialEDR) > 0.01 {
-            store.screenPotentialEDR = info.potentialEDR
-        }
+        if abs(store.screenCurrentEDR - info.currentEDR) > 0.01 { store.screenCurrentEDR = info.currentEDR }
+        if abs(store.screenPotentialEDR - info.potentialEDR) > 0.01 { store.screenPotentialEDR = info.potentialEDR }
         dualLayerController?.syncDynamicRange(
             isHDR: store.isHDRDocument,
             headroom: store.effectiveHDRHeadroom,
@@ -247,45 +218,25 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     func observeScrollClipView(_ clip: NSClipView) {
         if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
         if let frameObserver { NotificationCenter.default.removeObserver(frameObserver) }
-        boundsObserver = NotificationCenter.default.addObserver(
-            forName: NSView.boundsDidChangeNotification,
-            object: clip,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.syncViewportCanvas()
-            }
+        boundsObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: clip, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.syncViewportCanvas() }
         }
-        frameObserver = NotificationCenter.default.addObserver(
-            forName: NSView.frameDidChangeNotification,
-            object: clip,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.syncViewportCanvas()
-            }
+        frameObserver = NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: clip, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.syncViewportCanvas() }
         }
     }
 
     func syncLayerMode() {
         guard let store else { return }
-        if !store.isTallImage {
-            hasAppliedInitialTallScroll = false
-        }
+        if !store.isTallImage { hasAppliedInitialTallScroll = false }
         let ctrl: InteractiveCanvasLayerController
         if let existing = dualLayerController {
             ctrl = existing
         } else {
             let created = InteractiveCanvasLayerController()
-            created.drawStatic = { [weak self] rect, cg in
-                self?.drawStaticCanvasLayer(in: rect, cg: cg)
-            }
-            created.renderStaticHDRImage = { [weak self] rect, backingScale in
-                self?.renderStaticCanvasHDRImage(in: rect, backingScale: backingScale)
-            }
-            created.drawOverlay = { [weak self] rect, _ in
-                self?.drawOverlayCanvasLayer(in: rect)
-            }
+            created.drawStatic = { [weak self] rect, cg in self?.drawStaticCanvasLayer(in: rect, cg: cg) }
+            created.renderStaticHDRImage = { [weak self] rect, backingScale in self?.renderStaticCanvasHDRImage(in: rect, backingScale: backingScale) }
+            created.drawOverlay = { [weak self] rect, _ in self?.drawOverlayCanvasLayer(in: rect) }
             addSubview(created.hostView, positioned: .below, relativeTo: subviews.first)
             dualLayerController = created
             ctrl = created
@@ -300,16 +251,12 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         guard store?.isTallImage == true, !hasAppliedInitialTallScroll,
               let scroll = enclosingScrollView, bounds.height > 1 else { return }
         let clip = scroll.contentView
-        if clip.bounds.height > 1 {
-            var prop = clip.bounds
-            prop.origin = NSPoint(
-                x: bounds.width * 0.5 - prop.width / 2,
-                y: max(0, bounds.height - prop.height + clip.contentInsets.top)
-            )
-            clip.setBoundsOrigin(clip.constrainBoundsRect(prop).origin)
-            scroll.reflectScrolledClipView(clip)
-            hasAppliedInitialTallScroll = true
-        }
+        guard clip.bounds.height > 1 else { return }
+        var prop = clip.bounds
+        prop.origin = NSPoint(x: bounds.width * 0.5 - prop.width / 2, y: max(0, bounds.height - prop.height + clip.contentInsets.top))
+        clip.setBoundsOrigin(clip.constrainBoundsRect(prop).origin)
+        scroll.reflectScrolledClipView(clip)
+        hasAppliedInitialTallScroll = true
     }
 
     private func renderStaticCanvasHDRImage(in localBounds: NSRect, backingScale: CGFloat) -> CGImage? {
@@ -319,14 +266,12 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
            store.document.annotations.isEmpty,
            !store.isTallImage,
            activeDragVectorID == nil,
-           textSession.activeAnnotationID == nil {
+           _annotationController?.activeInlineTextAnnotationID == nil {
             return BitmapContextFactory.attachingHeadroom(headroom, to: store.document.image)
         }
         let pw = max(1, Int((localBounds.width * backingScale).rounded()))
         let ph = max(1, Int((localBounds.height * backingScale).rounded()))
-        guard let cg = BitmapContextFactory.makeContext(width: pw, height: ph, precision: .hdrFloat16) else {
-            return nil
-        }
+        guard let cg = BitmapContextFactory.makeContext(width: pw, height: ph, precision: .hdrFloat16) else { return nil }
         cg.interpolationQuality = .high
         cg.scaleBy(x: CGFloat(pw) / localBounds.width, y: CGFloat(ph) / localBounds.height)
         NSGraphicsContext.saveGraphicsState()
@@ -350,49 +295,15 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
                 localBounds.fill()
             }
         }
-        let hiddenID = textSession.activeAnnotationID ?? activeDragVectorID
+        let hiddenID = _annotationController?.activeInlineTextAnnotationID ?? activeDragVectorID
+        var doc = store.document
         if store.isHDRDisplayEnabled && store.isHDRDocument && !store.isHDRPreviewEnabled {
-            var previewDoc = store.document
-            previewDoc.image = store.intelligenceImage
-            if let cg {
-                AnnotationRenderer.draw(
-                    document: previewDoc,
-                    in: canvasRect,
-                    cg: cg,
-                    zoom: store.zoom,
-                    selectedID: nil,
-                    hiddenID: hiddenID,
-                    visibleRect: localBounds
-                )
-            } else {
-                AnnotationRenderer.draw(
-                    document: previewDoc,
-                    in: canvasRect,
-                    zoom: store.zoom,
-                    selectedID: nil,
-                    hiddenID: hiddenID,
-                    visibleRect: localBounds
-                )
-            }
-        } else if let cg {
-            AnnotationRenderer.draw(
-                document: store.document,
-                in: canvasRect,
-                cg: cg,
-                zoom: store.zoom,
-                selectedID: nil,
-                hiddenID: hiddenID,
-                visibleRect: localBounds
-            )
+            doc.image = store.intelligenceImage
+        }
+        if let cg {
+            AnnotationRenderer.draw(document: doc, in: canvasRect, cg: cg, zoom: store.zoom, selectedID: nil, hiddenID: hiddenID, visibleRect: localBounds)
         } else {
-            AnnotationRenderer.draw(
-                document: store.document,
-                in: canvasRect,
-                zoom: store.zoom,
-                selectedID: nil,
-                hiddenID: hiddenID,
-                visibleRect: localBounds
-            )
+            AnnotationRenderer.draw(document: doc, in: canvasRect, zoom: store.zoom, selectedID: nil, hiddenID: hiddenID, visibleRect: localBounds)
         }
     }
 
@@ -400,36 +311,22 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         guard let store else { return }
         let origin = dualLayerController?.hostView.frame.origin ?? .zero
         let canvasRect = NSRect(x: -origin.x, y: -origin.y, width: bounds.width, height: bounds.height)
-        if let dragID = activeDragVectorID,
-           let ann = store.document.annotations.first(where: { $0.id == dragID }) {
+        if let dragID = activeDragVectorID, let ann = store.document.annotations.first(where: { $0.id == dragID }) {
             var singleDoc = store.document
             singleDoc.annotations = [ann]
-            AnnotationRenderer.drawVectorOverlay(
-                document: singleDoc,
-                in: canvasRect,
-                zoom: store.zoom,
-                selectedID: nil,
-                hiddenID: nil,
-                visibleRect: localBounds
-            )
+            AnnotationRenderer.drawVectorOverlay(document: singleDoc, in: canvasRect, zoom: store.zoom, selectedID: nil, hiddenID: nil, visibleRect: localBounds)
         }
         NSGraphicsContext.saveGraphicsState()
-        let xform = NSAffineTransform()
-        xform.translateX(by: -origin.x, yBy: -origin.y)
-        xform.concat()
-        drawVectorOverlaysAfterBase()
+        let xform = NSAffineTransform(); xform.translateX(by: -origin.x, yBy: -origin.y); xform.concat()
+        _annotationController?.drawOverlays()
         NSGraphicsContext.restoreGraphicsState()
     }
 
     private func isVectorOnlyAnnotation(_ id: UUID?) -> Bool {
-        guard let id, let ann = store?.document.annotations.first(where: { $0.id == id }) else {
-            return false
-        }
+        guard let id, let ann = store?.document.annotations.first(where: { $0.id == id }) else { return false }
         switch ann.kind {
-        case .blur, .magnifier, .spotlight, .highlighter:
-            return false
-        default:
-            return true
+        case .blur, .magnifier, .spotlight, .highlighter: return false
+        default: return true
         }
     }
 
@@ -455,49 +352,19 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         dualLayerController?.invalidateBoth()
     }
 
-    private var shouldEnablePassiveLiveText: Bool {
-        guard let store else { return false }
-        return store.tool == .select
-            && !store.isTranslationActive
-            && !store.isBackdropPanelActive
-            && !store.isTallImage
-            && !textSession.isActive
-    }
-
     func syncLiveTextOverlay() {
-        guard let store else { return }
-        if store.document.image.height > AnnotationRenderer.metalTextureSafeLimit {
-            if !store.liveTextSelectedText.isEmpty { store.liveTextSelectedText = "" }
-            liveTextController.sync(in: self, active: false, image: store.intelligenceImage, delegate: self) { _ in }
-            return
-        }
-        let active = store.isLiveTextActive || shouldEnablePassiveLiveText
-        if !active && !store.liveTextSelectedText.isEmpty { store.liveTextSelectedText = "" }
-        liveTextController.sync(in: self, active: active, image: store.intelligenceImage, delegate: self) { [weak self] analyzing in
+        annotationController.syncLiveTextOverlay { [weak self] analyzing in
             if self?.store?.isLiveTextAnalyzing != analyzing { self?.store?.isLiveTextAnalyzing = analyzing }
         }
     }
 
     public override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let store, !store.isLiveTextActive, shouldEnablePassiveLiveText else {
+        guard let store, !store.isLiveTextActive, annotationController.shouldEnablePassiveLiveText else {
             return super.hitTest(point)
         }
         let local = convert(point, from: superview)
-        guard bounds.contains(local) else {
-            return super.hitTest(point)
-        }
-        if store.selectedID != nil {
-            return self
-        }
-        if let sel = store.selectedAnnotation, interactionEngine.hasSelectedHandle(at: local, for: sel) {
-            return self
-        }
-        let s = store.document.canvasSize
-        let docPt = CGPoint(
-            x: max(0, min(s.width, local.x / store.zoom)),
-            y: max(0, min(s.height, (bounds.height - local.y) / store.zoom))
-        )
-        if store.document.hitTestAnnotation(at: docPt) != nil {
+        guard bounds.contains(local) else { return super.hitTest(point) }
+        if store.selectedID != nil || annotationController.shouldCapturePassiveLiveTextHitTest(at: local) {
             return self
         }
         return super.hitTest(point)
@@ -507,26 +374,9 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         if dualLayerController != nil { return }
         PerfMetrics.measure("canvas.draw") {
             if store.document.backdrop == nil { NSColor.white.setFill(); bounds.fill() }
-            AnnotationRenderer.draw(document: store.document, in: bounds, zoom: store.zoom, selectedID: nil, hiddenID: textSession.activeAnnotationID, visibleRect: dirtyRect)
-            drawVectorOverlaysAfterBase()
+            AnnotationRenderer.draw(document: store.document, in: bounds, zoom: store.zoom, selectedID: nil, hiddenID: _annotationController?.activeInlineTextAnnotationID, visibleRect: dirtyRect)
+            _annotationController?.drawOverlays()
         }
-    }
-
-    private func drawVectorOverlaysAfterBase() {
-        if store.isTranslationActive, !store.translationStore.showingOriginal, !store.translationStore.blocks.isEmpty {
-            TranslationOverlayRenderer.draw(blocks: store.translationStore.blocks, in: baseImageViewRect(), hoveredID: hoveredTranslationBlockID)
-        } else {
-            if let rect = interactionEngine.dragRect ?? store.pendingCrop {
-                NSColor.systemGreen.withAlphaComponent(0.12).setFill(); viewRect(rect).fill()
-                NSColor.systemGreen.setStroke(); let p = NSBezierPath(rect: viewRect(rect)); p.lineWidth = 2; p.setLineDash([6, 4], count: 2, phase: 0); p.stroke()
-            }
-            if !textSession.isActive, store.tool != .crop { interactionEngine.drawHandles(for: store) }
-        }
-    }
-
-    private func baseImageViewRect() -> NSRect {
-        let p = store.document.backdrop?.padding ?? 0
-        return viewRect(CGRect(origin: CGPoint(x: p, y: p), size: store.document.baseCanvasSize))
     }
 
     public override func updateTrackingAreas() {
@@ -536,163 +386,75 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     }
 
     public override func mouseMoved(with event: NSEvent) {
-        guard let store else { return }
-        if store.isTranslationActive && !store.translationStore.showingOriginal && !store.translationStore.blocks.isEmpty {
-            let res = TranslationHoverHelper.updateHover(
-                at: convert(event.locationInWindow, from: nil),
-                blocks: store.translationStore.blocks,
-                imageRect: baseImageViewRect(),
-                in: self,
-                inspector: translationInspector,
-                level: .floating,
-                currentHoveredID: hoveredTranslationBlockID
-            )
-            if res.changed {
-                hoveredTranslationBlockID = res.hoveredID
-                invalidateInteractiveOverlay()
-            }
-            return
-        }
-        clearHoveredTranslationBlock()
-        guard !store.isLiveTextActive, !store.isBackdropPanelActive, store.tool != .crop, !textSession.isActive else {
-            if hoveredHandleCursor != nil || hoveredAnnotationCursor {
-                hoveredHandleCursor = nil
-                hoveredAnnotationCursor = false
-                window?.invalidateCursorRects(for: self)
-            }
-            return
-        }
-        let local = convert(event.locationInWindow, from: nil)
-        let handleCursor = store.selectedAnnotation.flatMap { interactionEngine.cursorForSelectedHandle(at: local, for: $0) }
-        let onAnnotation = handleCursor == nil && store.document.hitTestAnnotation(at: documentPoint(event)) != nil
-        if handleCursor !== hoveredHandleCursor || onAnnotation != hoveredAnnotationCursor {
-            hoveredHandleCursor = handleCursor
-            hoveredAnnotationCursor = onAnnotation
-            window?.invalidateCursorRects(for: self)
-        }
+        annotationController.handleMouseMoved(at: convert(event.locationInWindow, from: nil))
     }
+
     public override func mouseExited(with event: NSEvent) {
-        clearHoveredTranslationBlock()
-        if hoveredHandleCursor != nil || hoveredAnnotationCursor {
-            hoveredHandleCursor = nil
-            hoveredAnnotationCursor = false
-            window?.invalidateCursorRects(for: self)
-        }
+        _annotationController?.handleMouseExited()
     }
-    private func clearHoveredTranslationBlock() {
-        translationInspector.hide()
-        guard hoveredTranslationBlockID != nil else { return }
-        hoveredTranslationBlockID = nil
-        window?.invalidateCursorRects(for: self)
-        invalidateInteractiveOverlay()
-    }
+
     public override func resetCursorRects() {
-        if store?.isTranslationActive == true && hoveredTranslationBlockID != nil {
-            addCursorRect(bounds, cursor: .pointingHand)
-        } else if let hoveredHandleCursor {
-            addCursorRect(bounds, cursor: hoveredHandleCursor)
-        } else if hoveredAnnotationCursor {
-            addCursorRect(bounds, cursor: .openHand)
+        if let cursor = _annotationController?.resolvedCursor() {
+            addCursorRect(bounds, cursor: cursor)
         }
     }
 
     public override func mouseDown(with event: NSEvent) {
-        if store.isLiveTextActive { return }
-        window?.makeFirstResponder(self)
-        if !store.liveTextSelectedText.isEmpty {
-            liveTextController.clearSelection()
-            store.liveTextSelectedText = ""
-        }
-        if TranslationHoverHelper.handleClickCopy(
-            at: convert(event.locationInWindow, from: nil),
-            store: store,
-            imageRect: baseImageViewRect()
-        ) {
-            return
-        }
-        if textSession.isActive { textSession.commit() }
-        if store.isBackdropPanelActive { return }
-        let pt = documentPoint(event)
-        if event.clickCount == 2, store.tool != .crop, let text = store.document.hitTestAnnotation(at: pt, matching: .text) {
-            store.selectAnnotation(id: text.id); textSession.begin(text, isDraft: false); return
-        }
-        if event.clickCount == 2, interactionEngine.handleDoubleClick(at: pt, in: store) {
-            invalidateCanvas(); return
-        }
-        interactionEngine.begin(at: pt, in: store, optionClone: event.modifierFlags.contains(.option)) { [weak self] in self?.textSession.begin($0, isDraft: true) }
+        guard let store else { return }
+        let outcome = annotationController.handleMouseDown(
+            localPoint: convert(event.locationInWindow, from: nil),
+            clickCount: event.clickCount,
+            modifierFlags: event.modifierFlags
+        )
+        guard case .beganInteraction(let draggingID, let isCrop) = outcome else { return }
         syncLayerMode()
-        if isVectorOnlyAnnotation(interactionEngine.draggingID) {
-            activeDragVectorID = interactionEngine.draggingID
+        if isVectorOnlyAnnotation(draggingID) {
+            activeDragVectorID = draggingID
             dualLayerController?.invalidateBoth()
-        } else if store.tool == .crop {
+        } else if isCrop {
             activeDragVectorID = nil
             dualLayerController?.invalidateOverlayLayer()
         } else {
             activeDragVectorID = nil
             dualLayerController?.invalidateBoth()
         }
+        _ = store
     }
 
     static func combinedDirtyRect(_ oldRect: NSRect?, _ newRect: NSRect?) -> NSRect? {
-        switch (oldRect, newRect) {
-        case let (old?, new?): NSUnionRect(old, new)
-        case let (old?, nil): old
-        case let (nil, new?): new
-        case (nil, nil): nil
-        }
+        UnifiedAnnotationCanvasController.combinedDirtyRect(oldRect, newRect)
     }
 
     static func snapGuideDirtyRect(for guide: SnapGuideLine) -> NSRect {
-        let minSpan = min(guide.start, guide.end)
-        let spanLength = max(4.0, abs(guide.end - guide.start) + 4.0)
-        switch guide.axis {
-        case .vertical:
-            return NSRect(x: guide.position - 2.0, y: minSpan - 2.0, width: 4.0, height: spanLength)
-        case .horizontal:
-            return NSRect(x: minSpan - 2.0, y: guide.position - 2.0, width: spanLength, height: 4.0)
-        }
-    }
-
-    private func currentInteractionBounds() -> NSRect? {
-        var rect = interactionEngine.dragRect ?? store.pendingCrop ?? store.selectedAnnotation?.visualBounds
-        for guide in interactionEngine.activeSnapGuides {
-            rect = Self.combinedDirtyRect(rect, Self.snapGuideDirtyRect(for: guide))
-        }
-        return rect
+        UnifiedAnnotationCanvasController.snapGuideDirtyRect(for: guide)
     }
 
     public override func mouseDragged(with event: NSEvent) {
-        guard !store.isLiveTextActive && !store.isTranslationActive && !store.isBackdropPanelActive && !textSession.isActive else { return }
-        let oldSelectionRect = currentInteractionBounds()
-        interactionEngine.update(
-            to: documentPoint(event),
-            square: event.modifierFlags.contains(.shift),
-            fromCenter: event.modifierFlags.contains(.option),
-            bypassSnap: event.modifierFlags.contains(.command),
-            in: store
-        )
-        let newSelectionRect = currentInteractionBounds()
-        let affected = Self.combinedDirtyRect(oldSelectionRect, newSelectionRect)
-        let pad = max(64.0, (store.selectedAnnotation?.lineWidth ?? 6.0) * store.zoom * 4.5 + 24.0)
-        let dirty = affected.map { viewRect($0).insetBy(dx: -pad, dy: -pad) }
+        guard let store,
+              let dirty = annotationController.handleMouseDragged(
+                localPoint: convert(event.locationInWindow, from: nil),
+                modifierFlags: event.modifierFlags
+              ) else { return }
         if store.tool == .crop || activeDragVectorID != nil {
             invalidateInteractiveOverlay(dirtyRect: dirty)
         } else {
             invalidateCanvas(dirtyRect: dirty)
         }
     }
+
     public override func mouseUp(with event: NSEvent) {
-        guard !store.isLiveTextActive && !store.isTranslationActive && !store.isBackdropPanelActive && !textSession.isActive else { return }
+        guard annotationController.handleMouseUp() else { return }
         activeDragVectorID = nil
-        interactionEngine.finish(in: store, isInlineTextActive: textSession.isActive); invalidateCanvas()
+        invalidateCanvas()
     }
 
     internal func simulateDualLayerDragForTesting(from start: CGPoint, to end: CGPoint, steps: Int = 60, tool: EditorTool) {
+        let ctrl = annotationController
         store.selectTool(tool)
         syncLayerMode()
-        interactionEngine.begin(at: start, in: store) { [weak self] in self?.textSession.begin($0, isDraft: true) }
-        if isVectorOnlyAnnotation(interactionEngine.draggingID) {
-            activeDragVectorID = interactionEngine.draggingID
+        ctrl.interactionEngine.begin(at: start, in: store) { [weak ctrl] in ctrl?.textSession.begin($0, isDraft: true) }
+        if isVectorOnlyAnnotation(ctrl.interactionEngine.draggingID) {
+            activeDragVectorID = ctrl.interactionEngine.draggingID
             dualLayerController?.invalidateBoth()
         } else {
             activeDragVectorID = nil
@@ -700,34 +462,32 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         }
         dualLayerController?.displayIfNeededForTesting()
         dualLayerController?.resetDrawCounters()
+        let geo = AnnotationCanvasGeometry.deepEditor(bounds: bounds, document: store.document, zoom: store.zoom)
         let denom = CGFloat(max(1, steps))
         for step in 1...max(1, steps) {
             let t = CGFloat(step) / denom
             let pt = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
-            let oldRect = currentInteractionBounds()
-            interactionEngine.update(to: pt, square: false, in: store)
-            let newRect = currentInteractionBounds()
-            let dirty = Self.combinedDirtyRect(oldRect, newRect).map { viewRect($0).insetBy(dx: -64, dy: -64) }
-            if (tool == .crop || activeDragVectorID != nil), let ctrl = dualLayerController {
-                ctrl.invalidateOverlayLayer(dirtyRect: dirty.map { ctrl.convertToLocal($0) })
-                ctrl.displayIfNeededForTesting()
+            let oldRect = ctrl.currentInteractionBounds(for: store)
+            ctrl.interactionEngine.update(to: pt, square: false, in: store)
+            let newRect = ctrl.currentInteractionBounds(for: store)
+            let dirty = Self.combinedDirtyRect(oldRect, newRect).map { geo.viewRect($0).insetBy(dx: -64, dy: -64) }
+            if (tool == .crop || activeDragVectorID != nil), let dual = dualLayerController {
+                dual.invalidateOverlayLayer(dirtyRect: dirty.map { dual.convertToLocal($0) })
+                dual.displayIfNeededForTesting()
             }
         }
         activeDragVectorID = nil
-        interactionEngine.finish(in: store, isInlineTextActive: textSession.isActive)
+        ctrl.interactionEngine.finish(in: store, isInlineTextActive: ctrl.isInlineTextActive)
         invalidateCanvas()
         dualLayerController?.displayIfNeededForTesting()
     }
 
     public func performVerificationDrag(from start: CGPoint, to end: CGPoint) { runVerificationStroke(from: start, to: end) }
     public func configureForVerification(store: EditorStore) {
-        self.store = store
-        syncLayerMode()
-        syncEDRDisplayState()
+        self.store = store; syncLayerMode(); syncEDRDisplayState()
     }
     public func refreshEDRForVerification() {
-        syncEDRDisplayState()
-        invalidateCanvas()
+        syncEDRDisplayState(); invalidateCanvas()
     }
     public func performVerificationClick(at point: CGPoint) { runVerificationStroke(from: point, to: nil) }
     public func performVerificationResizeSouthEast(to point: CGPoint) {
@@ -735,96 +495,36 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         runVerificationStroke(from: CGPoint(x: sel.visualBounds.maxX, y: sel.visualBounds.maxY), to: point)
     }
     private func runVerificationStroke(from start: CGPoint, to end: CGPoint?) {
-        interactionEngine.begin(at: start, in: store) { [weak self] in self?.textSession.begin($0, isDraft: true) }
-        if let end { interactionEngine.update(to: end, square: false, in: store) }
-        interactionEngine.finish(in: store, isInlineTextActive: textSession.isActive); needsDisplay = true
+        let ctrl = annotationController
+        ctrl.interactionEngine.begin(at: start, in: store) { [weak ctrl] in ctrl?.textSession.begin($0, isDraft: true) }
+        if let end { ctrl.interactionEngine.update(to: end, square: false, in: store) }
+        ctrl.interactionEngine.finish(in: store, isInlineTextActive: ctrl.isInlineTextActive)
+        needsDisplay = true
     }
 
     public func performInlineTextEdit(id: UUID, text: String) {
         guard let ann = store.document.annotations.first(where: { $0.id == id && $0.kind == .text }) else { return }
-        textSession.begin(ann, isDraft: false); textSession.setTextForVerification(text); textSession.commit()
+        annotationController.textSession.begin(ann, isDraft: false)
+        annotationController.textSession.setTextForVerification(text)
+        annotationController.textSession.commit()
     }
 
     public func performDraftTextInputForVerification(at point: CGPoint, text: String, styleMutation: (() -> Void)? = nil, commitViaStore: Bool = false, cancel: Bool = false) {
+        let ctrl = annotationController
         store.selectTool(.text)
-        interactionEngine.begin(at: point, in: store) { [weak self] in self?.textSession.begin($0, isDraft: true) }
-        textSession.setTextForVerification(text); styleMutation?(); syncInlineEditorLifecycle()
-        if cancel { textSession.cancel() } else if commitViaStore { store.commitPendingInlineTextIfNeeded() } else { textSession.commit() }
+        ctrl.interactionEngine.begin(at: point, in: store) { [weak ctrl] in ctrl?.textSession.begin($0, isDraft: true) }
+        ctrl.textSession.setTextForVerification(text); styleMutation?(); syncInlineEditorLifecycle()
+        if cancel { ctrl.textSession.cancel() } else if commitViaStore { store.commitPendingInlineTextIfNeeded() } else { ctrl.textSession.commit() }
     }
 
     public override func keyDown(with event: NSEvent) {
-        if textSession.isActive { return }
-        if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "d" {
-            _ = store.duplicateSelectedAnnotation(); invalidateCanvas(); return
-        }
-        if store.selectedID != nil,
-           let delta = CanvasNudgeKeyHelper.nudgeDelta(for: event.keyCode, shift: event.modifierFlags.contains(.shift)) {
-            store.nudgeSelectedAnnotation(dx: delta.0, dy: delta.1)
-            invalidateCanvas()
-            return
-        }
-        if event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
-           let sel = store.document.annotations.first(where: { $0.id == store.selectedID }), sel.kind == .spotlight, let ch = event.charactersIgnoringModifiers, ch.count == 1, let key = Int(ch) {
-            store.applySpotlightOpacity(key); return
-        }
-        if event.keyCode == 51 || event.keyCode == 117 {
-            store.deleteSelected()
-        } else if event.keyCode == 53 {
-            cancelOperation(nil)
-        }
+        if annotationController.handleEditingKeyDown(event: event) { return }
+        if !annotationController.isInlineTextActive, event.keyCode == 53 { cancelOperation(nil) }
     }
 
     public override func cancelOperation(_ sender: Any?) {
-        if textSession.isActive {
-            textSession.cancel()
-            return
-        }
-        if store.isBackdropPanelActive {
-            store.isBackdropPanelActive = false
-            return
-        }
-        if store.isTranslationActive || store.isLiveTextActive {
-            clearHoveredTranslationBlock()
-            store.setTranslationActive(false)
-            store.setLiveTextActive(false)
-            syncLiveTextOverlay()
-            window?.invalidateCursorRects(for: self)
-            invalidateCanvas()
-            return
-        }
-        if !store.liveTextSelectedText.isEmpty {
-            liveTextController.clearSelection()
-            store.liveTextSelectedText = ""
-            return
-        }
-        store.pendingCrop = nil
-        interactionEngine.dragRect = nil
-        store.resetInteractiveDrag()
-        if store.selectedID != nil {
-            store.selectAnnotation(id: nil)
-            invalidateCanvas()
-            return
-        }
-        invalidateCanvas()
-    }
-
-    private func documentPoint(_ event: NSEvent) -> CGPoint {
-        let local = convert(event.locationInWindow, from: nil), s = store.document.canvasSize
-        return CGPoint(x: max(0, min(s.width, local.x / store.zoom)), y: max(0, min(s.height, (bounds.height - local.y) / store.zoom)))
-    }
-    private func viewPoint(_ p: CGPoint) -> NSPoint { NSPoint(x: p.x * store.zoom, y: bounds.height - p.y * store.zoom) }
-    private func viewRect(_ r: CGRect) -> NSRect { NSRect(x: r.minX * store.zoom, y: bounds.height - r.maxY * store.zoom, width: r.width * store.zoom, height: r.height * store.zoom) }
-
-    public func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect {
-        guard let store, let b = store.document.backdrop else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
-        let c = store.document.canvasSize, base = store.document.baseCanvasSize
-        return CGRect(x: b.padding / max(1, c.width), y: b.padding / max(1, c.height), width: base.width / max(1, c.width), height: base.height / max(1, c.height))
-    }
-    public func textSelectionDidChange(_ overlayView: ImageAnalysisOverlayView) {
-        let selected = overlayView.selectedText
-        store?.liveTextSelectedText = selected
-        if !selected.isEmpty, store?.selectedID != nil {
-            store?.selectAnnotation(id: nil)
+        annotationController.handleDeepEditorEscape { [weak self] analyzing in
+            if self?.store?.isLiveTextAnalyzing != analyzing { self?.store?.isLiveTextAnalyzing = analyzing }
         }
     }
 }

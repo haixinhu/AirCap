@@ -1,6 +1,7 @@
 @testable import AirCapCore
 import AnnotationEditorKit
 import AppKit
+import CaptureKitEngine
 import Combine
 import CoreFoundationKit
 import CoreGraphics
@@ -602,5 +603,212 @@ struct EditorArchitectureTests {
         #expect(rollbackDuring == 0 && rollbackFinish == 1 && rollbackDirect == 1)
 
         print("[arch-step1-after] editorStore_published=0 editorStore_isSyncing=0 legacy_blasts=\(legacyBlasts) fourView_invalidations=\(totalInvalidations) (edr=\(edrTotal),zoom=\(zoomTotal),color=\(colorTotal),analyzing=\(analyzingTotal)) during60Drag=\(duringDragTotal) finRev=\(finRev) finView=\(finView) finOverlay=\(finOverlay) areaSelection_combine_pipelines=0")
+    }
+
+    @Test("Unified canvas controller enforces Deep Editor and Inline Capture parity and supports rollback")
+    @MainActor
+    func unifiedCanvasControllerEnforcesParityAndRollback() throws {
+        #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
+        let img = try Self.makeSampleImage(width: 500, height: 360, seed: 91)
+        var rng = EditorArchitecturePRNG(seed: 0x57E2)
+
+        // 1. 200-trial affine round-trip property for Deep Editor (with zoom + backdrop) and Inline Capture.
+        for _ in 0..<200 {
+            let zoom = 0.25 + Double(rng.next() % 376) / 100.0
+            let pad = Double(rng.next() % 65)
+            var doc = AnnotationDocument(image: img, scale: 1.0)
+            if pad > 0 {
+                doc.backdrop = BackdropPalette.config(for: .adaptive, image: img, customColor: nil, padding: pad, logicalSize: doc.baseCanvasSize, outerRounded: true)
+            }
+            let canvasSize = doc.canvasSize
+            let deepBounds = NSRect(x: 0, y: 0, width: canvasSize.width * zoom, height: canvasSize.height * zoom)
+            let deepGeo = AnnotationCanvasGeometry.deepEditor(bounds: deepBounds, document: doc, zoom: zoom)
+            let px = Double(rng.next() % UInt64(max(1, Int(canvasSize.width))))
+            let py = Double(rng.next() % UInt64(max(1, Int(canvasSize.height))))
+            let p = CGPoint(x: px, y: py)
+            let deepBack = deepGeo.docPoint(from: deepGeo.viewPoint(p), canvasSize: canvasSize)
+            #expect(abs(deepBack.x - p.x) < 1e-6 && abs(deepBack.y - p.y) < 1e-6)
+            let expectedImgRect = deepGeo.viewRect(CGRect(origin: CGPoint(x: pad, y: pad), size: doc.baseCanvasSize))
+            #expect(abs(deepGeo.imageRect.minX - expectedImgRect.minX) < 1e-6)
+            #expect(abs(deepGeo.imageRect.width - expectedImgRect.width) < 1e-6)
+
+            let selX = Double(rng.next() % 300)
+            let selY = Double(rng.next() % 200)
+            let sel = NSRect(x: selX, y: selY, width: 500, height: 360)
+            let inlineGeo = AnnotationCanvasGeometry.inlineSelection(selection: sel)
+            let inlinePt = CGPoint(x: Double(rng.next() % 500), y: Double(rng.next() % 360))
+            let inlineBack = inlineGeo.docPoint(from: inlineGeo.viewPoint(inlinePt), canvasSize: CGSize(width: 500, height: 360))
+            #expect(abs(inlineBack.x - inlinePt.x) < 1e-6 && abs(inlineBack.y - inlinePt.y) < 1e-6)
+        }
+
+        // Helper builders for side-by-side live view parity verification.
+        let makePair: () throws -> (deepWin: NSWindow, deep: EditorCanvasView, deepStore: EditorStore, inlineWin: NSWindow, inline: AreaSelectionView, inlineStore: EditorStore, rectID: UUID) = {
+            let rect = Annotation(kind: .rectangle, start: CGPoint(x: 0, y: 40), end: CGPoint(x: 160, y: 140), isFilled: true)
+            let deepStore = EditorStore(document: AnnotationDocument(image: img, scale: 1.0, annotations: [rect]))
+            deepStore.zoom = 1.0
+            let deep = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: 500, height: 360))
+            deep.store = deepStore
+            deep.annotationController.bindInlineTextCallbacks(to: deepStore)
+            let deepWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 360), styleMask: [.borderless], backing: .buffered, defer: false)
+            deepWin.isReleasedWhenClosed = false
+            deepWin.contentView = deep
+
+            let inline = AreaSelectionView(
+                snapshot: nil,
+                image: img,
+                scale: 1.0,
+                cgFrame: ScreenRect(x: 0, y: 0, width: 700, height: 500),
+                displayID: 0,
+                mode: .interactiveArea
+            )
+            inline.frame = NSRect(x: 0, y: 0, width: 700, height: 500)
+            let captured = CapturedImage(image: img, scale: 1.0, displayID: nil, sourceName: "选区", elapsed: nil)
+            let sel = NSRect(x: 100, y: 80, width: 500, height: 360)
+            inline.beginInlineAnnotation(captured: captured, rect: sel)
+            let inlineStore = try #require(inline.editor)
+            inlineStore.addAnnotation(rect)
+            inlineStore.selectTool(.select)
+            inlineStore.selectAnnotation(id: nil)
+            deepStore.selectTool(.select)
+            deepStore.selectAnnotation(id: nil)
+
+            let inlineWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 500), styleMask: [.borderless], backing: .buffered, defer: false)
+            inlineWin.isReleasedWhenClosed = false
+            inlineWin.contentView = inline
+            return (deepWin, deep, deepStore, inlineWin, inline, inlineStore, rect.id)
+        }
+
+        let sampleBlock = TranslatedTextBlock(
+            sourceText: "Hello",
+            translatedText: "你好",
+            normalizedRect: CGRect(x: 0.2, y: 0.2, width: 0.4, height: 0.2),
+            lineCount: 1,
+            backgroundRed: 1,
+            backgroundGreen: 1,
+            backgroundBlue: 1,
+            isDarkBackground: false
+        )
+
+        // 2. Default unified mode parity.
+        let p = try makePair()
+        defer {
+            p.inline.teardownForDealloc()
+            p.inlineWin.close()
+            p.deepWin.close()
+        }
+
+        let deepBodyPt = AnnotationCanvasGeometry.deepEditor(bounds: p.deep.bounds, document: p.deepStore.document, zoom: 1.0).viewPoint(CGPoint(x: 80, y: 90))
+        let inlineSel = NSRect(x: 100, y: 80, width: 500, height: 360)
+        let inlineBodyPt = AnnotationCanvasGeometry.inlineSelection(selection: inlineSel).viewPoint(CGPoint(x: 80, y: 90))
+        p.deep.annotationController.handleMouseMoved(at: deepBodyPt)
+        p.inline.annotationController.handleMouseMoved(at: inlineBodyPt)
+        #expect(p.deep.annotationController.resolvedCursor() === NSCursor.openHand)
+        #expect(p.inline.annotationController.resolvedCursor() === NSCursor.openHand)
+
+        // Out-of-selection pointer in AreaSelectionView must NOT clamp onto border annotation and show .openHand.
+        p.inline.annotationController.handleMouseMoved(at: NSPoint(x: 40, y: inlineBodyPt.y))
+        #expect(p.inline.annotationController.resolvedCursor() == nil)
+
+        // Selected corner handle resolves resize cursor on both surfaces.
+        p.deepStore.selectAnnotation(id: p.rectID)
+        p.inlineStore.selectAnnotation(id: p.rectID)
+        let deepCorner = AnnotationCanvasGeometry.deepEditor(bounds: p.deep.bounds, document: p.deepStore.document, zoom: 1.0).viewPoint(CGPoint(x: 160, y: 140))
+        let inlineCorner = AnnotationCanvasGeometry.inlineSelection(selection: inlineSel).viewPoint(CGPoint(x: 160, y: 140))
+        p.deep.annotationController.handleMouseMoved(at: deepCorner)
+        p.inline.annotationController.handleMouseMoved(at: inlineCorner)
+        let deepResize = try #require(p.deep.annotationController.resolvedCursor())
+        let inlineResize = try #require(p.inline.annotationController.resolvedCursor())
+        #expect(deepResize !== NSCursor.openHand && deepResize !== NSCursor.arrow)
+        #expect(inlineResize !== NSCursor.openHand && inlineResize !== NSCursor.arrow)
+
+        // Translation hover shows inspector; mouseExited hides inspector and clears block ID on BOTH surfaces.
+        p.deepStore.setTranslationActive(true)
+        p.inlineStore.setTranslationActive(true)
+        p.deepStore.translationStore.blocks = [sampleBlock]
+        p.inlineStore.translationStore.blocks = [sampleBlock]
+        let deepHit = try #require(TranslationOverlayRenderer.layoutBlocks([sampleBlock], in: p.deep.bounds).first)
+        let inlineHit = try #require(TranslationOverlayRenderer.layoutBlocks([sampleBlock], in: inlineSel).first)
+        p.deep.annotationController.handleMouseMoved(at: NSPoint(x: deepHit.cardRect.midX, y: deepHit.cardRect.midY))
+        p.inline.annotationController.handleMouseMoved(at: NSPoint(x: inlineHit.cardRect.midX, y: inlineHit.cardRect.midY))
+        #expect(p.deep.annotationController.hoveredTranslationBlockID == sampleBlock.id)
+        #expect(p.inline.annotationController.hoveredTranslationBlockID == sampleBlock.id)
+        #expect(p.deep.annotationController.isTranslationInspectorPresented)
+        #expect(p.inline.annotationController.isTranslationInspectorPresented)
+
+        p.deep.annotationController.handleMouseExited()
+        p.inline.annotationController.handleMouseExited()
+        #expect(p.deep.annotationController.hoveredTranslationBlockID == nil)
+        #expect(p.inline.annotationController.hoveredTranslationBlockID == nil)
+        #expect(!p.deep.annotationController.isTranslationInspectorPresented)
+        #expect(!p.inline.annotationController.isTranslationInspectorPresented)
+
+        // Exit intelligence clears hovered block, inspector, and LiveText selection cleanly.
+        p.inline.annotationController.handleMouseMoved(at: NSPoint(x: inlineHit.cardRect.midX, y: inlineHit.cardRect.midY))
+        p.inlineStore.liveTextSelectedText = "snippet"
+        #expect(p.inline.exitIntelligenceModeIfActive())
+        #expect(!p.inlineStore.isTranslationActive)
+        #expect(p.inline.annotationController.hoveredTranslationBlockID == nil)
+        #expect(!p.inline.annotationController.isTranslationInspectorPresented)
+        #expect(p.inlineStore.liveTextSelectedText.isEmpty)
+
+        // LiveText selection deselects annotation, and mouseDown clears liveTextSelectedText on both.
+        p.deepStore.setTranslationActive(false)
+        p.deepStore.selectAnnotation(id: p.rectID)
+        p.inlineStore.selectAnnotation(id: p.rectID)
+        p.deep.annotationController.handleLiveTextSelectionChanged("copied")
+        p.inline.annotationController.handleLiveTextSelectionChanged("copied")
+        #expect(p.deepStore.selectedID == nil && p.inlineStore.selectedID == nil)
+        _ = p.deep.annotationController.handleMouseDown(localPoint: NSPoint(x: 420, y: 300), clickCount: 1, modifierFlags: [])
+        _ = p.inline.annotationController.handleAnnotationMouseDown(localPoint: NSPoint(x: 520, y: 380), clickCount: 1, modifierFlags: [])
+        #expect(p.deepStore.liveTextSelectedText.isEmpty && p.inlineStore.liveTextSelectedText.isEmpty)
+
+        // Deep Editor Escape clears isEditingHexField before deselecting annotation.
+        p.deepStore.selectAnnotation(id: p.rectID)
+        p.deepStore.isEditingHexField = true
+        p.deep.cancelOperation(nil)
+        #expect(!p.deepStore.isEditingHexField)
+        #expect(p.deepStore.selectedID == p.rectID)
+
+        // Shared keyboard editing: Cmd+D duplicate, Right Arrow nudge, Delete.
+        let cmdD = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: 0, context: nil, characters: "d", charactersIgnoringModifiers: "d", isARepeat: false, keyCode: 2))
+        let rightKey = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 124))
+        let delKey = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}", isARepeat: false, keyCode: 51))
+        p.inlineStore.selectAnnotation(id: p.rectID)
+        #expect(p.deep.annotationController.handleEditingKeyDown(event: cmdD))
+        #expect(p.inline.handleKeyboardShortcut(event: cmdD))
+        #expect(p.deepStore.document.annotations.count == 2 && p.inlineStore.document.annotations.count == 2)
+        let deepBeforeX = try #require(p.deepStore.selectedAnnotation?.start.x)
+        let inlineBeforeX = try #require(p.inlineStore.selectedAnnotation?.start.x)
+        #expect(p.deep.annotationController.handleEditingKeyDown(event: rightKey))
+        #expect(p.inline.handleKeyboardShortcut(event: rightKey))
+        #expect(try #require(p.deepStore.selectedAnnotation?.start.x) == deepBeforeX + 1.0)
+        #expect(try #require(p.inlineStore.selectedAnnotation?.start.x) == inlineBeforeX + 1.0)
+        #expect(p.deep.annotationController.handleEditingKeyDown(event: delKey))
+        #expect(p.inline.handleKeyboardShortcut(event: delKey))
+        #expect(p.deepStore.document.annotations.count == 1 && p.inlineStore.document.annotations.count == 1)
+
+        // 3. Instant rollback flag restores legacy inline hover/mouseExited drift cleanly.
+        var rollbackOpenHand = false
+        var rollbackKeptHoverOnExit = false
+        try ArchitectureFlags.withOverrides([ArchitectureFlags.unifiedCanvasKey: false]) {
+            let rb = try makePair()
+            defer {
+                rb.inline.teardownForDealloc()
+                rb.inlineWin.close()
+                rb.deepWin.close()
+            }
+            rb.inline.annotationController.handleMouseMoved(at: inlineBodyPt)
+            rollbackOpenHand = rb.inline.annotationController.hoveredAnnotationCursor
+            rb.inlineStore.setTranslationActive(true)
+            rb.inlineStore.translationStore.blocks = [sampleBlock]
+            rb.inline.annotationController.handleMouseMoved(at: NSPoint(x: inlineHit.cardRect.midX, y: inlineHit.cardRect.midY))
+            rb.inline.annotationController.handleMouseExited()
+            rollbackKeptHoverOnExit = rb.inline.annotationController.hoveredTranslationBlockID == sampleBlock.id
+                && rb.inline.annotationController.isTranslationInspectorPresented
+        }
+        #expect(!rollbackOpenHand)
+        #expect(rollbackKeptHoverOnExit)
+
+        print("[arch-step2-after] parity_openHand=true parity_outOfSelection_safe=true parity_translation_mouseExited_hide=true parity_liveText_clear=true parity_hex_escape=true parity_keyboard=true rollback_legacy_verified=true")
     }
 }

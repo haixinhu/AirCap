@@ -123,6 +123,22 @@ if [[ "${test_hook_count:-0}" -gt 57 ]]; then
     fail=1
 fi
 
+# 11. Step 2 unified canvas ratchet: no duplicated interaction/overlay controllers or helpers in AreaSelectionView/EditorCanvasView
+ban_pattern "Disallowed duplicated interaction/overlay controller or helper in AreaSelectionView/EditorCanvasView (use UnifiedAnnotationCanvasController)" \
+    'CanvasInteractionEngine\(|InlineTextSession\(|LiveTextOverlayController\(|TranslationInspectorPanelController\(|ImageAnalysisOverlayViewDelegate|TranslationHoverHelper\.|CanvasNudgeKeyHelper\.' \
+    Sources/AirCapCore/AreaSelectionView.swift \
+    Sources/AirCapCore/EditorCanvasView.swift
+area_loc=$(wc -l < Sources/AirCapCore/AreaSelectionView.swift | tr -d ' ')
+editor_canvas_loc=$(wc -l < Sources/AirCapCore/EditorCanvasView.swift | tr -d ' ')
+if [[ "${area_loc:-0}" -gt 620 ]]; then
+    printf '[LINT FAIL] AreaSelectionView.swift LOC regressed: %s (ratchet max: 620)\n' "$area_loc" >&2
+    fail=1
+fi
+if [[ "${editor_canvas_loc:-0}" -gt 620 ]]; then
+    printf '[LINT FAIL] EditorCanvasView.swift LOC regressed: %s (ratchet max: 620)\n' "$editor_canvas_loc" >&2
+    fail=1
+fi
+
 if [[ "$fail" -ne 0 ]]; then
     exit 1
 fi

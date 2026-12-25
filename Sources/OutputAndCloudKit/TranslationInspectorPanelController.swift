@@ -18,6 +18,8 @@ public final class TranslationInspectorPanelController {
 
     public init() {}
 
+    public var isPresented: Bool { panel?.isVisible == true && currentBlockID != nil }
+
     public static func inspectorOrigin(
         cardSize: NSSize,
         anchorScreenRect: NSRect,

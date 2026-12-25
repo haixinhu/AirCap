@@ -46,7 +46,7 @@ public enum ArchitectureFlags: Sendable {
     }
 
     public static var observableEditorEnabled: Bool { flagValue(observableEditorKey) ?? true }
-    public static var unifiedCanvasEnabled: Bool { flagValue(unifiedCanvasKey) ?? false }
+    public static var unifiedCanvasEnabled: Bool { flagValue(unifiedCanvasKey) ?? true }
     public static var scopedCachesEnabled: Bool { flagValue(scopedCachesKey) ?? false }
     public static var typedAnnotationEnabled: Bool { flagValue(typedAnnotationKey) ?? false }
     public static var scrollingV3FacadeEnabled: Bool { flagValue(scrollingV3FacadeKey) ?? false }

@@ -236,3 +236,150 @@ struct QuickTranslateStatusPillView: View {
         .animation(.easeInOut(duration: 0.14), value: model.copiedTarget)
     }
 }
+
+@MainActor
+final class CaptureOverlayHUDController {
+    private let loupeModel = LoupeCardModel()
+    private var loupeHost: PassthroughLoupeHost?
+    private let sizeBadgeModel = SizeBadgeModel()
+    private var sizeBadgeHost: PassthroughSizeBadgeHost?
+    private var delayedHintHost: PassthroughDelayedBadgeHost?
+    private var lastSizeBadgeLabel = ""
+    private var cachedSizeBadgeSize: NSSize = .zero
+
+    func hideLoupe() {
+        loupeHost?.isHidden = true
+    }
+
+    func updateLoupe(
+        in hostView: NSView,
+        cursorPoint: NSPoint?,
+        selection: NSRect?,
+        snapshot: DisplaySnapshot?,
+        snapshotImage: CGImage,
+        snapshotScale: Double,
+        snapshotCGFrame: ScreenRect,
+        useRGBFormat: Bool,
+        shouldShow: Bool,
+        sampledColor: SampledPixelColor?
+    ) {
+        guard shouldShow,
+              let point = cursorPoint,
+              hostView.window?.frame.contains(NSEvent.mouseLocation) == true else {
+            loupeHost?.isHidden = true
+            return
+        }
+        let sampled = sampledColor ?? SampledPixelColor(red: 0, green: 0, blue: 0)
+        let isDragging = selection != nil
+        let label = selection.map { "\(Int(($0.width * snapshotScale).rounded())) × \(Int(($0.height * snapshotScale).rounded())) px" }
+            ?? (useRGBFormat ? sampled.rgbString : sampled.hexString)
+        let px = Int((point.x * snapshotScale).rounded(.down))
+        let py = Int(((snapshotCGFrame.height - point.y) * snapshotScale).rounded(.down))
+        var patchImage: CGImage?
+        let loupeSource = snapshot?.sdrImage ?? snapshotImage
+        if let loupe = SelectionRectGeometry.loupeSample(
+            pixelX: px,
+            pixelY: py,
+            imageWidth: loupeSource.width,
+            imageHeight: loupeSource.height,
+            radius: 5
+        ) {
+            patchImage = loupeSource.cropping(to: CGRect(x: loupe.cropX, y: loupe.cropY, width: loupe.sampleWidth, height: loupe.sampleHeight))
+        }
+
+        loupeModel.patchImage = patchImage
+        loupeModel.swatchColor = Color(
+            .sRGB,
+            red: Double(sampled.red) / 255,
+            green: Double(sampled.green) / 255,
+            blue: Double(sampled.blue) / 255,
+            opacity: 1
+        )
+        loupeModel.label = label
+        loupeModel.showHint = !isDragging
+
+        let host: PassthroughLoupeHost
+        if let existing = loupeHost {
+            host = existing
+        } else {
+            let created = PassthroughLoupeHost(rootView: LoupeGlassCardView(model: loupeModel))
+            created.wantsLayer = true
+            created.layer?.backgroundColor = NSColor.clear.cgColor
+            hostView.addSubview(created)
+            loupeHost = created
+            host = created
+        }
+        host.layoutSubtreeIfNeeded()
+        let fit = host.fittingSize
+        let cardW = max(132, fit.width), cardH = max(140, fit.height)
+        var ox = point.x + 18, oy = point.y - cardH - 18
+        if ox + cardW > hostView.bounds.width - 8 { ox = point.x - cardW - 18 }
+        if oy < 8 { oy = point.y + 18 }
+        host.frame = NSRect(x: ox, y: oy, width: cardW, height: cardH)
+        host.isHidden = false
+    }
+
+    func updateSizeBadge(in hostView: NSView, rect: NSRect?, snapshotScale: Double, visible: Bool) {
+        guard visible, let rect else {
+            sizeBadgeHost?.isHidden = true
+            return
+        }
+        let nextLabel = "\(Int((rect.width * snapshotScale).rounded())) × \(Int((rect.height * snapshotScale).rounded())) px"
+        let host: PassthroughSizeBadgeHost
+        if let existing = sizeBadgeHost {
+            host = existing
+        } else {
+            let created = PassthroughSizeBadgeHost(rootView: SelectionSizeBadgeGlassView(model: sizeBadgeModel))
+            created.wantsLayer = true
+            created.layer?.backgroundColor = NSColor.clear.cgColor
+            hostView.addSubview(created)
+            sizeBadgeHost = created
+            host = created
+        }
+        if nextLabel != lastSizeBadgeLabel || cachedSizeBadgeSize == .zero {
+            lastSizeBadgeLabel = nextLabel
+            sizeBadgeModel.label = nextLabel
+            host.layoutSubtreeIfNeeded()
+            let fit = host.fittingSize
+            cachedSizeBadgeSize = NSSize(width: max(72, fit.width), height: max(24, fit.height))
+        }
+        let bw = cachedSizeBadgeSize.width, bh = cachedSizeBadgeSize.height
+        var y = rect.maxY + 6
+        if y + bh > hostView.bounds.height - 6 { y = max(6, rect.maxY - bh - 6) }
+        let x = max(6, min(hostView.bounds.width - bw - 6, rect.minX))
+        host.frame = NSRect(x: x, y: y, width: bw, height: bh)
+        host.isHidden = false
+    }
+
+    func showDelayedModeHint(in hostView: NSView, seconds: Int) {
+        delayedHintHost?.removeFromSuperview()
+        let host = PassthroughDelayedBadgeHost(rootView: DelayedModeBadgeView(seconds: seconds))
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor.clear.cgColor
+        hostView.addSubview(host)
+        host.layoutSubtreeIfNeeded()
+        let fit = host.fittingSize
+        let w = max(130, fit.width)
+        let h = max(28, fit.height)
+        let x = max(12, (hostView.bounds.width - w) / 2)
+        let y = max(12, hostView.bounds.height - h - 48)
+        host.frame = NSRect(x: x, y: y, width: w, height: h)
+        delayedHintHost = host
+    }
+
+    func tearDownInline() {
+        sizeBadgeHost?.removeFromSuperview()
+        sizeBadgeHost = nil
+        lastSizeBadgeLabel = ""
+        cachedSizeBadgeSize = .zero
+    }
+
+    func tearDownAll() {
+        tearDownInline()
+        loupeModel.patchImage = nil
+        loupeHost?.removeFromSuperview()
+        loupeHost = nil
+        delayedHintHost?.removeFromSuperview()
+        delayedHintHost = nil
+    }
+}

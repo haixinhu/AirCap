@@ -94,28 +94,31 @@ struct ArchitectureFlagsTests {
         ArchitectureFlags.clearRuntimeDefaults()
 
         #expect(ArchitectureFlags.observableEditorEnabled == true)
-        #expect(ArchitectureFlags.unifiedCanvasEnabled == false)
+        #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
         #expect(ArchitectureFlags.scopedCachesEnabled == false)
         #expect(ArchitectureFlags.typedAnnotationEnabled == false)
         #expect(ArchitectureFlags.scrollingV3FacadeEnabled == false)
 
         ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.observableEditorKey)
-        ArchitectureFlags.setRuntimeDefault(true, forKey: ArchitectureFlags.unifiedCanvasKey)
+        ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.unifiedCanvasKey)
+        ArchitectureFlags.setRuntimeDefault(true, forKey: ArchitectureFlags.scopedCachesKey)
         #expect(ArchitectureFlags.observableEditorEnabled == false)
-        #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
+        #expect(ArchitectureFlags.unifiedCanvasEnabled == false)
+        #expect(ArchitectureFlags.scopedCachesEnabled == true)
 
         ArchitectureFlags.withOverrides([
             ArchitectureFlags.observableEditorKey: true,
-            ArchitectureFlags.unifiedCanvasKey: false,
-            ArchitectureFlags.scopedCachesKey: true
+            ArchitectureFlags.unifiedCanvasKey: true,
+            ArchitectureFlags.scopedCachesKey: false
         ]) {
             #expect(ArchitectureFlags.observableEditorEnabled == true)
-            #expect(ArchitectureFlags.unifiedCanvasEnabled == false)
-            #expect(ArchitectureFlags.scopedCachesEnabled == true)
+            #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
+            #expect(ArchitectureFlags.scopedCachesEnabled == false)
         }
 
         ArchitectureFlags.clearRuntimeDefaults()
         #expect(ArchitectureFlags.observableEditorEnabled == true)
-        #expect(ArchitectureFlags.unifiedCanvasEnabled == false)
+        #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
+        #expect(ArchitectureFlags.scopedCachesEnabled == false)
     }
 }
