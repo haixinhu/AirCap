@@ -38,7 +38,7 @@ public enum EditorTool: String, CaseIterable, Identifiable {
         case .text: "character.textbox"
         case .freehand: "scribble.variable"
         case .highlighter: "highlighter"
-        case .blur: "eye.slash"
+        case .blur: "drop.halffull"
         case .magnifier: "plus.magnifyingglass"
         case .spotlight: "sun.max.circle"
         case .crop: "crop"

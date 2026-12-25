@@ -217,9 +217,9 @@ extension UIInvariantTests {
         CaptureStore.shared.resetSessionFlagForTesting()
     }
 
-    // W1-T4-1: Cancelling NSSavePanel after interactive save keeps editor, annotations, and opens Deep Editor
+    // Cancelling NSSavePanel after interactive save cleanly ends session without opening Deep Editor
     @Test
-    func interactiveSaveCancelledPreservesEditorAndAnnotationsAndShowsMainWindow() async throws {
+    func interactiveSaveCancelledReleasesSessionWithoutOpeningMainWindow() async throws {
         defer { resetSessionTestState() }
         resetSessionTestState()
 
@@ -239,10 +239,42 @@ extension UIInvariantTests {
         let captured = CapturedImage(image: img, scale: 2, displayID: nil, sourceName: "选区截图", elapsed: nil)
         await CaptureStore.shared.handleInteractiveOutcome(.save(captured, annotatedEditor))
 
+        #expect(CaptureStore.shared.editor == nil)
+        #expect(!CaptureStore.shared.canCopyOrSave)
+        #expect(!CaptureStore.shared.isEditorWindowVisible)
+        #expect(CaptureStore.shared.status.contains("取消保存"))
+        #expect(!CaptureStore.shared.hasCompletedCurrentSession)
+    }
+
+    // Cancelling NSSavePanel while already inside Deep Editor keeps the window and annotations open
+    @Test
+    func deepEditorSaveCancelledKeepsEditorWindowAndAnnotations() async throws {
+        defer { resetSessionTestState() }
+        resetSessionTestState()
+
+        let img = try makeSessionTestImage()
+        let rect = Annotation(kind: .rectangle, start: CGPoint(x: 12, y: 12), end: CGPoint(x: 80, y: 60))
+        let blur = Annotation(kind: .blur, start: CGPoint(x: 90, y: 20), end: CGPoint(x: 150, y: 70))
+        let annotatedEditor = EditorStore(document: AnnotationDocument(
+            image: img,
+            scale: 2,
+            annotations: [rect, blur]
+        ))
+        let captured = CapturedImage(image: img, scale: 2, displayID: nil, sourceName: "选区截图", elapsed: nil)
+
+        await CaptureStore.shared.handleInteractiveOutcome(.deepEdit(captured, annotatedEditor))
+        #expect(CaptureStore.shared.isEditorWindowVisible)
+
+        CaptureStore.shared.saveImageHandler = { _, _ in
+            throw ImageOutputError.saveCancelled
+        }
+        let result = await CaptureStore.shared.saveImage()
+
+        let isCancelled: Bool
+        if case .cancelled = result { isCancelled = true } else { isCancelled = false }
+        #expect(isCancelled)
         #expect(CaptureStore.shared.editor === annotatedEditor)
         #expect(annotatedEditor.document.annotations.count == 2)
-        #expect(annotatedEditor.document.annotations[0].id == rect.id)
-        #expect(annotatedEditor.document.annotations[1].id == blur.id)
         #expect(CaptureStore.shared.canCopyOrSave)
         #expect(CaptureStore.shared.isEditorWindowVisible)
         #expect(CaptureStore.shared.status.contains("取消保存"))

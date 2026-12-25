@@ -752,8 +752,9 @@ struct ZeroLeakRedactionTests {
         // 2. Silky creamy frosted blur & crisp WeChat-style mosaic on white text (#F2F2F5) and green bubble
         let textBg = CGColor(srgbRed: 0xF2 / 255.0, green: 0xF2 / 255.0, blue: 0xF5 / 255.0, alpha: 1)
         let sampleImg = try Self.makeTokenImage(token: "密码：sk-9F2xA8mQ71", width: 520, height: 140, background: textBg, textColor: .black, fontSize: 32)
-        let rectPt = CGRect(x: 40, y: 36, width: 200, height: 44)
-        let rectPx = CGRect(x: 80, y: 72, width: 400, height: 88)
+        // Keep the white-text test rect strictly inside the #F2F2F5 canvas (y=12..128), avoiding the 12px chrome bar at y=128..140.
+        let rectPt = CGRect(x: 40, y: 20, width: 200, height: 44)
+        let rectPx = CGRect(x: 80, y: 40, width: 400, height: 88)
         let matteOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(
             image: sampleImg,
             scale: 2.0,
@@ -874,5 +875,162 @@ struct ZeroLeakRedactionTests {
                      matteStats.mean, matteStats.std, mosaicStats.std, nickColors, avColors, minGreenExcess))
         print(String(format: "[phase1-chrome-dark] cleanMatte maxJump=%d haloJump=%d | syntheticMosaic maxJump=%d haloJump=%d",
                      cmJump.maxInternal1pxJump, cmJump.topBorderHaloJump, czJump.maxInternal1pxJump, czJump.topBorderHaloJump))
+    }
+
+    @Test("WeChat dark bubble crisp erase has zero bleed, split-edge 0-leak security, and chunky even+odd mosaic")
+    func wechatDarkBubbleCrispEraseZeroBleedSplitEdgeSecurityAndChunkyMosaic() throws {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let fixedNonce: UInt64 = 0xDEAD_BEEF_1234_5678
+
+        func makeBubbleImage(
+            text: String,
+            width: Int = 620,
+            height: Int = 150,
+            bubbleRect: CGRect = CGRect(x: 140, y: 39, width: 340, height: 73),
+            leftPadPx: CGFloat = 28,
+            fontSize: CGFloat = 18,
+            bold: Bool = true
+        ) throws -> CGImage {
+            let ctx = try #require(CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            // WeChat dark bg #282829 (40,40,41)
+            ctx.setFillColor(CGColor(srgbRed: 40.0 / 255.0, green: 40.0 / 255.0, blue: 41.0 / 255.0, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            // Convert top-down bubbleRect into CGContext Y-up coords
+            let cgBubble = CGRect(
+                x: bubbleRect.minX,
+                y: CGFloat(height) - bubbleRect.maxY,
+                width: bubbleRect.width,
+                height: bubbleRect.height
+            )
+            ctx.setFillColor(CGColor(srgbRed: 121.0 / 255.0, green: 212.0 / 255.0, blue: 162.0 / 255.0, alpha: 1))
+            ctx.addPath(CGPath(roundedRect: cgBubble, cornerWidth: 12, cornerHeight: 12, transform: nil))
+            ctx.fillPath()
+
+            let font = bold ? NSFont.boldSystemFont(ofSize: fontSize * 2) : NSFont.systemFont(ofSize: fontSize * 2)
+            let attr = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.black])
+            let line = CTLineCreateWithAttributedString(attr)
+            ctx.textMatrix = .identity
+            ctx.textPosition = CGPoint(x: cgBubble.minX + leftPadPx, y: cgBubble.minY + 24)
+            CTLineDraw(line, ctx)
+            return try #require(ctx.makeImage())
+        }
+
+        // 1. Sloppy wide drag (x=26..492, y=28..122 @ 2x) over dark bg + green bubble
+        let wideImg = try makeBubbleImage(text: "那个傻逼想出来的功能", width: 620, height: 150, bubbleRect: CGRect(x: 140, y: 39, width: 340, height: 73), leftPadPx: 20, fontSize: 16, bold: false)
+        let boxPx = CGRect(x: 26, y: 28, width: 466, height: 94)
+        let boxPt = CGRect(x: 13, y: 14, width: 233, height: 47)
+        let wideAnn = Annotation(kind: .blur, start: boxPt.origin, end: CGPoint(x: boxPt.maxX, y: boxPt.maxY), blurStyle: .cleanMatte, redactionNonce: fixedNonce)
+        let wideOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: wideImg, scale: 2.0, annotations: [wideAnn])))
+        let wPtr = try #require(CFDataGetBytePtr(try #require(wideOut.dataProvider?.data)))
+        let wBpr = wideOut.bytesPerRow
+
+        var leftGreenLeak = 0
+        let midY = Int(boxPx.midY)
+        for x in 26..<120 {
+            let off = midY * wBpr + x * 4
+            if abs(Int(wPtr[off + 1]) - Int(wPtr[off])) > 4 { leftGreenLeak += 1 }
+        }
+        #expect(leftGreenLeak == 0, "Left dark background leaked green on \(leftGreenLeak) pixels")
+
+        let topMarginOff = 32 * wBpr + 300 * 4
+        let botMarginOff = 117 * wBpr + 300 * 4
+        let insideOff = midY * wBpr + 300 * 4
+        let topG = Int(wPtr[topMarginOff + 1])
+        let botG = Int(wPtr[botMarginOff + 1])
+        let insideGE = Double(wPtr[insideOff + 1]) - 0.5 * Double(Int(wPtr[insideOff]) + Int(wPtr[insideOff + 2]))
+        #expect(topG < 65, "Top dark margin turned green: g=\(topG)")
+        #expect(botG < 65, "Bottom dark margin turned green: g=\(botG)")
+        #expect(insideGE >= 55.0, "Bubble interior lost vibrant green: ge=\(insideGE)")
+
+        // 2. Split-edge known-font dictionary attack (18pt Bold at 4pt and 8pt padding)
+        let corpus = ["那个傻逼想出来的功能", "完全不同的另外一句话", "WWWWWWWWWW", "iiiiiiiiii", "1234567890", "0000000000"]
+        let secBoxPx = CGRect(x: 20, y: 14, width: 575, height: 102)
+        let secBoxPt = CGRect(x: 10, y: 7, width: 287.5, height: 51)
+        var maxSplitL2 = 0.0
+        for padPt in [4.0, 8.0] {
+            var templates: [[UInt8]] = []
+            for text in corpus {
+                let img = try makeBubbleImage(
+                    text: text,
+                    width: 620,
+                    height: 130,
+                    bubbleRect: CGRect(x: 140, y: 28, width: 440, height: 74),
+                    leftPadPx: padPt * 2.0,
+                    fontSize: 18,
+                    bold: true
+                )
+                let ann = Annotation(kind: .blur, start: secBoxPt.origin, end: CGPoint(x: secBoxPt.maxX, y: secBoxPt.maxY), blurStyle: .cleanMatte, redactionNonce: fixedNonce)
+                let out = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: img, scale: 2.0, annotations: [ann])))
+                templates.append(try Self.regionBytes(out, rect: secBoxPx))
+            }
+            let unique = Set(templates).count
+            var maxL2 = 0.0
+            for i in 0..<templates.count {
+                for j in (i + 1)..<templates.count {
+                    maxL2 = max(maxL2, Self.l2Distance(templates[i], templates[j]))
+                }
+            }
+            maxSplitL2 = max(maxSplitL2, maxL2)
+            #expect(unique == 1 && maxL2 == 0.0, "SplitEdge pad=\(padPt)pt leaked: unique=\(unique) maxL2=\(maxL2)")
+        }
+
+        // 3. Chunky uniform even+odd mosaic transition counts on 44x44pt avatar (2x2) & 160x44pt bubble (7x2)
+        func countAxisTransitions(_ img: CGImage, rect: CGRect) throws -> (xTrans: Int, yTrans: Int) {
+            let ptr = try #require(CFDataGetBytePtr(try #require(img.dataProvider?.data)))
+            let bpr = img.bytesPerRow
+            let x0 = Int(rect.minX), x1 = Int(rect.maxX)
+            let y0 = Int(rect.minY), y1 = Int(rect.maxY)
+            let sampleY = y0 + max(1, (y1 - y0) / 4)
+            let sampleX = x0 + max(1, (x1 - x0) / 4)
+            var xTrans = 0
+            for x in (x0 + 1)..<x1 {
+                let a = sampleY * bpr + (x - 1) * 4
+                let b = sampleY * bpr + x * 4
+                if ptr[a] != ptr[b] || ptr[a + 1] != ptr[b + 1] || ptr[a + 2] != ptr[b + 2] { xTrans += 1 }
+            }
+            var yTrans = 0
+            for y in (y0 + 1)..<y1 {
+                let a = (y - 1) * bpr + sampleX * 4
+                let b = y * bpr + sampleX * 4
+                if ptr[a] != ptr[b] || ptr[a + 1] != ptr[b + 1] || ptr[a + 2] != ptr[b + 2] { yTrans += 1 }
+            }
+            return (xTrans, yTrans)
+        }
+
+        let avCtx = try #require(CGContext(
+            data: nil, width: 88, height: 88, bitsPerComponent: 8, bytesPerRow: 88 * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        avCtx.setFillColor(CGColor(srgbRed: 0.78, green: 0.68, blue: 0.56, alpha: 1))
+        avCtx.fill(CGRect(x: 0, y: 0, width: 88, height: 88))
+        let avImg = try #require(avCtx.makeImage())
+        let avOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(
+            image: avImg, scale: 2.0,
+            annotations: [Annotation(kind: .blur, start: .zero, end: CGPoint(x: 44, y: 44), blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
+        )))
+        let avGrid = try countAxisTransitions(avOut, rect: CGRect(x: 0, y: 0, width: 88, height: 88))
+        #expect(avGrid.xTrans == 1 && avGrid.yTrans == 1, "Expected 2x2 mosaic (1x1 interior boundaries) on 44x44pt avatar, got \(avGrid)")
+
+        let bubCtx = try #require(CGContext(
+            data: nil, width: 320, height: 88, bitsPerComponent: 8, bytesPerRow: 320 * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        bubCtx.setFillColor(CGColor(srgbRed: 121.0 / 255.0, green: 212.0 / 255.0, blue: 162.0 / 255.0, alpha: 1))
+        bubCtx.fill(CGRect(x: 0, y: 0, width: 320, height: 88))
+        let bubImg = try #require(bubCtx.makeImage())
+        let bubOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(
+            image: bubImg, scale: 2.0,
+            annotations: [Annotation(kind: .blur, start: .zero, end: CGPoint(x: 160, y: 44), blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
+        )))
+        let bubGrid = try countAxisTransitions(bubOut, rect: CGRect(x: 0, y: 0, width: 320, height: 88))
+        #expect(bubGrid.xTrans == 6 && bubGrid.yTrans == 1, "Expected 7x2 mosaic (6x1 interior boundaries) on 160x44pt bubble, got \(bubGrid)")
+
+        print(String(format: "[phase1-f1-proof] leftGreenLeak=%dpx topG=%d botG=%d insideGE=%.1f | splitEdgeMaxL2=%.2f (unique=1/6) | avatarMosaic=%dx%d bubbleMosaic=%dx%d",
+                     leftGreenLeak, topG, botG, insideGE, maxSplitL2,
+                     avGrid.xTrans + 1, avGrid.yTrans + 1,
+                     bubGrid.xTrans + 1, bubGrid.yTrans + 1))
     }
 }

@@ -204,36 +204,41 @@ func magnifierNeverLeaksBlurredRegionRegardlessOfOrderOrBackdrop() async throws 
     ))
     ctx.setFillColor(.white)
     ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-    // Secret solid red block at top-left (CGImage y: 20..60 -> CGContext y: 100..140)
+    // Dense 2px secret red stripes on white at top-left (CGImage y: 20..60 -> CGContext y: 100..140);
+    // x = 40 lies inside a red stripe so raw unredacted center pixel (40, 40) is bright red (242, 25, 25).
     ctx.setFillColor(CGColor(red: 0.95, green: 0.1, blue: 0.1, alpha: 1))
-    ctx.fill(CGRect(x: 20, y: 100, width: 40, height: 40))
+    for x in stride(from: 20, to: 60, by: 4) {
+        ctx.fill(CGRect(x: x, y: 100, width: 2, height: 40))
+    }
     let base = try #require(ctx.makeImage())
 
-    let blur = Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70))
-    let magnifier = Annotation(kind: .magnifier, start: CGPoint(x: 16, y: 16), end: CGPoint(x: 64, y: 64), magnification: 2.5)
+    for style in BlurStyle.allCases {
+        let blur = Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), blurStyle: style)
+        let magnifier = Annotation(kind: .magnifier, start: CGPoint(x: 16, y: 16), end: CGPoint(x: 64, y: 64), magnification: 2.5)
 
-    for annotations in [[blur, magnifier], [magnifier, blur]] {
-        let doc = AnnotationDocument(image: base, scale: 1, annotations: annotations)
-        let rendered = try await AnnotationRenderer.renderOffscreen(document: doc)
-        let bytes = try #require(CFDataGetBytePtr(try #require(rendered.dataProvider?.data)))
-        let centerOffset = 40 * rendered.bytesPerRow + 40 * 4
-        // Raw secret was (242, 25, 25); sampling sanitized blurred base blends white strongly into G & B
-        #expect(bytes[centerOffset + 1] > 90)
-        #expect(bytes[centerOffset + 2] > 90)
+        for annotations in [[blur, magnifier], [magnifier, blur]] {
+            let doc = AnnotationDocument(image: base, scale: 1, annotations: annotations)
+            let rendered = try await AnnotationRenderer.renderOffscreen(document: doc)
+            let bytes = try #require(CFDataGetBytePtr(try #require(rendered.dataProvider?.data)))
+            let centerOffset = 40 * rendered.bytesPerRow + 40 * 4
+            // Raw secret pixel at (40, 40) was (242, 25, 25); sampling sanitized blurred base eliminates red stripes.
+            #expect(bytes[centerOffset + 1] > 90, "\(style) leaked raw red stripe G=\(bytes[centerOffset + 1])")
+            #expect(bytes[centerOffset + 2] > 90, "\(style) leaked raw red stripe B=\(bytes[centerOffset + 2])")
+        }
+
+        let padding = 20.0
+        let paddedBlur = Annotation(kind: .blur, start: CGPoint(x: padding + 10, y: padding + 10), end: CGPoint(x: padding + 70, y: padding + 70), blurStyle: style)
+        let paddedMag = Annotation(kind: .magnifier, start: CGPoint(x: padding + 16, y: padding + 16), end: CGPoint(x: padding + 64, y: padding + 64), magnification: 2.5)
+        let paddedDoc = AnnotationDocument(
+            image: base,
+            scale: 1,
+            annotations: [paddedMag, paddedBlur],
+            backdrop: BackdropConfig(padding: padding, cornerRadius: 0, shadowRadius: 0)
+        )
+        let paddedRendered = try await AnnotationRenderer.renderOffscreen(document: paddedDoc)
+        let paddedBytes = try #require(CFDataGetBytePtr(try #require(paddedRendered.dataProvider?.data)))
+        let paddedCenter = 60 * paddedRendered.bytesPerRow + 60 * 4
+        #expect(paddedBytes[paddedCenter + 1] > 90, "\(style) padded leaked raw red stripe G=\(paddedBytes[paddedCenter + 1])")
+        #expect(paddedBytes[paddedCenter + 2] > 90, "\(style) padded leaked raw red stripe B=\(paddedBytes[paddedCenter + 2])")
     }
-
-    let padding = 20.0
-    let paddedBlur = Annotation(kind: .blur, start: CGPoint(x: padding + 10, y: padding + 10), end: CGPoint(x: padding + 70, y: padding + 70))
-    let paddedMag = Annotation(kind: .magnifier, start: CGPoint(x: padding + 16, y: padding + 16), end: CGPoint(x: padding + 64, y: padding + 64), magnification: 2.5)
-    let paddedDoc = AnnotationDocument(
-        image: base,
-        scale: 1,
-        annotations: [paddedMag, paddedBlur],
-        backdrop: BackdropConfig(padding: padding, cornerRadius: 0, shadowRadius: 0)
-    )
-    let paddedRendered = try await AnnotationRenderer.renderOffscreen(document: paddedDoc)
-    let paddedBytes = try #require(CFDataGetBytePtr(try #require(paddedRendered.dataProvider?.data)))
-    let paddedCenter = 60 * paddedRendered.bytesPerRow + 60 * 4
-    #expect(paddedBytes[paddedCenter + 1] > 90)
-    #expect(paddedBytes[paddedCenter + 2] > 90)
 }

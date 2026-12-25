@@ -244,6 +244,192 @@ extension AnnotationRenderer {
         return (Array(repeating: fallback, count: cols * rows), false)
     }
 
+    private static func computeFlatSurfaceGrid(
+        from image: CGImage,
+        pixelRect: CGRect,
+        scale: Double,
+        cols: Int,
+        rows: Int
+    ) -> (colors: [(r: Double, g: Double, b: Double)], isFlat: [Bool], isLinear: Bool) {
+        let outW = max(1, Int(pixelRect.width.rounded()))
+        let outH = max(1, Int(pixelRect.height.rounded()))
+        let imgW = image.width
+        let imgH = image.height
+        let baseX = Int(floor(pixelRect.minX))
+        let baseY = Int(floor(pixelRect.minY))
+        let count = cols * rows
+        let flatRadPx = max(2, Int((3.0 * max(1.0, scale)).rounded()))
+        let offsets = [-flatRadPx, -flatRadPx / 2, 0, flatRadPx / 2, flatRadPx]
+
+        var colors = [(r: Double, g: Double, b: Double)](repeating: (0.16, 0.17, 0.20), count: count)
+        var isFlat = [Bool](repeating: false, count: count)
+
+        func fill8Bit(
+            ptr: UnsafePointer<UInt8>,
+            bpr: Int,
+            isBGRA: Bool,
+            originX: Int,
+            originY: Int,
+            srcW: Int,
+            srcH: Int
+        ) {
+            let rMinX = max(0, originX)
+            let rMaxX = min(srcW - 1, originX + outW - 1)
+            let rMinY = max(0, originY)
+            let rMaxY = min(srcH - 1, originY + outH - 1)
+            guard rMinX <= rMaxX, rMinY <= rMaxY else { return }
+            let rIdx = isBGRA ? 2 : 0
+            let bIdx = isBGRA ? 0 : 2
+            for gy in 0..<rows {
+                let cy = min(rMaxY, max(rMinY, originY + Int(((Double(gy) + 0.5) / Double(rows)) * Double(outH))))
+                for gx in 0..<cols {
+                    let cx = min(rMaxX, max(rMinX, originX + Int(((Double(gx) + 0.5) / Double(cols)) * Double(outW))))
+                    let cOff = cy &* bpr &+ cx &* 4
+                    let idx = gy * cols + gx
+                    colors[idx] = (
+                        Double(ptr[cOff &+ rIdx]) / 255.0,
+                        Double(ptr[cOff &+ 1]) / 255.0,
+                        Double(ptr[cOff &+ bIdx]) / 255.0
+                    )
+                    var minR = 255, maxR = 0
+                    var minG = 255, maxG = 0
+                    var minB = 255, maxB = 0
+                    for dy in offsets {
+                        let py = min(rMaxY, max(rMinY, cy + dy))
+                        let rowOff = py &* bpr
+                        for dx in offsets {
+                            let px = min(rMaxX, max(rMinX, cx + dx))
+                            let off = rowOff &+ px &* 4
+                            let r = Int(ptr[off &+ rIdx])
+                            let g = Int(ptr[off &+ 1])
+                            let b = Int(ptr[off &+ bIdx])
+                            if r < minR { minR = r }; if r > maxR { maxR = r }
+                            if g < minG { minG = g }; if g > maxG { maxG = g }
+                            if b < minB { minB = b }; if b > maxB { maxB = b }
+                        }
+                    }
+                    isFlat[idx] = max(maxR - minR, max(maxG - minG, maxB - minB)) <= 10
+                }
+            }
+        }
+
+        // Fast Path A: 8-bit RGB 32-bpp RGBA/BGRA
+        if image.bitsPerComponent == 8,
+           image.bitsPerPixel == 32,
+           image.colorSpace?.model == .rgb,
+           imgW > 0, imgH > 0 {
+            let order = image.bitmapInfo.intersection(.byteOrderMask)
+            let alpha = image.alphaInfo
+            let isBGRA = (order == .byteOrder32Little) && (alpha == .premultipliedFirst || alpha == .first || alpha == .noneSkipFirst)
+            let isRGBA = (order.isEmpty || order == .byteOrder32Big) && (alpha == .premultipliedLast || alpha == .last || alpha == .noneSkipLast)
+            if (isBGRA || isRGBA),
+               let data = image.dataProvider?.data,
+               let ptr = CFDataGetBytePtr(data),
+               CFDataGetLength(data) >= (imgH - 1) * image.bytesPerRow + imgW * 4 {
+                fill8Bit(ptr: ptr, bpr: image.bytesPerRow, isBGRA: isBGRA, originX: baseX, originY: baseY, srcW: imgW, srcH: imgH)
+                _ = data
+                return (colors, isFlat, false)
+            }
+        }
+
+        // Fast Path B: 16-bit Float16 HDR
+        if image.bitsPerComponent == 16,
+           image.bitsPerPixel == 64,
+           image.bitmapInfo.contains(.floatComponents),
+           image.bitmapInfo.intersection(.byteOrderMask) == .byteOrder16Little,
+           imgW > 0, imgH > 0 {
+            let alpha = image.alphaInfo
+            if (alpha == .premultipliedLast || alpha == .last || alpha == .noneSkipLast),
+               let data = image.dataProvider?.data,
+               let ptr = CFDataGetBytePtr(data),
+               CFDataGetLength(data) >= (imgH - 1) * image.bytesPerRow + imgW * 8 {
+                let rawPtr = UnsafeRawPointer(ptr)
+                let bpr = image.bytesPerRow
+                let isPremul = (alpha == .premultipliedLast)
+                let csName = image.colorSpace?.name
+                let isLinear = (csName == CGColorSpace.extendedLinearDisplayP3 || csName == CGColorSpace.extendedLinearSRGB)
+                let rMinX = max(0, baseX)
+                let rMaxX = min(imgW - 1, baseX + outW - 1)
+                let rMinY = max(0, baseY)
+                let rMaxY = min(imgH - 1, baseY + outH - 1)
+                @inline(__always)
+                func loadRGB(_ py: Int, _ px: Int) -> (r: Double, g: Double, b: Double) {
+                    let off = py &* bpr &+ px &* 8
+                    @inline(__always)
+                    func ch(_ c: Int) -> Double {
+                        let bits = rawPtr.loadUnaligned(fromByteOffset: off &+ c &* 2, as: UInt16.self)
+                        let v = Double(Float(Float16(bitPattern: bits)))
+                        return v.isFinite ? max(0.0, v) : 0.0
+                    }
+                    var r = ch(0), g = ch(1), b = ch(2)
+                    if isPremul {
+                        let a = ch(3)
+                        if a > 0.001, a < 0.999 {
+                            let invA = 1.0 / a
+                            r *= invA; g *= invA; b *= invA
+                        }
+                    }
+                    return (r, g, b)
+                }
+                if rMinX <= rMaxX, rMinY <= rMaxY {
+                    for gy in 0..<rows {
+                        let cy = min(rMaxY, max(rMinY, baseY + Int(((Double(gy) + 0.5) / Double(rows)) * Double(outH))))
+                        for gx in 0..<cols {
+                            let cx = min(rMaxX, max(rMinX, baseX + Int(((Double(gx) + 0.5) / Double(cols)) * Double(outW))))
+                            let idx = gy * cols + gx
+                            let center = loadRGB(cy, cx)
+                            colors[idx] = center
+                            var minR = center.r, maxR = center.r
+                            var minG = center.g, maxG = center.g
+                            var minB = center.b, maxB = center.b
+                            for dy in offsets {
+                                let py = min(rMaxY, max(rMinY, cy + dy))
+                                for dx in offsets {
+                                    let px = min(rMaxX, max(rMinX, cx + dx))
+                                    let c = loadRGB(py, px)
+                                    if c.r < minR { minR = c.r }; if c.r > maxR { maxR = c.r }
+                                    if c.g < minG { minG = c.g }; if c.g > maxG { maxG = c.g }
+                                    if c.b < minB { minB = c.b }; if c.b > maxB { maxB = c.b }
+                                }
+                            }
+                            let localMax = max(maxR, max(maxG, maxB))
+                            let span = max(maxR - minR, max(maxG - minG, maxB - minB))
+                            isFlat[idx] = span <= max(0.035, 0.05 * localMax)
+                        }
+                    }
+                }
+                _ = data
+                return (colors, isFlat, isLinear)
+            }
+        }
+
+        // Fallback Path C: render crop into an 8-bit sRGB RGBA context
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        if let crop = image.cropping(to: pixelRect),
+           let scratch = CGContext(
+               data: nil,
+               width: outW,
+               height: outH,
+               bitsPerComponent: 8,
+               bytesPerRow: outW * 4,
+               space: srgb,
+               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+           ),
+           let scratchData = scratch.data {
+            scratch.draw(crop, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+            fill8Bit(
+                ptr: scratchData.assumingMemoryBound(to: UInt8.self),
+                bpr: scratch.bytesPerRow,
+                isBGRA: false,
+                originX: 0,
+                originY: 0,
+                srcW: outW,
+                srcH: outH
+            )
+        }
+        return (colors, isFlat, false)
+    }
+
     static func makeZeroLeakRedactionImage(
         for image: CGImage,
         pixelRect: CGRect,
@@ -345,6 +531,55 @@ extension AnnotationRenderer {
             return field[y * cols + x]
         }
 
+        func separableGaussian(
+            _ field: [(r: Double, g: Double, b: Double)],
+            cols: Int,
+            rows: Int,
+            sigma: Double
+        ) -> [(r: Double, g: Double, b: Double)] {
+            guard sigma > 0.05 else { return field }
+            let rad = max(1, Int(ceil(sigma * 2.5)))
+            var weights: [Double] = []
+            weights.reserveCapacity(rad * 2 + 1)
+            var wSum = 0.0
+            for k in (-rad)...rad {
+                let w = exp(-0.5 * Double(k * k) / (sigma * sigma))
+                weights.append(w)
+                wSum += w
+            }
+            let invWSum = 1.0 / wSum
+            for i in 0..<weights.count { weights[i] *= invWSum }
+
+            var tmp = field
+            for y in 0..<rows {
+                let rowBase = y * cols
+                for x in 0..<cols {
+                    var sr = 0.0, sg = 0.0, sb = 0.0
+                    for k in (-rad)...rad {
+                        let sx = min(cols - 1, max(0, x + k))
+                        let w = weights[k + rad]
+                        let c = field[rowBase + sx]
+                        sr += c.r * w; sg += c.g * w; sb += c.b * w
+                    }
+                    tmp[rowBase + x] = (sr, sg, sb)
+                }
+            }
+            var out = tmp
+            for y in 0..<rows {
+                for x in 0..<cols {
+                    var sr = 0.0, sg = 0.0, sb = 0.0
+                    for k in (-rad)...rad {
+                        let sy = min(rows - 1, max(0, y + k))
+                        let w = weights[k + rad]
+                        let c = tmp[sy * cols + x]
+                        sr += c.r * w; sg += c.g * w; sb += c.b * w
+                    }
+                    out[y * cols + x] = (sr, sg, sb)
+                }
+            }
+            return out
+        }
+
         // Shared text-invariant coarse block-median grid (floor guarantees >= 30pt on non-compact regions
         // and crisp 2x2 quadrants on compact square avatars).
         let logW = Double(outW) / effectiveScale
@@ -353,8 +588,6 @@ extension AnnotationRenderer {
         let maxDim = max(logW, logH)
         let isCompactSquare = (minDim >= 32.0 && maxDim / max(1.0, minDim) <= 1.65)
         let safeBasePx = 30.0 * effectiveScale
-        let tilePt = min(22.0, max(10.0, minDim * 0.46))
-        let displayTilePx = max(8, Int((tilePt * effectiveScale).rounded()))
         var cols = max(1, Int(floor(Double(outW) / safeBasePx)))
         var rows = max(1, Int(floor(Double(outH) / safeBasePx)))
         if isCompactSquare {
@@ -362,45 +595,23 @@ extension AnnotationRenderer {
             rows = max(2, rows)
         }
 
-        let sampled = computeBlockMedianColors(
-            from: image,
-            pixelRect: pixelRect,
-            cols: cols,
-            rows: rows
-        )
-        let grid: [(r: Double, g: Double, b: Double)] = sampled.tiles.map {
-            convertColor($0, sourceLinear: sampled.isLinear)
-        }
         let invOutW = 1.0 / Double(outW)
         let invOutH = 1.0 / Double(outH)
 
         if style == .syntheticMosaic {
-            func buildCenteredEdges(length: Int, step: Int) -> [Int] {
-                guard length > step else { return [0, length] }
-                let minSliver = max(4, step / 3)
-                let half = Double(length) * 0.5
-                var interior: [Int] = []
-                var k = 0
-                while true {
-                    let delta = (Double(k) + 0.5) * Double(step)
-                    let left = Int((half - delta).rounded())
-                    let right = Int((half + delta).rounded())
-                    if left < minSliver && right > length - minSliver { break }
-                    if left >= minSliver { interior.append(left) }
-                    if right <= length - minSliver { interior.append(right) }
-                    k += 1
-                }
-                interior.sort()
-                var edges = [0]
-                for e in interior where e > (edges.last ?? 0) && e < length {
-                    edges.append(e)
-                }
-                edges.append(length)
-                return edges
+            let sampled = computeBlockMedianColors(
+                from: image,
+                pixelRect: pixelRect,
+                cols: cols,
+                rows: rows
+            )
+            let grid: [(r: Double, g: Double, b: Double)] = sampled.tiles.map {
+                convertColor($0, sourceLinear: sampled.isLinear)
             }
-
-            let xEdges = buildCenteredEdges(length: outW, step: displayTilePx)
-            let yEdges = buildCenteredEdges(length: outH, step: displayTilePx)
+            // Uniform even+odd chunky mosaic grid (zero 1x1 collapse on avatars, zero odd-only slivers).
+            let targetTilePt = min(32.0, max(12.0, minDim * 0.52))
+            let mosaicCols = max(logW >= 24.0 ? 2 : 1, Int((logW / targetTilePt).rounded()))
+            let mosaicRows = max(logH >= 24.0 ? 2 : 1, Int((logH / targetTilePt).rounded()))
             let seed = nonce == 0 ? 1 : nonce
 
             // Pure C-infinity zero-cliff mosaic: smoothstep rail pull/push with zero luminance inversion.
@@ -435,11 +646,13 @@ extension AnnotationRenderer {
                 let rowWords = ctx.bytesPerRow / 2
                 let outWords = rawData.assumingMemoryBound(to: UInt16.self)
                 let alphaBits = Float16(1.0).bitPattern
-                for yi in 0..<(yEdges.count - 1) {
-                    let y0 = yEdges[yi], y1 = yEdges[yi + 1]
+                for yi in 0..<mosaicRows {
+                    let y0 = (yi * outH) / mosaicRows
+                    let y1 = ((yi + 1) * outH) / mosaicRows
                     let v = (Double(y0 + y1) * 0.5) * invOutH
-                    for xi in 0..<(xEdges.count - 1) {
-                        let x0 = xEdges[xi], x1 = xEdges[xi + 1]
+                    for xi in 0..<mosaicCols {
+                        let x0 = (xi * outW) / mosaicCols
+                        let x1 = ((xi + 1) * outW) / mosaicCols
                         let u = (Double(x0 + x1) * 0.5) * invOutW
                         let c = shadeMosaicTile(u: u, v: v, xi: xi, yi: yi)
                         let rBits = Float16(max(0.0, c.r)).bitPattern
@@ -460,11 +673,13 @@ extension AnnotationRenderer {
             } else {
                 let bpr = ctx.bytesPerRow
                 let outBytes = rawData.assumingMemoryBound(to: UInt8.self)
-                for yi in 0..<(yEdges.count - 1) {
-                    let y0 = yEdges[yi], y1 = yEdges[yi + 1]
+                for yi in 0..<mosaicRows {
+                    let y0 = (yi * outH) / mosaicRows
+                    let y1 = ((yi + 1) * outH) / mosaicRows
                     let v = (Double(y0 + y1) * 0.5) * invOutH
-                    for xi in 0..<(xEdges.count - 1) {
-                        let x0 = xEdges[xi], x1 = xEdges[xi + 1]
+                    for xi in 0..<mosaicCols {
+                        let x0 = (xi * outW) / mosaicCols
+                        let x1 = ((xi + 1) * outW) / mosaicCols
                         let u = (Double(x0 + x1) * 0.5) * invOutW
                         let c = shadeMosaicTile(u: u, v: v, xi: xi, yi: yi)
                         let rByte = UInt8(min(255.0, max(0.0, (c.r * 255.0).rounded())))
@@ -488,52 +703,217 @@ extension AnnotationRenderer {
             return BitmapContextFactory.makeCGImage(from: ctx, headroom: headroom)
         }
 
-        // .cleanMatte (无痕抹除): pure C-infinity block-median Gaussian (sigma=1.05) + subtle satin grain.
-        // Zero synthetic clouds, zero luminance thresholds, zero border halos.
-        let sigma = 1.05
-        let rad = max(1, Int(ceil(sigma * 2.5)))
-        var weights: [Double] = []
-        weights.reserveCapacity(rad * 2 + 1)
-        var wSum = 0.0
-        for k in (-rad)...rad {
-            let w = exp(-0.5 * Double(k * k) / (sigma * sigma))
-            weights.append(w)
-            wSum += w
-        }
-        let invWSum = 1.0 / wSum
-        for i in 0..<weights.count { weights[i] *= invWSum }
+        // .cleanMatte (无痕抹除, F1): Flat-Surface 4-Cardinal Consensus + crisp 1.5pt anti-alias + subtle micro-grain.
+        // Zero cross-boundary neon smear, zero synthetic clouds, zero vertical border sheen.
+        let stepPt = max(2.0, max(logW, logH) / 400.0)
+        let stepPx = max(2, Int((stepPt * effectiveScale).rounded()))
+        let fCols = max(1, Int(ceil(Double(outW) / Double(stepPx))))
+        let fRows = max(1, Int(ceil(Double(outH) / Double(stepPx))))
+        let cellCount = fCols * fRows
 
-        var tmp = grid
-        for y in 0..<rows {
-            let rowBase = y * cols
-            for x in 0..<cols {
-                var sr = 0.0, sg = 0.0, sb = 0.0
-                for k in (-rad)...rad {
-                    let sx = min(cols - 1, max(0, x + k))
-                    let w = weights[k + rad]
-                    let c = grid[rowBase + sx]
-                    sr += c.r * w; sg += c.g * w; sb += c.b * w
+        let flatSample = computeFlatSurfaceGrid(
+            from: image,
+            pixelRect: pixelRect,
+            scale: effectiveScale,
+            cols: fCols,
+            rows: fRows
+        )
+        let cellColors: [(r: Double, g: Double, b: Double)] = flatSample.colors.map {
+            convertColor($0, sourceLinear: flatSample.isLinear)
+        }
+        var isFlat = flatSample.isFlat
+
+        // Small-island rejection: require a contiguous flat run >= 12pt horizontally or vertically.
+        let minSurfaceRun = min(6, max(2, min(fCols, fRows) / 2))
+        var hRun = [Int](repeating: 0, count: cellCount)
+        var vRun = [Int](repeating: 0, count: cellCount)
+        for y in 0..<fRows {
+            let rb = y * fCols
+            var x = 0
+            while x < fCols {
+                if isFlat[rb + x] {
+                    var x1 = x
+                    while x1 < fCols && isFlat[rb + x1] { x1 += 1 }
+                    let len = x1 - x
+                    for k in x..<x1 { hRun[rb + k] = len }
+                    x = x1
+                } else {
+                    x += 1
                 }
-                tmp[rowBase + x] = (sr, sg, sb)
             }
         }
-        var smooth = tmp
-        for y in 0..<rows {
-            for x in 0..<cols {
-                var sr = 0.0, sg = 0.0, sb = 0.0
-                for k in (-rad)...rad {
-                    let sy = min(rows - 1, max(0, y + k))
-                    let w = weights[k + rad]
-                    let c = tmp[sy * cols + x]
-                    sr += c.r * w; sg += c.g * w; sb += c.b * w
+        for x in 0..<fCols {
+            var y = 0
+            while y < fRows {
+                if isFlat[y * fCols + x] {
+                    var y1 = y
+                    while y1 < fRows && isFlat[y1 * fCols + x] { y1 += 1 }
+                    let len = y1 - y
+                    for k in y..<y1 { vRun[k * fCols + x] = len }
+                    y = y1
+                } else {
+                    y += 1
                 }
-                smooth[y * cols + x] = (sr, sg, sb)
             }
         }
+        var flatCount = 0
+        for i in 0..<cellCount {
+            if isFlat[i] && hRun[i] < minSurfaceRun && vRun[i] < minSurfaceRun {
+                isFlat[i] = false
+            }
+            if isFlat[i] { flatCount += 1 }
+        }
+
+        var cachedFallback: [(r: Double, g: Double, b: Double)]?
+        func coarseFallbackField() -> [(r: Double, g: Double, b: Double)] {
+            if let existing = cachedFallback { return existing }
+            let sampled = computeBlockMedianColors(
+                from: image,
+                pixelRect: pixelRect,
+                cols: cols,
+                rows: rows
+            )
+            let converted = sampled.tiles.map {
+                convertColor($0, sourceLinear: sampled.isLinear)
+            }
+            let smoothed = separableGaussian(converted, cols: cols, rows: rows, sigma: 0.75)
+            cachedFallback = smoothed
+            return smoothed
+        }
+        let flatRatio = Double(flatCount) / Double(max(1, cellCount))
+        var filled = [(r: Double, g: Double, b: Double)](repeating: (0.0, 0.0, 0.0), count: cellCount)
+
+        if flatRatio >= 0.08 {
+            let inf = 1_000_000
+            var leftIdx = [Int](repeating: -1, count: cellCount), leftDist = [Int](repeating: inf, count: cellCount)
+            var rightIdx = [Int](repeating: -1, count: cellCount), rightDist = [Int](repeating: inf, count: cellCount)
+            var upIdx = [Int](repeating: -1, count: cellCount), upDist = [Int](repeating: inf, count: cellCount)
+            var downIdx = [Int](repeating: -1, count: cellCount), downDist = [Int](repeating: inf, count: cellCount)
+
+            for y in 0..<fRows {
+                let rb = y * fCols
+                var last = -1, d = inf
+                for x in 0..<fCols {
+                    let i = rb + x
+                    if isFlat[i] { last = i; d = 0 } else if last >= 0 { d += 1 }
+                    leftIdx[i] = last; leftDist[i] = d
+                }
+                last = -1; d = inf
+                for x in stride(from: fCols - 1, through: 0, by: -1) {
+                    let i = rb + x
+                    if isFlat[i] { last = i; d = 0 } else if last >= 0 { d += 1 }
+                    rightIdx[i] = last; rightDist[i] = d
+                }
+            }
+            for x in 0..<fCols {
+                var last = -1, d = inf
+                for y in 0..<fRows {
+                    let i = y * fCols + x
+                    if isFlat[i] { last = i; d = 0 } else if last >= 0 { d += 1 }
+                    upIdx[i] = last; upDist[i] = d
+                }
+                last = -1; d = inf
+                for y in stride(from: fRows - 1, through: 0, by: -1) {
+                    let i = y * fCols + x
+                    if isFlat[i] { last = i; d = 0 } else if last >= 0 { d += 1 }
+                    downIdx[i] = last; downDist[i] = d
+                }
+            }
+
+            @inline(__always)
+            func normDistSq(_ a: (r: Double, g: Double, b: Double), _ b: (r: Double, g: Double, b: Double)) -> Double {
+                let dr = a.r - b.r, dg = a.g - b.g, db = a.b - b.b
+                let d2 = dr * dr + dg * dg + db * db
+                if isHDR {
+                    let lumA = 0.2126 * a.r + 0.7152 * a.g + 0.0722 * a.b
+                    let lumB = 0.2126 * b.r + 0.7152 * b.g + 0.0722 * b.b
+                    let denom = max(1.0, max(lumA, lumB))
+                    return d2 / (denom * denom)
+                }
+                return d2
+            }
+
+            let photoBlend = smoothstep(0.08, 0.25, flatRatio)
+            let invVoteDenom = 1.0 / (2.0 * 0.06 * 0.06)
+            for y in 0..<fRows {
+                let v = (Double(y) + 0.5) / Double(fRows)
+                for x in 0..<fCols {
+                    let u = (Double(x) + 0.5) / Double(fCols)
+                    let i = y * fCols + x
+                    var recon: (r: Double, g: Double, b: Double)
+                    var minD: Double
+                    var hasRecon = true
+                    if isFlat[i] {
+                        recon = cellColors[i]
+                        minD = 0.0
+                    } else if upIdx[i] >= 0, downIdx[i] >= 0, normDistSq(cellColors[upIdx[i]], cellColors[downIdx[i]]) < 0.005 {
+                        let uc = cellColors[upIdx[i]], dc = cellColors[downIdx[i]]
+                        recon = ((uc.r + dc.r) * 0.5, (uc.g + dc.g) * 0.5, (uc.b + dc.b) * 0.5)
+                        minD = Double(min(min(upDist[i], downDist[i]), min(leftDist[i], rightDist[i])))
+                    } else if leftIdx[i] >= 0, rightIdx[i] >= 0, normDistSq(cellColors[leftIdx[i]], cellColors[rightIdx[i]]) < 0.005 {
+                        let lc = cellColors[leftIdx[i]], rc = cellColors[rightIdx[i]]
+                        recon = ((lc.r + rc.r) * 0.5, (lc.g + rc.g) * 0.5, (lc.b + rc.b) * 0.5)
+                        minD = Double(min(min(upDist[i], downDist[i]), min(leftDist[i], rightDist[i])))
+                    } else {
+                        var cands: [(c: (r: Double, g: Double, b: Double), d: Int)] = []
+                        cands.reserveCapacity(4)
+                        if upIdx[i] >= 0 { cands.append((cellColors[upIdx[i]], upDist[i])) }
+                        if downIdx[i] >= 0 { cands.append((cellColors[downIdx[i]], downDist[i])) }
+                        if leftIdx[i] >= 0 { cands.append((cellColors[leftIdx[i]], leftDist[i])) }
+                        if rightIdx[i] >= 0 { cands.append((cellColors[rightIdx[i]], rightDist[i])) }
+                        if !cands.isEmpty {
+                            var bestScore = -1.0
+                            var bestC = cands[0].c
+                            var bestMinDist = cands[0].d
+                            for a in 0..<cands.count {
+                                var votes = 0.0
+                                for b in 0..<cands.count where a != b {
+                                    votes += exp(-normDistSq(cands[a].c, cands[b].c) * invVoteDenom)
+                                }
+                                let score = votes + 0.05 / (1.0 + Double(cands[a].d))
+                                if score > bestScore {
+                                    bestScore = score
+                                    bestC = cands[a].c
+                                }
+                                if cands[a].d < bestMinDist { bestMinDist = cands[a].d }
+                            }
+                            recon = bestC
+                            minD = Double(bestMinDist)
+                        } else {
+                            recon = (0.0, 0.0, 0.0)
+                            minD = 999.0
+                            hasRecon = false
+                        }
+                    }
+                    let localConf = hasRecon ? photoBlend * (1.0 - smoothstep(14.0, 26.0, minD)) : 0.0
+                    if localConf >= 0.9999 {
+                        filled[i] = recon
+                    } else {
+                        let fbC = sampleBilinear(coarseFallbackField(), cols: cols, rows: rows, u: u, v: v)
+                        filled[i] = (
+                            recon.r * localConf + fbC.r * (1.0 - localConf),
+                            recon.g * localConf + fbC.g * (1.0 - localConf),
+                            recon.b * localConf + fbC.b * (1.0 - localConf)
+                        )
+                    }
+                }
+            }
+        } else {
+            let coarseFallback = coarseFallbackField()
+            for y in 0..<fRows {
+                let v = (Double(y) + 0.5) / Double(fRows)
+                for x in 0..<fCols {
+                    let u = (Double(x) + 0.5) / Double(fCols)
+                    filled[y * fCols + x] = sampleBilinear(coarseFallback, cols: cols, rows: rows, u: u, v: v)
+                }
+            }
+        }
+
+        let smooth = separableGaussian(filled, cols: fCols, rows: fRows, sigma: 1.5 / stepPt)
 
         let grainStep = max(1, Int(effectiveScale.rounded()))
         let grainSeed: UInt64 = 0xA5A5_1F1F_7E3D_9C2B
-        let grainAmp = 0.005
+        let grainAmp = 0.004
 
         if isHDR {
             let rowWords = ctx.bytesPerRow / 2
@@ -545,12 +925,10 @@ extension AnnotationRenderer {
                 let v = (Double(y) + 0.5) * invOutH
                 for x in 0..<outW {
                     let u = (Double(x) + 0.5) * invOutW
-                    let bg = sampleBilinear(smooth, cols: cols, rows: rows, u: u, v: v)
+                    let bg = sampleBilinear(smooth, cols: fCols, rows: fRows, u: u, v: v)
                     let cLum = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b
                     let scaleNorm = max(1.0, cLum)
-                    let sheen = (0.5 - v) * max(0.004, cLum * 0.010)
-                    let grain = hash2D(grainSeed, x / grainStep, gy) * grainAmp
-                    let lift = sheen + grain * scaleNorm
+                    let lift = hash2D(grainSeed, x / grainStep, gy) * grainAmp * scaleNorm
                     let off = rowOff &+ x &* 4
                     outWords[off] = Float16(max(0.0, bg.r + lift)).bitPattern
                     outWords[off &+ 1] = Float16(max(0.0, bg.g + lift)).bitPattern
@@ -565,12 +943,10 @@ extension AnnotationRenderer {
                 let rowOff = y &* bpr
                 let gy = y / grainStep
                 let v = (Double(y) + 0.5) * invOutH
-                let sheen = (0.5 - v) * 0.012
                 for x in 0..<outW {
                     let u = (Double(x) + 0.5) * invOutW
-                    let bg = sampleBilinear(smooth, cols: cols, rows: rows, u: u, v: v)
-                    let grain = hash2D(grainSeed, x / grainStep, gy) * grainAmp
-                    let lift = sheen + grain
+                    let bg = sampleBilinear(smooth, cols: fCols, rows: fRows, u: u, v: v)
+                    let lift = hash2D(grainSeed, x / grainStep, gy) * grainAmp
                     let off = rowOff &+ x &* 4
                     outBytes[off] = UInt8(min(255.0, max(0.0, ((bg.r + lift) * 255.0).rounded())))
                     outBytes[off &+ 1] = UInt8(min(255.0, max(0.0, ((bg.g + lift) * 255.0).rounded())))

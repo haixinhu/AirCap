@@ -453,7 +453,7 @@ public final class CaptureStore: ObservableObject {
         case .save(let result):
             present(result)
             let outcome = await saveImage()
-            handleOutputResult(outcome, preserveOnCancel: false)
+            handleOutputResult(outcome)
         case .edit(let result):
             present(result)
             showMainWindow()
@@ -559,7 +559,7 @@ public final class CaptureStore: ObservableObject {
         case .save(let img, let ed):
             present(img, existingEditor: ed)
             let outcome = await saveImage()
-            handleOutputResult(outcome, preserveOnCancel: true)
+            handleOutputResult(outcome)
         case .pin(let img, let ed, let screenRect):
             present(img, existingEditor: ed)
             let result = await pinCurrentImage(anchorRect: screenRect.isEmpty ? nil : screenRect)
@@ -689,18 +689,13 @@ public final class CaptureStore: ObservableObject {
         }
     }
 
-    private func handleOutputResult(_ result: CaptureOutputResult, preserveOnCancel: Bool = false) {
+    private func handleOutputResult(_ result: CaptureOutputResult) {
         switch result {
         case .saved, .pinned, .skipped:
             break
         case .cancelled:
             status = "已取消保存"
-            if preserveOnCancel {
-                canCopyOrSave = editor != nil || captured != nil
-                if !isEditorWindowVisible {
-                    showMainWindow()
-                }
-            } else if !isEditorWindowVisible {
+            if !isEditorWindowVisible {
                 handleEditorSessionEnded()
             }
         case .failed(let message):

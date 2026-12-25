@@ -113,7 +113,7 @@ struct AnnotationAttributesBar: View {
 
             case .blur:
                 FloatingToolbarButton(
-                    symbol: "eraser.line.dashed",
+                    symbol: "circle.dotted.and.circle",
                     help: "无痕抹除",
                     isSelected: store.blurStyle == .cleanMatte,
                     width: 28,

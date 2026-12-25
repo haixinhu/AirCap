@@ -38,8 +38,9 @@ public enum BlurStyle: String, Sendable, Equatable, CaseIterable {
     case cleanMatte
     case syntheticMosaic
 
-    /// Both styles derive strictly from a coarse block-median field (>=30pt cells),
-    /// yielding 0.0% text signal against known-font dictionary attacks across regular and bold text.
+    /// `cleanMatte` reconstructs flat UI surfaces via 4-cardinal consensus (falling back to coarse
+    /// >=30pt block medians on textured regions), and `syntheticMosaic` renders chunky blocks from
+    /// the coarse >=30pt block-median field; both yield 0.0% text signal against known-font attacks.
     public var resistsTextDictionaryAttack: Bool { true }
 
     public var displayName: String {

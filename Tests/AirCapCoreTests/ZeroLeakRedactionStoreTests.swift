@@ -30,6 +30,7 @@ struct ZeroLeakRedactionStoreTests {
 
         let store = EditorStore(document: AnnotationDocument(image: img, scale: 1.0))
         #expect(store.blurStyle == .cleanMatte)
+        #expect(EditorTool.blur.symbolName == "drop.halffull")
         let engine = CanvasInteractionEngine(
             supportsCropAndEffects: true,
             docToView: { NSPoint(x: $0.x, y: 200 - $0.y) },
