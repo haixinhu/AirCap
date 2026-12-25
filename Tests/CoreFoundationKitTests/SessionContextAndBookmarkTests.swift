@@ -85,3 +85,37 @@ struct SessionContextAndBookmarkTests {
         #expect(asyncValue == "ExportsB")
     }
 }
+
+@Suite("ArchitectureFlagsTests", .serialized)
+struct ArchitectureFlagsTests {
+    @Test("ArchitectureFlags defaults, runtime defaults, and TaskLocal overrides follow precedence")
+    func architectureFlagsPrecedence() {
+        defer { ArchitectureFlags.clearRuntimeDefaults() }
+        ArchitectureFlags.clearRuntimeDefaults()
+
+        #expect(ArchitectureFlags.observableEditorEnabled == true)
+        #expect(ArchitectureFlags.unifiedCanvasEnabled == false)
+        #expect(ArchitectureFlags.scopedCachesEnabled == false)
+        #expect(ArchitectureFlags.typedAnnotationEnabled == false)
+        #expect(ArchitectureFlags.scrollingV3FacadeEnabled == false)
+
+        ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.observableEditorKey)
+        ArchitectureFlags.setRuntimeDefault(true, forKey: ArchitectureFlags.unifiedCanvasKey)
+        #expect(ArchitectureFlags.observableEditorEnabled == false)
+        #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
+
+        ArchitectureFlags.withOverrides([
+            ArchitectureFlags.observableEditorKey: true,
+            ArchitectureFlags.unifiedCanvasKey: false,
+            ArchitectureFlags.scopedCachesKey: true
+        ]) {
+            #expect(ArchitectureFlags.observableEditorEnabled == true)
+            #expect(ArchitectureFlags.unifiedCanvasEnabled == false)
+            #expect(ArchitectureFlags.scopedCachesEnabled == true)
+        }
+
+        ArchitectureFlags.clearRuntimeDefaults()
+        #expect(ArchitectureFlags.observableEditorEnabled == true)
+        #expect(ArchitectureFlags.unifiedCanvasEnabled == false)
+    }
+}

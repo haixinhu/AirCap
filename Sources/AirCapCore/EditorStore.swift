@@ -5,7 +5,6 @@ import CoreGraphics
 import ImageProcessingKit
 import OutputAndCloudKit
 import SwiftUI
-
 import VisionIntelKit
 
 @MainActor
@@ -54,25 +53,14 @@ public enum EditorOverlayMode: Equatable, Sendable {
     case translation
 }
 
-@Observable
-@MainActor
-public final class EditorOverlayUIState {
-    public internal(set) var overlayMode: EditorOverlayMode = .none
-    public internal(set) var isBackdropPanelActive = false
-    public internal(set) var isLiveTextActive = false
-    public internal(set) var isTranslationActive = false
-    public internal(set) var isEditingTextInput = false
-    public internal(set) var canUndo = false
-    public internal(set) var canRedo = false
-    public internal(set) var zoom = 1.0
-    public internal(set) var renderRevision = 0
-
-    public init() {}
-}
-
 @MainActor
 public final class EditorStore: ObservableObject {
     public enum ActiveMode { case backdrop, liveText, translation }
+
+    public let overlayState = EditorOverlayState()
+    public let viewportState: EditorViewportState
+    public let inspectorState: EditorToolInspectorState
+    public let revisionState = EditorDocumentRevisionState()
 
     private var interactiveDragDepth = 0
     var isInteractiveDragActive: Bool { interactiveDragDepth > 0 }
@@ -80,22 +68,44 @@ public final class EditorStore: ObservableObject {
     public var document: AnnotationDocument {
         willSet {
             if interactiveDragDepth == 0 {
-                objectWillChange.send()
+                notifyLegacyObserverIfNeeded()
+            }
+        }
+        didSet {
+            if interactiveDragDepth == 0 {
+                syncViewportDocumentMetrics()
             }
         }
     }
+
     public private(set) var sdrReferenceImage: CGImage?
     public private(set) var hdrMetadata: HDRSurfaceMetadata
     public let isHDRDisplayEnabled: Bool
-    @Published public var isHDRPreviewEnabled = true {
-        didSet {
-            if oldValue != isHDRPreviewEnabled {
-                bumpRevision()
-            }
+
+    public var isHDRPreviewEnabled: Bool {
+        get { viewportState.isHDRPreviewEnabled }
+        set {
+            guard viewportState.isHDRPreviewEnabled != newValue else { return }
+            viewportState.isHDRPreviewEnabled = newValue
+            bumpRevision()
         }
     }
-    @Published public var screenCurrentEDR = 1.0
-    @Published public var screenPotentialEDR = 1.0
+    public var screenCurrentEDR: Double {
+        get { viewportState.screenCurrentEDR }
+        set {
+            guard viewportState.screenCurrentEDR != newValue else { return }
+            viewportState.screenCurrentEDR = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var screenPotentialEDR: Double {
+        get { viewportState.screenPotentialEDR }
+        set {
+            guard viewportState.screenPotentialEDR != newValue else { return }
+            viewportState.screenPotentialEDR = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
     public var intelligenceImage: CGImage { sdrReferenceImage ?? document.image }
     public var isHDRDocument: Bool { hdrMetadata.isHDR }
     public var effectiveHDRHeadroom: Float {
@@ -104,59 +114,260 @@ public final class EditorStore: ObservableObject {
     public var displayBaseImage: CGImage {
         (isHDRDocument && !isHDRPreviewEnabled) ? intelligenceImage : document.image
     }
-    @Published public var selectedID: UUID?
-    @Published public var tool: EditorTool = .select
-    @Published public var color = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
-    @Published public var lineWidth = 3.5
-    @Published public var text = "文本标注"
-    @Published public var textSize = 24.0
-    @Published public var isEditingInlineText = false {
-        didSet { syncOverlayUIState() }
+
+    public var selectedID: UUID? {
+        get { inspectorState.selectedID }
+        set {
+            guard inspectorState.selectedID != newValue else { return }
+            inspectorState.selectedID = newValue
+            notifyLegacyObserverIfNeeded()
+            onInteractionModeChanged?()
+        }
     }
-    @Published public var isEditingHexField = false {
-        didSet { syncOverlayUIState() }
+    public var tool: EditorTool {
+        get { inspectorState.tool }
+        set {
+            guard inspectorState.tool != newValue else { return }
+            inspectorState.tool = newValue
+            notifyLegacyObserverIfNeeded()
+            onInteractionModeChanged?()
+        }
     }
-    @Published public var zoom = 1.0 {
-        didSet { syncOverlayUIState() }
+    public var color: Color {
+        get { inspectorState.color }
+        set {
+            guard inspectorState.color != newValue else { return }
+            inspectorState.color = newValue
+            notifyLegacyObserverIfNeeded()
+        }
     }
-    @Published public var pendingCrop: CGRect?
-    @Published public var errorMessage: String?
-    @Published public var nextCounterValue = 1
-    @Published public var blurStyle: BlurStyle
-    @Published public var magnification = 2.0
-    @Published public var magnifierShape: EffectShape = .oval
-    @Published public var spotlightShape: EffectShape = .roundedRect
-    @Published public var shapeFillEnabled = false
-    @Published public var spotlightDimOpacity = 0.55
-    @Published public private(set) var renderRevision = 0
-    @Published public var textBackgroundEnabled = false
-    @Published public var backdropPreset: BackdropStylePreset = .adaptive
-    @Published public var customBackdropColor = Color(.sRGB, red: 0.38, green: 0.48, blue: 0.92, opacity: 1)
-    @Published public var backdropPadding = 40.0
-    @Published public var counterDiameter = 32.0
-    @Published public private(set) var overlayMode: EditorOverlayMode = .none
-    @Published public var isBackdropPanelActive = false {
-        didSet { handleOverlayFlagChanged(for: .backdrop, value: isBackdropPanelActive) }
+    public var lineWidth: Double {
+        get { inspectorState.lineWidth }
+        set {
+            guard inspectorState.lineWidth != newValue else { return }
+            inspectorState.lineWidth = newValue
+            notifyLegacyObserverIfNeeded()
+        }
     }
-    @Published public var isLiveTextActive = false {
-        didSet { handleOverlayFlagChanged(for: .liveText, value: isLiveTextActive) }
+    public var text: String {
+        get { inspectorState.text }
+        set {
+            guard inspectorState.text != newValue else { return }
+            inspectorState.text = newValue
+            notifyLegacyObserverIfNeeded()
+        }
     }
-    @Published public var liveTextSelectedText = ""
-    @Published public var isLiveTextAnalyzing = false
-    @Published public var isTranslationActive = false {
-        didSet { handleOverlayFlagChanged(for: .translation, value: isTranslationActive) }
+    public var textSize: Double {
+        get { inspectorState.textSize }
+        set {
+            guard inspectorState.textSize != newValue else { return }
+            inspectorState.textSize = newValue
+            notifyLegacyObserverIfNeeded()
+        }
     }
-    public let overlayUIState = EditorOverlayUIState()
+    public var isEditingInlineText: Bool {
+        get { overlayState.isEditingInlineText }
+        set {
+            guard overlayState.isEditingInlineText != newValue else { return }
+            overlayState.isEditingInlineText = newValue
+            notifyLegacyObserverIfNeeded()
+            onTextInputFocusChanged?()
+        }
+    }
+    public var isEditingHexField: Bool {
+        get { overlayState.isEditingHexField }
+        set {
+            guard overlayState.isEditingHexField != newValue else { return }
+            overlayState.isEditingHexField = newValue
+            notifyLegacyObserverIfNeeded()
+            onTextInputFocusChanged?()
+        }
+    }
+    public var zoom: Double {
+        get { viewportState.zoom }
+        set {
+            guard viewportState.zoom != newValue else { return }
+            viewportState.zoom = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var pendingCrop: CGRect? {
+        get { inspectorState.pendingCrop }
+        set {
+            guard inspectorState.pendingCrop != newValue else { return }
+            inspectorState.pendingCrop = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var errorMessage: String? {
+        get { inspectorState.errorMessage }
+        set {
+            guard inspectorState.errorMessage != newValue else { return }
+            inspectorState.errorMessage = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var nextCounterValue: Int {
+        get { inspectorState.nextCounterValue }
+        set {
+            guard inspectorState.nextCounterValue != newValue else { return }
+            inspectorState.nextCounterValue = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var blurStyle: BlurStyle {
+        get { inspectorState.blurStyle }
+        set {
+            guard inspectorState.blurStyle != newValue else { return }
+            inspectorState.blurStyle = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var magnification: Double {
+        get { inspectorState.magnification }
+        set {
+            guard inspectorState.magnification != newValue else { return }
+            inspectorState.magnification = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var magnifierShape: EffectShape {
+        get { inspectorState.magnifierShape }
+        set {
+            guard inspectorState.magnifierShape != newValue else { return }
+            inspectorState.magnifierShape = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var spotlightShape: EffectShape {
+        get { inspectorState.spotlightShape }
+        set {
+            guard inspectorState.spotlightShape != newValue else { return }
+            inspectorState.spotlightShape = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var shapeFillEnabled: Bool {
+        get { inspectorState.shapeFillEnabled }
+        set {
+            guard inspectorState.shapeFillEnabled != newValue else { return }
+            inspectorState.shapeFillEnabled = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var spotlightDimOpacity: Double {
+        get { inspectorState.spotlightDimOpacity }
+        set {
+            guard inspectorState.spotlightDimOpacity != newValue else { return }
+            inspectorState.spotlightDimOpacity = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var renderRevision: Int {
+        revisionState.renderRevision
+    }
+    public var textBackgroundEnabled: Bool {
+        get { inspectorState.textBackgroundEnabled }
+        set {
+            guard inspectorState.textBackgroundEnabled != newValue else { return }
+            inspectorState.textBackgroundEnabled = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var backdropPreset: BackdropStylePreset {
+        get { inspectorState.backdropPreset }
+        set {
+            guard inspectorState.backdropPreset != newValue else { return }
+            inspectorState.backdropPreset = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var customBackdropColor: Color {
+        get { inspectorState.customBackdropColor }
+        set {
+            guard inspectorState.customBackdropColor != newValue else { return }
+            inspectorState.customBackdropColor = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var backdropPadding: Double {
+        get { inspectorState.backdropPadding }
+        set {
+            guard inspectorState.backdropPadding != newValue else { return }
+            inspectorState.backdropPadding = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var counterDiameter: Double {
+        get { inspectorState.counterDiameter }
+        set {
+            guard inspectorState.counterDiameter != newValue else { return }
+            inspectorState.counterDiameter = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var overlayMode: EditorOverlayMode {
+        overlayState.mode
+    }
+    public var isBackdropPanelActive: Bool {
+        get { overlayState.isBackdropPanelActive }
+        set {
+            if newValue {
+                setOverlayMode(.backdrop)
+            } else if overlayState.mode == .backdrop {
+                setOverlayMode(.none)
+            }
+        }
+    }
+    public var isLiveTextActive: Bool {
+        get { overlayState.isLiveTextActive }
+        set {
+            if newValue {
+                setOverlayMode(.liveText)
+            } else if overlayState.mode == .liveText {
+                setOverlayMode(.none)
+            }
+        }
+    }
+    public var liveTextSelectedText: String {
+        get { overlayState.liveTextSelectedText }
+        set {
+            guard overlayState.liveTextSelectedText != newValue else { return }
+            overlayState.liveTextSelectedText = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var isLiveTextAnalyzing: Bool {
+        get { overlayState.isLiveTextAnalyzing }
+        set {
+            guard overlayState.isLiveTextAnalyzing != newValue else { return }
+            overlayState.isLiveTextAnalyzing = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
+    public var isTranslationActive: Bool {
+        get { overlayState.isTranslationActive }
+        set {
+            if newValue {
+                setOverlayMode(.translation)
+            } else if overlayState.mode == .translation {
+                setOverlayMode(.none)
+            }
+        }
+    }
+
     public let translationStore = ImageIntelligenceStore()
     public private(set) var sessionContext = CaptureSessionContext()
-    var isSyncingOverlayMode = false
-    var isInitializedForOverlaySync = false
 
     var translationObservation: AnyCancellable?
     var onCommitInlineText: (() -> Void)?
     var onCancelInlineText: (() -> Void)?
     var onUndoInlineText: (() -> Bool)?
-    public var isEditingTextInput: Bool { isEditingInlineText || isEditingHexField }
+    var onRevisionChanged: (() -> Void)?
+    var onInteractionModeChanged: (() -> Void)?
+    var onTextInputFocusChanged: (() -> Void)?
+
+    public var isEditingTextInput: Bool { overlayState.isEditingTextInput }
     var shouldYieldCopyShortcut: Bool { isEditingTextInput || !liveTextSelectedText.isEmpty }
 
     var history = AnnotationHistory()
@@ -196,8 +407,14 @@ public final class EditorStore: ObservableObject {
     var backdropEditStart: AnnotationDocument?
     var inlineEditSession: (startDoc: AnnotationDocument, id: UUID, isDraft: Bool)?
     var lastNudge: (id: UUID, dx: Double, dy: Double, time: ContinuousClock.Instant)?
-    var isSyncingSelection = false
-    public private(set) var isAutoFitZoom = true
+    public var isAutoFitZoom: Bool {
+        get { viewportState.isAutoFitZoom }
+        set {
+            guard viewportState.isAutoFitZoom != newValue else { return }
+            viewportState.isAutoFitZoom = newValue
+            notifyLegacyObserverIfNeeded()
+        }
+    }
     var lastViewportSize: CGSize = .zero
     var lastZoomHapticTime: ContinuousClock.Instant?
 
@@ -222,12 +439,12 @@ public final class EditorStore: ObservableObject {
     public var backdropPaddingRange: ClosedRange<Double> { BackdropPalette.paddingRange(for: document.baseCanvasSize) }
     public var canUndo: Bool { history.canUndo }
     public var canRedo: Bool { history.canRedo }
-    var selectedAnnotation: Annotation? { selectedID.flatMap { id in document.annotations.first { $0.id == id } } }
+    var selectedAnnotation: Annotation? { inspectorState.selectedID.flatMap { id in document.annotations.first { $0.id == id } } }
     public var activeFillableShapeKind: AnnotationKind? {
         if let sel = selectedAnnotation {
             return sel.kind.supportsFill ? sel.kind : nil
         }
-        switch tool {
+        switch inspectorState.tool {
         case .rectangle: return .rectangle
         case .ellipse: return .ellipse
         default: return nil
@@ -241,6 +458,16 @@ public final class EditorStore: ObservableObject {
         hdrMetadata: HDRSurfaceMetadata = .sdr
     ) {
         self.document = document
+        let sz = document.canvasSize, cap = min(3.0, max(2.0, document.scale * 1.5))
+        let initialZoom: Double = if sz.height > sz.width * 2.2 {
+            min(1.0, max(0.25, 860.0 / max(1.0, sz.width)))
+        } else {
+            min(cap, max(0.25, min(860.0 / max(1.0, sz.width), 380.0 / max(1.0, sz.height))))
+        }
+        self.viewportState = EditorViewportState(document: document, zoom: initialZoom)
+        let defaultBlurStyle: BlurStyle = .cleanMatte
+        self.inspectorState = EditorToolInspectorState(blurStyle: defaultBlurStyle)
+        self.pendingBlurStyle = defaultBlurStyle
         let displayEnabled = HDRFeatureFlags.displayEnabled
         self.isHDRDisplayEnabled = displayEnabled
         if !hdrMetadata.isHDR,
@@ -259,71 +486,51 @@ public final class EditorStore: ObservableObject {
             self.sdrReferenceImage = sdrReferenceImage
             self.hdrMetadata = hdrMetadata
         }
-        let defaultBlurStyle: BlurStyle = .cleanMatte
-        self.blurStyle = defaultBlurStyle
-        self.pendingBlurStyle = defaultBlurStyle
-        let sz = document.canvasSize, cap = min(3.0, max(2.0, document.scale * 1.5))
-        if sz.height > sz.width * 2.2 {
-            self.zoom = min(1.0, max(0.25, 860.0 / max(1.0, sz.width)))
-        } else {
-            self.zoom = min(cap, max(0.25, min(860.0 / max(1.0, sz.width), 380.0 / max(1.0, sz.height))))
-        }
-        self.nextCounterValue = document.nextCounterNumber()
+        self.inspectorState.nextCounterValue = document.nextCounterNumber()
         let r = BackdropPalette.paddingRange(for: document.baseCanvasSize)
-        self.backdropPadding = (r.lowerBound + (r.upperBound - r.lowerBound) * 0.35).rounded()
-        self.isInitializedForOverlaySync = true
-        self.syncOverlayUIState()
-        self.translationObservation = Publishers.Merge3(translationStore.$blocks.map { _ in () }, translationStore.$showingOriginal.map { _ in () }, translationStore.$isRunning.map { _ in () })
-            .receive(on: RunLoop.main).sink { [weak self] in self?.bumpRevision() }
+        self.inspectorState.backdropPadding = (r.lowerBound + (r.upperBound - r.lowerBound) * 0.35).rounded()
+        self.translationObservation = Publishers.Merge3(
+            translationStore.$blocks.map { _ in () },
+            translationStore.$showingOriginal.map { _ in () },
+            translationStore.$isRunning.map { _ in () }
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] in self?.bumpRevision() }
+    }
+
+    private func notifyLegacyObserverIfNeeded() {
+        if !ArchitectureFlags.observableEditorEnabled && interactiveDragDepth == 0 {
+            objectWillChange.send()
+        }
+    }
+
+    private func syncViewportDocumentMetrics() {
+        let nextSize = document.canvasSize
+        if viewportState.canvasSize != nextSize { viewportState.canvasSize = nextSize }
+        let nextScale = document.scale
+        if viewportState.canvasScale != nextScale { viewportState.canvasScale = nextScale }
+        let nextBackdrop = document.backdrop != nil
+        if viewportState.hasBackdrop != nextBackdrop { viewportState.hasBackdrop = nextBackdrop }
+        let nextCanReset = document.canResetCrop
+        if viewportState.canResetCrop != nextCanReset { viewportState.canResetCrop = nextCanReset }
     }
 
     public func setOverlayMode(_ mode: EditorOverlayMode) {
-        isSyncingOverlayMode = true
-        defer {
-            isSyncingOverlayMode = false
-            syncOverlayUIState()
-        }
-        if overlayMode != mode { overlayMode = mode }
-        let nextBackdrop = (mode == .backdrop)
-        if isBackdropPanelActive != nextBackdrop { isBackdropPanelActive = nextBackdrop }
-        if mode != .liveText {
-            if isLiveTextActive { isLiveTextActive = false }
-            if !liveTextSelectedText.isEmpty { liveTextSelectedText = "" }
-            if isLiveTextAnalyzing { isLiveTextAnalyzing = false }
-        } else {
-            if !isLiveTextActive { isLiveTextActive = true }
-        }
-        let nextTranslation = (mode == .translation)
-        if isTranslationActive != nextTranslation { isTranslationActive = nextTranslation }
-    }
-
-    func handleOverlayFlagChanged(for target: EditorOverlayMode, value: Bool) {
-        guard isInitializedForOverlaySync, !isSyncingOverlayMode else { return }
-        if value {
-            setOverlayMode(target)
-        } else if overlayMode == target {
-            setOverlayMode(.none)
-        } else {
-            syncOverlayUIState()
-        }
-    }
-
-    func syncOverlayUIState() {
-        guard isInitializedForOverlaySync else { return }
-        overlayUIState.overlayMode = overlayMode
-        overlayUIState.isBackdropPanelActive = isBackdropPanelActive
-        overlayUIState.isLiveTextActive = isLiveTextActive
-        overlayUIState.isTranslationActive = isTranslationActive
-        overlayUIState.isEditingTextInput = isEditingTextInput
-        overlayUIState.canUndo = history.canUndo
-        overlayUIState.canRedo = history.canRedo
-        overlayUIState.zoom = zoom
-        overlayUIState.renderRevision = renderRevision
+        guard overlayState.mode != mode else { return }
+        overlayState.mode = mode
+        notifyLegacyObserverIfNeeded()
+        onInteractionModeChanged?()
     }
 
     func bumpRevision() {
-        renderRevision &+= 1
-        syncOverlayUIState()
+        let nextCanUndo = history.canUndo
+        if revisionState.canUndo != nextCanUndo { revisionState.canUndo = nextCanUndo }
+        let nextCanRedo = history.canRedo
+        if revisionState.canRedo != nextCanRedo { revisionState.canRedo = nextCanRedo }
+        syncViewportDocumentMetrics()
+        revisionState.renderRevision &+= 1
+        notifyLegacyObserverIfNeeded()
+        onRevisionChanged?()
     }
 
     func updateAutoFit(for viewportSize: CGSize) {
@@ -427,9 +634,7 @@ public final class EditorStore: ObservableObject {
         styleEditStart = nil
         lastNudge = nil
         if hadSelection || forceRestore {
-            isSyncingSelection = true
             restoreToolPresets()
-            isSyncingSelection = false
         }
     }
 
@@ -546,7 +751,7 @@ public final class EditorStore: ObservableObject {
         bumpRevision()
     }
 
-    public var isIntelligenceActive: Bool { isLiveTextActive || isTranslationActive }
+    public var isIntelligenceActive: Bool { overlayState.isIntelligenceActive }
 
     public func setIntelligenceActive(_ active: Bool) {
         if active {
@@ -639,7 +844,6 @@ public final class EditorStore: ObservableObject {
         lastNudge = nil
         selectedID = id
         if let id, let ann = document.annotations.first(where: { $0.id == id }) {
-            isSyncingSelection = true
             color = Color(.sRGB, red: ann.color.red, green: ann.color.green, blue: ann.color.blue, opacity: ann.color.alpha)
             lineWidth = ann.lineWidth
             magnification = ann.magnification
@@ -683,15 +887,11 @@ public final class EditorStore: ObservableObject {
             } else if wasCounter {
                 nextCounterValue = pendingNextCounterValue
             }
-            isSyncingSelection = false
         } else {
-            isSyncingSelection = true
             restoreToolPresets()
-            isSyncingSelection = false
         }
         bumpRevision()
     }
-
 
     public func undo() {
         resetInteractiveDrag()
@@ -757,12 +957,10 @@ public final class EditorStore: ObservableObject {
     }
 
     @discardableResult
-
     public func renderedImage() throws -> CGImage {
         guard let image = AnnotationRenderer.render(document: document) else { throw AnnotationRenderError.renderingFailed }
         return image
     }
-
 
     func translateAll(dx: Double, dy: Double) { document.annotations = document.annotations.map { var c = $0; c.translate(by: CGVector(dx: dx, dy: dy)); return c } }
     func srgbComponents(of color: Color, fallback: NSColor) -> (red: Double, green: Double, blue: Double, alpha: Double) {

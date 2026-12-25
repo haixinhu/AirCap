@@ -35,9 +35,17 @@ enum AnnotationContextKind: Equatable {
 }
 
 struct AnnotationAttributesBar: View {
-    @ObservedObject var store: EditorStore
+    let store: EditorStore
+    @Bindable var inspector: EditorToolInspectorState
     let kind: AnnotationContextKind
     var compact: Bool = false
+
+    init(store: EditorStore, kind: AnnotationContextKind, compact: Bool = false) {
+        self.store = store
+        self.inspector = store.inspectorState
+        self.kind = kind
+        self.compact = compact
+    }
 
     private static let counterSizes: [LiquidGlassOptionPreset] = [
         .init(value: 24, style: .dot(8), help: "小号 (24pt)"),
@@ -60,7 +68,7 @@ struct AnnotationAttributesBar: View {
         HStack(spacing: 10) {
             if kind == .shape || kind == .counter || kind == .text || kind == .highlighter {
                 InlineAnnotationColorPicker(
-                    selectedColor: $store.color,
+                    selectedColor: $inspector.color,
                     presets: kind == .highlighter
                         ? InlineAnnotationColorPicker.highlighterPresets
                         : InlineAnnotationColorPicker.defaultPresets,
@@ -74,23 +82,23 @@ struct AnnotationAttributesBar: View {
             switch kind {
             case .counter:
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-                LiquidGlassOptionStrip(selection: $store.counterDiameter, presets: Self.counterSizes, tolerance: 5) {
+                LiquidGlassOptionStrip(selection: $inspector.counterDiameter, presets: Self.counterSizes, tolerance: 5) {
                     store.applyLiveCounterDiameter()
                 }
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-                LiquidGlassCounterStepper(value: $store.nextCounterValue) {
+                LiquidGlassCounterStepper(value: $inspector.nextCounterValue) {
                     store.updateSelectedCounterNumber($0)
                 }
 
             case .text:
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-                FloatingToolbarMenu(title: "\(Int(store.textSize.rounded()))pt", help: "文字字号") {
+                FloatingToolbarMenu(title: "\(Int(inspector.textSize.rounded()))pt", help: "文字字号") {
                     ForEach(Self.textSizePresets, id: \.self) { size in
                         Button {
-                            store.textSize = size
+                            inspector.textSize = size
                             store.applyLiveTextSize()
                         } label: {
-                            if abs(store.textSize - size) < 0.5 {
+                            if abs(inspector.textSize - size) < 0.5 {
                                 Label("\(Int(size)) pt", systemImage: "checkmark")
                             } else {
                                 Text("\(Int(size)) pt")
@@ -102,12 +110,12 @@ struct AnnotationAttributesBar: View {
                 FloatingToolbarButton(
                     symbol: "character.textbox",
                     help: "文字底色",
-                    isSelected: store.textBackgroundEnabled,
+                    isSelected: inspector.textBackgroundEnabled,
                     width: 28,
                     height: 26,
                     iconSize: 12.5
                 ) {
-                    store.textBackgroundEnabled.toggle()
+                    inspector.textBackgroundEnabled.toggle()
                     store.applyLiveTextBackground()
                 }
 
@@ -115,94 +123,94 @@ struct AnnotationAttributesBar: View {
                 FloatingToolbarButton(
                     symbol: "aqi.medium",
                     help: "无痕抹除",
-                    isSelected: store.blurStyle == .cleanMatte,
+                    isSelected: inspector.blurStyle == .cleanMatte,
                     width: 28,
                     height: 26,
                     iconSize: 12.5
                 ) {
-                    store.blurStyle = .cleanMatte
+                    inspector.blurStyle = .cleanMatte
                     store.applyLiveBlurStyle()
                 }
                 FloatingToolbarButton(
                     symbol: "square.grid.2x2.fill",
                     help: "马赛克",
-                    isSelected: store.blurStyle == .syntheticMosaic,
+                    isSelected: inspector.blurStyle == .syntheticMosaic,
                     width: 28,
                     height: 26,
                     iconSize: 12.5
                 ) {
-                    store.blurStyle = .syntheticMosaic
+                    inspector.blurStyle = .syntheticMosaic
                     store.applyLiveBlurStyle()
                 }
 
             case .magnifier:
-                LiquidGlassCompactSlider(value: $store.magnification, range: 1.5...4.0, symbol: "plus.magnifyingglass", sliderWidth: compact ? 86 : 106, help: "放大倍率", readoutText: String(format: "%.1f×", store.magnification)) {
+                LiquidGlassCompactSlider(value: $inspector.magnification, range: 1.5...4.0, symbol: "plus.magnifyingglass", sliderWidth: compact ? 86 : 106, help: "放大倍率", readoutText: String(format: "%.1f×", inspector.magnification)) {
                     store.applyLiveMagnification(isEditing: $0)
                 }
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)
                 FloatingToolbarButton(
                     symbol: "rectangle",
                     help: "放大镜形状",
-                    isSelected: store.magnifierShape == .roundedRect,
+                    isSelected: inspector.magnifierShape == .roundedRect,
                     width: 28,
                     height: 26,
                     iconSize: 12.5
                 ) {
-                    store.magnifierShape = store.magnifierShape == .roundedRect ? .oval : .roundedRect
+                    inspector.magnifierShape = inspector.magnifierShape == .roundedRect ? .oval : .roundedRect
                     store.applyLiveMagnifierShape()
                 }
 
             case .spotlight:
-                LiquidGlassCompactSlider(value: $store.spotlightDimOpacity, range: 0.15...0.85, symbol: "sun.min", sliderWidth: compact ? 96 : 116, help: "背景暗度", readoutText: "\(Int((store.spotlightDimOpacity * 100).rounded()))%") {
+                LiquidGlassCompactSlider(value: $inspector.spotlightDimOpacity, range: 0.15...0.85, symbol: "sun.min", sliderWidth: compact ? 96 : 116, help: "背景暗度", readoutText: "\(Int((inspector.spotlightDimOpacity * 100).rounded()))%") {
                     store.applyLiveSpotlightOpacity(isEditing: $0)
                 }
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)
                 FloatingToolbarButton(
                     symbol: "circle",
                     help: "聚光灯形状",
-                    isSelected: store.spotlightShape == .oval,
+                    isSelected: inspector.spotlightShape == .oval,
                     width: 28,
                     height: 26,
                     iconSize: 12.5
                 ) {
-                    store.spotlightShape = store.spotlightShape == .oval ? .roundedRect : .oval
+                    inspector.spotlightShape = inspector.spotlightShape == .oval ? .roundedRect : .oval
                     store.applyLiveSpotlightShape()
                 }
 
             case .highlighter:
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-                LiquidGlassOptionStrip(selection: $store.lineWidth, presets: Self.highlighterSizes, tolerance: 5.0) {
+                LiquidGlassOptionStrip(selection: $inspector.lineWidth, presets: Self.highlighterSizes, tolerance: 5.0) {
                     store.applyLiveLineWidth(isEditing: false)
                 }
 
             case .shape:
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-                LiquidGlassOptionStrip(selection: $store.lineWidth, presets: Self.strokeSizes, tolerance: 0.7) {
+                LiquidGlassOptionStrip(selection: $inspector.lineWidth, presets: Self.strokeSizes, tolerance: 0.7) {
                     store.applyLiveLineWidth(isEditing: false)
                 }
-                .opacity(store.isFillableShapeContext && store.shapeFillEnabled ? 0.38 : 1.0)
-                .disabled(store.isFillableShapeContext && store.shapeFillEnabled)
+                .opacity(store.isFillableShapeContext && inspector.shapeFillEnabled ? 0.38 : 1.0)
+                .disabled(store.isFillableShapeContext && inspector.shapeFillEnabled)
                 if let shapeKind = store.activeFillableShapeKind {
                     FloatingToolbarDivider(height: 20, horizontalPadding: 3)
                     let symbol: String = switch shapeKind {
-                    case .ellipse: store.shapeFillEnabled ? "circle.fill" : "circle"
-                    default: store.shapeFillEnabled ? "square.fill" : "square"
+                    case .ellipse: inspector.shapeFillEnabled ? "circle.fill" : "circle"
+                    default: inspector.shapeFillEnabled ? "square.fill" : "square"
                     }
                     FloatingToolbarButton(
                         symbol: symbol,
                         help: "实心填充",
-                        isSelected: store.shapeFillEnabled,
+                        isSelected: inspector.shapeFillEnabled,
                         width: 28,
                         height: 26,
                         iconSize: 12.5
                     ) {
-                        store.shapeFillEnabled.toggle()
+                        inspector.shapeFillEnabled.toggle()
                         store.applyLiveShapeFill()
                     }
                 }
             }
 
-            if store.selectedID != nil {
+            if inspector.selectedID != nil {
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)
                 FloatingToolbarButton(
                     symbol: "trash",

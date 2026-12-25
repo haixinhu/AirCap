@@ -6,17 +6,13 @@ import SwiftUI
 import TranslationKit
 
 struct EditorView: View {
-    @ObservedObject var store: EditorStore
+    let store: EditorStore
     @ObservedObject var captureStore: CaptureStore
     @ObservedObject private var preferences = AppPreferences.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var motionAnimation: Animation {
         reduceMotion ? .easeInOut(duration: 0.2) : .spring(duration: 0.25, bounce: 0.2)
-    }
-
-    private var pillTransition: AnyTransition {
-        reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity)
     }
 
     var saveFormatLabel: String { store.exportFormatLabel(using: preferences) }
@@ -27,7 +23,6 @@ struct EditorView: View {
 
     private static let primaryDrawTools: [EditorTool] = [.select, .rectangle, .ellipse, .arrow, .counter, .text, .freehand, .highlighter]
     private static let effectTools: [EditorTool] = [.blur, .magnifier, .spotlight]
-    private static let zoomPresets: [Double] = [0.5, 1.0, 1.5, 2.0, 3.0]
 
     var body: some View {
         ZStack {
@@ -35,13 +30,21 @@ struct EditorView: View {
             VStack(spacing: 0) {
                 dockedAccessoryBar
                 ZStack(alignment: .top) {
-                    GeometryReader { geo in
-                        EditorCanvasRepresentable(store: store, renderRevision: store.renderRevision)
-                            .onAppear { scheduleAutoFit(geo.size) }
-                            .onChange(of: geo.size) { _, s in scheduleAutoFit(s) }
-                            .onChange(of: store.document.canvasSize) { _, _ in scheduleAutoFit(geo.size) }
-                    }
-                    secondaryTopPills.padding(.top, 10).padding(.horizontal, 16)
+                    EditorCanvasAreaView(
+                        store: store,
+                        revisionState: store.revisionState,
+                        viewportState: store.viewportState,
+                        overlayState: store.overlayState,
+                        inspectorState: store.inspectorState
+                    )
+                    EditorSecondaryPillsView(
+                        store: store,
+                        inspectorState: store.inspectorState,
+                        viewportState: store.viewportState,
+                        copyFeedback: copyFeedback
+                    )
+                    .padding(.top, 10)
+                    .padding(.horizontal, 16)
                 }
             }
             .background { zoomShortcutButtons }
@@ -49,11 +52,11 @@ struct EditorView: View {
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
                 Button { store.undo() } label: { Label("撤销", systemImage: "arrow.uturn.backward") }
-                    .disabled(!store.canUndo && !store.isEditingInlineText).help("撤销 (⌘Z)")
-                    .modifier(ConditionalShortcut(active: !store.isEditingTextInput, key: "z", modifiers: .command))
+                    .disabled(!store.revisionState.canUndo && !store.overlayState.isEditingInlineText).help("撤销 (⌘Z)")
+                    .modifier(ConditionalShortcut(active: !store.overlayState.isEditingTextInput, key: "z", modifiers: .command))
                 Button { store.redo() } label: { Label("重做", systemImage: "arrow.uturn.forward") }
-                    .disabled(!store.canRedo).help("重做 (⇧⌘Z)")
-                    .modifier(ConditionalShortcut(active: !store.isEditingTextInput, key: "z", modifiers: [.command, .shift]))
+                    .disabled(!store.revisionState.canRedo).help("重做 (⇧⌘Z)")
+                    .modifier(ConditionalShortcut(active: !store.overlayState.isEditingTextInput, key: "z", modifiers: [.command, .shift]))
             }
             ToolbarItemGroup(placement: .principal) { ForEach(Self.primaryDrawTools) { toolToggle(for: $0) } }
             ToolbarSpacer(.fixed, placement: .principal)
@@ -62,8 +65,8 @@ struct EditorView: View {
             ToolbarItemGroup(placement: .principal) {
                 toolToggle(for: .crop)
                 Button { store.rotate() } label: { Label("顺时针旋转 90°", systemImage: "rotate.right") }.help("顺时针旋转 90°")
-                Toggle(isOn: Binding(get: { store.isBackdropPanelActive }, set: { _ in withAnimation(motionAnimation) { store.toggleBackdropPanel() } })) {
-                    Label("背景美化", systemImage: store.document.backdrop != nil ? "sparkles.rectangle.stack.fill" : "sparkles.rectangle.stack")
+                Toggle(isOn: Binding(get: { store.overlayState.isBackdropPanelActive }, set: { _ in withAnimation(motionAnimation) { store.toggleBackdropPanel() } })) {
+                    Label("背景美化", systemImage: store.viewportState.hasBackdrop ? "sparkles.rectangle.stack.fill" : "sparkles.rectangle.stack")
                 }
                 .disabled(store.isTallImage)
                 .help(store.isTallImage ? "超长图不支持背景" : "背景美化")
@@ -71,7 +74,7 @@ struct EditorView: View {
             ToolbarSpacer(.fixed, placement: .principal)
             ToolbarItemGroup(placement: .principal) {
                 Toggle(isOn: Binding(
-                    get: { store.isTranslationActive },
+                    get: { store.overlayState.isTranslationActive },
                     set: { v in withAnimation(motionAnimation) { store.setTranslationActive(v) } }
                 )) {
                     Label("翻译", systemImage: "translate")
@@ -82,7 +85,7 @@ struct EditorView: View {
                 Button { Task { await captureStore.pinCurrentImage() } } label: { Label("置顶贴图", systemImage: "pin") }.disabled(!captureStore.canPerformOutput).help("置顶贴图")
                 Button { Task { await captureStore.saveImage() } } label: { Label("保存 \(saveFormatLabel)", systemImage: "square.and.arrow.down") }
                     .disabled(!captureStore.canPerformOutput).help(saveHelp)
-                    .modifier(ConditionalShortcut(active: !store.isEditingTextInput, key: "s", modifiers: .command))
+                    .modifier(ConditionalShortcut(active: !store.overlayState.isEditingTextInput, key: "s", modifiers: .command))
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button {
@@ -96,20 +99,18 @@ struct EditorView: View {
                 }
                 .buttonStyle(.glassProminent).tint(copyFeedback ? .green : .accentColor)
                 .disabled(!captureStore.canPerformOutput).help("复制 (⌘C)")
-                .modifier(ConditionalShortcut(active: !store.shouldYieldCopyShortcut, key: "c", modifiers: .command))
+                .modifier(ConditionalShortcut(active: !store.overlayState.isEditingTextInput && store.overlayState.liveTextSelectedText.isEmpty, key: "c", modifiers: .command))
             }
         }
-        .alert("编辑操作失败", isPresented: Binding(get: { store.errorMessage != nil }, set: { if !$0 { store.errorMessage = nil } })) {
-            Button("知道了") { store.errorMessage = nil }
-        } message: { Text(store.errorMessage ?? "未知错误") }
+        .alert("编辑操作失败", isPresented: Binding(get: { store.inspectorState.errorMessage != nil }, set: { if !$0 { store.inspectorState.errorMessage = nil } })) {
+            Button("知道了") { store.inspectorState.errorMessage = nil }
+        } message: { Text(store.inspectorState.errorMessage ?? "未知错误") }
     }
-
-    private func scheduleAutoFit(_ size: CGSize) { Task { @MainActor in store.updateAutoFit(for: size) } }
 
     @ViewBuilder
     private func toolToggle(for tool: EditorTool) -> some View {
         Toggle(isOn: Binding(
-            get: { !store.isBackdropPanelActive && !store.isTranslationActive && store.tool == tool },
+            get: { !store.overlayState.isBackdropPanelActive && !store.overlayState.isTranslationActive && store.inspectorState.tool == tool },
             set: { if $0 { withAnimation(motionAnimation) { store.selectTool(tool) } } }
         )) { Label(tool.title, systemImage: tool.symbolName) }.help(tool.title)
     }
@@ -125,134 +126,160 @@ struct EditorView: View {
         }
     }
 
-    @ViewBuilder
-    private func floatingPill<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        FloatingToolbar(spacing: 10, horizontalPadding: 12, verticalPadding: 6, shape: .capsule) {
-            content()
-        }
-        .transition(pillTransition)
-    }
-
-    @ViewBuilder
-    private var secondaryTopPills: some View {
-        GlassEffectContainer(spacing: 8) {
-            VStack(spacing: 6) {
-                if copyFeedback {
-                    floatingPill {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                        Text("已复制到剪贴板").font(.caption.weight(.medium))
-                    }
-                }
-                if store.pendingCrop != nil {
-                    floatingPill {
-                        Image(systemName: "crop").foregroundStyle(Color.accentColor)
-                        Text("已框选裁剪区域").font(.caption.weight(.medium))
-                        Button("取消") { store.pendingCrop = nil }
-                            .buttonStyle(.plain)
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3.5)
-                            .background(Color.primary.opacity(0.09), in: Capsule())
-                        Button("应用裁剪") { store.applyCrop() }
-                            .buttonStyle(.plain)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 3.5)
-                            .background(Color.accentColor, in: Capsule())
-                        if store.canResetCrop {
-                            Button("恢复原图") { store.resetCrop() }
-                                .buttonStyle(.plain)
-                                .font(.caption.weight(.medium))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 3.5)
-                                .background(Color.primary.opacity(0.09), in: Capsule())
-                        }
-                    }
-                } else if store.tool == .crop && store.canResetCrop {
-                    floatingPill {
-                        Image(systemName: "crop").foregroundStyle(Color.accentColor)
-                        Text("已裁剪图像").font(.caption.weight(.medium))
-                        Button("恢复原图") { store.resetCrop() }
-                            .buttonStyle(.plain)
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3.5)
-                            .background(Color.primary.opacity(0.09), in: Capsule())
-                    }
-                }
-            }
-        }
-    }
-
     private var dockedAccessoryBar: some View {
         VStack(spacing: 0) {
             ZStack {
                 HStack(spacing: 0) {
-                    let pw = max(1, Int((store.document.canvasSize.width * store.document.scale).rounded())), ph = max(1, Int((store.document.canvasSize.height * store.document.scale).rounded()))
-                    HStack(spacing: 8) {
-                        Text("\(pw) × \(ph) px").font(.system(size: 11, weight: .medium).monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize()
-                            .help(store.document.backdrop != nil ? "导出尺寸（含背景）" : "导出尺寸")
-                        if store.isHDRDisplayEnabled && store.isHDRDocument {
-                            let peak = store.hdrMetadata.peakLinear
-                            let labelText = store.isHDRPreviewEnabled
-                                ? String(format: "HDR %.1f×", peak)
-                                : "SDR 预览"
-                            Button {
-                                store.isHDRPreviewEnabled.toggle()
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: store.isHDRPreviewEnabled ? "sun.max.fill" : "sun.min")
-                                        .font(.system(size: 10, weight: .semibold))
-                                    Text(labelText)
-                                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                                }
-                                .foregroundStyle(store.isHDRPreviewEnabled ? Color.orange : Color.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(
-                                    (store.isHDRPreviewEnabled ? Color.orange.opacity(0.14) : Color.primary.opacity(0.07)),
-                                    in: Capsule()
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .fixedSize()
-                            .help(String(format: "HDR 峰值 %.1f× · 点击切换 SDR 预览", peak))
-                        }
-                    }
+                    EditorDimensionsAndHDRBadgeView(store: store, viewportState: store.viewportState)
                     Spacer(minLength: 0)
-                    FloatingToolbarMenu(title: "\(Int((store.zoom * 100).rounded()))%", help: "缩放比例") {
-                        Button { store.resetZoomToFit() } label: {
-                            if store.isAutoFitZoom { Label("适合窗口 (⌘0)", systemImage: "checkmark") } else { Text("适合窗口 (⌘0)") }
-                        }
-                        Divider()
-                        ForEach(Self.zoomPresets, id: \.self) { level in
-                            let isCurrent = !store.isAutoFitZoom && abs(store.zoom - level) < 0.015
-                            let labelText = level == 1.0 ? "100% (⌘1)" : "\(Int((level * 100).rounded()))%"
-                            Button { store.setZoom(level) } label: {
-                                if isCurrent { Label(labelText, systemImage: "checkmark") } else { Text(labelText) }
-                            }
-                        }
-                    }
+                    EditorZoomMenuView(store: store, viewportState: store.viewportState)
                 }.padding(.horizontal, 14)
 
-                Group {
-                    if store.isTranslationActive {
-                        ImageIntelligenceActionBar(
-                            store: store.translationStore,
-                            onSelectDirection: { dir in Task { await store.translationStore.setDirection(dir, image: store.intelligenceImage) } },
-                            onDownloadLanguagePack: { Task { await store.translationStore.prepareTranslationDownload(image: store.intelligenceImage) } },
-                            onClose: { withAnimation(motionAnimation) { store.setTranslationActive(false) } }
-                        )
-                    } else if store.isBackdropPanelActive && store.document.backdrop != nil { backdropControls }
-                    else if let kind = AnnotationContextKind.resolve(for: store) { AnnotationAttributesBar(store: store, kind: kind, compact: false) }
-                }
+                EditorAccessoryCenterView(
+                    store: store,
+                    overlayState: store.overlayState,
+                    viewportState: store.viewportState,
+                    inspectorState: store.inspectorState,
+                    motionAnimation: motionAnimation
+                )
             }.frame(height: 38).frame(maxWidth: .infinity).background(.bar)
             Divider()
         }
     }
 
-    private var backdropControls: some View {
+    private var zoomShortcutButtons: some View {
+        let bindings: [(String, KeyEquivalent, () -> Void)] = [("0", "0", { store.resetZoomToFit() }), ("1", "1", { store.setZoom(1.0) }), ("=", "=", { store.stepZoom(by: 0.15) }), ("-", "-", { store.stepZoom(by: -0.15) })]
+        return ForEach(bindings, id: \.0) { item in
+            Button("", action: item.2).modifier(ConditionalShortcut(active: !store.overlayState.isEditingTextInput, key: item.1, modifiers: .command))
+        }.opacity(0).frame(width: 0, height: 0).allowsHitTesting(false)
+    }
+}
+
+private struct EditorCanvasAreaView: View {
+    let store: EditorStore
+    let revisionState: EditorDocumentRevisionState
+    let viewportState: EditorViewportState
+    let overlayState: EditorOverlayState
+    let inspectorState: EditorToolInspectorState
+
+    var body: some View {
+        GeometryReader { geo in
+            EditorCanvasRepresentable(
+                store: store,
+                renderRevision: revisionState.renderRevision,
+                zoom: viewportState.zoom,
+                canvasSize: viewportState.canvasSize,
+                isHDRPreviewEnabled: viewportState.isHDRPreviewEnabled,
+                overlayMode: overlayState.mode,
+                tool: inspectorState.tool,
+                isEditingInlineText: overlayState.isEditingInlineText
+            )
+            .onAppear { scheduleAutoFit(geo.size) }
+            .onChange(of: geo.size) { _, s in scheduleAutoFit(s) }
+            .onChange(of: viewportState.canvasSize) { _, _ in scheduleAutoFit(geo.size) }
+        }
+    }
+
+    private func scheduleAutoFit(_ size: CGSize) { Task { @MainActor in store.updateAutoFit(for: size) } }
+}
+
+private struct EditorDimensionsAndHDRBadgeView: View {
+    let store: EditorStore
+    let viewportState: EditorViewportState
+
+    var body: some View {
+        let pw = max(1, Int((viewportState.canvasSize.width * viewportState.canvasScale).rounded()))
+        let ph = max(1, Int((viewportState.canvasSize.height * viewportState.canvasScale).rounded()))
+        HStack(spacing: 8) {
+            Text("\(pw) × \(ph) px").font(.system(size: 11, weight: .medium).monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+                .help(viewportState.hasBackdrop ? "导出尺寸（含背景）" : "导出尺寸")
+            if store.isHDRDisplayEnabled && store.isHDRDocument {
+                let peak = store.hdrMetadata.peakLinear
+                let labelText = viewportState.isHDRPreviewEnabled
+                    ? String(format: "HDR %.1f×", peak)
+                    : "SDR 预览"
+                Button {
+                    store.isHDRPreviewEnabled.toggle()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: viewportState.isHDRPreviewEnabled ? "sun.max.fill" : "sun.min")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(labelText)
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                    }
+                    .foregroundStyle(viewportState.isHDRPreviewEnabled ? Color.orange : Color.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        (viewportState.isHDRPreviewEnabled ? Color.orange.opacity(0.14) : Color.primary.opacity(0.07)),
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help(String(format: "HDR 峰值 %.1f× · 点击切换 SDR 预览", peak))
+            }
+        }
+    }
+}
+
+private struct EditorZoomMenuView: View {
+    let store: EditorStore
+    let viewportState: EditorViewportState
+    private static let zoomPresets: [Double] = [0.5, 1.0, 1.5, 2.0, 3.0]
+
+    var body: some View {
+        FloatingToolbarMenu(title: "\(Int((viewportState.zoom * 100).rounded()))%", help: "缩放比例") {
+            Button { store.resetZoomToFit() } label: {
+                if viewportState.isAutoFitZoom { Label("适合窗口 (⌘0)", systemImage: "checkmark") } else { Text("适合窗口 (⌘0)") }
+            }
+            Divider()
+            ForEach(Self.zoomPresets, id: \.self) { level in
+                let isCurrent = !viewportState.isAutoFitZoom && abs(viewportState.zoom - level) < 0.015
+                let labelText = level == 1.0 ? "100% (⌘1)" : "\(Int((level * 100).rounded()))%"
+                Button { store.setZoom(level) } label: {
+                    if isCurrent { Label(labelText, systemImage: "checkmark") } else { Text(labelText) }
+                }
+            }
+        }
+    }
+}
+
+private struct EditorAccessoryCenterView: View {
+    let store: EditorStore
+    let overlayState: EditorOverlayState
+    let viewportState: EditorViewportState
+    @Bindable var inspectorState: EditorToolInspectorState
+    let motionAnimation: Animation
+
+    var body: some View {
+        Group {
+            if overlayState.isTranslationActive {
+                ImageIntelligenceActionBar(
+                    store: store.translationStore,
+                    onSelectDirection: { dir in Task { await store.translationStore.setDirection(dir, image: store.intelligenceImage) } },
+                    onDownloadLanguagePack: { Task { await store.translationStore.prepareTranslationDownload(image: store.intelligenceImage) } },
+                    onClose: { withAnimation(motionAnimation) { store.setTranslationActive(false) } }
+                )
+            } else if overlayState.isBackdropPanelActive && viewportState.hasBackdrop {
+                EditorBackdropControlsView(
+                    store: store,
+                    inspectorState: inspectorState,
+                    motionAnimation: motionAnimation
+                )
+            } else if let kind = AnnotationContextKind.resolve(for: store) {
+                AnnotationAttributesBar(store: store, kind: kind, compact: false)
+            }
+        }
+    }
+}
+
+private struct EditorBackdropControlsView: View {
+    let store: EditorStore
+    @Bindable var inspectorState: EditorToolInspectorState
+    let motionAnimation: Animation
+
+    var body: some View {
         HStack(spacing: 8) {
             ForEach(BackdropStylePreset.builtInPresets) { preset in
                 let sw = preset.swatchColors
@@ -260,16 +287,16 @@ struct EditorView: View {
                     ZStack {
                         Circle().fill(LinearGradient(colors: [Color(red: sw.top.red, green: sw.top.green, blue: sw.top.blue), Color(red: sw.bottom.red, green: sw.bottom.green, blue: sw.bottom.blue)], startPoint: .topLeading, endPoint: .bottomTrailing))
                         if preset == .adaptive { Image(systemName: "sparkles").font(.system(size: 9, weight: .bold)).foregroundStyle(.white) }
-                    }.frame(width: 18, height: 18).overlay(Circle().stroke(store.backdropPreset == preset ? Color.accentColor : Color.primary.opacity(0.22), lineWidth: store.backdropPreset == preset ? 2.2 : 0.8))
+                    }.frame(width: 18, height: 18).overlay(Circle().stroke(inspectorState.backdropPreset == preset ? Color.accentColor : Color.primary.opacity(0.22), lineWidth: inspectorState.backdropPreset == preset ? 2.2 : 0.8))
                 }.buttonStyle(.plain).help(preset.title)
             }
             FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-            InlineBackdropCustomColorButton(selectedColor: $store.customBackdropColor, isSelected: store.backdropPreset == .custom, onHexFocusChange: { store.isEditingHexField = $0 }) { store.selectCustomBackdropColor(isEditing: $0) }
+            InlineBackdropCustomColorButton(selectedColor: $inspectorState.customBackdropColor, isSelected: inspectorState.backdropPreset == .custom, onHexFocusChange: { store.isEditingHexField = $0 }) { store.selectCustomBackdropColor(isEditing: $0) }
             FloatingToolbarDivider(height: 20, horizontalPadding: 3)
             LiquidGlassCompactSlider(
-                value: $store.backdropPadding, range: store.backdropPaddingRange,
+                value: $inspectorState.backdropPadding, range: store.backdropPaddingRange,
                 symbol: "arrow.up.left.and.arrow.down.right", sliderWidth: 96, help: "背景边距",
-                readoutText: "\(Int(store.backdropPadding.rounded()))"
+                readoutText: "\(Int(inspectorState.backdropPadding.rounded()))"
             ) { store.updateBackdropPaddingLive(isEditing: $0) }
             FloatingToolbarDivider(height: 20, horizontalPadding: 3)
             FloatingToolbarButton(
@@ -286,12 +313,76 @@ struct EditorView: View {
             }
         }
     }
+}
 
-    private var zoomShortcutButtons: some View {
-        let bindings: [(String, KeyEquivalent, () -> Void)] = [("0", "0", { store.resetZoomToFit() }), ("1", "1", { store.setZoom(1.0) }), ("=", "=", { store.stepZoom(by: 0.15) }), ("-", "-", { store.stepZoom(by: -0.15) })]
-        return ForEach(bindings, id: \.0) { item in
-            Button("", action: item.2).modifier(ConditionalShortcut(active: !store.isEditingTextInput, key: item.1, modifiers: .command))
-        }.opacity(0).frame(width: 0, height: 0).allowsHitTesting(false)
+private struct EditorSecondaryPillsView: View {
+    let store: EditorStore
+    let inspectorState: EditorToolInspectorState
+    let viewportState: EditorViewportState
+    let copyFeedback: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var pillTransition: AnyTransition {
+        reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity)
+    }
+
+    @ViewBuilder
+    private func floatingPill<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        FloatingToolbar(spacing: 10, horizontalPadding: 12, verticalPadding: 6, shape: .capsule) {
+            content()
+        }
+        .transition(pillTransition)
+    }
+
+    var body: some View {
+        GlassEffectContainer(spacing: 8) {
+            VStack(spacing: 6) {
+                if copyFeedback {
+                    floatingPill {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                        Text("已复制到剪贴板").font(.caption.weight(.medium))
+                    }
+                }
+                if inspectorState.pendingCrop != nil {
+                    floatingPill {
+                        Image(systemName: "crop").foregroundStyle(Color.accentColor)
+                        Text("已框选裁剪区域").font(.caption.weight(.medium))
+                        Button("取消") { store.pendingCrop = nil }
+                            .buttonStyle(.plain)
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(Color.primary.opacity(0.09), in: Capsule())
+                        Button("应用裁剪") { store.applyCrop() }
+                            .buttonStyle(.plain)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3.5)
+                            .background(Color.accentColor, in: Capsule())
+                        if viewportState.canResetCrop {
+                            Button("恢复原图") { store.resetCrop() }
+                                .buttonStyle(.plain)
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3.5)
+                                .background(Color.primary.opacity(0.09), in: Capsule())
+                        }
+                    }
+                } else if inspectorState.tool == .crop && viewportState.canResetCrop {
+                    floatingPill {
+                        Image(systemName: "crop").foregroundStyle(Color.accentColor)
+                        Text("已裁剪图像").font(.caption.weight(.medium))
+                        Button("恢复原图") { store.resetCrop() }
+                            .buttonStyle(.plain)
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(Color.primary.opacity(0.09), in: Capsule())
+                    }
+                }
+            }
+        }
     }
 }
 

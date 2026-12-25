@@ -105,6 +105,24 @@ if grep -nE '\.buttonStyle\(\.glass' Sources/AirCapCore/EditorView.swift | grep 
     fi
 fi
 
+# 10. Architectural ratchet: Step 0+1 guardrails (no @Published regression in EditorStore, no dead overlay mirrors, cap static caches & test hooks)
+ban_pattern "Disallowed @Published in EditorStore.swift (use @Observable slices)" \
+    '@Published' \
+    Sources/AirCapCore/EditorStore.swift
+ban_pattern "Disallowed legacy EditorOverlayUIState or isSyncing re-entrancy guards in Sources" \
+    'EditorOverlayUIState|isSyncingOverlayMode|isSyncingSelection' \
+    Sources
+static_cache_count=$( (grep -rnE 'static (let|var) [A-Za-z0-9_]*(Cache|cache|cacheLock)\b' Sources 2>/dev/null || true) | wc -l | tr -d ' ' )
+if [[ "${static_cache_count:-0}" -gt 15 ]]; then
+    printf '[LINT FAIL] Global static cache count regressed: %s (ratchet max: 15)\n' "$static_cache_count" >&2
+    fail=1
+fi
+test_hook_count=$( (grep -rnE 'ForTesting|ForVerification|verificationCanvas|--[a-z-]+-test' Sources 2>/dev/null || true) | wc -l | tr -d ' ' )
+if [[ "${test_hook_count:-0}" -gt 57 ]]; then
+    printf '[LINT FAIL] Production test/verification hook count regressed: %s (ratchet max: 57)\n' "$test_hook_count" >&2
+    fail=1
+fi
+
 if [[ "$fail" -ne 0 ]]; then
     exit 1
 fi

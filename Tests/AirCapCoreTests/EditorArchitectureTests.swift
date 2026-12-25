@@ -7,6 +7,7 @@ import CoreGraphics
 import Foundation
 import ImageProcessingKit
 @testable import OutputAndCloudKit
+import SwiftUI
 import Testing
 @testable import VisionIntelKit
 import os
@@ -166,10 +167,10 @@ struct EditorArchitectureTests {
                 store.isTranslationActive
             ].filter { $0 }.count
             #expect(activeFlags <= 1)
-            #expect(store.overlayUIState.overlayMode == store.overlayMode)
-            #expect(store.overlayUIState.isBackdropPanelActive == store.isBackdropPanelActive)
-            #expect(store.overlayUIState.isLiveTextActive == store.isLiveTextActive)
-            #expect(store.overlayUIState.isTranslationActive == store.isTranslationActive)
+            #expect(store.overlayState.mode == store.overlayMode)
+            #expect(store.overlayState.isBackdropPanelActive == store.isBackdropPanelActive)
+            #expect(store.overlayState.isLiveTextActive == store.isLiveTextActive)
+            #expect(store.overlayState.isTranslationActive == store.isTranslationActive)
             let expectedMode: EditorOverlayMode = store.isBackdropPanelActive ? .backdrop
                 : (store.isLiveTextActive ? .liveText : (store.isTranslationActive ? .translation : .none))
             #expect(store.overlayMode == expectedMode)
@@ -285,57 +286,59 @@ struct EditorArchitectureTests {
         #expect(scrolledFrame.height <= 701.0)
     }
 
-    @Test("Interactive drag eliminates SwiftUI objectWillChange storm while preserving post-drag publishing")
+    @Test("Interactive drag eliminates SwiftUI objectWillChange storm under legacy rollback flag while preserving post-drag publishing")
     @MainActor
     func interactiveDragEliminatesSwiftUIObjectWillChangeStorm() throws {
-        let image = try Self.makeSampleImage(width: 800, height: 600, seed: 42)
-        let store = EditorStore(document: AnnotationDocument(image: image, scale: 1.0))
-        store.zoom = 1.0
-        let canvas = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
-        canvas.store = store
-        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
-        win.isReleasedWhenClosed = false
-        win.contentView = canvas
-        canvas.syncLayerMode()
-        defer { win.close() }
+        try ArchitectureFlags.withOverrides([ArchitectureFlags.observableEditorKey: false]) {
+            let image = try Self.makeSampleImage(width: 800, height: 600, seed: 42)
+            let store = EditorStore(document: AnnotationDocument(image: image, scale: 1.0))
+            store.zoom = 1.0
+            let canvas = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+            canvas.store = store
+            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+            win.isReleasedWhenClosed = false
+            win.contentView = canvas
+            canvas.syncLayerMode()
+            defer { win.close() }
 
-        var changes = 0
-        let sub = store.objectWillChange.sink { changes += 1 }
-        defer { sub.cancel() }
+            var changes = 0
+            let sub = store.objectWillChange.sink { changes += 1 }
+            defer { sub.cancel() }
 
-        changes = 0
-        canvas.simulateDualLayerDragForTesting(from: CGPoint(x: 80, y: 80), to: CGPoint(x: 440, y: 340), steps: 60, tool: .rectangle)
-        let fullCycleChanges = changes
+            changes = 0
+            canvas.simulateDualLayerDragForTesting(from: CGPoint(x: 80, y: 80), to: CGPoint(x: 440, y: 340), steps: 60, tool: .rectangle)
+            let fullCycleChanges = changes
 
-        // Measure strictly during the 60 update() steps via CanvasInteractionEngine
-        let engine = CanvasInteractionEngine(
-            supportsCropAndEffects: true,
-            docToView: { NSPoint(x: $0.x, y: 600 - $0.y) },
-            docRectToView: { NSRect(x: $0.minX, y: 600 - $0.maxY, width: $0.width, height: $0.height) },
-            zoomProvider: { 1.0 }
-        )
-        store.selectTool(.rectangle)
-        engine.begin(at: CGPoint(x: 100, y: 100), in: store, onStartDraftText: { _ in })
-        changes = 0
-        for step in 1...60 {
-            engine.update(to: CGPoint(x: 100 + step * 5, y: 100 + step * 3), square: false, in: store)
+            // Measure strictly during the 60 update() steps via CanvasInteractionEngine
+            let engine = CanvasInteractionEngine(
+                supportsCropAndEffects: true,
+                docToView: { NSPoint(x: $0.x, y: 600 - $0.y) },
+                docRectToView: { NSRect(x: $0.minX, y: 600 - $0.maxY, width: $0.width, height: $0.height) },
+                zoomProvider: { 1.0 }
+            )
+            store.selectTool(.rectangle)
+            engine.begin(at: CGPoint(x: 100, y: 100), in: store, onStartDraftText: { _ in })
+            changes = 0
+            for step in 1...60 {
+                engine.update(to: CGPoint(x: 100 + step * 5, y: 100 + step * 3), square: false, in: store)
+            }
+            let duringDragChanges = changes
+            engine.finish(in: store, isInlineTextActive: false)
+            let finishChanges = changes - duringDragChanges
+
+            // Post-drag direct mutation must still notify legacy observer.
+            changes = 0
+            var copyDoc = store.document
+            copyDoc.annotations.removeAll()
+            store.document = copyDoc
+            let postDragDirectChanges = changes
+
+            print("[root-cause-after] editor_drag_objectWillChange_total=\(fullCycleChanges) during60Updates=\(duringDragChanges) onFinish=\(finishChanges) postDragDirect=\(postDragDirectChanges)")
+            #expect(duringDragChanges == 0)
+            #expect(finishChanges == 1)
+            #expect(fullCycleChanges <= 4)
+            #expect(postDragDirectChanges == 1)
         }
-        let duringDragChanges = changes
-        engine.finish(in: store, isInlineTextActive: false)
-        let finishChanges = changes - duringDragChanges
-
-        // Post-drag direct mutation must still notify SwiftUI.
-        changes = 0
-        var copyDoc = store.document
-        copyDoc.annotations.removeAll()
-        store.document = copyDoc
-        let postDragDirectChanges = changes
-
-        print("[root-cause-after] editor_drag_objectWillChange_total=\(fullCycleChanges) during60Updates=\(duringDragChanges) onFinish=\(finishChanges) postDragDirect=\(postDragDirectChanges)")
-        #expect(duringDragChanges == 0)
-        #expect(finishChanges == 1)
-        #expect(fullCycleChanges <= 4)
-        #expect(postDragDirectChanges == 1)
     }
 
     @Test("HDR staticLayer coalesces open and rapid invalidations into a single Float16 render")
@@ -419,5 +422,185 @@ struct EditorArchitectureTests {
         #expect(movedResolved?.standardizedFileURL == dirB.standardizedFileURL)
         #expect(syncChanges == 0)
         print("[root-cause-after] prefs_login_reverted=\(!revertedPref && !persistedLaunch) prefs_unbookmarkable_snappedBack=false prefs_getter_sync_objectWillChange=\(syncChanges)")
+    }
+
+    @Test("Observable slices isolate cross-view invalidations and support legacy rollback")
+    @MainActor
+    func observableSlicesIsolateCrossViewInvalidationsAndSupportLegacyRollback() throws {
+        let img = try Self.makeSampleImage(width: 400, height: 300, seed: 77)
+        let store = EditorStore(document: AnnotationDocument(image: img, scale: 2.0))
+        #expect(ArchitectureFlags.observableEditorEnabled == true)
+
+        @MainActor
+        func measureFourViewInvalidations(_ mutate: () -> Void) -> (canvas: Int, attrBar: Int, dimsHDR: Int, zoomMenu: Int) {
+            let c = OSAllocatedUnfairLock(initialState: 0)
+            let a = OSAllocatedUnfairLock(initialState: 0)
+            let d = OSAllocatedUnfairLock(initialState: 0)
+            let z = OSAllocatedUnfairLock(initialState: 0)
+            withObservationTracking {
+                _ = store.revisionState.renderRevision
+                _ = store.viewportState.zoom
+                _ = store.viewportState.canvasSize
+                _ = store.viewportState.isHDRPreviewEnabled
+                _ = store.overlayState.mode
+                _ = store.inspectorState.tool
+                _ = store.overlayState.isEditingInlineText
+            } onChange: {
+                c.withLock { $0 += 1 }
+            }
+            withObservationTracking {
+                _ = store.overlayState.mode
+                _ = store.viewportState.hasBackdrop
+                _ = store.inspectorState.tool
+                _ = store.inspectorState.selectedID
+                _ = store.inspectorState.color
+                _ = store.inspectorState.lineWidth
+            } onChange: {
+                a.withLock { $0 += 1 }
+            }
+            withObservationTracking {
+                _ = store.viewportState.canvasSize
+                _ = store.viewportState.canvasScale
+                _ = store.viewportState.hasBackdrop
+                _ = store.viewportState.isHDRPreviewEnabled
+            } onChange: {
+                d.withLock { $0 += 1 }
+            }
+            withObservationTracking {
+                _ = store.viewportState.zoom
+                _ = store.viewportState.isAutoFitZoom
+            } onChange: {
+                z.withLock { $0 += 1 }
+            }
+            mutate()
+            return (c.withLock { $0 }, a.withLock { $0 }, d.withLock { $0 }, z.withLock { $0 })
+        }
+
+        var legacyBlasts = 0
+        let sub = store.objectWillChange.sink { legacyBlasts += 1 }
+        defer { sub.cancel() }
+
+        var edrTotal = 0, zoomTotal = 0, colorTotal = 0, analyzingTotal = 0
+        var edrCounts = (canvas: 0, attrBar: 0, dimsHDR: 0, zoomMenu: 0)
+        var zoomCounts = (canvas: 0, attrBar: 0, dimsHDR: 0, zoomMenu: 0)
+        var colorCounts = (canvas: 0, attrBar: 0, dimsHDR: 0, zoomMenu: 0)
+        var analyzingCounts = (canvas: 0, attrBar: 0, dimsHDR: 0, zoomMenu: 0)
+
+        for i in 0..<20 {
+            let r = measureFourViewInvalidations {
+                store.screenCurrentEDR = 1.0 + Double(i + 1) * 0.1
+            }
+            edrCounts = (edrCounts.canvas + r.canvas, edrCounts.attrBar + r.attrBar, edrCounts.dimsHDR + r.dimsHDR, edrCounts.zoomMenu + r.zoomMenu)
+            edrTotal += r.canvas + r.attrBar + r.dimsHDR + r.zoomMenu
+        }
+        for i in 0..<20 {
+            let r = measureFourViewInvalidations {
+                store.zoom = 1.0 + Double(i + 1) * 0.05
+            }
+            zoomCounts = (zoomCounts.canvas + r.canvas, zoomCounts.attrBar + r.attrBar, zoomCounts.dimsHDR + r.dimsHDR, zoomCounts.zoomMenu + r.zoomMenu)
+            zoomTotal += r.canvas + r.attrBar + r.dimsHDR + r.zoomMenu
+        }
+        for i in 0..<20 {
+            let r = measureFourViewInvalidations {
+                store.color = Color(.sRGB, red: Double(i % 10) / 10.0, green: 0.3, blue: 0.5, opacity: 1)
+            }
+            colorCounts = (colorCounts.canvas + r.canvas, colorCounts.attrBar + r.attrBar, colorCounts.dimsHDR + r.dimsHDR, colorCounts.zoomMenu + r.zoomMenu)
+            colorTotal += r.canvas + r.attrBar + r.dimsHDR + r.zoomMenu
+        }
+        for i in 0..<20 {
+            let r = measureFourViewInvalidations {
+                store.isLiveTextAnalyzing = (i % 2 == 0)
+            }
+            analyzingCounts = (analyzingCounts.canvas + r.canvas, analyzingCounts.attrBar + r.attrBar, analyzingCounts.dimsHDR + r.dimsHDR, analyzingCounts.zoomMenu + r.zoomMenu)
+            analyzingTotal += r.canvas + r.attrBar + r.dimsHDR + r.zoomMenu
+        }
+
+        let totalInvalidations = edrTotal + zoomTotal + colorTotal + analyzingTotal
+        #expect(legacyBlasts == 0)
+        #expect(edrTotal == 0)
+        #expect(zoomCounts.attrBar == 0 && zoomCounts.dimsHDR == 0)
+        #expect(colorCounts.canvas == 0 && colorCounts.dimsHDR == 0 && colorCounts.zoomMenu == 0)
+        #expect(analyzingTotal == 0)
+        #expect(totalInvalidations <= 60)
+
+        // Verify 60-step drag emits 0 observation notifications across all 4 slices during updates,
+        // and only revisionState fires on finish.
+        let engine = CanvasInteractionEngine(
+            supportsCropAndEffects: true,
+            docToView: { NSPoint(x: $0.x, y: 300 - $0.y) },
+            docRectToView: { NSRect(x: $0.minX, y: 300 - $0.maxY, width: $0.width, height: $0.height) },
+            zoomProvider: { 1.0 }
+        )
+        store.selectTool(.rectangle)
+        engine.begin(at: CGPoint(x: 40, y: 40), in: store, onStartDraftText: { _ in })
+
+        let dragRev = OSAllocatedUnfairLock(initialState: 0)
+        let dragView = OSAllocatedUnfairLock(initialState: 0)
+        let dragOverlay = OSAllocatedUnfairLock(initialState: 0)
+        let dragInsp = OSAllocatedUnfairLock(initialState: 0)
+        for step in 1...60 {
+            withObservationTracking {
+                _ = store.revisionState.renderRevision
+                _ = store.revisionState.canUndo
+            } onChange: { dragRev.withLock { $0 += 1 } }
+            withObservationTracking {
+                _ = store.viewportState.zoom
+                _ = store.viewportState.canvasSize
+            } onChange: { dragView.withLock { $0 += 1 } }
+            withObservationTracking {
+                _ = store.overlayState.mode
+            } onChange: { dragOverlay.withLock { $0 += 1 } }
+            withObservationTracking {
+                _ = store.inspectorState.tool
+                _ = store.inspectorState.selectedID
+                _ = store.inspectorState.color
+            } onChange: { dragInsp.withLock { $0 += 1 } }
+            engine.update(to: CGPoint(x: 40 + step * 3, y: 40 + step * 2), square: false, in: store)
+        }
+        let duringDragTotal = dragRev.withLock { $0 } + dragView.withLock { $0 } + dragOverlay.withLock { $0 } + dragInsp.withLock { $0 }
+
+        let finRevLock = OSAllocatedUnfairLock(initialState: 0)
+        let finViewLock = OSAllocatedUnfairLock(initialState: 0)
+        let finOverlayLock = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking { _ = store.revisionState.renderRevision } onChange: { finRevLock.withLock { $0 += 1 } }
+        withObservationTracking { _ = store.viewportState.zoom; _ = store.viewportState.canvasSize } onChange: { finViewLock.withLock { $0 += 1 } }
+        withObservationTracking { _ = store.overlayState.mode } onChange: { finOverlayLock.withLock { $0 += 1 } }
+        engine.finish(in: store, isInlineTextActive: false)
+        let finRev = finRevLock.withLock { $0 }
+        let finView = finViewLock.withLock { $0 }
+        let finOverlay = finOverlayLock.withLock { $0 }
+
+        #expect(duringDragTotal == 0)
+        #expect(finRev == 1 && finView == 0 && finOverlay == 0)
+
+        // Verify instant rollback flag restores coarse-grained ObservableObject publishing.
+        var rollbackFinish = 0, rollbackDirect = 0, rollbackDuring = 0
+        ArchitectureFlags.withOverrides([ArchitectureFlags.observableEditorKey: false]) {
+            let rbStore = EditorStore(document: AnnotationDocument(image: img, scale: 2.0))
+            let rbSub = rbStore.objectWillChange.sink { rollbackDirect += 1 }
+            defer { rbSub.cancel() }
+            rbStore.selectTool(.rectangle)
+            let rbEngine = CanvasInteractionEngine(
+                supportsCropAndEffects: true,
+                docToView: { NSPoint(x: $0.x, y: 300 - $0.y) },
+                docRectToView: { NSRect(x: $0.minX, y: 300 - $0.maxY, width: $0.width, height: $0.height) },
+                zoomProvider: { 1.0 }
+            )
+            rbEngine.begin(at: CGPoint(x: 20, y: 20), in: rbStore, onStartDraftText: { _ in })
+            rollbackDirect = 0
+            for step in 1...60 {
+                rbEngine.update(to: CGPoint(x: 20 + step * 2, y: 20 + step * 2), square: false, in: rbStore)
+            }
+            rollbackDuring = rollbackDirect
+            rbEngine.finish(in: rbStore, isInlineTextActive: false)
+            rollbackFinish = rollbackDirect - rollbackDuring
+            rollbackDirect = 0
+            var docCopy = rbStore.document
+            docCopy.annotations.removeAll()
+            rbStore.document = docCopy
+        }
+        #expect(rollbackDuring == 0 && rollbackFinish == 1 && rollbackDirect == 1)
+
+        print("[arch-step1-after] editorStore_published=0 editorStore_isSyncing=0 legacy_blasts=\(legacyBlasts) fourView_invalidations=\(totalInvalidations) (edr=\(edrTotal),zoom=\(zoomTotal),color=\(colorTotal),analyzing=\(analyzingTotal)) during60Drag=\(duringDragTotal) finRev=\(finRev) finView=\(finView) finOverlay=\(finOverlay) areaSelection_combine_pipelines=0")
     }
 }

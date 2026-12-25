@@ -8,8 +8,23 @@ final class InlineSelectionToolbarModel: ObservableObject {
     @Published var isAnalyzingLiveText = false
 }
 
+struct InlineToolbarRootView: View {
+    let editor: EditorStore
+    let toolbar: InlineSelectionToolbar
+
+    var body: some View {
+        if ArchitectureFlags.observableEditorEnabled {
+            toolbar
+        } else {
+            LegacyObservedEditorBridge(store: editor) {
+                toolbar
+            }
+        }
+    }
+}
+
 struct InlineSelectionToolbar: View {
-    @ObservedObject var editor: EditorStore
+    let editor: EditorStore
     @ObservedObject var model: InlineSelectionToolbarModel
     @ObservedObject private var preferences = AppPreferences.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

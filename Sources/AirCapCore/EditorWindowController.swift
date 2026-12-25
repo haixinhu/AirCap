@@ -1,4 +1,5 @@
 import AppKit
+import CoreFoundationKit
 import SwiftUI
 
 @MainActor
@@ -38,12 +39,35 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) { onWindowWillClose?() }
 }
 
+struct LegacyObservedEditorBridge<Content: View>: View {
+    @ObservedObject var store: EditorStore
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+    }
+}
+
 private struct DeepEditorRootView: View {
     @ObservedObject var store: CaptureStore
     var body: some View {
         Group {
-            if let editor = store.editor { EditorView(store: editor, captureStore: store).id(ObjectIdentifier(editor)) }
-            else { Text("暂无待编辑截图，可通过菜单栏或快捷键截图。").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(nsColor: .windowBackgroundColor)) }
-        }.frame(minWidth: 940, minHeight: 460)
+            if let editor = store.editor {
+                if ArchitectureFlags.observableEditorEnabled {
+                    EditorView(store: editor, captureStore: store).id(ObjectIdentifier(editor))
+                } else {
+                    LegacyObservedEditorBridge(store: editor) {
+                        EditorView(store: editor, captureStore: store)
+                    }
+                    .id(ObjectIdentifier(editor))
+                }
+            } else {
+                Text("暂无待编辑截图，可通过菜单栏或快捷键截图。")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(nsColor: .windowBackgroundColor))
+            }
+        }
+        .frame(minWidth: 940, minHeight: 460)
     }
 }

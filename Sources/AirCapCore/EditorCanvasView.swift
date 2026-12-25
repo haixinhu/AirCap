@@ -7,8 +7,14 @@ import SwiftUI
 import VisionKit
 
 struct EditorCanvasRepresentable: NSViewRepresentable {
-    @ObservedObject var store: EditorStore
+    let store: EditorStore
     let renderRevision: Int
+    let zoom: Double
+    let canvasSize: CGSize
+    let isHDRPreviewEnabled: Bool
+    let overlayMode: EditorOverlayMode
+    let tool: EditorTool
+    let isEditingInlineText: Bool
 
     func makeNSView(context: Context) -> NSScrollView {
         let canvas = EditorCanvasView(); canvas.clipsToBounds = true; canvas.store = store; wire(canvas)
@@ -34,7 +40,7 @@ struct EditorCanvasRepresentable: NSViewRepresentable {
         canvas.store = store; wire(canvas); canvas.syncInlineEditorLifecycle()
         let revisionChanged = canvas.lastRenderedRevision != renderRevision
         canvas.lastRenderedRevision = renderRevision
-        let size = store.document.canvasSize, target = NSRect(x: 0, y: 0, width: size.width * store.zoom, height: size.height * store.zoom)
+        let size = canvasSize, target = NSRect(x: 0, y: 0, width: size.width * zoom, height: size.height * zoom)
         let frameChanged = canvas.frame.size != target.size
         if frameChanged {
             let clip = scroll.contentView, old = canvas.frame.size, ob = clip.bounds
@@ -51,6 +57,7 @@ struct EditorCanvasRepresentable: NSViewRepresentable {
             }
             clip.setBoundsOrigin(clip.constrainBoundsRect(prop).origin); scroll.reflectScrolledClipView(clip); clip.needsDisplay = true
         }
+        let _ = (isHDRPreviewEnabled, overlayMode, tool, isEditingInlineText)
         canvas.syncLayerMode(); canvas.syncEDRDisplayState(); canvas.syncLiveTextOverlay()
         if revisionChanged || frameChanged {
             canvas.invalidateCanvas()

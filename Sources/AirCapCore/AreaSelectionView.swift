@@ -2,7 +2,6 @@ import AnnotationEditorKit
 import AppKit
 import CaptureKitEngine
 import Carbon.HIToolbox
-import Combine
 import CoreFoundationKit
 import CoreImage
 import Foundation
@@ -70,8 +69,7 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     private var capturedResult: CapturedImage?
     private(set) var editor: EditorStore?
     private var toolbarModel = InlineSelectionToolbarModel()
-    private var toolbarHost: NSHostingView<InlineSelectionToolbar>?
-    private var cancellables: Set<AnyCancellable> = []
+    private var toolbarHost: NSHostingView<InlineToolbarRootView>?
     private let loupeModel = LoupeCardModel()
     private var loupeHost: PassthroughLoupeHost?
     private let sizeBadgeModel = SizeBadgeModel()
@@ -771,35 +769,30 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
                 self.onCompleteOutcome?(.startScrolling(ScrollingCaptureTarget(displayID: self.snapshotDisplayID, localCGRect: local, screenRect: global, scale: self.snapshotScale)))
             }
         )
-        let host = NSHostingView(rootView: toolbar); host.wantsLayer = true; host.layer?.backgroundColor = NSColor.clear.cgColor
+        let host = NSHostingView(rootView: InlineToolbarRootView(editor: store, toolbar: toolbar)); host.wantsLayer = true; host.layer?.backgroundColor = NSColor.clear.cgColor
         addSubview(host); toolbarHost = host; layoutToolbar(for: rect, recomputeSize: true); window?.invalidateCursorRects(for: self); invalidateAnnotationOverlay()
 
-        cancellables.removeAll()
-        store.$renderRevision.sink { [weak self] _ in
-            self?.textSession.syncLifecycle(); self?.syncLiveTextOverlay(); self?.invalidateAnnotationOverlay()
-        }.store(in: &cancellables)
-        Publishers.Merge4(store.$tool.map { _ in () }, store.$selectedID.map { _ in () }, store.$isLiveTextActive.map { _ in () }, store.$isTranslationActive.map { _ in () })
-            .sink { [weak self] in
-                guard let self else { return }
-                if self.editor?.isTranslationActive != true { self.hoveredTranslationBlockID = nil }
-                self.textSession.syncLifecycle()
-                self.syncLiveTextOverlay()
-                self.window?.invalidateCursorRects(for: self)
-                self.invalidateAnnotationOverlay()
-                if let sel = self.selection {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.layoutToolbar(for: sel, recomputeSize: true)
-                    }
+        store.onRevisionChanged = { [weak self] in
+            self?.textSession.syncLifecycle()
+            self?.syncLiveTextOverlay()
+            self?.invalidateAnnotationOverlay()
+        }
+        store.onInteractionModeChanged = { [weak self] in
+            guard let self else { return }
+            if self.editor?.isTranslationActive != true { self.hoveredTranslationBlockID = nil }
+            self.textSession.syncLifecycle()
+            self.syncLiveTextOverlay()
+            self.window?.invalidateCursorRects(for: self)
+            self.invalidateAnnotationOverlay()
+            if let sel = self.selection {
+                DispatchQueue.main.async { [weak self] in
+                    self?.layoutToolbar(for: sel, recomputeSize: true)
                 }
-            }.store(in: &cancellables)
-        Publishers.Merge(
-            store.$isEditingInlineText.removeDuplicates().map { _ in () },
-            store.$isEditingHexField.removeDuplicates().map { _ in () }
-        )
-        .sink { [weak self] in
+            }
+        }
+        store.onTextInputFocusChanged = { [weak self] in
             self?.onTextInputFocusChanged?()
         }
-        .store(in: &cancellables)
     }
 
     func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect { CGRect(x: 0, y: 0, width: 1, height: 1) }
@@ -851,7 +844,6 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     }
 
     func teardownInlineAnnotation(preserveTranslation: Bool = false) {
-        cancellables.removeAll()
         liveTextController.tearDown()
         translationInspector.close()
         if !preserveTranslation {
@@ -863,6 +855,9 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
         editor?.onCommitInlineText = nil
         editor?.onCancelInlineText = nil
         editor?.onUndoInlineText = nil
+        editor?.onRevisionChanged = nil
+        editor?.onInteractionModeChanged = nil
+        editor?.onTextInputFocusChanged = nil
         toolbarHost?.removeFromSuperview()
         toolbarHost = nil
         sizeBadgeHost?.removeFromSuperview()

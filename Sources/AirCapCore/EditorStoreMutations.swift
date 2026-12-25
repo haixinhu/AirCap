@@ -33,14 +33,14 @@ extension EditorStore {
 
     public func applyLiveCounterDiameter() {
         let clamped = max(24.0, min(64.0, counterDiameter)); counterDiameter = clamped
-        guard !isSyncingSelection, let selectedID, let i = document.annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .counter }) else { return }
+        guard let selectedID, let i = document.annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .counter }) else { return }
         let b = document.annotations[i].bounds, r = clamped / 2.0
         commit { document.annotations[i].start = CGPoint(x: b.midX - r, y: b.midY - r); document.annotations[i].end = CGPoint(x: b.midX + r, y: b.midY + r) }
     }
 
     public func updateSelectedCounterNumber(_ value: Int) {
         let clamped = min(99, max(1, value)); nextCounterValue = clamped
-        guard !isSyncingSelection, let selectedID, let i = document.annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .counter }) else {
+        guard let selectedID, let i = document.annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .counter }) else {
             pendingNextCounterValue = clamped
             return
         }
@@ -76,7 +76,7 @@ extension EditorStore {
     }
 
     func mutateSelectedStyle(matching predicate: (Annotation) -> Bool = { _ in true }, isEditing: Bool = false, _ mutation: (inout Annotation) -> Bool) {
-        guard !isSyncingSelection, let selectedID, let idx = document.annotations.firstIndex(where: { $0.id == selectedID && predicate($0) }) else { return }
+        guard let selectedID, let idx = document.annotations.firstIndex(where: { $0.id == selectedID && predicate($0) }) else { return }
         let isInlineSession = inlineEditSession?.id == selectedID
         if !isInlineSession && styleEditStart == nil {
             styleEditStart = document
@@ -99,7 +99,7 @@ extension EditorStore {
     }
 
     func mutateStyleIndices(_ indices: [Int], isEditing: Bool, _ mutation: (inout Annotation) -> Bool) {
-        guard !isSyncingSelection, !indices.isEmpty else { return }
+        guard !indices.isEmpty else { return }
         if styleEditStart == nil { styleEditStart = document }
         var changed = false
         for i in indices where mutation(&document.annotations[i]) { changed = true }
