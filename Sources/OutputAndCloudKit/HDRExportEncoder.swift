@@ -15,6 +15,9 @@ public enum HDRExportEncoder {
     private static let pqColorSpace: CGColorSpace =
         CGColorSpace(name: CGColorSpace.itur_2100_PQ) ?? CGColorSpaceCreateDeviceRGB()
 
+    private static let pqICCData: Data? =
+        (CGColorSpace(name: CGColorSpace.itur_2100_PQ)?.copyICCData() as Data?)
+
     private static let softwareCIContext = CIContext(options: [.useSoftwareRenderer: true])
 
     private static func activeCIContext() -> CIContext {
@@ -245,6 +248,35 @@ public enum HDRExportEncoder {
         }
         guard let pqCG else {
             return nil
+        }
+        let order = pqCG.bitmapInfo.intersection(.byteOrderMask)
+        let alpha = pqCG.alphaInfo
+        let canFastEncode = pqCG.bitsPerComponent == 16
+            && pqCG.bitsPerPixel == 64
+            && (alpha == .premultipliedLast || alpha == .last || alpha == .noneSkipLast)
+            && (order == .byteOrder16Big || order == .byteOrder16Little || order.isEmpty)
+        if canFastEncode,
+           let providerData = pqCG.dataProvider?.data,
+           let srcPtr = CFDataGetBytePtr(providerData) {
+            let rowBytes = pqCG.width &* 8
+            let bpr = pqCG.bytesPerRow
+            let (span, ov1) = (pqCG.height - 1).multipliedReportingOverflow(by: bpr)
+            let (minLen, ov2) = span.addingReportingOverflow(rowBytes)
+            if bpr >= rowBytes, !ov1, !ov2, CFDataGetLength(providerData) >= minLen,
+               let fastData = try? StreamingPNGEncoder.encodePNG16Data(
+                   width: pqCG.width,
+                   height: pqCG.height,
+                   scale: scale,
+                   bytesPerRow: bpr,
+                   isBigEndian: order == .byteOrder16Big,
+                   isPremultiplied: alpha == .premultipliedLast,
+                   iccProfileData: pqICCData,
+                   cicp: (9, 16, 0, 1),
+                   sourcePointer: srcPtr
+               ) {
+                _ = providerData
+                return fastData
+            }
         }
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(

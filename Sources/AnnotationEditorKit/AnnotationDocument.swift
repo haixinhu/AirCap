@@ -204,25 +204,55 @@ public struct AnnotationDocument: Sendable {
                     let dstBPR = newW * 8
                     let dstBytes = dstBPR * newH
                     let dstPtr = UnsafeMutableRawPointer.allocate(byteCount: dstBytes, alignment: 64)
-                    let dst64 = dstPtr.assumingMemoryBound(to: UInt64.self)
                     let tile = 16
-                    var by = 0
-                    while by < srcH {
-                        let yEnd = min(srcH, by &+ tile)
-                        var bx = 0
-                        while bx < srcW {
-                            let xEnd = min(srcW, bx &+ tile)
-                            for y in by..<yEnd {
-                                let srcRow = UnsafeRawPointer(srcBase.advanced(by: y &* srcBPR))
-                                    .assumingMemoryBound(to: UInt64.self)
-                                let dstX = srcH &- 1 &- y
-                                for x in bx..<xEnd {
-                                    dst64[x &* newW &+ dstX] = srcRow[x]
+                    if srcW &* srcH >= 262_144 {
+                        let tilesY = (srcH + tile - 1) / tile
+                        let stripes = min(8, max(1, tilesY))
+                        let srcAddr = UInt(bitPattern: srcBase)
+                        let dstAddr = UInt(bitPattern: dstPtr)
+                        DispatchQueue.concurrentPerform(iterations: stripes) { stripe in
+                            let ti0 = (stripe * tilesY) / stripes
+                            let ti1 = ((stripe + 1) * tilesY) / stripes
+                            let sBase = UnsafePointer<UInt8>(bitPattern: srcAddr)!
+                            let d64 = UnsafeMutablePointer<UInt64>(bitPattern: dstAddr)!
+                            for ti in ti0..<ti1 {
+                                let by = ti &* tile
+                                let yEnd = min(srcH, by &+ tile)
+                                var bx = 0
+                                while bx < srcW {
+                                    let xEnd = min(srcW, bx &+ tile)
+                                    for y in by..<yEnd {
+                                        let srcRow = UnsafeRawPointer(sBase.advanced(by: y &* srcBPR))
+                                            .assumingMemoryBound(to: UInt64.self)
+                                        let dstX = srcH &- 1 &- y
+                                        for x in bx..<xEnd {
+                                            d64[x &* newW &+ dstX] = srcRow[x]
+                                        }
+                                    }
+                                    bx &+= tile
                                 }
                             }
-                            bx &+= tile
                         }
-                        by &+= tile
+                    } else {
+                        let dst64 = dstPtr.assumingMemoryBound(to: UInt64.self)
+                        var by = 0
+                        while by < srcH {
+                            let yEnd = min(srcH, by &+ tile)
+                            var bx = 0
+                            while bx < srcW {
+                                let xEnd = min(srcW, bx &+ tile)
+                                for y in by..<yEnd {
+                                    let srcRow = UnsafeRawPointer(srcBase.advanced(by: y &* srcBPR))
+                                        .assumingMemoryBound(to: UInt64.self)
+                                    let dstX = srcH &- 1 &- y
+                                    for x in bx..<xEnd {
+                                        dst64[x &* newW &+ dstX] = srcRow[x]
+                                    }
+                                }
+                                bx &+= tile
+                            }
+                            by &+= tile
+                        }
                     }
                     _ = srcData
                     if let provider = CGDataProvider(

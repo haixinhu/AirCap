@@ -6,16 +6,40 @@ import os
 
 public enum HDRToneMapper {
     private static let ciLock = OSAllocatedUnfairLock()
+    private static let lutCacheLock = OSAllocatedUnfairLock<[Int: [UInt8]]>(initialState: [:])
 
     private static let displayP3: CGColorSpace =
         CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
 
-    private struct RawByteBox: @unchecked Sendable {
-        let ptr: UnsafePointer<UInt8>
-    }
-
-    private struct MutableByteBox: @unchecked Sendable {
-        let ptr: UnsafeMutablePointer<UInt8>
+    private static func opaqueLUT(for sourceHeadroom: Float) -> [UInt8] {
+        let clampedHeadroom: Float = sourceHeadroom.isFinite ? max(1.0, sourceHeadroom) : 1.0
+        let key = Int((clampedHeadroom * 100.0).rounded())
+        if let cached = lutCacheLock.withLock({ $0[key] }) {
+            return cached
+        }
+        let applyRolloff = clampedHeadroom > HDRSurfaceMetadata.hdrPeakThreshold
+        let knee: Float = 0.8
+        let invRange: Float = 1.0 / max(0.001, clampedHeadroom - knee)
+        var table = [UInt8](repeating: 0, count: 0x7C00)
+        for bits in 0..<0x7C00 {
+            let value = Float(Float16(bitPattern: UInt16(bits)))
+            table[bits] = encodeChannel(
+                value,
+                alpha: 1.0,
+                alphaByte: 255,
+                applyRolloff: applyRolloff,
+                knee: knee,
+                invRange: invRange
+            )
+        }
+        let immutableTable = table
+        lutCacheLock.withLock { cache in
+            if cache.count >= 8 {
+                cache.removeAll()
+            }
+            cache[key] = immutableTable
+        }
+        return immutableTable
     }
 
     public static func toneMapToSDRDisplayP3(
@@ -32,19 +56,19 @@ public enum HDRToneMapper {
         let rawHeadroom = sourceHeadroom ?? image.contentHeadroom
         let effectiveSourceHeadroom: Float = rawHeadroom.isFinite ? max(1.0, rawHeadroom) : 1.0
 
+        if let fastMapped = toneMapFloat16DisplayP3Fast(
+            image,
+            sourceHeadroom: effectiveSourceHeadroom
+        ) {
+            return fastMapped
+        }
+
         if MetalRenderContext.shared.isMetalAvailable,
            let gpuMapped = toneMapViaCoreImage(
                image,
                sourceHeadroom: effectiveSourceHeadroom
            ) {
             return gpuMapped
-        }
-
-        if let cpuMapped = toneMapFloat16DisplayP3CPU(
-            image,
-            sourceHeadroom: effectiveSourceHeadroom
-        ) {
-            return cpuMapped
         }
 
         return drawFallbackToSDRDisplayP3(image)
@@ -77,7 +101,7 @@ public enum HDRToneMapper {
         }
     }
 
-    private static func toneMapFloat16DisplayP3CPU(
+    private static func toneMapFloat16DisplayP3Fast(
         _ image: CGImage,
         sourceHeadroom: Float
     ) -> CGImage? {
@@ -106,46 +130,61 @@ public enum HDRToneMapper {
         }
 
         let dstBPR = width * 4
-        var outData = Data(count: dstBPR * height)
-        let srcBox = RawByteBox(ptr: srcPtr)
+        let dstBytes = dstBPR * height
+        let dstRaw = UnsafeMutableRawPointer.allocate(byteCount: dstBytes, alignment: 64)
+        let srcAddr = UInt(bitPattern: srcPtr)
+        let dstAddr = UInt(bitPattern: dstRaw)
+        let lut = opaqueLUT(for: sourceHeadroom)
         let applyRolloff = sourceHeadroom > HDRSurfaceMetadata.hdrPeakThreshold
         let knee: Float = 0.8
         let invRange: Float = 1.0 / max(0.001, sourceHeadroom - knee)
         let stripes = min(8, max(1, height))
+        let rowEnd = dstBPR
 
-        outData.withUnsafeMutableBytes { rawOut in
-            guard let dstBase = rawOut.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
-                return
-            }
-            let dstBox = MutableByteBox(ptr: dstBase)
+        lut.withUnsafeBufferPointer { lutBuf in
+            guard let lutBase = lutBuf.baseAddress else { return }
+            let lutAddr = UInt(bitPattern: lutBase)
             DispatchQueue.concurrentPerform(iterations: stripes) { stripe in
                 let y0 = (stripe * height) / stripes
                 let y1 = ((stripe + 1) * height) / stripes
+                let sBase = UnsafePointer<UInt8>(bitPattern: srcAddr)!
+                let dBase = UnsafeMutablePointer<UInt8>(bitPattern: dstAddr)!
+                let lPtr = UnsafePointer<UInt8>(bitPattern: lutAddr)!
                 for y in y0..<y1 {
-                    let srcRow = UnsafeRawPointer(srcBox.ptr.advanced(by: y &* srcBPR))
+                    let srcRow = UnsafeRawPointer(sBase.advanced(by: y &* srcBPR))
                         .assumingMemoryBound(to: UInt16.self)
-                    let dstRow = dstBox.ptr.advanced(by: y &* dstBPR)
+                    let dstRow = dBase.advanced(by: y &* dstBPR)
                     var si = 0
                     var di = 0
-                    while di < dstBPR {
-                        let aRaw = Float(Float16(bitPattern: srcRow[si &+ 3]))
-                        let aClamped: Float = aRaw.isFinite ? max(0.0, min(1.0, aRaw)) : 0.0
-                        if aClamped <= 0 {
-                            dstRow[di] = 0
-                            dstRow[di &+ 1] = 0
-                            dstRow[di &+ 2] = 0
-                            dstRow[di &+ 3] = 0
+                    while di < rowEnd {
+                        let aBits = srcRow[si &+ 3]
+                        if aBits == 0x3C00 {
+                            let rB = srcRow[si]
+                            let gB = srcRow[si &+ 1]
+                            let bB = srcRow[si &+ 2]
+                            dstRow[di] = rB < 0x7C00 ? lPtr[Int(rB)] : 0
+                            dstRow[di &+ 1] = gB < 0x7C00 ? lPtr[Int(gB)] : 0
+                            dstRow[di &+ 2] = bB < 0x7C00 ? lPtr[Int(bB)] : 0
+                            dstRow[di &+ 3] = 255
                         } else {
-                            let invA: Float = aClamped < 1.0 ? (1.0 / aClamped) : 1.0
-                            let rRaw = Float(Float16(bitPattern: srcRow[si])) * invA
-                            let gRaw = Float(Float16(bitPattern: srcRow[si &+ 1])) * invA
-                            let bRaw = Float(Float16(bitPattern: srcRow[si &+ 2])) * invA
-                            let aByte = UInt8(max(0, min(255, Int((aClamped * 255.0 + 0.5).rounded(.down)))))
-
-                            dstRow[di] = encodeChannel(rRaw, alpha: aClamped, alphaByte: aByte, applyRolloff: applyRolloff, knee: knee, invRange: invRange)
-                            dstRow[di &+ 1] = encodeChannel(gRaw, alpha: aClamped, alphaByte: aByte, applyRolloff: applyRolloff, knee: knee, invRange: invRange)
-                            dstRow[di &+ 2] = encodeChannel(bRaw, alpha: aClamped, alphaByte: aByte, applyRolloff: applyRolloff, knee: knee, invRange: invRange)
-                            dstRow[di &+ 3] = aByte
+                            let aRaw = Float(Float16(bitPattern: aBits))
+                            let aClamped: Float = aRaw.isFinite ? max(0.0, min(1.0, aRaw)) : 0.0
+                            if aClamped <= 0 {
+                                dstRow[di] = 0
+                                dstRow[di &+ 1] = 0
+                                dstRow[di &+ 2] = 0
+                                dstRow[di &+ 3] = 0
+                            } else {
+                                let invA: Float = aClamped < 1.0 ? (1.0 / aClamped) : 1.0
+                                let rRaw = Float(Float16(bitPattern: srcRow[si])) * invA
+                                let gRaw = Float(Float16(bitPattern: srcRow[si &+ 1])) * invA
+                                let bRaw = Float(Float16(bitPattern: srcRow[si &+ 2])) * invA
+                                let aByte = UInt8(max(0, min(255, Int((aClamped * 255.0 + 0.5).rounded(.down)))))
+                                dstRow[di] = encodeChannel(rRaw, alpha: aClamped, alphaByte: aByte, applyRolloff: applyRolloff, knee: knee, invRange: invRange)
+                                dstRow[di &+ 1] = encodeChannel(gRaw, alpha: aClamped, alphaByte: aByte, applyRolloff: applyRolloff, knee: knee, invRange: invRange)
+                                dstRow[di &+ 2] = encodeChannel(bRaw, alpha: aClamped, alphaByte: aByte, applyRolloff: applyRolloff, knee: knee, invRange: invRange)
+                                dstRow[di &+ 3] = aByte
+                            }
                         }
                         si &+= 4
                         di &+= 4
@@ -155,7 +194,13 @@ public enum HDRToneMapper {
         }
         _ = srcData
 
-        guard let provider = CGDataProvider(data: outData as CFData) else {
+        guard let provider = CGDataProvider(
+            dataInfo: dstRaw,
+            data: dstRaw,
+            size: dstBytes,
+            releaseData: { info, _, _ in info?.deallocate() }
+        ) else {
+            dstRaw.deallocate()
             return nil
         }
         return CGImage(

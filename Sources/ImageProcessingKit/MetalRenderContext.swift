@@ -139,6 +139,28 @@ public final class MetalRenderContext: @unchecked Sendable {
             }
         }
 
+        float2 contentOrigin = P.contentRect.xy;
+        float2 contentSize = P.contentRect.zw;
+        float2 cCenter = contentOrigin + contentSize * 0.5;
+        float innerR = P.radiiAndShadow.x;
+        float dContent = aircap_sd_rounded_box(pos - cCenter, contentSize * 0.5, innerR);
+        float hw = P.opacitiesAndGrad.w;
+
+        // Interior early-out for verified-opaque foreground pixels (skips gradient, glows, SDF shadow, and borders).
+        if (P.gradVecAndFlags.w > 0.5 && outerCov >= 1.0 && dContent < -(hw * 1.5 + 1.0)) {
+            constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+            float2 suv = (pos - contentOrigin) / max(float2(1.0), contentSize);
+            float4 fg = float4(srcTex.sample(s, suv));
+            fg.a = 1.0;
+            if (P.dims.w == 0u) {
+                fg.rgb = clamp(fg.rgb, 0.0, 1.0);
+            } else {
+                fg.rgb = max(fg.rgb, float3(0.0));
+            }
+            outTex.write(half4(fg), gid);
+            return;
+        }
+
         // Linear gradient in CG Y-up centered coordinates
         float2 pc = float2(pos.x - size.x * 0.5, (size.y - pos.y) - size.y * 0.5);
         float t = clamp(0.5 + (pc.x * P.gradVecAndFlags.x + pc.y * P.gradVecAndFlags.y) * P.gradVecAndFlags.z, 0.0, 1.0);
@@ -154,12 +176,6 @@ public final class MetalRenderContext: @unchecked Sendable {
             if (glowCount > 2u) { col = aircap_apply_glow(col, P.glowColor2, P.glowGeo2, uv, size); }
             if (glowCount > 3u) { col = aircap_apply_glow(col, P.glowColor3, P.glowGeo3, uv, size); }
         }
-
-        float2 contentOrigin = P.contentRect.xy;
-        float2 contentSize = P.contentRect.zw;
-        float2 cCenter = contentOrigin + contentSize * 0.5;
-        float innerR = P.radiiAndShadow.x;
-        float dContent = aircap_sd_rounded_box(pos - cCenter, contentSize * 0.5, innerR);
 
         // Analytical SDF rounded-box shadow
         float shadowBlur = P.radiiAndShadow.z;
@@ -190,7 +206,6 @@ public final class MetalRenderContext: @unchecked Sendable {
         }
 
         // Outer dark hairline and inner white border
-        float hw = P.opacitiesAndGrad.w;
         float outerHairlineAlpha = P.opacitiesAndGrad.z;
         if (outerHairlineAlpha > 0.0) {
             float cov = clamp(hw * 0.5 + 0.5 - fabs(dContent), 0.0, 1.0);
@@ -448,59 +463,167 @@ public final class MetalRenderContext: @unchecked Sendable {
         }
     }
 
+    private static func parallelMemcpy(dst: UnsafeMutableRawPointer, src: UnsafeRawPointer, count: Int) {
+        if count >= 2_000_000 {
+            let dAddr = UInt(bitPattern: dst)
+            let sAddr = UInt(bitPattern: src)
+            DispatchQueue.concurrentPerform(iterations: 8) { stripe in
+                let o0 = (stripe * count) / 8
+                let o1 = ((stripe + 1) * count) / 8
+                memcpy(
+                    UnsafeMutableRawPointer(bitPattern: dAddr)!.advanced(by: o0),
+                    UnsafeRawPointer(bitPattern: sAddr)!.advanced(by: o0),
+                    o1 - o0
+                )
+            }
+        } else {
+            memcpy(dst, src, count)
+        }
+    }
+
     public func runFloat16Passthrough(
         width: Int,
         height: Int,
         sourceBytes: UnsafeRawPointer,
         sourceBytesPerRow: Int
     ) -> (data: Data, gpuMs: Double)? {
-        guard width > 0, height > 0, sourceBytesPerRow >= width * 8,
+        let rowBytes = width * 8
+        guard width > 0, height > 0, sourceBytesPerRow >= rowBytes,
               let device,
               let commandQueue,
               let pipeline = computePipeline(named: "aircap_passthrough_half") else {
             return nil
         }
-        let desc = MTLTextureDescriptor.texture2DDescriptor(
+
+        let pageSize = max(4096, Int(getpagesize()))
+        let align = max(16, device.minimumLinearTextureAlignment(for: .rgba16Float))
+        let alignedBPR = ((rowBytes + align - 1) / align) * align
+        let outRawSize = alignedBPR * height
+        let outAllocSize = ((outRawSize + pageSize - 1) / pageSize) * pageSize
+
+        var outPtrRaw: UnsafeMutableRawPointer?
+        guard posix_memalign(&outPtrRaw, pageSize, outAllocSize) == 0, let outPtr = outPtrRaw else {
+            return nil
+        }
+        var outOwnershipTransferred = false
+        defer {
+            if !outOwnershipTransferred {
+                free(outPtr)
+            }
+        }
+
+        let inDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba16Float,
             width: width,
             height: height,
             mipmapped: false
         )
-        desc.usage = [.shaderRead, .shaderWrite]
-        desc.storageMode = .shared
-        guard let inTex = device.makeTexture(descriptor: desc),
-              let outTex = device.makeTexture(descriptor: desc) else {
+        inDesc.usage = [.shaderRead]
+        inDesc.storageMode = .shared
+
+        let outDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        outDesc.usage = [.shaderWrite]
+        outDesc.storageMode = .shared
+
+        guard let outBuf = device.makeBuffer(
+            bytesNoCopy: outPtr,
+            length: outAllocSize,
+            options: .storageModeShared,
+            deallocator: nil
+        ),
+        let outTex = outBuf.makeTexture(descriptor: outDesc, offset: 0, bytesPerRow: alignedBPR) else {
             return nil
         }
 
         let t0 = ContinuousClock.now
-        let region = MTLRegionMake2D(0, 0, width, height)
-        inTex.replace(region: region, mipmapLevel: 0, withBytes: sourceBytes, bytesPerRow: sourceBytesPerRow)
+        let srcLen = (height - 1) * sourceBytesPerRow + rowBytes
+        let isZeroCopySrc = (Int(bitPattern: sourceBytes) % pageSize == 0)
+            && (sourceBytesPerRow % align == 0)
+            && (srcLen % pageSize == 0)
 
-        guard let cmdBuffer = commandQueue.makeCommandBuffer(),
-              let encoder = cmdBuffer.makeComputeCommandEncoder() else {
-            return nil
+        let dispatch: (MTLTexture) -> Bool = { inTex in
+            guard let cmdBuffer = commandQueue.makeCommandBuffer(),
+                  let encoder = cmdBuffer.makeComputeCommandEncoder() else {
+                return false
+            }
+            encoder.setComputePipelineState(pipeline)
+            encoder.setTexture(inTex, index: 0)
+            encoder.setTexture(outTex, index: 1)
+            let tgW = max(1, min(16, pipeline.threadExecutionWidth))
+            let tgH = max(1, min(16, pipeline.maxTotalThreadsPerThreadgroup / tgW))
+            encoder.dispatchThreads(
+                MTLSize(width: width, height: height, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: tgW, height: tgH, depth: 1)
+            )
+            encoder.endEncoding()
+            cmdBuffer.commit()
+            cmdBuffer.waitUntilCompleted()
+            return cmdBuffer.status == .completed
         }
-        encoder.setComputePipelineState(pipeline)
-        encoder.setTexture(inTex, index: 0)
-        encoder.setTexture(outTex, index: 1)
-        let tgW = max(1, min(16, pipeline.threadExecutionWidth))
-        let tgH = max(1, min(16, pipeline.maxTotalThreadsPerThreadgroup / tgW))
-        let tgSize = MTLSize(width: tgW, height: tgH, depth: 1)
-        let gridSize = MTLSize(width: width, height: height, depth: 1)
-        encoder.dispatchThreads(gridSize, threadsPerThreadgroup: tgSize)
-        encoder.endEncoding()
-        cmdBuffer.commit()
-        cmdBuffer.waitUntilCompleted()
-        guard cmdBuffer.status == .completed else { return nil }
 
-        let dstBPR = width * 8
-        var outputData = Data(count: dstBPR * height)
-        outputData.withUnsafeMutableBytes { rawOut in
-            guard let base = rawOut.baseAddress else { return }
-            outTex.getBytes(base, bytesPerRow: dstBPR, from: region, mipmapLevel: 0)
+        let ok: Bool
+        if isZeroCopySrc,
+           let srcBuf = device.makeBuffer(
+               bytesNoCopy: UnsafeMutableRawPointer(mutating: sourceBytes),
+               length: srcLen,
+               options: .storageModeShared,
+               deallocator: nil
+           ),
+           let inTex = srcBuf.makeTexture(descriptor: inDesc, offset: 0, bytesPerRow: sourceBytesPerRow) {
+            ok = dispatch(inTex)
+        } else {
+            let neededBytes = alignedBPR * height
+            stagingLock.lock()
+            defer { stagingLock.unlock() }
+            let stagingBuf: MTLBuffer
+            if let existing = stagingBuffer, stagingCapacity >= neededBytes {
+                stagingBuf = existing
+            } else {
+                let allocLen = ((neededBytes + pageSize - 1) / pageSize) * pageSize
+                guard let created = device.makeBuffer(length: allocLen, options: .storageModeShared) else {
+                    return nil
+                }
+                stagingBuf = created
+                if allocLen <= Self.maxStagingBufferBytes {
+                    stagingBuffer = created
+                    stagingCapacity = allocLen
+                }
+            }
+            let dstBase = stagingBuf.contents()
+            if sourceBytesPerRow == alignedBPR {
+                Self.parallelMemcpy(dst: dstBase, src: sourceBytes, count: neededBytes)
+            } else {
+                for row in 0..<height {
+                    memcpy(dstBase.advanced(by: row * alignedBPR), sourceBytes.advanced(by: row * sourceBytesPerRow), rowBytes)
+                }
+            }
+            guard let inTex = stagingBuf.makeTexture(descriptor: inDesc, offset: 0, bytesPerRow: alignedBPR) else {
+                return nil
+            }
+            ok = dispatch(inTex)
         }
-        return (outputData, Self.elapsedMs(since: t0))
+        guard ok else { return nil }
+
+        let resultData: Data
+        if alignedBPR == rowBytes {
+            resultData = Data(bytesNoCopy: outPtr, count: outRawSize, deallocator: .free)
+            outOwnershipTransferred = true
+        } else {
+            let packedSize = rowBytes * height
+            guard let packed = malloc(packedSize) else { return nil }
+            let pDst = packed.assumingMemoryBound(to: UInt8.self)
+            let pSrc = outPtr.assumingMemoryBound(to: UInt8.self)
+            for row in 0..<height {
+                memcpy(pDst.advanced(by: row * rowBytes), pSrc.advanced(by: row * alignedBPR), rowBytes)
+            }
+            resultData = Data(bytesNoCopy: packed, count: packedSize, deallocator: .free)
+        }
+        return (resultData, Self.elapsedMs(since: t0))
     }
 
     private static func convertColor(_ color: BackdropColor, to space: CGColorSpace) -> SIMD4<Float> {
@@ -525,7 +648,8 @@ public final class MetalRenderContext: @unchecked Sendable {
         pixelHeight: Int,
         zoom: Double,
         precision: BitmapPixelPrecision,
-        outputColorSpace: CGColorSpace
+        outputColorSpace: CGColorSpace,
+        sourceKnownOpaque: Bool = false
     ) -> CGImage? {
         guard pixelWidth > 0, pixelHeight > 0,
               config.glows.count <= 4,
@@ -544,7 +668,7 @@ public final class MetalRenderContext: @unchecked Sendable {
         let outPixelFormat: MTLPixelFormat
         let srcBytesPerPixel: Int
         let outBytesPerPixel: Int
-        var forceOpaqueSource: Float = 0.0
+        var forceOpaqueSource: Float = sourceKnownOpaque ? 1.0 : 0.0
         let isLinearOutput: UInt32
         let order = image.bitmapInfo.intersection(.byteOrderMask)
         let alphaInfo = image.alphaInfo
@@ -757,7 +881,7 @@ public final class MetalRenderContext: @unchecked Sendable {
             }
             let dstBase = stagingBuf.contents()
             if srcBPR == alignedSrcBPR {
-                memcpy(dstBase, srcPtr, srcBPR * srcH)
+                Self.parallelMemcpy(dst: dstBase, src: srcPtr, count: srcBPR * srcH)
             } else {
                 for row in 0..<srcH {
                     memcpy(dstBase.advanced(by: row * alignedSrcBPR), srcPtr.advanced(by: row * srcBPR), srcRowBytes)

@@ -216,8 +216,10 @@ public enum BackdropRenderer {
     }
 
     private static let renderCache = LRUCache<RenderCacheKey, CGImage>(capacity: 8)
+    private static let opacityCache = LRUCache<CGImageContentFingerprint, Bool>(capacity: 16)
     public static func clearCache() {
         renderCache.removeAll()
+        opacityCache.removeAll()
         BackdropPalette.clearCache()
         MetalRenderContext.shared.clearTransientBuffers()
     }
@@ -384,7 +386,8 @@ public enum BackdropRenderer {
                pixelHeight: pixelH,
                zoom: zoom,
                precision: precision,
-               outputColorSpace: outSpace
+               outputColorSpace: outSpace,
+               sourceKnownOpaque: true
            ) {
             return metalImage
         }
@@ -417,6 +420,13 @@ public enum BackdropRenderer {
         default:
             break
         }
+        let fp = CGImageContentFingerprint.forSession(image)
+        return opacityCache.getOrInsert(fp) {
+            computeIsImageEffectivelyOpaque(image)
+        } ?? false
+    }
+
+    private static func computeIsImageEffectivelyOpaque(_ image: CGImage) -> Bool {
         if image.bitsPerComponent == 16,
            image.bitsPerPixel == 64,
            image.bitmapInfo.contains(.floatComponents) {
@@ -434,17 +444,55 @@ public enum BackdropRenderer {
                   CFDataGetLength(data) >= (h - 1) * bpr + w * 8 else {
                 return false
             }
-            for y in 0..<h {
-                let row = UnsafeRawPointer(ptr.advanced(by: y &* bpr))
-                    .assumingMemoryBound(to: UInt16.self)
-                var i = 3
-                let end = w &* 4
-                while i < end {
-                    if row[i] != 0x3C00 {
-                        return false
+            let stripes = min(8, max(1, h))
+            let flags = UnsafeMutablePointer<UInt8>.allocate(capacity: stripes)
+            flags.initialize(repeating: 1, count: stripes)
+            defer {
+                flags.deinitialize(count: stripes)
+                flags.deallocate()
+            }
+            let srcAddr = UInt(bitPattern: ptr)
+            let fAddr = UInt(bitPattern: flags)
+            let vecCount = (w &* 4) / 8
+            let hasOdd = (w & 1) != 0
+            let oddIdx = (w &- 1) &* 4 + 3
+            DispatchQueue.concurrentPerform(iterations: stripes) { stripe in
+                let y0 = (stripe * h) / stripes
+                let y1 = ((stripe + 1) * h) / stripes
+                let base = UnsafePointer<UInt8>(bitPattern: srcAddr)!
+                let alphaMask = SIMD8<UInt16>(0, 0, 0, 0xFFFF, 0, 0, 0, 0xFFFF)
+                let expected = SIMD8<UInt16>(0, 0, 0, 0x3C00, 0, 0, 0, 0x3C00)
+                for y in y0..<y1 {
+                    let row = UnsafeRawPointer(base.advanced(by: y &* bpr))
+                    var v = 0
+                    while v &+ 3 < vecCount {
+                        let c0 = (row.loadUnaligned(fromByteOffset: v &* 16, as: SIMD8<UInt16>.self) & alphaMask) ^ expected
+                        let c1 = (row.loadUnaligned(fromByteOffset: (v &+ 1) &* 16, as: SIMD8<UInt16>.self) & alphaMask) ^ expected
+                        let c2 = (row.loadUnaligned(fromByteOffset: (v &+ 2) &* 16, as: SIMD8<UInt16>.self) & alphaMask) ^ expected
+                        let c3 = (row.loadUnaligned(fromByteOffset: (v &+ 3) &* 16, as: SIMD8<UInt16>.self) & alphaMask) ^ expected
+                        if (c0 | c1 | c2 | c3) != .zero {
+                            UnsafeMutablePointer<UInt8>(bitPattern: fAddr)![stripe] = 0
+                            return
+                        }
+                        v &+= 4
                     }
-                    i &+= 4
+                    while v < vecCount {
+                        let cx = (row.loadUnaligned(fromByteOffset: v &* 16, as: SIMD8<UInt16>.self) & alphaMask) ^ expected
+                        if cx != .zero {
+                            UnsafeMutablePointer<UInt8>(bitPattern: fAddr)![stripe] = 0
+                            return
+                        }
+                        v &+= 1
+                    }
+                    if hasOdd && row.assumingMemoryBound(to: UInt16.self)[oddIdx] != 0x3C00 {
+                        UnsafeMutablePointer<UInt8>(bitPattern: fAddr)![stripe] = 0
+                        return
+                    }
                 }
+            }
+            for s in 0..<stripes where flags[s] == 0 {
+                _ = data
+                return false
             }
             _ = data
             return true
@@ -452,19 +500,19 @@ public enum BackdropRenderer {
         guard image.bitsPerComponent == 8, image.bitsPerPixel == 32 else { return false }
         let order = image.bitmapInfo.intersection(.byteOrderMask)
         let alphaOffset: Int
-        let alphaMask: UInt64
+        let alphaMaskVec: SIMD16<UInt8>
         if (image.alphaInfo == .premultipliedLast || image.alphaInfo == .last)
             && (order.isEmpty || order == .byteOrder32Big) {
             alphaOffset = 3
-            alphaMask = 0xFF00_0000_FF00_0000
+            alphaMaskVec = SIMD16<UInt8>(0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255)
         } else if (image.alphaInfo == .premultipliedFirst || image.alphaInfo == .first)
             && order == .byteOrder32Little {
             alphaOffset = 3
-            alphaMask = 0xFF00_0000_FF00_0000
+            alphaMaskVec = SIMD16<UInt8>(0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255)
         } else if (image.alphaInfo == .premultipliedFirst || image.alphaInfo == .first)
             && (order.isEmpty || order == .byteOrder32Big) {
             alphaOffset = 0
-            alphaMask = 0x0000_00FF_0000_00FF
+            alphaMaskVec = SIMD16<UInt8>(255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0)
         } else {
             return false
         }
@@ -477,20 +525,57 @@ public enum BackdropRenderer {
               CFDataGetLength(data) >= (h - 1) * bpr + w * 4 else {
             return false
         }
-        let pairCount = w / 2
-        let hasTail = (w & 1) != 0
-        for y in 0..<h {
-            let rowPtr = ptr.advanced(by: y &* bpr)
-            let rowRaw = UnsafeRawPointer(rowPtr)
-            for i in 0..<pairCount {
-                if (rowRaw.loadUnaligned(fromByteOffset: i &* 8, as: UInt64.self) & alphaMask) != alphaMask {
-                    return false
+        let stripes = min(8, max(1, h))
+        let flags = UnsafeMutablePointer<UInt8>.allocate(capacity: stripes)
+        flags.initialize(repeating: 1, count: stripes)
+        defer {
+            flags.deinitialize(count: stripes)
+            flags.deallocate()
+        }
+        let srcAddr = UInt(bitPattern: ptr)
+        let fAddr = UInt(bitPattern: flags)
+        let vecCount = w / 4
+        let tailStart = vecCount * 4
+        DispatchQueue.concurrentPerform(iterations: stripes) { stripe in
+            let y0 = (stripe * h) / stripes
+            let y1 = ((stripe + 1) * h) / stripes
+            let base = UnsafePointer<UInt8>(bitPattern: srcAddr)!
+            for y in y0..<y1 {
+                let rowPtr = base.advanced(by: y &* bpr)
+                let rowRaw = UnsafeRawPointer(rowPtr)
+                var v = 0
+                while v &+ 1 < vecCount {
+                    let v0 = rowRaw.loadUnaligned(fromByteOffset: v &* 16, as: SIMD16<UInt8>.self)
+                    let v1 = rowRaw.loadUnaligned(fromByteOffset: (v &+ 1) &* 16, as: SIMD16<UInt8>.self)
+                    if ((v0 & v1) & alphaMaskVec) != alphaMaskVec {
+                        UnsafeMutablePointer<UInt8>(bitPattern: fAddr)![stripe] = 0
+                        return
+                    }
+                    v &+= 2
+                }
+                while v < vecCount {
+                    let vx = rowRaw.loadUnaligned(fromByteOffset: v &* 16, as: SIMD16<UInt8>.self)
+                    if (vx & alphaMaskVec) != alphaMaskVec {
+                        UnsafeMutablePointer<UInt8>(bitPattern: fAddr)![stripe] = 0
+                        return
+                    }
+                    v &+= 1
+                }
+                var x = tailStart
+                while x < w {
+                    if rowPtr[x &* 4 &+ alphaOffset] != 255 {
+                        UnsafeMutablePointer<UInt8>(bitPattern: fAddr)![stripe] = 0
+                        return
+                    }
+                    x &+= 1
                 }
             }
-            if hasTail && rowPtr[(w &- 1) &* 4 &+ alphaOffset] != 255 {
-                return false
-            }
         }
+        for s in 0..<stripes where flags[s] == 0 {
+            _ = data
+            return false
+        }
+        _ = data
         return true
     }
 

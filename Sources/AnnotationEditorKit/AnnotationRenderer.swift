@@ -226,6 +226,24 @@ public enum AnnotationRenderer {
         return image
     }
 
+    private static func parallelMemcpy(dst: UnsafeMutableRawPointer, src: UnsafeRawPointer, count: Int) {
+        if count >= 2_000_000 {
+            let dAddr = UInt(bitPattern: dst)
+            let sAddr = UInt(bitPattern: src)
+            DispatchQueue.concurrentPerform(iterations: 8) { stripe in
+                let o0 = (stripe * count) / 8
+                let o1 = ((stripe + 1) * count) / 8
+                memcpy(
+                    UnsafeMutableRawPointer(bitPattern: dAddr)!.advanced(by: o0),
+                    UnsafeRawPointer(bitPattern: sAddr)!.advanced(by: o0),
+                    o1 - o0
+                )
+            }
+        } else {
+            memcpy(dst, src, count)
+        }
+    }
+
     public static func render(document: AnnotationDocument) -> CGImage? {
         PerfMetrics.measure("render.export") {
             let deviceName = CGColorSpaceCreateDeviceRGB().name
@@ -279,7 +297,7 @@ public enum AnnotationRenderer {
                         let totalBytes = dstBPR * pixelH
                         let buf = UnsafeMutableRawPointer.allocate(byteCount: totalBytes, alignment: 64)
                         if srcBPR == dstBPR {
-                            memcpy(buf, srcPtr, totalBytes)
+                            parallelMemcpy(dst: buf, src: srcPtr, count: totalBytes)
                         } else {
                             for row in 0..<pixelH {
                                 memcpy(buf.advanced(by: row * dstBPR), srcPtr.advanced(by: row * srcBPR), dstBPR)
@@ -361,7 +379,7 @@ public enum AnnotationRenderer {
                         let totalBytes = dstBPR * pixelH
                         let buf = UnsafeMutableRawPointer.allocate(byteCount: totalBytes, alignment: 64)
                         if srcBPR == dstBPR {
-                            memcpy(buf, srcPtr, totalBytes)
+                            parallelMemcpy(dst: buf, src: srcPtr, count: totalBytes)
                         } else {
                             for row in 0..<pixelH {
                                 memcpy(buf.advanced(by: row * dstBPR), srcPtr.advanced(by: row * srcBPR), dstBPR)

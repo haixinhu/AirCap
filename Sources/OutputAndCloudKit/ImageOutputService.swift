@@ -160,6 +160,9 @@ public enum ImageOutputService {
     }
 
     public static func tiffData(image: CGImage, scale: Double) throws -> Data {
+        if let fast = fastEncodedTIFFRGBA8(image: image, scale: scale) {
+            return fast
+        }
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, UTType.tiff.identifier as CFString, 1, nil) else {
             throw ImageOutputError.encodingFailed(format: "TIFF")
@@ -174,6 +177,149 @@ public enum ImageOutputService {
             throw ImageOutputError.encodingFailed(format: "TIFF")
         }
         return data as Data
+    }
+
+    private static let cachedDisplayP3ICC: Data? =
+        (CGColorSpace(name: CGColorSpace.displayP3)?.copyICCData() as Data?)
+
+    private static func resolvedICCData(for cs: CGColorSpace) -> Data? {
+        if cs.name == CGColorSpace.sRGB {
+            return nil
+        }
+        if cs.name == CGColorSpace.displayP3, let cached = cachedDisplayP3ICC, !cached.isEmpty {
+            return cached
+        }
+        guard let rawICC = cs.copyICCData() as Data?, !rawICC.isEmpty else {
+            return nil
+        }
+        return rawICC
+    }
+
+    private static func fastEncodedTIFFRGBA8(image: CGImage, scale: Double) -> Data? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0,
+              image.bitsPerComponent == 8,
+              image.bitsPerPixel == 32,
+              image.alphaInfo == .premultipliedLast,
+              image.bitmapInfo.intersection(.byteOrderMask).isEmpty,
+              let cs = image.colorSpace, cs.model == .rgb,
+              let providerData = image.dataProvider?.data,
+              let srcPtr = CFDataGetBytePtr(providerData) else {
+            return nil
+        }
+        let rowBytes = width &* 4
+        let bpr = image.bytesPerRow
+        let (span, ov1) = (height - 1).multipliedReportingOverflow(by: bpr)
+        let (minLen, ov2) = span.addingReportingOverflow(rowBytes)
+        let (pixelBytes, ov3) = rowBytes.multipliedReportingOverflow(by: height)
+        guard bpr >= rowBytes, !ov1, !ov2, !ov3, CFDataGetLength(providerData) >= minLen else {
+            return nil
+        }
+
+        let iccData: Data? = (cs.name == CGColorSpace.sRGB) ? nil : resolvedICCData(for: cs)
+        let hasICC = (iccData?.isEmpty == false)
+        let entryCount = hasICC ? 14 : 13
+        let ifdOffset = 8
+        let afterIFD = ifdOffset + 2 + entryCount * 12 + 4
+        let bpsOffset = afterIFD
+        let xResOffset = bpsOffset + 8
+        let yResOffset = xResOffset + 8
+        let iccOffset = yResOffset + 8
+        let iccLen = iccData?.count ?? 0
+        let pixelOffset = (iccOffset + iccLen + 15) & ~15
+        let (totalSize, ov4) = pixelOffset.addingReportingOverflow(pixelBytes)
+        guard !ov4, totalSize <= Int(UInt32.max), let raw = malloc(totalSize) else {
+            return nil
+        }
+
+        let buf = raw.assumingMemoryBound(to: UInt8.self)
+        buf[0] = 0x49
+        buf[1] = 0x49
+        buf[2] = 42
+        buf[3] = 0
+
+        @inline(__always)
+        func putU16(_ off: Int, _ v: UInt16) {
+            buf[off] = UInt8(v & 0xFF)
+            buf[off &+ 1] = UInt8((v >> 8) & 0xFF)
+        }
+        @inline(__always)
+        func putU32(_ off: Int, _ v: UInt32) {
+            buf[off] = UInt8(v & 0xFF)
+            buf[off &+ 1] = UInt8((v >> 8) & 0xFF)
+            buf[off &+ 2] = UInt8((v >> 16) & 0xFF)
+            buf[off &+ 3] = UInt8((v >> 24) & 0xFF)
+        }
+
+        putU32(4, UInt32(ifdOffset))
+        putU16(ifdOffset, UInt16(entryCount))
+        var cur = ifdOffset + 2
+        @inline(__always)
+        func entry(_ tag: UInt16, _ type: UInt16, _ count: UInt32, _ valOrOff: UInt32) {
+            putU16(cur, tag)
+            putU16(cur &+ 2, type)
+            putU32(cur &+ 4, count)
+            putU32(cur &+ 8, valOrOff)
+            cur &+= 12
+        }
+
+        // Baseline TIFF 6.0 IFD tags in strictly ascending numerical order.
+        entry(256, 4, 1, UInt32(width))
+        entry(257, 4, 1, UInt32(height))
+        entry(258, 3, 4, UInt32(bpsOffset))
+        entry(259, 3, 1, 1) // Uncompressed
+        entry(262, 3, 1, 2) // RGB
+        entry(273, 4, 1, UInt32(pixelOffset))
+        entry(277, 3, 1, 4) // SamplesPerPixel
+        entry(278, 4, 1, UInt32(height))
+        entry(279, 4, 1, UInt32(pixelBytes))
+        entry(282, 5, 1, UInt32(xResOffset))
+        entry(283, 5, 1, UInt32(yResOffset))
+        entry(296, 3, 1, 2) // Inch
+        entry(338, 3, 1, 1) // ExtraSamples: associated (premultiplied) alpha
+        if let icc = iccData, !icc.isEmpty {
+            entry(34675, 7, UInt32(icc.count), UInt32(iccOffset))
+        }
+        putU32(cur, 0)
+
+        for k in 0..<4 { putU16(bpsOffset + k * 2, 8) }
+        let dpiNum = UInt32((72.0 * max(scale, 1.0) * 100.0).rounded())
+        putU32(xResOffset, dpiNum)
+        putU32(xResOffset + 4, 100)
+        putU32(yResOffset, dpiNum)
+        putU32(yResOffset + 4, 100)
+        if let icc = iccData, !icc.isEmpty {
+            icc.copyBytes(to: buf.advanced(by: iccOffset), count: icc.count)
+        }
+        if pixelOffset > iccOffset + iccLen {
+            memset(buf.advanced(by: iccOffset + iccLen), 0, pixelOffset - (iccOffset + iccLen))
+        }
+
+        let dstPix = buf.advanced(by: pixelOffset)
+        if bpr == rowBytes {
+            if pixelBytes >= 2_000_000 {
+                let sAddr = UInt(bitPattern: srcPtr)
+                let dAddr = UInt(bitPattern: dstPix)
+                DispatchQueue.concurrentPerform(iterations: 8) { stripe in
+                    let o0 = (stripe * pixelBytes) / 8
+                    let o1 = ((stripe + 1) * pixelBytes) / 8
+                    memcpy(
+                        UnsafeMutableRawPointer(bitPattern: dAddr)!.advanced(by: o0),
+                        UnsafeRawPointer(bitPattern: sAddr)!.advanced(by: o0),
+                        o1 - o0
+                    )
+                }
+            } else {
+                memcpy(dstPix, srcPtr, pixelBytes)
+            }
+        } else {
+            for r in 0..<height {
+                memcpy(dstPix.advanced(by: r &* rowBytes), srcPtr.advanced(by: r &* bpr), rowBytes)
+            }
+        }
+        _ = providerData
+        return Data(bytesNoCopy: raw, count: totalSize, deallocator: .free)
     }
 
     @concurrent
@@ -218,10 +364,10 @@ public enum ImageOutputService {
         if cs.name == CGColorSpace.sRGB {
             iccData = nil
         } else {
-            guard let rawICC = cs.copyICCData() as Data?, !rawICC.isEmpty else {
+            guard let resolved = resolvedICCData(for: cs) else {
                 return nil
             }
-            iccData = rawICC
+            iccData = resolved
         }
         let rowBytes = width &* 4
         let bpr = image.bytesPerRow
@@ -235,32 +381,15 @@ public enum ImageOutputService {
         guard !ov1, !ov2, CFDataGetLength(providerData) >= minLen else {
             return nil
         }
-        return try? StreamingPNGEncoder.encodePNGData(
+        defer { _ = providerData }
+        return try? StreamingPNGEncoder.encodeContiguousRGBA8Data(
             width: width,
             height: height,
             scale: scale,
-            bandHeight: 256,
-            iccProfileData: iccData
-        ) { bandH, consumer in
-            var scratch = bpr > rowBytes ? [UInt8](repeating: 0, count: bandH * rowBytes) : []
-            var y = 0
-            while y < height {
-                let rows = min(bandH, height - y)
-                if bpr == rowBytes {
-                    let buf = UnsafeBufferPointer(start: basePtr.advanced(by: y &* rowBytes), count: rows &* rowBytes)
-                    try consumer(y, rows, buf)
-                } else {
-                    try scratch.withUnsafeMutableBufferPointer { dstBuf in
-                        guard let dst = dstBuf.baseAddress else { return }
-                        for r in 0..<rows {
-                            memcpy(dst.advanced(by: r &* rowBytes), basePtr.advanced(by: (y &+ r) &* bpr), rowBytes)
-                        }
-                        try consumer(y, rows, UnsafeBufferPointer(start: dst, count: rows &* rowBytes))
-                    }
-                }
-                y += rows
-            }
-        }
+            bytesPerRow: bpr,
+            iccProfileData: iccData,
+            sourcePointer: basePtr
+        )
     }
 
     public static func encodedData(

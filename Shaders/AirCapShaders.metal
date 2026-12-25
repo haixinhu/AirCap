@@ -84,6 +84,28 @@ kernel void aircap_backdrop_composite(
         }
     }
 
+    float2 contentOrigin = P.contentRect.xy;
+    float2 contentSize = P.contentRect.zw;
+    float2 cCenter = contentOrigin + contentSize * 0.5;
+    float innerR = P.radiiAndShadow.x;
+    float dContent = aircap_sd_rounded_box(pos - cCenter, contentSize * 0.5, innerR);
+    float hw = P.opacitiesAndGrad.w;
+
+    // Interior early-out for verified-opaque foreground pixels (skips gradient, glows, SDF shadow, and borders).
+    if (P.gradVecAndFlags.w > 0.5 && outerCov >= 1.0 && dContent < -(hw * 1.5 + 1.0)) {
+        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+        float2 suv = (pos - contentOrigin) / max(float2(1.0), contentSize);
+        float4 fg = float4(srcTex.sample(s, suv));
+        fg.a = 1.0;
+        if (P.dims.w == 0u) {
+            fg.rgb = clamp(fg.rgb, 0.0, 1.0);
+        } else {
+            fg.rgb = max(fg.rgb, float3(0.0));
+        }
+        outTex.write(half4(fg), gid);
+        return;
+    }
+
     // Linear gradient in CG Y-up centered coordinates
     float2 pc = float2(pos.x - size.x * 0.5, (size.y - pos.y) - size.y * 0.5);
     float t = clamp(0.5 + (pc.x * P.gradVecAndFlags.x + pc.y * P.gradVecAndFlags.y) * P.gradVecAndFlags.z, 0.0, 1.0);
@@ -99,12 +121,6 @@ kernel void aircap_backdrop_composite(
         if (glowCount > 2u) { col = aircap_apply_glow(col, P.glowColor2, P.glowGeo2, uv, size); }
         if (glowCount > 3u) { col = aircap_apply_glow(col, P.glowColor3, P.glowGeo3, uv, size); }
     }
-
-    float2 contentOrigin = P.contentRect.xy;
-    float2 contentSize = P.contentRect.zw;
-    float2 cCenter = contentOrigin + contentSize * 0.5;
-    float innerR = P.radiiAndShadow.x;
-    float dContent = aircap_sd_rounded_box(pos - cCenter, contentSize * 0.5, innerR);
 
     // Analytical SDF rounded-box shadow
     float shadowBlur = P.radiiAndShadow.z;
@@ -135,7 +151,6 @@ kernel void aircap_backdrop_composite(
     }
 
     // Outer dark hairline and inner white border
-    float hw = P.opacitiesAndGrad.w;
     float outerHairlineAlpha = P.opacitiesAndGrad.z;
     if (outerHairlineAlpha > 0.0) {
         float cov = clamp(hw * 0.5 + 0.5 - fabs(dContent), 0.0, 1.0);
