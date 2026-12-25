@@ -79,4 +79,55 @@ struct ZeroLeakRedactionStoreTests {
         store.redo()
         #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .syntheticMosaic)
     }
+
+    @Test("applyLiveBlurIntensity isolates 3-tier pending preset from selection and supports undo/redo")
+    func applyLiveBlurIntensityIsolatesPendingPresetAndSupportsUndoRedo() throws {
+        let img = try Self.makeImage()
+        let store = EditorStore(document: AnnotationDocument(image: img, scale: 1.0))
+        let lightBlur = Annotation(
+            kind: .blur,
+            start: CGPoint(x: 10, y: 10),
+            end: CGPoint(x: 80, y: 60),
+            blurIntensity: BlurStrength.light.intensity
+        )
+        store.addAnnotation(lightBlur)
+        store.selectAnnotation(id: nil)
+
+        // Updating tier with no selection sets pending preset without mutating existing blur
+        store.selectTool(.blur)
+        store.blurIntensity = BlurStrength.heavy.intensity
+        store.applyLiveBlurIntensity()
+        #expect(store.document.annotations.first { $0.id == lightBlur.id }?.blurIntensity == BlurStrength.light.intensity)
+
+        // Selecting existing light blur syncs UI; deselecting restores pending heavy preset
+        store.selectAnnotation(id: lightBlur.id)
+        #expect(store.blurIntensity == BlurStrength.light.intensity)
+        store.selectAnnotation(id: nil)
+        #expect(store.blurIntensity == BlurStrength.heavy.intensity)
+
+        // Mutating selected blur to heavy supports undo/redo cleanly
+        store.selectAnnotation(id: lightBlur.id)
+        store.blurIntensity = BlurStrength.heavy.intensity
+        store.applyLiveBlurIntensity()
+        #expect(store.document.annotations.first { $0.id == lightBlur.id }?.blurIntensity == BlurStrength.heavy.intensity)
+        store.undo()
+        #expect(store.document.annotations.first { $0.id == lightBlur.id }?.blurIntensity == BlurStrength.light.intensity)
+        store.redo()
+        #expect(store.document.annotations.first { $0.id == lightBlur.id }?.blurIntensity == BlurStrength.heavy.intensity)
+
+        // Deselect restores pending preset (heavy), and newly drawn blur inherits it
+        store.selectAnnotation(id: nil)
+        #expect(store.blurIntensity == BlurStrength.heavy.intensity)
+        let engine = CanvasInteractionEngine(
+            supportsCropAndEffects: true,
+            docToView: { NSPoint(x: $0.x, y: 200 - $0.y) },
+            docRectToView: { NSRect(x: $0.minX, y: 200 - $0.maxY, width: $0.width, height: $0.height) },
+            zoomProvider: { 1.0 }
+        )
+        store.selectTool(.blur)
+        engine.begin(at: CGPoint(x: 120, y: 20), in: store, onStartDraftText: { _ in })
+        engine.update(to: CGPoint(x: 200, y: 80), square: false, in: store)
+        engine.finish(in: store, isInlineTextActive: false)
+        #expect(store.document.annotations.last?.blurIntensity == BlurStrength.heavy.intensity)
+    }
 }

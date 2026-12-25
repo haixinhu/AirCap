@@ -171,10 +171,16 @@ extension EditorStore {
         }
     }
 
-    func applyLiveBlurIntensity(isEditing: Bool) {
+    public func applyLiveBlurIntensity(isEditing: Bool = false) {
         let v = blurIntensity
+        guard selectedAnnotation?.kind == .blur else {
+            pendingBlurIntensity = v
+            return
+        }
         mutateSelectedStyle(matching: { $0.kind == .blur }, isEditing: isEditing) {
-            guard $0.blurIntensity != v else { return false }; $0.blurIntensity = v; return true
+            guard $0.blurIntensity != v else { return false }
+            $0.blurIntensity = v
+            return true
         }
     }
 

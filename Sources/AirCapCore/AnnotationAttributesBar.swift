@@ -55,6 +55,11 @@ struct AnnotationAttributesBar: View {
         .init(value: 22.0, style: .dot(12), help: "标准 (22pt)"),
         .init(value: 32.0, style: .dot(16), help: "宽 (32pt)")
     ]
+    private static func blurTierPresets(for style: BlurStyle) -> [LiquidGlassOptionPreset] {
+        BlurStrength.allCases.map {
+            .init(value: $0.intensity, style: .dot($0.dotDiameter), help: $0.label(for: style))
+        }
+    }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -135,15 +140,12 @@ struct AnnotationAttributesBar: View {
                     store.applyLiveBlurStyle()
                 }
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-                LiquidGlassCompactSlider(
-                    value: $store.blurIntensity,
-                    range: 0.25...2.2,
-                    symbol: store.blurStyle == .cleanMatte ? "drop.halffull" : "square.grid.2x2",
-                    sliderWidth: compact ? 86 : 104,
-                    help: store.blurStyle == .cleanMatte ? "磨砂强度" : "马赛克粒度",
-                    readoutText: "\(Int(((store.blurIntensity - 0.25) / 1.95 * 99 + 1).rounded()))%"
+                LiquidGlassOptionStrip(
+                    selection: $store.blurIntensity,
+                    presets: Self.blurTierPresets(for: store.blurStyle),
+                    tolerance: 0.27
                 ) {
-                    store.applyLiveBlurIntensity(isEditing: $0)
+                    store.applyLiveBlurIntensity()
                 }
 
             case .magnifier:
