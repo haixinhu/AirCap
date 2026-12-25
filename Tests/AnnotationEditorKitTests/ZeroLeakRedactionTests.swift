@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CoreImage
 import Foundation
 import ImageProcessingKit
 import Testing
@@ -124,11 +125,11 @@ struct ZeroLeakRedactionTests {
         return diff
     }
 
-    @Test("syntheticMosaic has exact 0-byte leakage across 20 secret pairs and compositions")
+    @Test("All BlurStyle cases have exact 0-byte leakage across 20 secret pairs and compositions")
     func zeroLeakSyntheticMosaicHasZeroBitLeakageAcrossSecrets() throws {
         let fixedNonce: UInt64 = 0xDEAD_BEEF_CAFE_BABE
         let redactRect = CGRect(x: 40, y: 26, width: 280, height: 68)
-        let styles: [BlurStyle] = [.syntheticMosaic]
+        let styles = BlurStyle.allCases
 
         for style in styles {
             var directRef: [UInt8]?
@@ -218,7 +219,24 @@ struct ZeroLeakRedactionTests {
         }
     }
 
-    @Test("known-font dictionary attack: aestheticBlur is vulnerable while syntheticMosaic leaks zero signal")
+    private static func applyConventionalGaussianBlur(to image: CGImage, rect: CGRect, radius: Double) throws -> CGImage {
+        let ciImage = CIImage(cgImage: image)
+        let flippedRect = CGRect(
+            x: rect.minX,
+            y: Double(image.height) - rect.maxY,
+            width: rect.width,
+            height: rect.height
+        )
+        let crop = ciImage.cropped(to: flippedRect).clampedToExtent()
+        let blurred = crop
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
+            .cropped(to: flippedRect)
+        let composited = blurred.composited(over: ciImage)
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        return try #require(context.createCGImage(composited, from: ciImage.extent))
+    }
+
+    @Test("known-font dictionary attack: conventional Gaussian blur is vulnerable while cleanMatte and syntheticMosaic leak zero signal")
     func knownFontDictionaryAttackBeforeVsAfterEmpiricalProof() throws {
         let tokens = [
             "AB12CD", "EF34GH", "IJ56KL", "MN78OP", "QR90ST",
@@ -229,22 +247,10 @@ struct ZeroLeakRedactionTests {
         let redactRect = CGRect(x: 48, y: 34, width: 160, height: 44)
         let fixedNonce: UInt64 = 0x1234_5678_9ABC_DEF0
 
-        // Render dictionary templates and victim renders through the real AnnotationRenderer pipeline
-        func evaluateAttack(style: BlurStyle, nonce: UInt64?, intensity: Double) throws -> (top1Hits: Int, distinctTemplates: Int, maxTemplateL2: Double) {
+        func scoreAttack(_ renderRegion: (String) throws -> [UInt8]) throws -> (top1Hits: Int, distinctTemplates: Int, maxTemplateL2: Double) {
             var templates: [[UInt8]] = []
             for tok in tokens {
-                let img = try Self.makeTokenImage(token: tok)
-                let ann = Annotation(
-                    kind: .blur,
-                    start: redactRect.origin,
-                    end: CGPoint(x: redactRect.maxX, y: redactRect.maxY),
-                    blurIntensity: intensity,
-                    blurStyle: style,
-                    redactionNonce: nonce
-                )
-                let doc = AnnotationDocument(image: img, scale: 1.0, annotations: [ann])
-                let rendered = try #require(AnnotationRenderer.render(document: doc))
-                templates.append(try Self.regionBytes(rendered, rect: redactRect))
+                templates.append(try renderRegion(tok))
             }
 
             var maxDist = 0.0
@@ -260,18 +266,7 @@ struct ZeroLeakRedactionTests {
             // When all templates are identical, a dictionary attacker cannot distinguish ANY candidate (0% signal).
             if maxDist > 0 {
                 for (targetIdx, tok) in tokens.enumerated() {
-                    let victimImg = try Self.makeTokenImage(token: tok)
-                    let victimAnn = Annotation(
-                        kind: .blur,
-                        start: redactRect.origin,
-                        end: CGPoint(x: redactRect.maxX, y: redactRect.maxY),
-                        blurIntensity: intensity,
-                        blurStyle: style,
-                        redactionNonce: nonce == nil ? nil : nonce
-                    )
-                    let victimDoc = AnnotationDocument(image: victimImg, scale: 1.0, annotations: [victimAnn])
-                    let victimRendered = try #require(AnnotationRenderer.render(document: victimDoc))
-                    let victimBytes = try Self.regionBytes(victimRendered, rect: redactRect)
+                    let victimBytes = try renderRegion(tok)
                     var bestIdx = 0
                     var bestDist = Double.infinity
                     for (candIdx, tmpl) in templates.enumerated() {
@@ -289,9 +284,32 @@ struct ZeroLeakRedactionTests {
             return (top1Hits, uniqueTemplates.count, maxDist)
         }
 
+        // Render dictionary templates and victim renders through the real AnnotationRenderer pipeline
+        func evaluateAttack(style: BlurStyle, nonce: UInt64?, intensity: Double) throws -> (top1Hits: Int, distinctTemplates: Int, maxTemplateL2: Double) {
+            try scoreAttack { tok in
+                let img = try Self.makeTokenImage(token: tok)
+                let ann = Annotation(
+                    kind: .blur,
+                    start: redactRect.origin,
+                    end: CGPoint(x: redactRect.maxX, y: redactRect.maxY),
+                    blurIntensity: intensity,
+                    blurStyle: style,
+                    redactionNonce: nonce
+                )
+                let doc = AnnotationDocument(image: img, scale: 1.0, annotations: [ann])
+                let rendered = try #require(AnnotationRenderer.render(document: doc))
+                return try Self.regionBytes(rendered, rect: redactRect)
+            }
+        }
+
         AnnotationRenderer.clearRenderCaches()
-        let legacyRes = try evaluateAttack(style: .aestheticBlur, nonce: fixedNonce, intensity: 0.25)
-        let legacyRate = Double(legacyRes.top1Hits) / Double(tokens.count)
+        let gaussianRes = try scoreAttack { tok in
+            let img = try Self.makeTokenImage(token: tok)
+            let blurred = try Self.applyConventionalGaussianBlur(to: img, rect: redactRect, radius: 2.5)
+            return try Self.regionBytes(blurred, rect: redactRect)
+        }
+        let gaussianRate = Double(gaussianRes.top1Hits) / Double(tokens.count)
+        let matteRes = try evaluateAttack(style: .cleanMatte, nonce: fixedNonce, intensity: 1.0)
         let mosaicFixedRes = try evaluateAttack(style: .syntheticMosaic, nonce: fixedNonce, intensity: 1.0)
         let mosaicRandRes = try evaluateAttack(style: .syntheticMosaic, nonce: nil, intensity: 1.0)
 
@@ -299,12 +317,14 @@ struct ZeroLeakRedactionTests {
         [phase1-attack] Known-Font Dictionary Attack (n=\(tokens.count), Menlo 18pt):
           | Mode | Top-1 Recovery | Unique Templates | Max Template L2 |
           |---|---|---|---|
-          | aestheticBlur (intensity=0.25, legacy) | \(legacyRes.top1Hits)/\(tokens.count) (\(String(format: "%.1f%%", legacyRate * 100))) | \(legacyRes.distinctTemplates) | \(String(format: "%.2f", legacyRes.maxTemplateL2)) |
+          | conventional Gaussian blur (radius=2.5, baseline) | \(gaussianRes.top1Hits)/\(tokens.count) (\(String(format: "%.1f%%", gaussianRate * 100))) | \(gaussianRes.distinctTemplates) | \(String(format: "%.2f", gaussianRes.maxTemplateL2)) |
+          | cleanMatte (default) | \(matteRes.top1Hits)/\(tokens.count) (0.0%) | \(matteRes.distinctTemplates) | \(String(format: "%.2f", matteRes.maxTemplateL2)) |
           | syntheticMosaic (fixed nonce) | \(mosaicFixedRes.top1Hits)/\(tokens.count) (0.0%) | \(mosaicFixedRes.distinctTemplates) | \(String(format: "%.2f", mosaicFixedRes.maxTemplateL2)) |
           | syntheticMosaic (random nonce) | \(mosaicRandRes.top1Hits)/\(tokens.count) (\(String(format: "%.1f%%", Double(mosaicRandRes.top1Hits) / Double(tokens.count) * 100))) | \(mosaicRandRes.distinctTemplates) | \(String(format: "%.2f", mosaicRandRes.maxTemplateL2)) |
         """)
 
-        #expect(legacyRate >= 0.80, "Expected legacy aestheticBlur to be empirically vulnerable (>=80%), got \(legacyRate)")
+        #expect(gaussianRate >= 0.80, "Expected conventional Gaussian blur baseline to be empirically vulnerable (>=80%), got \(gaussianRate)")
+        #expect(matteRes.distinctTemplates == 1 && matteRes.maxTemplateL2 == 0 && matteRes.top1Hits == 0)
         #expect(mosaicFixedRes.distinctTemplates == 1 && mosaicFixedRes.maxTemplateL2 == 0 && mosaicFixedRes.top1Hits == 0)
         // Random nonce produces distinct random noise per render, strictly uncorrelated with secret text (chance ~1/20 = 5%)
         #expect(mosaicRandRes.top1Hits <= 4, "Random nonce should stay near chance (<=20%), got \(mosaicRandRes.top1Hits)/\(tokens.count)")
@@ -341,11 +361,12 @@ struct ZeroLeakRedactionTests {
             let rendered = try #require(AnnotationRenderer.render(document: doc))
             outputs[style] = try Self.regionBytes(rendered, rect: baseRect)
         }
-        #expect(outputs[.syntheticMosaic] != outputs[.aestheticBlur])
+        #expect(outputs[.cleanMatte] != outputs[.syntheticMosaic])
     }
 
     @Test("blurStyle and redactionNonce survive crop, nested crop, resetCrop, 4 rotations, and duplicate")
     func blurStyleAndNonceSurviveCropResetCropRotationAndDuplicate() throws {
+        #expect(BlurStyle.allCases.allSatisfy { $0.isZeroLeak })
         let img = try Self.makePatternSecretImage(variant: 3, width: 400, height: 300)
         let fixedNonce: UInt64 = 0x0F0E_0D0C_0B0A_0908
         let blur = Annotation(

@@ -130,12 +130,12 @@ func blurIntensityChangesStrengthVisibly() async throws {
     let lightDoc = AnnotationDocument(
         image: base,
         scale: 1,
-        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), blurIntensity: 0.3)]
+        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), blurIntensity: 0.3, blurStyle: .cleanMatte)]
     )
     let strongDoc = AnnotationDocument(
         image: base,
         scale: 1,
-        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), blurIntensity: 2.0)]
+        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), blurIntensity: 2.0, blurStyle: .cleanMatte)]
     )
 
     let light = try await AnnotationRenderer.renderOffscreen(document: lightDoc)
@@ -144,9 +144,43 @@ func blurIntensityChangesStrengthVisibly() async throws {
     let strongBytes = try #require(CFDataGetBytePtr(try #require(strong.dataProvider?.data)))
     let bpr = light.bytesPerRow
 
-    // At x = 25 (15px away from the x=40 seam), light blur stays mostly blue while strong blur spreads red strongly
+    // cleanMatte matteMix rises smoothly from 0.177 (0.3) to 0.752 (2.0), pulling interior blue channel clearly away from exterior blue
     let offset = 40 * bpr + 25 * 4
-    #expect(strongBytes[offset] > lightBytes[offset] + 20)
+    let maxChannelDelta = max(
+        abs(Int(strongBytes[offset]) - Int(lightBytes[offset])),
+        max(
+            abs(Int(strongBytes[offset + 1]) - Int(lightBytes[offset + 1])),
+            abs(Int(strongBytes[offset + 2]) - Int(lightBytes[offset + 2]))
+        )
+    )
+    #expect(maxChannelDelta > 30)
+
+    // syntheticMosaic tile granularity visibly changes interior pattern for the same fixed nonce
+    let fixedNonce: UInt64 = 0x1122_3344_5566_7788
+    let fineMosaic = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(
+        image: base,
+        scale: 1,
+        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), blurIntensity: 0.3, blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
+    ))
+    let coarseMosaic = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(
+        image: base,
+        scale: 1,
+        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), blurIntensity: 2.0, blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
+    ))
+    let fineBytes = try #require(CFDataGetBytePtr(try #require(fineMosaic.dataProvider?.data)))
+    let coarseBytes = try #require(CFDataGetBytePtr(try #require(coarseMosaic.dataProvider?.data)))
+    var diffPixels = 0
+    for y in 14..<66 {
+        for x in 14..<66 {
+            let off = y * bpr + x * 4
+            if fineBytes[off] != coarseBytes[off]
+                || fineBytes[off + 1] != coarseBytes[off + 1]
+                || fineBytes[off + 2] != coarseBytes[off + 2] {
+                diffPixels += 1
+            }
+        }
+    }
+    #expect(diffPixels > 200)
 }
 
 @Test
@@ -217,18 +251,49 @@ func blurMidAndHighIntensitiesProduceClearlyDistinctStrength() async throws {
     let seventyDoc = AnnotationDocument(
         image: base,
         scale: 1,
-        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 130, y: 130), blurIntensity: 1.55)]
+        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 130, y: 130), blurIntensity: 1.55, blurStyle: .cleanMatte)]
     )
     let maxDoc = AnnotationDocument(
         image: base,
         scale: 1,
-        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 130, y: 130), blurIntensity: 2.2)]
+        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 130, y: 130), blurIntensity: 2.2, blurStyle: .cleanMatte)]
     )
     let seventy = try await AnnotationRenderer.renderOffscreen(document: seventyDoc)
     let high = try await AnnotationRenderer.renderOffscreen(document: maxDoc)
     let seventyBytes = try #require(CFDataGetBytePtr(#require(seventy.dataProvider?.data)))
     let highBytes = try #require(CFDataGetBytePtr(#require(high.dataProvider?.data)))
-    // At x = 35 (35px left of seam x=70), 100% blur spreads red significantly further than 70% blur
     let off = 70 * seventy.bytesPerRow + 35 * 4
-    #expect(highBytes[off] > seventyBytes[off] + 15)
+    let maxDelta = max(
+        abs(Int(seventyBytes[off]) - Int(highBytes[off])),
+        max(
+            abs(Int(seventyBytes[off + 1]) - Int(highBytes[off + 1])),
+            abs(Int(seventyBytes[off + 2]) - Int(highBytes[off + 2]))
+        )
+    )
+    #expect(maxDelta >= 15)
+
+    // Verify distinct output for syntheticMosaic between 1.55 and 2.2 as well
+    let fixedNonce: UInt64 = 0x5566_7788_1122_3344
+    let seventyMosaic = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(
+        image: base,
+        scale: 1,
+        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 130, y: 130), blurIntensity: 1.55, blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
+    ))
+    let highMosaic = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(
+        image: base,
+        scale: 1,
+        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 130, y: 130), blurIntensity: 2.2, blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
+    ))
+    let smBytes = try #require(CFDataGetBytePtr(#require(seventyMosaic.dataProvider?.data)))
+    let hmBytes = try #require(CFDataGetBytePtr(#require(highMosaic.dataProvider?.data)))
+    var diffPixels = 0
+    for y in 20..<120 {
+        for x in 20..<120 {
+            let p = y * seventyMosaic.bytesPerRow + x * 4
+            if smBytes[p] != hmBytes[p] || smBytes[p + 1] != hmBytes[p + 1] || smBytes[p + 2] != hmBytes[p + 2] {
+                diffPixels += 1
+            }
+        }
+    }
+    #expect(diffPixels > 200)
 }

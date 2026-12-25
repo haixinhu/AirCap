@@ -35,17 +35,15 @@ public enum ArrowStyle: String, Sendable, Equatable, CaseIterable {
 }
 
 public enum BlurStyle: String, Sendable, Equatable, CaseIterable {
+    case cleanMatte
     case syntheticMosaic
-    case aestheticBlur
 
-    public var isZeroLeak: Bool {
-        self != .aestheticBlur
-    }
+    public var isZeroLeak: Bool { true }
 
     public var displayName: String {
         switch self {
-        case .syntheticMosaic: "安全马赛克"
-        case .aestheticBlur: "柔光模糊（非安全）"
+        case .cleanMatte: "干净遮盖"
+        case .syntheticMosaic: "几何马赛克"
         }
     }
 }
@@ -225,7 +223,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         freehandStyle: FreehandStrokeStyle = .smooth,
         arrowStyle: ArrowStyle = .openChevron,
         highlightRects: [CGRect] = [],
-        blurStyle: BlurStyle = .aestheticBlur,
+        blurStyle: BlurStyle = .cleanMatte,
         redactionNonce: UInt64? = nil
     ) {
         self.id = id

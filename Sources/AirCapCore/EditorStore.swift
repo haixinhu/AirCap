@@ -251,7 +251,7 @@ public final class EditorStore: ObservableObject {
             self.sdrReferenceImage = sdrReferenceImage
             self.hdrMetadata = hdrMetadata
         }
-        let defaultBlurStyle: BlurStyle = .syntheticMosaic
+        let defaultBlurStyle: BlurStyle = .cleanMatte
         self.blurStyle = defaultBlurStyle
         self.pendingBlurStyle = defaultBlurStyle
         let sz = document.canvasSize, cap = min(3.0, max(2.0, document.scale * 1.5))

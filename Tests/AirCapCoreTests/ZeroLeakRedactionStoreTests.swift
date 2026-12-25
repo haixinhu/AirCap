@@ -24,12 +24,12 @@ struct ZeroLeakRedactionStoreTests {
         return try #require(ctx.makeImage())
     }
 
-    @Test("EditorStore and CanvasInteractionEngine default new blur annotations to syntheticMosaic with non-zero nonce")
+    @Test("EditorStore and CanvasInteractionEngine default new blur annotations to cleanMatte with non-zero nonce")
     func storeDefaultsToSyntheticMosaicForNewAnnotations() throws {
         let img = try Self.makeImage()
 
         let store = EditorStore(document: AnnotationDocument(image: img, scale: 1.0))
-        #expect(store.blurStyle == .syntheticMosaic)
+        #expect(store.blurStyle == .cleanMatte)
         let engine = CanvasInteractionEngine(
             supportsCropAndEffects: true,
             docToView: { NSPoint(x: $0.x, y: 200 - $0.y) },
@@ -40,7 +40,7 @@ struct ZeroLeakRedactionStoreTests {
         engine.begin(at: CGPoint(x: 20, y: 20), in: store, onStartDraftText: { _ in })
         engine.update(to: CGPoint(x: 100, y: 80), square: false, in: store)
         engine.finish(in: store, isInlineTextActive: false)
-        #expect(store.document.annotations.first?.blurStyle == .syntheticMosaic)
+        #expect(store.document.annotations.first?.blurStyle == .cleanMatte)
         #expect(store.document.annotations.first?.redactionNonce != 0)
     }
 
@@ -48,35 +48,35 @@ struct ZeroLeakRedactionStoreTests {
     func selectionSyncAndUndoRedoForBlurStyle() throws {
         let img = try Self.makeImage()
         let store = EditorStore(document: AnnotationDocument(image: img, scale: 1.0))
-        let b1 = Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 80, y: 60), blurStyle: .syntheticMosaic)
-        let b2 = Annotation(kind: .blur, start: CGPoint(x: 120, y: 10), end: CGPoint(x: 200, y: 60), blurStyle: .aestheticBlur)
+        let b1 = Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 80, y: 60), blurStyle: .cleanMatte)
+        let b2 = Annotation(kind: .blur, start: CGPoint(x: 120, y: 10), end: CGPoint(x: 200, y: 60), blurStyle: .syntheticMosaic)
         store.addAnnotation(b1)
         store.addAnnotation(b2)
         store.selectAnnotation(id: nil)
-        #expect(store.blurStyle == .syntheticMosaic)
+        #expect(store.blurStyle == .cleanMatte)
 
         // Changing tool preset without selection does not mutate b1 or b2
         store.selectTool(.blur)
-        store.blurStyle = .aestheticBlur
+        store.blurStyle = .syntheticMosaic
         store.applyLiveBlurStyle()
-        #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .syntheticMosaic)
-        #expect(store.document.annotations.first { $0.id == b2.id }?.blurStyle == .aestheticBlur)
+        #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .cleanMatte)
+        #expect(store.document.annotations.first { $0.id == b2.id }?.blurStyle == .syntheticMosaic)
 
-        // Selecting b2 syncs UI state; deselecting restores pending preset (.aestheticBlur)
+        // Selecting b2 syncs UI state; deselecting restores pending preset (.syntheticMosaic)
         store.selectAnnotation(id: b2.id)
-        #expect(store.blurStyle == .aestheticBlur)
+        #expect(store.blurStyle == .syntheticMosaic)
         store.selectAnnotation(id: nil)
-        #expect(store.blurStyle == .aestheticBlur)
+        #expect(store.blurStyle == .syntheticMosaic)
 
         // Mutating selected b1 supports undo & redo cleanly
         store.selectAnnotation(id: b1.id)
-        #expect(store.blurStyle == .syntheticMosaic)
-        store.blurStyle = .aestheticBlur
+        #expect(store.blurStyle == .cleanMatte)
+        store.blurStyle = .syntheticMosaic
         store.applyLiveBlurStyle()
-        #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .aestheticBlur)
-        store.undo()
         #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .syntheticMosaic)
+        store.undo()
+        #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .cleanMatte)
         store.redo()
-        #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .aestheticBlur)
+        #expect(store.document.annotations.first { $0.id == b1.id }?.blurStyle == .syntheticMosaic)
     }
 }

@@ -161,7 +161,7 @@ struct ShapeAestheticsAndHandlesTests {
                 start: CGPoint(x: 60, y: 60),
                 end: CGPoint(x: 240, y: 180),
                 lineWidth: 3.5,
-                blurStyle: kind == .blur ? .syntheticMosaic : .aestheticBlur
+                blurStyle: kind == .blur ? .syntheticMosaic : .cleanMatte
             )
             store.addAnnotation(ann)
             store.selectAnnotation(id: ann.id)
