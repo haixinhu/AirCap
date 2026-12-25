@@ -38,8 +38,7 @@ func cachedBackdropAndBlurRenderMatchesColdRenderPixelForPixel() throws {
     let blur = Annotation(
         kind: .blur,
         start: CGPoint(x: 70, y: 60),
-        end: CGPoint(x: 150, y: 120),
-        blurIntensity: 1.4
+        end: CGPoint(x: 150, y: 120)
     )
     let doc = AnnotationDocument(
         image: base,

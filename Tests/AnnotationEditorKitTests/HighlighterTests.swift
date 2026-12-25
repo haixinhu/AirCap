@@ -229,7 +229,7 @@ func highlighterOverBlurDoesNotLeakUnblurredPixelsAndPreservesBlackText() async 
     ctx.fill(CGRect(x: 130, y: 45, width: 40, height: 30))
     let base = try #require(ctx.makeImage())
 
-    let blur = Annotation(kind: .blur, start: CGPoint(x: 15, y: 15), end: CGPoint(x: 85, y: 105), blurIntensity: 1.6)
+    let blur = Annotation(kind: .blur, start: CGPoint(x: 15, y: 15), end: CGPoint(x: 85, y: 105))
     let highlight = Annotation(
         kind: .highlighter,
         start: CGPoint(x: 20, y: 60),

@@ -19,7 +19,6 @@ extension AnnotationRenderer {
         let maxY = min(Double(document.image.height), ceil(baseBounds.maxY * scale))
         let pixelRect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
         guard pixelRect.width > 0, pixelRect.height > 0 else { return nil }
-        let clampedIntensity = min(2.5, max(0.25, annotation.blurIntensity))
         let style = annotation.blurStyle
         let precision = BitmapContextFactory.resolvedPrecision(for: document.image)
         let cacheNonce: UInt64 = annotation.redactionNonce
@@ -28,7 +27,6 @@ extension AnnotationRenderer {
             fingerprint: imageFingerprint,
             pixelRect: pixelRect,
             scale: scale,
-            intensity: clampedIntensity,
             blurStyle: style,
             redactionNonce: cacheNonce,
             precision: precision,
@@ -37,7 +35,6 @@ extension AnnotationRenderer {
                     for: document.image,
                     pixelRect: pixelRect,
                     scale: scale,
-                    intensity: clampedIntensity,
                     style: style,
                     nonce: annotation.redactionNonce
                 )
@@ -279,7 +276,6 @@ extension AnnotationRenderer {
         for image: CGImage,
         pixelRect: CGRect,
         scale: Double,
-        intensity: Double,
         style: BlurStyle,
         nonce: UInt64
     ) -> CGImage? {
@@ -317,8 +313,6 @@ extension AnnotationRenderer {
             alphaInfo: .premultipliedLast
         ), let rawData = ctx.data else { return nil }
 
-        let clampedIntensity = min(2.5, max(0.25, intensity))
-        let t = min(1.0, max(0.0, (clampedIntensity - 0.25) / 1.95))
         let effectiveScale = max(1.0, scale)
 
         @inline(__always)
@@ -416,19 +410,16 @@ extension AnnotationRenderer {
             }
         }
 
-        // Shared text-invariant coarse block-median grid (floor guarantees >= safeBasePx on non-compact regions
+        // Shared text-invariant coarse block-median grid (floor guarantees >= 30pt on non-compact regions
         // and crisp 2x2 quadrants on compact square avatars).
-        let displayTilePx: Int = style == .syntheticMosaic
-            ? max(8, Int(((8.0 + 28.0 * t) * effectiveScale).rounded()))
-            : 0
-        let safeBasePx = style == .syntheticMosaic
-            ? max(30.0 * effectiveScale, Double(displayTilePx))
-            : 30.0 * effectiveScale
         let logW = Double(outW) / effectiveScale
         let logH = Double(outH) / effectiveScale
         let minDim = min(logW, logH)
         let maxDim = max(logW, logH)
         let isCompactSquare = (minDim >= 32.0 && maxDim / max(1.0, minDim) <= 1.65)
+        let safeBasePx = 30.0 * effectiveScale
+        let tilePt = min(22.0, max(10.0, minDim * 0.46))
+        let displayTilePx = max(8, Int((tilePt * effectiveScale).rounded()))
         var cols = max(1, Int(floor(Double(outW) / safeBasePx)))
         var rows = max(1, Int(floor(Double(outH) / safeBasePx)))
         if isCompactSquare {
@@ -579,8 +570,8 @@ extension AnnotationRenderer {
             return BitmapContextFactory.makeCGImage(from: ctx, headroom: headroom)
         }
 
-        // .cleanMatte (磨砂模糊): separable Gaussian-smoothed coarse median field + pure bg-derived optical frosted clouds.
-        let sigma = 0.25 + 2.60 * pow(t, 1.8)
+        // .cleanMatte (磨砂模糊): soft sigma=0.90 gradient on avatars/photos + silky creamy frost on text/UI.
+        let sigma = 0.90
         let rad = max(1, Int(ceil(sigma * 2.5)))
         var weights: [Double] = []
         weights.reserveCapacity(rad * 2 + 1)
@@ -621,13 +612,13 @@ extension AnnotationRenderer {
             }
         }
 
-        let cloudScalePt = 6.0 + 28.0 * t
+        let cloudScalePt = 26.0
         let cloudFreq = 1.0 / (cloudScalePt * effectiveScale)
-        let cloudAmp = max(0.08, 0.62 * pow(1.0 - t, 1.35))
-        let veilBase = 0.08 + 0.16 * t
+        let cloudAmp = 0.14
+        let veilBase = 0.20
         let grainStep = max(1, Int(effectiveScale.rounded()))
         let grainSeed: UInt64 = 0xA5A5_1F1F_7E3D_9C2B
-        let grainAmp = 0.010 * t
+        let grainAmp = 0.006
         let seed: UInt64 = (nonce == 0) ? 0x2468_ACE1_1357_9BDF : nonce
         let seed2 = seed ^ 0x517CC1B727220A95
 
@@ -647,7 +638,7 @@ extension AnnotationRenderer {
                     let cLum = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b
                     let scaleNorm = max(1.0, cLum)
                     let sheen = (0.5 - v) * max(0.008, cLum * 0.018)
-                    let grain = grainAmp > 0 ? hash2D(grainSeed, x / grainStep, gy) * grainAmp : 0.0
+                    let grain = hash2D(grainSeed, x / grainStep, gy) * grainAmp
                     var r = bg.r, g = bg.g, b = bg.b
 
                     if !sampled.isMultiColorPhoto {
@@ -683,7 +674,7 @@ extension AnnotationRenderer {
                 for x in 0..<outW {
                     let u = (Double(x) + 0.5) * invOutW
                     let bg = sampleBilinear(smooth, cols: cols, rows: rows, u: u, v: v)
-                    let grain = grainAmp > 0 ? hash2D(grainSeed, x / grainStep, gy) * grainAmp : 0.0
+                    let grain = hash2D(grainSeed, x / grainStep, gy) * grainAmp
                     var r = bg.r, g = bg.g, b = bg.b
 
                     if !sampled.isMultiColorPhoto {

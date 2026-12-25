@@ -243,14 +243,12 @@ func resetCropRestoresOutsideAndClippedBlurPrivacyRedactionsAndPixels() async th
     let outsideBlur = Annotation(
         kind: .blur,
         start: CGPoint(x: 10, y: 10),
-        end: CGPoint(x: 70, y: 50),
-        blurIntensity: 1.0
+        end: CGPoint(x: 70, y: 50)
     )
     let partialBlur = Annotation(
         kind: .blur,
         start: CGPoint(x: 60, y: 70),
-        end: CGPoint(x: 140, y: 120),
-        blurIntensity: 1.0
+        end: CGPoint(x: 140, y: 120)
     )
     var doc = AnnotationDocument(image: base, scale: 1, annotations: [outsideBlur, partialBlur])
 

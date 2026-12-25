@@ -114,7 +114,6 @@ public final class EditorStore: ObservableObject {
     @Published public var errorMessage: String?
     @Published public var nextCounterValue = 1
     @Published public var blurStyle: BlurStyle
-    @Published public var blurIntensity = BlurStrength.medium.intensity
     @Published public var magnification = 2.0
     @Published public var magnifierShape: EffectShape = .oval
     @Published public var spotlightShape: EffectShape = .roundedRect
@@ -157,7 +156,6 @@ public final class EditorStore: ObservableObject {
     }
     var pendingNextCounterValue = 1
     var pendingBlurStyle: BlurStyle
-    var pendingBlurIntensity: Double = BlurStrength.medium.intensity
     var pendingMagnifierShape: EffectShape = .oval
     var pendingSpotlightShape: EffectShape = .roundedRect
     var pendingShapeFillEnabled = false
@@ -255,7 +253,6 @@ public final class EditorStore: ObservableObject {
         let defaultBlurStyle: BlurStyle = .cleanMatte
         self.blurStyle = defaultBlurStyle
         self.pendingBlurStyle = defaultBlurStyle
-        self.pendingBlurIntensity = BlurStrength.medium.intensity
         let sz = document.canvasSize, cap = min(3.0, max(2.0, document.scale * 1.5))
         if sz.height > sz.width * 2.2 {
             self.zoom = min(1.0, max(0.25, 860.0 / max(1.0, sz.width)))
@@ -389,7 +386,6 @@ public final class EditorStore: ObservableObject {
     func restoreToolPresets() {
         nextCounterValue = pendingNextCounterValue
         blurStyle = pendingBlurStyle
-        blurIntensity = pendingBlurIntensity
         magnifierShape = pendingMagnifierShape
         spotlightShape = pendingSpotlightShape
         shapeFillEnabled = pendingShapeFillEnabled
@@ -597,7 +593,6 @@ public final class EditorStore: ObservableObject {
         pendingNextCounterValue = 1
         clearSelectionAndRestorePresets(forceRestore: true)
         pendingBlurStyle = blurStyle
-        pendingBlurIntensity = blurIntensity
         pendingMagnifierShape = magnifierShape
         pendingSpotlightShape = spotlightShape
         pendingShapeFillEnabled = shapeFillEnabled
@@ -626,15 +621,10 @@ public final class EditorStore: ObservableObject {
             magnification = ann.magnification
             spotlightDimOpacity = ann.dimOpacity
             if ann.kind == .blur {
-                if !wasBlur {
-                    pendingBlurStyle = blurStyle
-                    pendingBlurIntensity = blurIntensity
-                }
+                if !wasBlur { pendingBlurStyle = blurStyle }
                 blurStyle = ann.blurStyle
-                blurIntensity = ann.blurIntensity
             } else if wasBlur {
                 blurStyle = pendingBlurStyle
-                blurIntensity = pendingBlurIntensity
             }
             if ann.kind.supportsFill {
                 if !wasFillable { pendingShapeFillEnabled = shapeFillEnabled }

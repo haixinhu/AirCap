@@ -179,7 +179,7 @@ struct HDRRenderAndMetalBackdropTests {
                     Annotation(kind: .rectangle, start: CGPoint(x: 4, y: 4), end: CGPoint(x: 34, y: 34), color: .red, lineWidth: 2),
                     Annotation(kind: .spotlight, start: CGPoint(x: 70, y: 50), end: CGPoint(x: 92, y: 72), dimOpacity: 0.5),
                     Annotation(kind: .highlighter, start: CGPoint(x: 40, y: 75), end: CGPoint(x: 90, y: 75), color: RGBAColor(red: 1, green: 0.92, blue: 0.35), lineWidth: 10, points: [CGPoint(x: 40, y: 75), CGPoint(x: 90, y: 75)]),
-                    Annotation(kind: .blur, start: CGPoint(x: 14, y: 14), end: CGPoint(x: 30, y: 30), blurIntensity: 0.5, blurStyle: .cleanMatte),
+                    Annotation(kind: .blur, start: CGPoint(x: 14, y: 14), end: CGPoint(x: 30, y: 30), blurStyle: .cleanMatte),
                     Annotation(kind: .magnifier, start: CGPoint(x: 70, y: 10), end: CGPoint(x: 106, y: 46), magnification: 2.0)
                 ]
             )
@@ -218,7 +218,6 @@ struct HDRRenderAndMetalBackdropTests {
                     for: sdrWithSparseHDR,
                     pixelRect: CGRect(x: 20, y: 20, width: 40, height: 40),
                     scale: 1.0,
-                    intensity: 0.8,
                     style: style,
                     nonce: 42
                 ))
@@ -229,7 +228,6 @@ struct HDRRenderAndMetalBackdropTests {
                     for: hdrWithSparseDark,
                     pixelRect: CGRect(x: 20, y: 20, width: 40, height: 40),
                     scale: 1.0,
-                    intensity: 0.8,
                     style: style,
                     nonce: 42
                 ))

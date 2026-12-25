@@ -8,7 +8,7 @@ import Metal
 internal enum SharedRenderResources {
     struct BlurCacheKey: Hashable {
         let imageFingerprint: CGImageContentFingerprint
-        let x, y, width, height, quantizedScale, quantizedIntensity: Int
+        let x, y, width, height, quantizedScale: Int
         let blurStyle: BlurStyle
         let redactionNonce: UInt64
         let precision: BitmapPixelPrecision
@@ -53,7 +53,6 @@ internal enum SharedRenderResources {
         fingerprint: CGImageContentFingerprint? = nil,
         pixelRect: CGRect,
         scale: Double,
-        intensity: Double,
         blurStyle: BlurStyle,
         redactionNonce: UInt64,
         precision: BitmapPixelPrecision = .sdr8Bit,
@@ -65,7 +64,6 @@ internal enum SharedRenderResources {
             x: Int(pixelRect.minX.rounded()), y: Int(pixelRect.minY.rounded()),
             width: Int(pixelRect.width.rounded()), height: Int(pixelRect.height.rounded()),
             quantizedScale: Int((max(1.0, scale) * 10).rounded()),
-            quantizedIntensity: Int((intensity * 40).rounded()),
             blurStyle: blurStyle,
             redactionNonce: redactionNonce,
             precision: precision

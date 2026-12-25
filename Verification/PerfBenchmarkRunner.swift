@@ -1684,7 +1684,7 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
         annotations: [
             Annotation(kind: .rectangle, start: CGPoint(x: 120, y: 120), end: CGPoint(x: 920, y: 620), color: .red, lineWidth: 6),
             Annotation(kind: .arrow, start: CGPoint(x: 180, y: 800), end: CGPoint(x: 1200, y: 980), color: RGBAColor(red: 0.1, green: 0.6, blue: 1.0), lineWidth: 8),
-            Annotation(kind: .blur, start: CGPoint(x: 1380, y: 880), end: CGPoint(x: 1620, y: 1080), blurIntensity: 0.8, blurStyle: .cleanMatte),
+            Annotation(kind: .blur, start: CGPoint(x: 1380, y: 880), end: CGPoint(x: 1620, y: 1080), blurStyle: .cleanMatte),
             Annotation(kind: .spotlight, start: CGPoint(x: 1200, y: 760), end: CGPoint(x: 1820, y: 1220), dimOpacity: 0.45),
             Annotation(kind: .magnifier, start: CGPoint(x: 2000, y: 300), end: CGPoint(x: 2440, y: 740), magnification: 2.0)
         ]

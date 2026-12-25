@@ -50,43 +50,6 @@ public enum BlurStyle: String, Sendable, Equatable, CaseIterable {
     }
 }
 
-public enum BlurStrength: Int, Sendable, Equatable, CaseIterable {
-    case light = 0
-    case medium = 1
-    case heavy = 2
-
-    public var intensity: Double {
-        switch self {
-        case .light: 0.45
-        case .medium: 1.0
-        case .heavy: 1.85
-        }
-    }
-
-    public var dotDiameter: Double {
-        switch self {
-        case .light: 8
-        case .medium: 12
-        case .heavy: 16
-        }
-    }
-
-    public func label(for style: BlurStyle) -> String {
-        switch (style, self) {
-        case (.cleanMatte, .light): "轻度模糊"
-        case (.cleanMatte, .medium): "标准模糊"
-        case (.cleanMatte, .heavy): "重度模糊"
-        case (.syntheticMosaic, .light): "细马赛克"
-        case (.syntheticMosaic, .medium): "中马赛克"
-        case (.syntheticMosaic, .heavy): "粗马赛克"
-        }
-    }
-
-    public static func nearest(to intensity: Double) -> BlurStrength {
-        allCases.min { abs($0.intensity - intensity) < abs($1.intensity - intensity) } ?? .medium
-    }
-}
-
 public enum AnnotationRenderLayer: Int, Sendable, Equatable, Comparable, CaseIterable {
     case blur = 0
     case spotlightVeil = 1
@@ -202,7 +165,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
     public var kind: AnnotationKind
     public var start, end: CGPoint
     public var color: RGBAColor
-    public var lineWidth, textSize, dimOpacity, blurIntensity, magnification: Double
+    public var lineWidth, textSize, dimOpacity, magnification: Double
     public var text: String
     public var points: [CGPoint]
     public var counterNumber: Int
@@ -256,7 +219,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         id: UUID = UUID(), kind: AnnotationKind, start: CGPoint, end: CGPoint,
         color: RGBAColor = .red, lineWidth: Double = 4, text: String = "", textSize: Double = 24,
         points: [CGPoint] = [], dimOpacity: Double = 0.55, counterNumber: Int = 1,
-        blurIntensity: Double = BlurStrength.medium.intensity, magnification: Double = 2.0, effectShape: EffectShape? = nil,
+        magnification: Double = 2.0, effectShape: EffectShape? = nil,
         isFilled: Bool = false, textBackground: RGBAColor? = nil,
         controlPoint: CGPoint? = nil, extraStrokes: [[CGPoint]] = [],
         freehandStyle: FreehandStrokeStyle = .smooth,
@@ -276,7 +239,6 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         self.points = points
         self.dimOpacity = dimOpacity
         self.counterNumber = counterNumber
-        self.blurIntensity = blurIntensity
         self.magnification = magnification
         self.effectShape = effectShape ?? (kind == .magnifier ? .oval : .roundedRect)
         self.isFilled = isFilled
@@ -408,7 +370,6 @@ public struct Annotation: Identifiable, Sendable, Equatable {
             points: points,
             dimOpacity: dimOpacity,
             counterNumber: overrideCounter ?? counterNumber,
-            blurIntensity: blurIntensity,
             magnification: magnification,
             effectShape: effectShape,
             isFilled: isFilled,

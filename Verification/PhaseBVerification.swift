@@ -35,8 +35,7 @@ extension CaptureStore {
             inlineEditor.addAnnotation(Annotation(
                 kind: .blur,
                 start: CGPoint(x: 240, y: 40),
-                end: CGPoint(x: 360, y: 110),
-                blurIntensity: 1.1
+                end: CGPoint(x: 360, y: 110)
             ))
             guard inlineEditor.document.annotations.count == 3 else {
                 throw PhaseBError.inlineAnnotationFailed

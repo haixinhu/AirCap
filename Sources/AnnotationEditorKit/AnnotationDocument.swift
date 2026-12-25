@@ -458,7 +458,6 @@ public struct AnnotationDocument: Sendable {
                             points: t,
                             dimOpacity: ann.dimOpacity,
                             counterNumber: ann.counterNumber,
-                            blurIntensity: ann.blurIntensity,
                             magnification: ann.magnification,
                             effectShape: ann.effectShape,
                             isFilled: ann.isFilled,

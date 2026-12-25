@@ -38,14 +38,12 @@ func blurChangesSmallAndLargeRegionsWhilePreservingOpaqueEdges() async throws {
             Annotation(
                 kind: .blur,
                 start: CGPoint(x: 10, y: 8),
-                end: CGPoint(x: 70, y: 24),
-                blurIntensity: 1.0
+                end: CGPoint(x: 70, y: 24)
             ),
             Annotation(
                 kind: .blur,
                 start: CGPoint(x: 16, y: 32),
-                end: CGPoint(x: 64, y: 72),
-                blurIntensity: 1.4
+                end: CGPoint(x: 64, y: 72)
             )
         ]
     )
@@ -106,8 +104,7 @@ func blurRespectsBackdropPaddingOffset() async throws {
             Annotation(
                 kind: .blur,
                 start: CGPoint(x: padding + 10, y: padding + 10),
-                end: CGPoint(x: padding + 50, y: padding + 50),
-                blurIntensity: 1.2
+                end: CGPoint(x: padding + 50, y: padding + 50)
             )
         ],
         backdrop: BackdropConfig(padding: padding, cornerRadius: 0, shadowRadius: 0)
@@ -125,62 +122,63 @@ func blurRespectsBackdropPaddingOffset() async throws {
 }
 
 @Test
-func blurIntensityChangesStrengthVisibly() async throws {
+func zeroKnobAdaptiveRedactionDistinguishesModesAndPreservesAvatarDetail() async throws {
     let base = try splitImage(width: 80, height: 80)
-    let lightDoc = AnnotationDocument(
-        image: base,
-        scale: 1,
-        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), blurIntensity: 0.3, blurStyle: .cleanMatte)]
-    )
-    let strongDoc = AnnotationDocument(
-        image: base,
-        scale: 1,
-        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), blurIntensity: 2.0, blurStyle: .cleanMatte)]
-    )
-
-    let light = try await AnnotationRenderer.renderOffscreen(document: lightDoc)
-    let strong = try await AnnotationRenderer.renderOffscreen(document: strongDoc)
-    let lightBytes = try #require(CFDataGetBytePtr(try #require(light.dataProvider?.data)))
-    let strongBytes = try #require(CFDataGetBytePtr(try #require(strong.dataProvider?.data)))
-    let bpr = light.bytesPerRow
-
-    // cleanMatte matteMix rises smoothly from 0.177 (0.3) to 0.752 (2.0), pulling interior blue channel clearly away from exterior blue
-    let offset = 40 * bpr + 25 * 4
-    let maxChannelDelta = max(
-        abs(Int(strongBytes[offset]) - Int(lightBytes[offset])),
-        max(
-            abs(Int(strongBytes[offset + 1]) - Int(lightBytes[offset + 1])),
-            abs(Int(strongBytes[offset + 2]) - Int(lightBytes[offset + 2]))
-        )
-    )
-    #expect(maxChannelDelta > 30)
-
-    // syntheticMosaic tile granularity visibly changes interior pattern for the same fixed nonce
     let fixedNonce: UInt64 = 0x1122_3344_5566_7788
-    let fineMosaic = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(
+    let matteDoc = AnnotationDocument(
         image: base,
         scale: 1,
-        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), blurIntensity: 0.3, blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
-    ))
-    let coarseMosaic = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(
+        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), blurStyle: .cleanMatte, redactionNonce: fixedNonce)]
+    )
+    let mosaicDoc = AnnotationDocument(
         image: base,
         scale: 1,
-        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), blurIntensity: 2.0, blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
-    ))
-    let fineBytes = try #require(CFDataGetBytePtr(try #require(fineMosaic.dataProvider?.data)))
-    let coarseBytes = try #require(CFDataGetBytePtr(try #require(coarseMosaic.dataProvider?.data)))
-    var diffPixels = 0
-    for y in 14..<66 {
-        for x in 14..<66 {
-            let off = y * bpr + x * 4
-            if fineBytes[off] != coarseBytes[off]
-                || fineBytes[off + 1] != coarseBytes[off + 1]
-                || fineBytes[off + 2] != coarseBytes[off + 2] {
-                diffPixels += 1
+        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
+    )
+    let matte = try await AnnotationRenderer.renderOffscreen(document: matteDoc)
+    let mosaic = try await AnnotationRenderer.renderOffscreen(document: mosaicDoc)
+    let matteData = try #require(matte.dataProvider?.data) as Data
+    let mosaicData = try #require(mosaic.dataProvider?.data) as Data
+    #expect(matteData != mosaicData)
+
+    // Smooth gradient across blue/red split (sigma = 0.90): left stays bluish, right stays reddish, seam blends smoothly
+    let mb = try #require(CFDataGetBytePtr(try #require(matte.dataProvider?.data)))
+    let bpr = matte.bytesPerRow
+    let leftOff = 40 * bpr + 16 * 4
+    let seamOff = 40 * bpr + 40 * 4
+    let rightOff = 40 * bpr + 64 * 4
+    #expect(mb[leftOff + 2] > mb[leftOff] + 40)
+    #expect(mb[rightOff] > mb[rightOff + 2] + 40)
+    #expect(mb[seamOff] > 50 && mb[seamOff + 2] > 50)
+
+    // Adaptive mosaic never collapses 48x20pt nickname or 44x44pt avatar to a 1x1 solid slab
+    func countDistinctRGB(_ image: CGImage, rect: CGRect) throws -> Int {
+        let ptr = try #require(CFDataGetBytePtr(try #require(image.dataProvider?.data)))
+        var colors = Set<UInt32>()
+        for y in Int(rect.minY)..<Int(rect.maxY) {
+            for x in Int(rect.minX)..<Int(rect.maxX) {
+                let o = y * image.bytesPerRow + x * 4
+                colors.insert((UInt32(ptr[o]) << 16) | (UInt32(ptr[o + 1]) << 8) | UInt32(ptr[o + 2]))
             }
         }
+        return colors.count
     }
-    #expect(diffPixels > 200)
+    let nickDoc = AnnotationDocument(
+        image: base,
+        scale: 2,
+        annotations: [Annotation(kind: .blur, start: CGPoint(x: 4, y: 4), end: CGPoint(x: 52, y: 24), blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
+    )
+    let nickOut = try await AnnotationRenderer.renderOffscreen(document: nickDoc)
+    #expect(try countDistinctRGB(nickOut, rect: CGRect(x: 8, y: 8, width: 72, height: 40)) >= 3)
+
+    let avatarBase = try splitImage(width: 88, height: 88)
+    let avatarDoc = AnnotationDocument(
+        image: avatarBase,
+        scale: 2,
+        annotations: [Annotation(kind: .blur, start: .zero, end: CGPoint(x: 44, y: 44), blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
+    )
+    let avatarOut = try await AnnotationRenderer.renderOffscreen(document: avatarDoc)
+    #expect(try countDistinctRGB(avatarOut, rect: CGRect(x: 0, y: 0, width: 88, height: 88)) >= 3)
 }
 
 @Test
@@ -213,7 +211,7 @@ func blurIrreversiblyDestroysHighFrequencyStripesAtMinimumIntensityAndPreservesO
         image: base,
         scale: 2,
         annotations: [
-            Annotation(kind: .blur, start: CGPoint(x: 8, y: 8), end: CGPoint(x: 72, y: 52), blurIntensity: 0.25)
+            Annotation(kind: .blur, start: CGPoint(x: 8, y: 8), end: CGPoint(x: 72, y: 52))
         ]
     )
 
@@ -245,55 +243,3 @@ func blurIrreversiblyDestroysHighFrequencyStripesAtMinimumIntensityAndPreservesO
     #expect(bytes[bottomOffset] > bytes[bottomOffset + 2] + 20)
 }
 
-@Test
-func blurMidAndHighIntensitiesProduceClearlyDistinctStrength() async throws {
-    let base = try splitImage(width: 140, height: 140)
-    let seventyDoc = AnnotationDocument(
-        image: base,
-        scale: 1,
-        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 130, y: 130), blurIntensity: 1.55, blurStyle: .cleanMatte)]
-    )
-    let maxDoc = AnnotationDocument(
-        image: base,
-        scale: 1,
-        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 130, y: 130), blurIntensity: 2.2, blurStyle: .cleanMatte)]
-    )
-    let seventy = try await AnnotationRenderer.renderOffscreen(document: seventyDoc)
-    let high = try await AnnotationRenderer.renderOffscreen(document: maxDoc)
-    let seventyBytes = try #require(CFDataGetBytePtr(#require(seventy.dataProvider?.data)))
-    let highBytes = try #require(CFDataGetBytePtr(#require(high.dataProvider?.data)))
-    let off = 70 * seventy.bytesPerRow + 35 * 4
-    let maxDelta = max(
-        abs(Int(seventyBytes[off]) - Int(highBytes[off])),
-        max(
-            abs(Int(seventyBytes[off + 1]) - Int(highBytes[off + 1])),
-            abs(Int(seventyBytes[off + 2]) - Int(highBytes[off + 2]))
-        )
-    )
-    #expect(maxDelta >= 15)
-
-    // Verify distinct output for syntheticMosaic between 1.55 and 2.2 as well
-    let fixedNonce: UInt64 = 0x5566_7788_1122_3344
-    let seventyMosaic = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(
-        image: base,
-        scale: 1,
-        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 130, y: 130), blurIntensity: 1.55, blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
-    ))
-    let highMosaic = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(
-        image: base,
-        scale: 1,
-        annotations: [Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 130, y: 130), blurIntensity: 2.2, blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
-    ))
-    let smBytes = try #require(CFDataGetBytePtr(#require(seventyMosaic.dataProvider?.data)))
-    let hmBytes = try #require(CFDataGetBytePtr(#require(highMosaic.dataProvider?.data)))
-    var diffPixels = 0
-    for y in 20..<120 {
-        for x in 20..<120 {
-            let p = y * seventyMosaic.bytesPerRow + x * 4
-            if smBytes[p] != hmBytes[p] || smBytes[p + 1] != hmBytes[p + 1] || smBytes[p + 2] != hmBytes[p + 2] {
-                diffPixels += 1
-            }
-        }
-    }
-    #expect(diffPixels > 200)
-}

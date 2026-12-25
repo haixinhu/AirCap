@@ -186,7 +186,6 @@ final class CanvasInteractionEngine {
                 color: store.rgbaColor(),
                 lineWidth: store.lineWidth,
                 dimOpacity: store.spotlightDimOpacity,
-                blurIntensity: store.blurIntensity,
                 magnification: store.magnification,
                 effectShape: nil,
                 isFilled: kind.supportsFill ? store.shapeFillEnabled : false,
@@ -206,7 +205,7 @@ final class CanvasInteractionEngine {
                 return
             }
             let shape: EffectShape? = kind == .magnifier ? store.magnifierShape : (kind == .spotlight ? store.spotlightShape : nil)
-            let ann = Annotation(kind: kind, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, dimOpacity: store.spotlightDimOpacity, blurIntensity: store.blurIntensity, magnification: store.magnification, effectShape: shape, blurStyle: kind == .blur ? store.blurStyle : .cleanMatte)
+            let ann = Annotation(kind: kind, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, dimOpacity: store.spotlightDimOpacity, magnification: store.magnification, effectShape: shape, blurStyle: kind == .blur ? store.blurStyle : .cleanMatte)
             store.document.annotations.append(ann); store.selectedID = ann.id; draggingID = ann.id; creating = true
         }
     }

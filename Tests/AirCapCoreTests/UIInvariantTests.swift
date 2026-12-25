@@ -397,14 +397,14 @@ struct UIInvariantTests {
         store.applyLiveSpotlightShape()
         #expect(store.document.annotations.first(where: { $0.id == s1.id })?.effectShape == .oval)
 
-        // 3. Unselected blur/magnifier sliders do not mutate existing annotations
-        let blur = Annotation(kind: .blur, start: CGPoint(x: 220, y: 20), end: CGPoint(x: 280, y: 80), blurIntensity: 0.7)
+        // 3. Unselected blur style / magnifier slider do not mutate existing annotations
+        let blur = Annotation(kind: .blur, start: CGPoint(x: 220, y: 20), end: CGPoint(x: 280, y: 80), blurStyle: .cleanMatte)
         store.addAnnotation(blur)
         store.selectTool(.blur)
         #expect(store.selectedID == nil)
-        store.blurIntensity = 1.9
-        store.applyLiveBlurIntensity(isEditing: false)
-        #expect(abs((store.document.annotations.first(where: { $0.id == blur.id })?.blurIntensity ?? 0) - 0.7) < 0.001)
+        store.blurStyle = .syntheticMosaic
+        store.applyLiveBlurStyle()
+        #expect(store.document.annotations.first(where: { $0.id == blur.id })?.blurStyle == .cleanMatte)
 
         store.selectTool(.magnifier)
         #expect(store.selectedID == nil)

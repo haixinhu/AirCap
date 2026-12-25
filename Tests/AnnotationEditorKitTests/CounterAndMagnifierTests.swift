@@ -104,7 +104,7 @@ func counterMagnifierAndBlurSurviveFourRotationsAndCrop() throws {
         annotations: [
             Annotation(kind: .counter, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 52, y: 52), counterNumber: 1),
             Annotation(kind: .magnifier, start: CGPoint(x: 80, y: 20), end: CGPoint(x: 130, y: 70), magnification: 2.0),
-            Annotation(kind: .blur, start: CGPoint(x: 140, y: 10), end: CGPoint(x: 180, y: 40), blurIntensity: 1.2)
+            Annotation(kind: .blur, start: CGPoint(x: 140, y: 10), end: CGPoint(x: 180, y: 40))
         ]
     )
     for _ in 0..<4 {
@@ -209,7 +209,7 @@ func magnifierNeverLeaksBlurredRegionRegardlessOfOrderOrBackdrop() async throws 
     ctx.fill(CGRect(x: 20, y: 100, width: 40, height: 40))
     let base = try #require(ctx.makeImage())
 
-    let blur = Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70), blurIntensity: 1.5)
+    let blur = Annotation(kind: .blur, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 70, y: 70))
     let magnifier = Annotation(kind: .magnifier, start: CGPoint(x: 16, y: 16), end: CGPoint(x: 64, y: 64), magnification: 2.5)
 
     for annotations in [[blur, magnifier], [magnifier, blur]] {
@@ -223,7 +223,7 @@ func magnifierNeverLeaksBlurredRegionRegardlessOfOrderOrBackdrop() async throws 
     }
 
     let padding = 20.0
-    let paddedBlur = Annotation(kind: .blur, start: CGPoint(x: padding + 10, y: padding + 10), end: CGPoint(x: padding + 70, y: padding + 70), blurIntensity: 1.5)
+    let paddedBlur = Annotation(kind: .blur, start: CGPoint(x: padding + 10, y: padding + 10), end: CGPoint(x: padding + 70, y: padding + 70))
     let paddedMag = Annotation(kind: .magnifier, start: CGPoint(x: padding + 16, y: padding + 16), end: CGPoint(x: padding + 64, y: padding + 64), magnification: 2.5)
     let paddedDoc = AnnotationDocument(
         image: base,

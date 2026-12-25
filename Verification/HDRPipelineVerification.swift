@@ -144,7 +144,7 @@ extension CaptureStore {
                 annotations: [
                     Annotation(kind: .rectangle, start: CGPoint(x: 16, y: 16), end: CGPoint(x: 96, y: 72), color: .red, lineWidth: 3),
                     Annotation(kind: .arrow, start: CGPoint(x: 24, y: 110), end: CGPoint(x: 140, y: 140), color: RGBAColor(red: 0.1, green: 0.6, blue: 1.0), lineWidth: 4),
-                    Annotation(kind: .blur, start: CGPoint(x: 140, y: 20), end: CGPoint(x: 210, y: 80), blurIntensity: 0.8, blurStyle: .cleanMatte),
+                    Annotation(kind: .blur, start: CGPoint(x: 140, y: 20), end: CGPoint(x: 210, y: 80), blurStyle: .cleanMatte),
                     Annotation(kind: .spotlight, start: CGPoint(x: 100, y: 100), end: CGPoint(x: 220, y: 220), dimOpacity: 0.4),
                     Annotation(kind: .magnifier, start: CGPoint(x: 40, y: 160), end: CGPoint(x: 100, y: 220), magnification: 2.0)
                 ],

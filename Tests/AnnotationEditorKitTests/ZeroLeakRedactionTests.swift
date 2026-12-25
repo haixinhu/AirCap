@@ -155,7 +155,6 @@ struct ZeroLeakRedactionTests {
                     kind: .blur,
                     start: redactRect.origin,
                     end: CGPoint(x: redactRect.maxX, y: redactRect.maxY),
-                    blurIntensity: 1.0,
                     blurStyle: style,
                     redactionNonce: fixedNonce
                 )
@@ -176,7 +175,6 @@ struct ZeroLeakRedactionTests {
                     kind: .blur,
                     start: CGPoint(x: redactRect.minX + pad, y: redactRect.minY + pad),
                     end: CGPoint(x: redactRect.maxX + pad, y: redactRect.maxY + pad),
-                    blurIntensity: 1.0,
                     blurStyle: style,
                     redactionNonce: fixedNonce
                 )
@@ -297,14 +295,13 @@ struct ZeroLeakRedactionTests {
         }
 
         // Render dictionary templates and victim renders through the real AnnotationRenderer pipeline
-        func evaluateAttack(style: BlurStyle, nonce: UInt64?, intensity: Double) throws -> (top1Hits: Int, distinctTemplates: Int, maxTemplateL2: Double) {
+        func evaluateAttack(style: BlurStyle, nonce: UInt64?) throws -> (top1Hits: Int, distinctTemplates: Int, maxTemplateL2: Double) {
             try scoreAttack { tok in
                 let img = try Self.makeTokenImage(token: tok)
                 let ann = Annotation(
                     kind: .blur,
                     start: redactRect.origin,
                     end: CGPoint(x: redactRect.maxX, y: redactRect.maxY),
-                    blurIntensity: intensity,
                     blurStyle: style,
                     redactionNonce: nonce
                 )
@@ -321,9 +318,9 @@ struct ZeroLeakRedactionTests {
             return try Self.regionBytes(blurred, rect: redactRect)
         }
         let gaussianRate = Double(gaussianRes.top1Hits) / Double(tokens.count)
-        let matteRes = try evaluateAttack(style: .cleanMatte, nonce: fixedNonce, intensity: 1.0)
-        let mosaicFixedRes = try evaluateAttack(style: .syntheticMosaic, nonce: fixedNonce, intensity: 1.0)
-        let mosaicRandRes = try evaluateAttack(style: .syntheticMosaic, nonce: nil, intensity: 1.0)
+        let matteRes = try evaluateAttack(style: .cleanMatte, nonce: fixedNonce)
+        let mosaicFixedRes = try evaluateAttack(style: .syntheticMosaic, nonce: fixedNonce)
+        let mosaicRandRes = try evaluateAttack(style: .syntheticMosaic, nonce: nil)
 
         let extremeTokens = ["IIIIII", "LLLLLL", "111111", "777777", "OOOOOO", "888888", "MMMMMM", "WWWWWW", "......", "######"]
         func evaluateExtremeBold(style: BlurStyle) throws -> (top1Hits: Int, distinctTemplates: Int, maxTemplateL2: Double) {
@@ -334,7 +331,6 @@ struct ZeroLeakRedactionTests {
                     kind: .blur,
                     start: redactRect.origin,
                     end: CGPoint(x: redactRect.maxX, y: redactRect.maxY),
-                    blurIntensity: 1.0,
                     blurStyle: style,
                     redactionNonce: fixedNonce
                 )
@@ -398,7 +394,6 @@ struct ZeroLeakRedactionTests {
                 kind: .blur,
                 start: baseRect.origin,
                 end: CGPoint(x: baseRect.maxX, y: baseRect.maxY),
-                blurIntensity: 1.0,
                 blurStyle: style,
                 redactionNonce: nonce
             )
@@ -464,7 +459,6 @@ struct ZeroLeakRedactionTests {
                 kind: .blur,
                 start: rect.origin,
                 end: CGPoint(x: rect.maxX, y: rect.maxY),
-                blurIntensity: 1.0,
                 blurStyle: style,
                 redactionNonce: 0x55AA_55AA_1234_5678
             )
@@ -525,7 +519,7 @@ struct ZeroLeakRedactionTests {
 
         for style in BlurStyle.allCases {
             // Scene A: must stay clean neutral white (zero green banner bleed, zero corner notch)
-            let annA = Annotation(kind: .blur, start: rectA.origin, end: CGPoint(x: rectA.maxX, y: rectA.maxY), blurIntensity: 1.0, blurStyle: style, redactionNonce: 0x1234_5678_9ABC_DEF0)
+            let annA = Annotation(kind: .blur, start: rectA.origin, end: CGPoint(x: rectA.maxX, y: rectA.maxY), blurStyle: style, redactionNonce: 0x1234_5678_9ABC_DEF0)
             let outA = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: imgWhiteRow, scale: 1.0, annotations: [annA])))
             for y in [58, 110, 162] {
                 for x in stride(from: 112, to: 490, by: 24) {
@@ -547,7 +541,7 @@ struct ZeroLeakRedactionTests {
             }
 
             // Scene B: must preserve vibrant green row (NO dead gray slab!)
-            let annB = Annotation(kind: .blur, start: rectA.origin, end: CGPoint(x: rectA.maxX, y: rectA.maxY), blurIntensity: 1.0, blurStyle: style, redactionNonce: 0x1234_5678_9ABC_DEF0)
+            let annB = Annotation(kind: .blur, start: rectA.origin, end: CGPoint(x: rectA.maxX, y: rectA.maxY), blurStyle: style, redactionNonce: 0x1234_5678_9ABC_DEF0)
             let outB = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: imgGreenRow, scale: 1.0, annotations: [annB])))
             let midGreen = try pixel(outB, x: 260, y: 105)
             let topGreen = try pixel(outB, x: 260, y: 65)
@@ -577,7 +571,6 @@ struct ZeroLeakRedactionTests {
             kind: .blur,
             start: whiteRect.origin,
             end: CGPoint(x: whiteRect.maxX, y: whiteRect.maxY),
-            blurIntensity: 1.0,
             blurStyle: .syntheticMosaic,
             redactionNonce: 0x1234_5678_9ABC_DEF0
         )
@@ -602,7 +595,6 @@ struct ZeroLeakRedactionTests {
             kind: .blur,
             start: greenRect.origin,
             end: CGPoint(x: greenRect.maxX, y: greenRect.maxY),
-            blurIntensity: 1.0,
             blurStyle: .syntheticMosaic,
             redactionNonce: 0x2468_1357_9ABC_DEF0
         )
@@ -615,7 +607,6 @@ struct ZeroLeakRedactionTests {
             kind: .blur,
             start: greenRect.origin,
             end: CGPoint(x: greenRect.maxX, y: greenRect.maxY),
-            blurIntensity: 1.0,
             blurStyle: .cleanMatte
         )
         let greenMatteOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: greenImg, scale: 1.0, annotations: [greenMatteAnn])))
@@ -642,7 +633,6 @@ struct ZeroLeakRedactionTests {
             kind: .blur,
             start: .zero,
             end: CGPoint(x: 80, y: 80),
-            blurIntensity: 1.0,
             blurStyle: .syntheticMosaic,
             redactionNonce: 0x0123_4567_89AB_CDEF
         )
@@ -662,8 +652,8 @@ struct ZeroLeakRedactionTests {
                      "\(tl)", "\(tr)", "\(bl)", "\(br)"))
     }
 
-    @Test("three-tier always-AI-safe redaction distinguishes tiers with zero text leakage")
-    func threeTierAlwaysAISafeRedactionDistinguishesTiersWithZeroLeak() throws {
+    @Test("zero-knob adaptive redaction resists all attacks and adapts across box sizes")
+    func zeroKnobAdaptiveRedactionResistsAllAttacksAndAdaptsAcrossBoxSizes() throws {
         func lumaStats(_ bytes: [UInt8]) -> (mean: Double, std: Double, greenExcess: Double) {
             let pxCount = max(1, bytes.count / 4)
             var sumL = 0.0, sumR = 0.0, sumG = 0.0, sumB = 0.0
@@ -681,18 +671,15 @@ struct ZeroLeakRedactionTests {
             let ge = (sumG / n) - 0.5 * ((sumR / n) + (sumB / n))
             return (mean, (varSum / n).squareRoot(), ge)
         }
-        func diffPixelCount(_ a: [UInt8], _ b: [UInt8]) -> Int {
-            let pxCount = min(a.count, b.count) / 4
-            var diff = 0
+        func distinctRGBCount(_ bytes: [UInt8]) -> Int {
+            let pxCount = bytes.count / 4
+            var colors = Set<UInt32>()
             for i in stride(from: 0, to: pxCount * 4, by: 4) {
-                if a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2] {
-                    diff += 1
-                }
+                colors.insert((UInt32(bytes[i]) << 16) | (UInt32(bytes[i + 1]) << 8) | UInt32(bytes[i + 2]))
             }
-            return diff
+            return colors.count
         }
 
-        let tiers = BlurStrength.allCases.map(\.intensity)
         let fixedNonce: UInt64 = 0xDEAD_BEEF_1234_5678
         let tokens20 = [
             "AB12CD", "EF34GH", "IJ56KL", "MN78OP", "QR90ST",
@@ -715,33 +702,30 @@ struct ZeroLeakRedactionTests {
             ("10x white on dark #1E1E1E", extreme10, darkBg, .white, 18, false)
         ]
 
-        // 1. Fixed-nonce worst-case oracle across ALL 6 suites, ALL 3 tiers, BOTH styles
+        // 1. Fixed-nonce worst-case oracle across ALL 6 suites and BOTH styles
         for (suiteName, toks, bg, fg, sz, bold) in securitySuites {
             for style in BlurStyle.allCases {
-                for tier in tiers {
-                    var templates: [[UInt8]] = []
-                    for tok in toks {
-                        let img = try Self.makeTokenImage(token: tok, background: bg, textColor: fg, fontSize: sz, bold: bold)
-                        let ann = Annotation(
-                            kind: .blur,
-                            start: secRect.origin,
-                            end: CGPoint(x: secRect.maxX, y: secRect.maxY),
-                            blurIntensity: tier,
-                            blurStyle: style,
-                            redactionNonce: fixedNonce
-                        )
-                        let out = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: img, scale: 1.0, annotations: [ann])))
-                        templates.append(try Self.regionBytes(out, rect: secRect))
-                    }
-                    let unique = Set(templates).count
-                    var maxL2 = 0.0
-                    for i in 0..<templates.count {
-                        for j in (i + 1)..<templates.count {
-                            maxL2 = max(maxL2, Self.l2Distance(templates[i], templates[j]))
-                        }
-                    }
-                    #expect(unique == 1 && maxL2 == 0.0, "\(suiteName) \(style) tier=\(tier) leaked: unique=\(unique), maxL2=\(maxL2)")
+                var templates: [[UInt8]] = []
+                for tok in toks {
+                    let img = try Self.makeTokenImage(token: tok, background: bg, textColor: fg, fontSize: sz, bold: bold)
+                    let ann = Annotation(
+                        kind: .blur,
+                        start: secRect.origin,
+                        end: CGPoint(x: secRect.maxX, y: secRect.maxY),
+                        blurStyle: style,
+                        redactionNonce: fixedNonce
+                    )
+                    let out = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: img, scale: 1.0, annotations: [ann])))
+                    templates.append(try Self.regionBytes(out, rect: secRect))
                 }
+                let unique = Set(templates).count
+                var maxL2 = 0.0
+                for i in 0..<templates.count {
+                    for j in (i + 1)..<templates.count {
+                        maxL2 = max(maxL2, Self.l2Distance(templates[i], templates[j]))
+                    }
+                }
+                #expect(unique == 1 && maxL2 == 0.0, "\(suiteName) \(style) leaked: unique=\(unique), maxL2=\(maxL2)")
             }
         }
 
@@ -749,70 +733,77 @@ struct ZeroLeakRedactionTests {
         let colorCases: [(String, NSColor)] = [("SECRET", .systemRed), ("SECRET", .systemBlue), ("SECRET", .black), ("", .black)]
         let whiteBg = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
         for style in BlurStyle.allCases {
-            for tier in tiers {
-                var colorTemplates: [[UInt8]] = []
-                for (tok, fg) in colorCases {
-                    let img = try Self.makeTokenImage(token: tok, background: whiteBg, textColor: fg, fontSize: 20, bold: true)
-                    let ann = Annotation(
-                        kind: .blur,
-                        start: secRect.origin,
-                        end: CGPoint(x: secRect.maxX, y: secRect.maxY),
-                        blurIntensity: tier,
-                        blurStyle: style,
-                        redactionNonce: fixedNonce
-                    )
-                    let out = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: img, scale: 1.0, annotations: [ann])))
-                    colorTemplates.append(try Self.regionBytes(out, rect: secRect))
-                }
-                #expect(Set(colorTemplates).count == 1, "Ink color/presence leaked in \(style) tier=\(tier)")
+            var colorTemplates: [[UInt8]] = []
+            for (tok, fg) in colorCases {
+                let img = try Self.makeTokenImage(token: tok, background: whiteBg, textColor: fg, fontSize: 20, bold: true)
+                let ann = Annotation(
+                    kind: .blur,
+                    start: secRect.origin,
+                    end: CGPoint(x: secRect.maxX, y: secRect.maxY),
+                    blurStyle: style,
+                    redactionNonce: fixedNonce
+                )
+                let out = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: img, scale: 1.0, annotations: [ann])))
+                colorTemplates.append(try Self.regionBytes(out, rect: secRect))
             }
+            #expect(Set(colorTemplates).count == 1, "Ink color/presence leaked in \(style)")
         }
 
-        // 2. Visual distinction across all 3 tiers on text (#F2F2F5) and WeChat green bubble
+        // 2. Silky creamy frosted blur & crisp WeChat-style mosaic on white text (#F2F2F5) and green bubble
         let textBg = CGColor(srgbRed: 0xF2 / 255.0, green: 0xF2 / 255.0, blue: 0xF5 / 255.0, alpha: 1)
-        let matteImg = try Self.makeTokenImage(token: "密码：sk-9F2xA8mQ71", width: 520, height: 140, background: textBg, textColor: .black, fontSize: 32)
-        let matteRectPt = CGRect(x: 40, y: 36, width: 200, height: 44)
-        let matteRectPx = CGRect(x: 80, y: 72, width: 400, height: 88)
-        let matteFrames = try tiers.map { tier -> [UInt8] in
-            let ann = Annotation(kind: .blur, start: matteRectPt.origin, end: CGPoint(x: matteRectPt.maxX, y: matteRectPt.maxY), blurIntensity: tier, blurStyle: .cleanMatte, redactionNonce: fixedNonce)
-            let out = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: matteImg, scale: 2.0, annotations: [ann])))
-            return try Self.regionBytes(out, rect: matteRectPx)
-        }
-        let matteStats = matteFrames.map(lumaStats)
-        #expect(matteFrames[0] != matteFrames[1] && matteFrames[1] != matteFrames[2])
-        #expect(matteStats[0].std >= 5.0, "Expected organic cloud texture at low frosted tier, got std=\(matteStats[0].std)")
-        #expect(matteStats[0].std > matteStats[1].std && matteStats[1].std > matteStats[2].std, "Expected strict progressive softening low>mid>high, got \(matteStats.map(\.std))")
-        #expect(matteStats.allSatisfy { $0.mean >= 210.0 }, "Expected bright clean white frosted base (>=210), got \(matteStats.map(\.mean))")
+        let sampleImg = try Self.makeTokenImage(token: "密码：sk-9F2xA8mQ71", width: 520, height: 140, background: textBg, textColor: .black, fontSize: 32)
+        let rectPt = CGRect(x: 40, y: 36, width: 200, height: 44)
+        let rectPx = CGRect(x: 80, y: 72, width: 400, height: 88)
+        let matteOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(
+            image: sampleImg,
+            scale: 2.0,
+            annotations: [Annotation(kind: .blur, start: rectPt.origin, end: CGPoint(x: rectPt.maxX, y: rectPt.maxY), blurStyle: .cleanMatte, redactionNonce: fixedNonce)]
+        )))
+        let matteStats = lumaStats(try Self.regionBytes(matteOut, rect: rectPx))
+        #expect(matteStats.mean >= 210.0 && matteStats.std <= 6.0, "Expected silky clean white frosted blur (mean>=210, std<=6), got \(matteStats)")
 
-        let mosaicFrames = try tiers.map { tier -> [UInt8] in
-            let ann = Annotation(kind: .blur, start: matteRectPt.origin, end: CGPoint(x: matteRectPt.maxX, y: matteRectPt.maxY), blurIntensity: tier, blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)
-            let out = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: matteImg, scale: 2.0, annotations: [ann])))
-            return try Self.regionBytes(out, rect: matteRectPx)
-        }
-        let mosaicStats = mosaicFrames.map(lumaStats)
-        let mosaicDiff01 = diffPixelCount(mosaicFrames[0], mosaicFrames[1])
-        let mosaicDiff12 = diffPixelCount(mosaicFrames[1], mosaicFrames[2])
-        #expect(mosaicFrames[0] != matteFrames[0] && mosaicFrames[0] != mosaicFrames[1] && mosaicFrames[1] != mosaicFrames[2])
-        #expect(mosaicDiff01 > 200 && mosaicDiff12 > 200, "Expected clear mosaic tile diffs (>200px), got \(mosaicDiff01) / \(mosaicDiff12)")
-        #expect(mosaicStats[1].std >= 6.0, "Expected crisp tonal mosaic contrast (std>=6), got \(mosaicStats[1].std)")
+        let mosaicOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(
+            image: sampleImg,
+            scale: 2.0,
+            annotations: [Annotation(kind: .blur, start: rectPt.origin, end: CGPoint(x: rectPt.maxX, y: rectPt.maxY), blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
+        )))
+        let mosaicBytes = try Self.regionBytes(mosaicOut, rect: rectPx)
+        let mosaicStats = lumaStats(mosaicBytes)
+        #expect(mosaicStats.std >= 6.0, "Expected crisp tonal mosaic contrast (std>=6), got \(mosaicStats)")
+
+        // 3. Adaptive mosaic never collapses 48x20pt nickname or 44x44pt avatar to 1x1 solid slab
+        let nickRectPt = CGRect(x: 40, y: 36, width: 48, height: 20)
+        let nickRectPx = CGRect(x: 80, y: 72, width: 96, height: 40)
+        let nickOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(
+            image: sampleImg,
+            scale: 2.0,
+            annotations: [Annotation(kind: .blur, start: nickRectPt.origin, end: CGPoint(x: nickRectPt.maxX, y: nickRectPt.maxY), blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
+        )))
+        let nickColors = distinctRGBCount(try Self.regionBytes(nickOut, rect: nickRectPx))
+        #expect(nickColors >= 3, "Expected >=3 mosaic tiles on 48x20pt nickname, got \(nickColors)")
+
+        let avRectPt = CGRect(x: 40, y: 20, width: 44, height: 44)
+        let avRectPx = CGRect(x: 80, y: 40, width: 88, height: 88)
+        let avOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(
+            image: sampleImg,
+            scale: 2.0,
+            annotations: [Annotation(kind: .blur, start: avRectPt.origin, end: CGPoint(x: avRectPt.maxX, y: avRectPt.maxY), blurStyle: .syntheticMosaic, redactionNonce: fixedNonce)]
+        )))
+        let avColors = distinctRGBCount(try Self.regionBytes(avOut, rect: avRectPx))
+        #expect(avColors >= 3, "Expected >=3 mosaic tiles on 44x44pt avatar, got \(avColors)")
 
         let bubbleImg = try Self.makeTokenImage(token: "可以啊", width: 280, height: 90, background: greenBg, textColor: .black, fontSize: 18)
         let bubbleRect = CGRect(x: 40, y: 20, width: 160, height: 48)
         var minGreenExcess = Double.infinity
         for style in BlurStyle.allCases {
-            for tier in tiers {
-                let ann = Annotation(kind: .blur, start: bubbleRect.origin, end: CGPoint(x: bubbleRect.maxX, y: bubbleRect.maxY), blurIntensity: tier, blurStyle: style, redactionNonce: fixedNonce)
-                let out = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: bubbleImg, scale: 1.0, annotations: [ann])))
-                let st = lumaStats(try Self.regionBytes(out, rect: bubbleRect))
-                minGreenExcess = min(minGreenExcess, st.greenExcess)
-                #expect(st.greenExcess >= 50.0, "\(style) tier=\(tier) lost emerald green hue: greenExcess=\(st.greenExcess)")
-            }
+            let ann = Annotation(kind: .blur, start: bubbleRect.origin, end: CGPoint(x: bubbleRect.maxX, y: bubbleRect.maxY), blurStyle: style, redactionNonce: fixedNonce)
+            let out = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: bubbleImg, scale: 1.0, annotations: [ann])))
+            let st = lumaStats(try Self.regionBytes(out, rect: bubbleRect))
+            minGreenExcess = min(minGreenExcess, st.greenExcess)
+            #expect(st.greenExcess >= 55.0, "\(style) lost emerald green hue: greenExcess=\(st.greenExcess)")
         }
 
-        print(String(format: "[phase1-3tier] cleanMatte mean=(%.1f,%.1f,%.1f) std=(%.1f,%.1f,%.1f) | syntheticMosaic std=(%.1f,%.1f,%.1f) diff=%d/%d | minGreenExcess=%.1f | security=7x2x3 ALL 1/N maxL2=0.00",
-                     matteStats[0].mean, matteStats[1].mean, matteStats[2].mean,
-                     matteStats[0].std, matteStats[1].std, matteStats[2].std,
-                     mosaicStats[0].std, mosaicStats[1].std, mosaicStats[2].std,
-                     mosaicDiff01, mosaicDiff12, minGreenExcess))
+        print(String(format: "[phase1-adaptive] cleanMatte mean=%.1f std=%.2f | syntheticMosaic std=%.2f nickColors=%d avatarColors=%d | minGreenExcess=%.1f | security=7x2 ALL 1/N maxL2=0.00",
+                     matteStats.mean, matteStats.std, mosaicStats.std, nickColors, avColors, minGreenExcess))
     }
 }
