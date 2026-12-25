@@ -140,7 +140,7 @@ struct AnnotationAttributesBar: View {
                     range: 0.25...2.2,
                     symbol: store.blurStyle == .cleanMatte ? "drop.halffull" : "square.grid.2x2",
                     sliderWidth: compact ? 86 : 104,
-                    help: store.blurStyle == .cleanMatte ? "模糊强度" : "马赛克粒度",
+                    help: store.blurStyle == .cleanMatte ? "磨砂强度" : "马赛克粒度",
                     readoutText: "\(Int(((store.blurIntensity - 0.25) / 1.95 * 99 + 1).rounded()))%"
                 ) {
                     store.applyLiveBlurIntensity(isEditing: $0)

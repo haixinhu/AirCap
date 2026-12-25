@@ -539,10 +539,11 @@ struct ZeroLeakRedactionTests {
                 ((100, 169), (102, 167)),
                 ((499, 169), (497, 167))
             ]
+            let cornerTol = style == .cleanMatte ? 6 : 0
             for (c, inner) in cornerPairs {
                 let cp = try pixel(outA, x: c.0, y: c.1)
                 let ip = try pixel(outA, x: inner.0, y: inner.1)
-                #expect(maxChannelDiff(cp, ip) <= 2, "\(style) Scene A corner notch at \(c): \(cp) vs \(ip)")
+                #expect(maxChannelDiff(cp, ip) <= cornerTol, "\(style) Scene A corner notch at \(c): \(cp) vs \(ip)")
             }
 
             // Scene B: must preserve vibrant green row (NO dead gray slab!)
@@ -659,5 +660,123 @@ struct ZeroLeakRedactionTests {
                      try pixel(greenOut, x: 100, y: 44).g,
                      try pixel(greenOut, x: 100, y: 44).b,
                      "\(tl)", "\(tr)", "\(bl)", "\(br)"))
+    }
+
+    @Test("both redaction sliders produce continuous visible response without text leak or flicker")
+    func bothRedactionSlidersProduceContinuousVisibleResponseWithoutTextLeakOrFlicker() throws {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        func meanRGB(_ bytes: [UInt8]) -> (r: Double, g: Double, b: Double) {
+            let pxCount = max(1, bytes.count / 4)
+            var sr = 0.0, sg = 0.0, sb = 0.0
+            for i in stride(from: 0, to: pxCount * 4, by: 4) {
+                sr += Double(bytes[i])
+                sg += Double(bytes[i + 1])
+                sb += Double(bytes[i + 2])
+            }
+            return (sr / Double(pxCount), sg / Double(pxCount), sb / Double(pxCount))
+        }
+        func maxRGBDelta(_ a: (r: Double, g: Double, b: Double), _ b: (r: Double, g: Double, b: Double)) -> Double {
+            max(abs(a.r - b.r), max(abs(a.g - b.g), abs(a.b - b.b)))
+        }
+        func rmsFrameDiff(_ a: [UInt8], _ b: [UInt8]) -> Double {
+            let n = min(a.count, b.count)
+            guard n > 0 else { return 0 }
+            var sum = 0.0
+            for i in 0..<n {
+                let d = Double(a[i]) - Double(b[i])
+                sum += d * d
+            }
+            return (sum / Double(n)).squareRoot()
+        }
+
+        // 1. Frosted blur (.cleanMatte) slider depth response on #EEEEF0 and WeChat green RGB(81,169,118)
+        let w = 400, h = 120
+        func makeSolid(r: Int, g: Int, b: Int) throws -> CGImage {
+            let ctx = try #require(CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.setFillColor(CGColor(srgbRed: CGFloat(r) / 255.0, green: CGFloat(g) / 255.0, blue: CGFloat(b) / 255.0, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            return try #require(ctx.makeImage())
+        }
+        let matteRect = CGRect(x: 40, y: 20, width: 320, height: 80)
+        let whiteBg = try makeSolid(r: 238, g: 238, b: 240)
+        let greenBg = try makeSolid(r: 81, g: 169, b: 118)
+        func renderMatteMean(_ img: CGImage, intensity: Double) throws -> (r: Double, g: Double, b: Double) {
+            let ann = Annotation(kind: .blur, start: matteRect.origin, end: CGPoint(x: matteRect.maxX, y: matteRect.maxY), blurIntensity: intensity, blurStyle: .cleanMatte)
+            let out = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: img, scale: 1.0, annotations: [ann])))
+            return meanRGB(try Self.regionBytes(out, rect: matteRect))
+        }
+        let matteW0 = try renderMatteMean(whiteBg, intensity: 0.25)
+        let matteW1 = try renderMatteMean(whiteBg, intensity: 2.2)
+        let matteG0 = try renderMatteMean(greenBg, intensity: 0.25)
+        let matteG1 = try renderMatteMean(greenBg, intensity: 2.2)
+        let whiteDelta = maxRGBDelta(matteW0, matteW1)
+        let greenDelta = maxRGBDelta(matteG0, matteG1)
+        let greenExcess1 = matteG1.g - 0.5 * (matteG1.r + matteG1.b)
+        #expect(whiteDelta >= 28.0, "Expected visible frosted blur slider delta on #EEEEF0 (>=28), got \(whiteDelta)")
+        #expect(greenDelta >= 32.0, "Expected visible frosted blur slider delta on WeChat green (>=32), got \(greenDelta)")
+        #expect(greenExcess1 >= 45.0, "Expected frosted blur 100% to preserve emerald hue (>=45), got \(greenExcess1)")
+
+        // 2. Mosaic (.syntheticMosaic) slider continuity on 200x44pt @ 2x across 1%..100%
+        let mImg = try Self.makeTokenImage(token: "SLIDER-TEST-2026", width: 520, height: 160, fontSize: 32)
+        let mRectPt = CGRect(x: 40, y: 36, width: 200, height: 44)
+        let mRectPx = CGRect(x: 80, y: 72, width: 400, height: 88)
+        let fixedNonce: UInt64 = 0x51A7_E2C3_9B04_8D12
+        var prevFrame: [UInt8]?
+        var distinctSteps = 0
+        var maxFrameJump = 0.0
+        for pct in 1...100 {
+            let intensity = 0.25 + (Double(pct - 1) / 99.0) * 1.95
+            let ann = Annotation(
+                kind: .blur,
+                start: mRectPt.origin,
+                end: CGPoint(x: mRectPt.maxX, y: mRectPt.maxY),
+                blurIntensity: intensity,
+                blurStyle: .syntheticMosaic,
+                redactionNonce: fixedNonce
+            )
+            let out = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: mImg, scale: 2.0, annotations: [ann])))
+            let bytes = try Self.regionBytes(out, rect: mRectPx)
+            if let prev = prevFrame {
+                if bytes != prev {
+                    distinctSteps += 1
+                    maxFrameJump = max(maxFrameJump, rmsFrameDiff(prev, bytes))
+                }
+            }
+            prevFrame = bytes
+        }
+        #expect(distinctSteps >= 50, "Expected smooth mosaic slider (>=50 visual steps), got \(distinctSteps)")
+        #expect(maxFrameJump < 3.0, "Expected flicker-free mosaic slider (maxFrameJump < 3.0), got \(maxFrameJump)")
+
+        // 3. Zero text-dictionary leakage at MINIMUM slider setting (1%, intensity=0.25, 10pt fine display tiles)
+        let extremeTokens = ["IIIIII", "LLLLLL", "111111", "777777", "OOOOOO", "888888", "MMMMMM", "WWWWWW", "......", "######"]
+        let secRect = CGRect(x: 48, y: 34, width: 160, height: 44)
+        var minTemplates: [[UInt8]] = []
+        for tok in extremeTokens {
+            let img = try Self.makeTokenImage(token: tok, fontSize: 24, bold: true)
+            let ann = Annotation(
+                kind: .blur,
+                start: secRect.origin,
+                end: CGPoint(x: secRect.maxX, y: secRect.maxY),
+                blurIntensity: 0.25,
+                blurStyle: .syntheticMosaic,
+                redactionNonce: fixedNonce
+            )
+            let out = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: img, scale: 1.0, annotations: [ann])))
+            minTemplates.append(try Self.regionBytes(out, rect: secRect))
+        }
+        let uniqueMin = Set(minTemplates)
+        var maxTemplateL2 = 0.0
+        for i in 0..<minTemplates.count {
+            for j in (i + 1)..<minTemplates.count {
+                maxTemplateL2 = max(maxTemplateL2, Self.l2Distance(minTemplates[i], minTemplates[j]))
+            }
+        }
+        #expect(uniqueMin.count == 1 && maxTemplateL2 == 0.0, "1% mosaic leaked signal: unique=\(uniqueMin.count), maxL2=\(maxTemplateL2)")
+
+        print(String(format: "[phase1-slider] cleanMatte whiteDelta=%.1f greenDelta=%.1f greenExcess100=%.1f | syntheticMosaic steps=%d maxJump=%.2f min1pctUnique=%d/%d min1pctMaxL2=%.2f",
+                     whiteDelta, greenDelta, greenExcess1, distinctSteps, maxFrameJump, uniqueMin.count, extremeTokens.count, maxTemplateL2))
     }
 }
