@@ -159,6 +159,15 @@ ban_pattern "Disallowed TranslationKit/VisionIntelKit/IntelligenceOverlayKit imp
     '^import (TranslationKit|VisionIntelKit|IntelligenceOverlayKit)\b' \
     Sources/OutputAndCloudKit
 
+# 13. Step 5 typed-annotation & renderer split ratchet: every .swift file in Sources/AnnotationEditorKit/ <= 650 LOC
+for annotation_file in Sources/AnnotationEditorKit/*.swift; do
+    annotation_loc=$(wc -l < "$annotation_file" | tr -d ' ')
+    if [[ "${annotation_loc:-0}" -gt 650 ]]; then
+        printf '[LINT FAIL] %s LOC regressed: %s (ratchet max: 650)\n' "$annotation_file" "$annotation_loc" >&2
+        fail=1
+    fi
+done
+
 if [[ "$fail" -ne 0 ]]; then
     exit 1
 fi

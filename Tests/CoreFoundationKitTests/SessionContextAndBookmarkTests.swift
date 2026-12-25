@@ -143,29 +143,34 @@ struct ArchitectureFlagsTests {
         #expect(ArchitectureFlags.observableEditorEnabled == true)
         #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
         #expect(ArchitectureFlags.scopedCachesEnabled == true)
-        #expect(ArchitectureFlags.typedAnnotationEnabled == false)
+        #expect(ArchitectureFlags.typedAnnotationEnabled == true)
         #expect(ArchitectureFlags.scrollingV3FacadeEnabled == false)
 
         ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.observableEditorKey)
         ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.unifiedCanvasKey)
         ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.scopedCachesKey)
+        ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.typedAnnotationKey)
         #expect(ArchitectureFlags.observableEditorEnabled == false)
         #expect(ArchitectureFlags.unifiedCanvasEnabled == false)
         #expect(ArchitectureFlags.scopedCachesEnabled == false)
+        #expect(ArchitectureFlags.typedAnnotationEnabled == false)
 
         ArchitectureFlags.withOverrides([
             ArchitectureFlags.observableEditorKey: true,
             ArchitectureFlags.unifiedCanvasKey: true,
-            ArchitectureFlags.scopedCachesKey: true
+            ArchitectureFlags.scopedCachesKey: true,
+            ArchitectureFlags.typedAnnotationKey: true
         ]) {
             #expect(ArchitectureFlags.observableEditorEnabled == true)
             #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
             #expect(ArchitectureFlags.scopedCachesEnabled == true)
+            #expect(ArchitectureFlags.typedAnnotationEnabled == true)
         }
 
         ArchitectureFlags.clearRuntimeDefaults()
         #expect(ArchitectureFlags.observableEditorEnabled == true)
         #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
         #expect(ArchitectureFlags.scopedCachesEnabled == true)
+        #expect(ArchitectureFlags.typedAnnotationEnabled == true)
     }
 }
