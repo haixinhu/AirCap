@@ -107,13 +107,17 @@ public enum HDRToneMapper {
     ) -> CGImage? {
         let csName = image.colorSpace?.name as String?
         let order = image.bitmapInfo.intersection(.byteOrderMask)
+        let alphaInfo = image.alphaInfo
         guard image.bitsPerComponent == 16,
               image.bitsPerPixel == 64,
               image.bitmapInfo.contains(.floatComponents),
               (order == .byteOrder16Little || order.isEmpty),
+              (alphaInfo == .premultipliedLast || alphaInfo == .last || alphaInfo == .noneSkipLast),
               csName == (CGColorSpace.extendedLinearDisplayP3 as String) else {
             return nil
         }
+        let isNoneSkipLast = (alphaInfo == .noneSkipLast)
+        let isPremultiplied = (alphaInfo == .premultipliedLast)
 
         let width = image.width
         let height = image.height
@@ -157,14 +161,14 @@ public enum HDRToneMapper {
                     var si = 0
                     var di = 0
                     while di < rowEnd {
-                        let aBits = srcRow[si &+ 3]
+                        let aBits: UInt16 = isNoneSkipLast ? 0x3C00 : srcRow[si &+ 3]
                         if aBits == 0x3C00 {
                             let rB = srcRow[si]
                             let gB = srcRow[si &+ 1]
                             let bB = srcRow[si &+ 2]
-                            dstRow[di] = rB < 0x7C00 ? lPtr[Int(rB)] : 0
-                            dstRow[di &+ 1] = gB < 0x7C00 ? lPtr[Int(gB)] : 0
-                            dstRow[di &+ 2] = bB < 0x7C00 ? lPtr[Int(bB)] : 0
+                            dstRow[di] = rB < 0x7C00 ? lPtr[Int(rB)] : (rB == 0x7C00 ? 255 : 0)
+                            dstRow[di &+ 1] = gB < 0x7C00 ? lPtr[Int(gB)] : (gB == 0x7C00 ? 255 : 0)
+                            dstRow[di &+ 2] = bB < 0x7C00 ? lPtr[Int(bB)] : (bB == 0x7C00 ? 255 : 0)
                             dstRow[di &+ 3] = 255
                         } else {
                             let aRaw = Float(Float16(bitPattern: aBits))
@@ -175,7 +179,7 @@ public enum HDRToneMapper {
                                 dstRow[di &+ 2] = 0
                                 dstRow[di &+ 3] = 0
                             } else {
-                                let invA: Float = aClamped < 1.0 ? (1.0 / aClamped) : 1.0
+                                let invA: Float = (isPremultiplied && aClamped < 1.0) ? (1.0 / aClamped) : 1.0
                                 let rRaw = Float(Float16(bitPattern: srcRow[si])) * invA
                                 let gRaw = Float(Float16(bitPattern: srcRow[si &+ 1])) * invA
                                 let bRaw = Float(Float16(bitPattern: srcRow[si &+ 2])) * invA
@@ -227,7 +231,8 @@ public enum HDRToneMapper {
         knee: Float,
         invRange: Float
     ) -> UInt8 {
-        guard value.isFinite, value > 0 else { return 0 }
+        if value.isInfinite { return value > 0 ? alphaByte : 0 }
+        guard !value.isNaN, value > 0 else { return 0 }
         let mapped: Float
         if !applyRolloff {
             mapped = min(1.0, value)

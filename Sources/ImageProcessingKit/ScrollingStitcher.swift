@@ -950,6 +950,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
                     }
                 } else {
                     let prevPendingData = state.pendingFooterRGBA
+                    let origCapturedMaxY = state.capturedMaxY
                     var trimmedData: Data?, trimmedCount = 0
                     if plannedTrim > 0 {
                         trimmedData = try staging.trimBottomRows(plannedTrim)
@@ -964,7 +965,7 @@ public final class ScrollingStitcher: @unchecked Sendable {
                         }
                     }
                     let checkpoint = UndoCheckpoint(
-                        prevAnchor: activeAnchor, prevViewportY: state.viewportY, prevCapturedMinY: state.capturedMinY, prevCapturedMaxY: state.capturedMaxY,
+                        prevAnchor: activeAnchor, prevViewportY: state.viewportY, prevCapturedMinY: state.capturedMinY, prevCapturedMaxY: origCapturedMaxY,
                         prevSafeTop: state.safeTop, prevSafeBottom: state.safeBottom, prevPersistentTop: state.persistentSafeTop, prevPersistentBottom: state.persistentSafeBottom,
                         prevTopStreak: state.topResidualStreak, prevBottomStreak: state.bottomResidualStreak,
                         prevPendingHeaderRGBA: state.pendingHeaderRGBA, prevPendingHeaderHeight: state.pendingHeaderHeight,

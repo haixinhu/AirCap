@@ -4,6 +4,7 @@ import CoreFoundationKit
 import CoreGraphics
 import CoreText
 import Foundation
+import ImageProcessingKit
 import os
 import TranslationKit
 import VisionIntelKit
@@ -485,15 +486,13 @@ public enum TranslationOverlayRenderer {
     }
 
     private static func eraseBlockSurface(_ item: RenderedTranslationBlock, in imageRect: CGRect, context: CGContext) {
-        if item.block.isComplexBackground {
-            if let patch = patchCache.value(forKey: item.block.id) {
-                let rect = patch.normalizedRect
-                context.draw(patch.image, in: CGRect(
-                    x: imageRect.minX + rect.minX * imageRect.width,
-                    y: imageRect.minY + (1 - rect.maxY) * imageRect.height,
-                    width: rect.width * imageRect.width, height: rect.height * imageRect.height
-                ))
-            }
+        if item.block.isComplexBackground, let patch = patchCache.value(forKey: item.block.id) {
+            let rect = patch.normalizedRect
+            context.draw(patch.image, in: CGRect(
+                x: imageRect.minX + rect.minX * imageRect.width,
+                y: imageRect.minY + (1 - rect.maxY) * imageRect.height,
+                width: rect.width * imageRect.width, height: rect.height * imageRect.height
+            ))
             return
         }
         if item.isFrosted, let patch = patchCache.value(forKey: item.block.id) {
@@ -801,11 +800,32 @@ public enum TranslationOverlayRenderer {
         let outputPxW = base.width
         let outputPxH = base.height
         guard outputPxW > 0, outputPxH > 0 else { throw ImageOutputError.compositionFailed }
+        let isHDR = BitmapContextFactory.resolvedPrecision(for: base) == .hdrFloat16
         let sourceSpace = base.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
-        prepareSurfacePatches(image: base, blocks: blocks, scale: effectiveScale)
+        let innerSource: CGImage
+        if imageInset > 0, baseLogicalTarget.width > 0, baseLogicalTarget.height > 0 {
+            let cropRect = CGRect(
+                x: baseLogicalTarget.minX * effectiveScale,
+                y: baseLogicalTarget.minY * effectiveScale,
+                width: baseLogicalTarget.width * effectiveScale,
+                height: baseLogicalTarget.height * effectiveScale
+            ).integral
+            innerSource = base.cropping(to: cropRect) ?? base
+        } else {
+            innerSource = base
+        }
+        let patchSource: CGImage
+        if isHDR {
+            let meta = HDRImageInspector.inspect(innerSource)
+            patchSource = HDRToneMapper.toneMapToSDRDisplayP3(innerSource, sourceHeadroom: meta.contentHeadroom) ?? innerSource
+        } else {
+            patchSource = innerSource
+        }
+        prepareSurfacePatches(image: patchSource, blocks: blocks, scale: effectiveScale)
 
         let order = base.bitmapInfo.intersection(.byteOrderMask)
-        let isMatchingRGBA = base.bitsPerComponent == 8
+        let isMatchingRGBA = !isHDR
+            && base.bitsPerComponent == 8
             && base.bitsPerPixel == 32
             && base.alphaInfo == .premultipliedLast
             && (order.isEmpty || order == .byteOrder32Big)
@@ -882,15 +902,26 @@ public enum TranslationOverlayRenderer {
             }
         }
 
-        var context = CGContext(
-            data: nil, width: outputPxW, height: outputPxH, bitsPerComponent: 8, bytesPerRow: outputPxW * 4,
-            space: sourceSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        )
-        if context == nil, sourceSpace.name != CGColorSpace.displayP3 {
-            context = CGContext(
-                data: nil, width: outputPxW, height: outputPxH, bitsPerComponent: 8, bytesPerRow: outputPxW * 4,
-                space: CGColorSpace(name: CGColorSpace.displayP3)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        let context: CGContext?
+        if isHDR {
+            context = BitmapContextFactory.makeContext(
+                width: outputPxW,
+                height: outputPxH,
+                precision: .hdrFloat16,
+                colorSpace: BitmapContextFactory.extendedLinearDisplayP3
             )
+        } else {
+            var sdrCtx = CGContext(
+                data: nil, width: outputPxW, height: outputPxH, bitsPerComponent: 8, bytesPerRow: outputPxW * 4,
+                space: sourceSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )
+            if sdrCtx == nil, sourceSpace.name != CGColorSpace.displayP3 {
+                sdrCtx = CGContext(
+                    data: nil, width: outputPxW, height: outputPxH, bitsPerComponent: 8, bytesPerRow: outputPxW * 4,
+                    space: CGColorSpace(name: CGColorSpace.displayP3)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )
+            }
+            context = sdrCtx
         }
         guard let context else { throw ImageOutputError.compositionFailed }
         context.draw(base, in: CGRect(x: 0, y: 0, width: outputPxW, height: outputPxH))
@@ -905,6 +936,13 @@ public enum TranslationOverlayRenderer {
                 hoveredID: nil
             )
             context.restoreGState()
+        }
+        if isHDR {
+            let headroom: Float? = base.contentHeadroom > 1.001 ? base.contentHeadroom : nil
+            guard let output = BitmapContextFactory.makeCGImage(from: context, headroom: headroom) else {
+                throw ImageOutputError.compositionFailed
+            }
+            return output
         }
         guard let output = context.makeImage() else {
             throw ImageOutputError.compositionFailed

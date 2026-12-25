@@ -113,7 +113,7 @@ struct AnnotationAttributesBar: View {
 
             case .blur:
                 FloatingToolbarButton(
-                    symbol: "circle.dotted.and.circle",
+                    symbol: "aqi.medium",
                     help: "无痕抹除",
                     isSelected: store.blurStyle == .cleanMatte,
                     width: 28,
@@ -181,6 +181,7 @@ struct AnnotationAttributesBar: View {
                     store.applyLiveLineWidth(isEditing: false)
                 }
                 .opacity(store.isFillableShapeContext && store.shapeFillEnabled ? 0.38 : 1.0)
+                .disabled(store.isFillableShapeContext && store.shapeFillEnabled)
                 if let shapeKind = store.activeFillableShapeKind {
                     FloatingToolbarDivider(height: 20, horizontalPadding: 3)
                     let symbol: String = switch shapeKind {

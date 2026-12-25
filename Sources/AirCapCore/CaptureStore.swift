@@ -135,6 +135,7 @@ public final class CaptureStore: ObservableObject {
         }
         editorWindow.onWindowWillClose = { [weak self] in self?.handleEditorSessionEnded() }
         pinnedManager.onAllPanelsClosed = { [weak self] in self?.handleAllPinnedClosed() }
+        pinnedManager.onPanelCountChanged = { [weak self] count in self?.pinnedCount = count }
         pinnedManager.exportPreferencesProvider = { [preferences] in
             PinnedExportPreferences(
                 format: preferences.exportFormat,
@@ -161,7 +162,7 @@ public final class CaptureStore: ObservableObject {
         }
     }
     var isEditorWindowVisible: Bool { editorWindow.allNonPanelWindow?.isVisible == true }
-    var pinnedCount: Int { pinnedManager.panelCount }
+    @Published public private(set) var pinnedCount: Int = 0
 
     func registeredHotKeyBindingForTesting(_ action: HotKeyAction) -> (keyCode: UInt32, modifiers: UInt32)? {
         hotKeys.registeredBinding(for: action)
@@ -403,7 +404,8 @@ public final class CaptureStore: ObservableObject {
         requiresSystemCapture: Bool = true,
         _ body: () async throws -> Void
     ) async {
-        guard !isCapturing else { return }
+        guard !isCapturing, !isExporting else { return }
+        let previousEditor = isEditorWindowVisible ? editor : nil
         isCapturing = true
         status = prepareStatus
         defer {
@@ -423,7 +425,8 @@ public final class CaptureStore: ObservableObject {
         }
         isCapturing = false
         purgeSensitiveCachesIfIdle()
-        if showMainWindowAfter && editor != nil {
+        if (showMainWindowAfter && editor != nil)
+            || (previousEditor != nil && editor === previousEditor && !hasCompletedCurrentSession && !isEditorWindowVisible) {
             showMainWindow()
         }
     }
@@ -465,68 +468,79 @@ public final class CaptureStore: ObservableObject {
                 height: height,
                 format: .png
             )
-            let saveURL: URL?
-            if preferences.autoSaveEnabled, let dir = preferences.autoSaveDirectoryURL {
+            func moveOrCopyUnique(to target: URL, allowCollisionNumbering: Bool) throws -> URL {
                 let fm = FileManager.default
-                let base = dir.appendingPathComponent(filename)
-                if !fm.fileExists(atPath: base.path) {
-                    saveURL = base
-                } else {
-                    let ext = base.pathExtension
-                    let stem = base.deletingPathExtension().lastPathComponent
-                    var chosen = base
-                    for idx in 2...999 {
-                        let candidate = dir.appendingPathComponent("\(stem)-\(idx).\(ext)")
-                        if !fm.fileExists(atPath: candidate.path) {
-                            chosen = candidate
-                            break
-                        }
+                if allowCollisionNumbering {
+                    let ext = target.pathExtension
+                    let stem = target.deletingPathExtension().lastPathComponent
+                    let dir = target.deletingLastPathComponent()
+                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                    var candidate = target
+                    var idx = 2
+                    while fm.fileExists(atPath: candidate.path), idx <= 999 {
+                        candidate = dir.appendingPathComponent("\(stem)-\(idx).\(ext)")
+                        idx += 1
                     }
-                    saveURL = chosen
+                    if fm.fileExists(atPath: candidate.path) {
+                        candidate = dir.appendingPathComponent("\(stem)-\(UUID().uuidString.prefix(8)).\(ext)")
+                    }
+                    do {
+                        try fm.moveItem(at: tempFileURL, to: candidate)
+                    } catch {
+                        try fm.copyItem(at: tempFileURL, to: candidate)
+                    }
+                    return candidate
+                }
+                if fm.fileExists(atPath: target.path) {
+                    do {
+                        _ = try fm.replaceItemAt(target, withItemAt: tempFileURL)
+                    } catch {
+                        let tmpSibling = target.deletingLastPathComponent()
+                            .appendingPathComponent(".\(target.lastPathComponent).tmp-\(UUID().uuidString)")
+                        defer { try? fm.removeItem(at: tmpSibling) }
+                        try fm.copyItem(at: tempFileURL, to: tmpSibling)
+                        _ = try fm.replaceItemAt(target, withItemAt: tmpSibling)
+                    }
+                } else {
+                    do {
+                        try fm.moveItem(at: tempFileURL, to: target)
+                    } catch {
+                        try fm.copyItem(at: tempFileURL, to: target)
+                    }
+                }
+                return target
+            }
+            if preferences.autoSaveEnabled, let dir = preferences.autoSaveDirectoryURL {
+                do {
+                    let savedURL = try SecurityScopedBookmarkStore.withScopedAccess(to: dir) { scopedDir in
+                        try moveOrCopyUnique(to: scopedDir.appendingPathComponent(filename), allowCollisionNumbering: true)
+                    }
+                    hasCompletedCurrentSession = true
+                    status = "已保存超长截图：\(savedURL.lastPathComponent)"
+                } catch {
+                    let msg = "保存失败：\(error.localizedDescription)"
+                    status = msg
+                    quickToastHandler(msg, true)
                 }
             } else {
                 let panel = NSSavePanel()
                 panel.allowedContentTypes = [.png]
                 panel.nameFieldStringValue = filename
                 panel.directoryURL = preferences.autoSaveDirectoryURL
-                saveURL = panel.runModal() == .OK ? panel.url : nil
-            }
-            if let url = saveURL {
-                do {
-                    let writeAction = {
-                        let fm = FileManager.default
-                        if fm.fileExists(atPath: url.path) {
-                            do {
-                                _ = try fm.replaceItemAt(url, withItemAt: tempFileURL)
-                            } catch {
-                                let tmpSibling = url.deletingLastPathComponent()
-                                    .appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
-                                defer { try? fm.removeItem(at: tmpSibling) }
-                                try fm.copyItem(at: tempFileURL, to: tmpSibling)
-                                _ = try fm.replaceItemAt(url, withItemAt: tmpSibling)
-                            }
-                        } else {
-                            do {
-                                try fm.moveItem(at: tempFileURL, to: url)
-                            } catch {
-                                try fm.copyItem(at: tempFileURL, to: url)
-                            }
-                        }
+                NSApp.activate(ignoringOtherApps: true)
+                if panel.runModal() == .OK, let url = panel.url {
+                    do {
+                        let savedURL = try moveOrCopyUnique(to: url, allowCollisionNumbering: false)
+                        hasCompletedCurrentSession = true
+                        status = "已保存超长截图：\(savedURL.lastPathComponent)"
+                    } catch {
+                        let msg = "保存失败：\(error.localizedDescription)"
+                        status = msg
+                        quickToastHandler(msg, true)
                     }
-                    if let scopedDir = preferences.autoSaveDirectoryURL {
-                        try SecurityScopedBookmarkStore.withScopedAccess(to: scopedDir) { _ in
-                            try writeAction()
-                        }
-                    } else {
-                        try writeAction()
-                    }
-                    hasCompletedCurrentSession = true
-                    status = "已保存超长截图：\(url.lastPathComponent)"
-                } catch {
-                    status = "保存失败：\(error.localizedDescription)"
+                } else {
+                    status = "已取消保存"
                 }
-            } else {
-                status = "已取消保存"
             }
             purgeSensitiveCachesIfIdle()
         case .streamedCopy(let pngData, _, _, _):
@@ -536,7 +550,9 @@ public final class CaptureStore: ObservableObject {
                 hasCompletedCurrentSession = true
                 status = "已复制超长截图到剪贴板"
             } else {
-                status = "复制失败：系统剪贴板拒绝写入"
+                let msg = "复制失败：系统剪贴板拒绝写入"
+                status = msg
+                quickToastHandler(msg, true)
             }
             purgeSensitiveCachesIfIdle()
         }
@@ -589,13 +605,16 @@ public final class CaptureStore: ObservableObject {
     func copyImage() async -> Bool {
         guard beginOutput() else { return false }
         defer { isExporting = false }
+        let startingEditorID = editor.map(ObjectIdentifier.init)
         status = "正在后台合成并复制图片"
         do {
             guard let out = try await outputImage() else { return false }
             try await pasteboardCopyHandler(out.image, out.scale)
-            hasCompletedCurrentSession = true
-            hideMainWindow()
-            handleEditorSessionEnded()
+            if editor.map(ObjectIdentifier.init) == startingEditorID {
+                hasCompletedCurrentSession = true
+                hideMainWindow()
+                handleEditorSessionEnded()
+            }
             status = "已复制到剪贴板"
             return true
         } catch {
@@ -615,6 +634,7 @@ public final class CaptureStore: ObservableObject {
     func saveImage() async -> CaptureOutputResult {
         guard beginOutput() else { return .skipped }
         defer { isExporting = false }
+        let startingEditorID = editor.map(ObjectIdentifier.init)
         status = "正在准备保存图片"
         do {
             guard let out = try await outputImage() else {
@@ -622,9 +642,11 @@ public final class CaptureStore: ObservableObject {
             }
             if let saveImageHandler {
                 try await saveImageHandler(out.image, out.scale)
-                hasCompletedCurrentSession = true
-                hideMainWindow()
-                handleEditorSessionEnded()
+                if editor.map(ObjectIdentifier.init) == startingEditorID {
+                    hasCompletedCurrentSession = true
+                    hideMainWindow()
+                    handleEditorSessionEnded()
+                }
                 status = "已保存图片"
                 return .saved
             }
@@ -652,9 +674,11 @@ public final class CaptureStore: ObservableObject {
                     initialDirectory: prefs.autoSaveDirectoryURL
                 )
             }
-            hasCompletedCurrentSession = true
-            hideMainWindow()
-            handleEditorSessionEnded()
+            if editor.map(ObjectIdentifier.init) == startingEditorID {
+                hasCompletedCurrentSession = true
+                hideMainWindow()
+                handleEditorSessionEnded()
+            }
             status = "已保存：\(url.lastPathComponent)"
             return .saved
         } catch ImageOutputError.saveCancelled {
@@ -669,6 +693,7 @@ public final class CaptureStore: ObservableObject {
     func pinCurrentImage(anchorRect: NSRect? = nil) async -> CaptureOutputResult {
         guard beginOutput() else { return .skipped }
         defer { isExporting = false }
+        let startingEditorID = editor.map(ObjectIdentifier.init)
         status = "正在后台合成并置顶图片"
         do {
             guard let out = try await outputImage() else {
@@ -679,9 +704,11 @@ public final class CaptureStore: ObservableObject {
             } else {
                 pinnedManager.present(image: out.image, scale: out.scale, anchorRect: anchorRect)
             }
-            hasCompletedCurrentSession = true
-            hideMainWindow()
-            handleEditorSessionEnded()
+            if editor.map(ObjectIdentifier.init) == startingEditorID {
+                hasCompletedCurrentSession = true
+                hideMainWindow()
+                handleEditorSessionEnded()
+            }
             status = "已置顶贴图（双击关闭，右键更多操作）"
             return .pinned
         } catch {
@@ -797,11 +824,7 @@ public final class CaptureStore: ObservableObject {
     }
 
     private func handleAllPinnedClosed() {
-        guard !isEditorWindowVisible else { return }
-        editor = nil
-        captured = nil
-        canCopyOrSave = false
-        purgeAllSensitiveCaches()
+        purgeSensitiveCachesIfIdle()
     }
 
     private func purgeSensitiveCachesIfIdle() {

@@ -70,8 +70,12 @@ final class CanvasInteractionEngine {
             let clone = hit.duplicated(counterNumber: nextNum)
             store.document.annotations.append(clone)
             store.selectAnnotation(id: clone.id)
+            if clone.kind == .counter {
+                store.pendingNextCounterValue = min(99, store.document.nextCounterNumber())
+            }
             draggingID = clone.id
             dragOriginAnnotation = clone
+            changed = true
             changed = true
         } else {
             store.selectAnnotation(id: hit.id)
@@ -130,6 +134,7 @@ final class CanvasInteractionEngine {
                 selectOrOptionClone(hit, optionClone: optionClone, in: store)
                 return
             }
+            store.clearSelectionAndRestorePresets()
             let ann = Annotation(kind: .freehand, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, points: [point], freehandStyle: .smooth)
             store.document.annotations.append(ann); store.selectedID = ann.id; draggingID = ann.id; creating = true
             dwellTask?.cancel(); dwellTask = nil
@@ -141,6 +146,7 @@ final class CanvasInteractionEngine {
                 selectOrOptionClone(hit, optionClone: optionClone, in: store)
                 return
             }
+            store.clearSelectionAndRestorePresets()
             rawHighlighterPoints = [point]
             let resolved = HighlighterTextSnapper.resolveStroke(
                 start: point,
@@ -174,6 +180,7 @@ final class CanvasInteractionEngine {
                 selectOrOptionClone(hit, optionClone: optionClone, in: store)
                 return
             }
+            store.clearSelectionAndRestorePresets()
             let kind: AnnotationKind = switch store.tool {
             case .arrow: .arrow
             case .rectangle: .rectangle
@@ -356,11 +363,21 @@ final class CanvasInteractionEngine {
     func finish(in store: EditorStore, isInlineTextActive: Bool) {
         if isInlineTextActive && draggingID == nil && !creating { return }
         dwellTask?.cancel(); dwellTask = nil
-        if supportsCropAndEffects, store.tool == .crop { store.pendingCrop = dragRect; dragRect = nil }
+        if supportsCropAndEffects, store.tool == .crop {
+            store.pendingCrop = dragRect.flatMap { ($0.width > 1 && $0.height > 1) ? $0 : nil }
+            dragRect = nil
+        }
         if creating, let draggingID, let ann = store.document.annotations.first(where: { $0.id == draggingID }) {
-            let tooSmall = ann.kind != .arrow && ann.kind != .counter && (ann.kind == .magnifier
-                ? (ann.bounds.width < 16 || ann.bounds.height < 16)
-                : (ann.bounds.width < 2 && ann.bounds.height < 2))
+            let tooSmall: Bool
+            if ann.kind == .arrow {
+                tooSmall = hypot(ann.end.x - ann.start.x, ann.end.y - ann.start.y) < 4.0
+            } else if ann.kind == .counter {
+                tooSmall = false
+            } else if ann.kind == .magnifier {
+                tooSmall = ann.bounds.width < 16 || ann.bounds.height < 16
+            } else {
+                tooSmall = ann.bounds.width < 2 && ann.bounds.height < 2
+            }
             if tooSmall {
                 store.document.annotations.removeAll { $0.id == draggingID }
                 store.deselectAfterCancelledDraft()
@@ -402,16 +419,16 @@ final class CanvasInteractionEngine {
                         ]
                     }
                     store.document.annotations.removeAll { idsToRemove.contains($0.id) }
-                    store.selectedID = nil
+                    store.clearSelectionAndRestorePresets()
                     changed = mergedRects != previousRects || matchingIndices.count > 1
                 } else {
                     changed = true
-                    store.selectedID = nil
+                    store.clearSelectionAndRestorePresets()
                 }
             } else {
                 changed = true
                 if (ann.kind == .freehand || ann.kind == .highlighter) && !smartShapeSnapped {
-                    store.selectedID = nil
+                    store.clearSelectionAndRestorePresets()
                 }
             }
         }

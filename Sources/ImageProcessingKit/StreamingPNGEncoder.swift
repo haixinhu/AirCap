@@ -606,6 +606,7 @@ public enum StreamingPNGEncoder {
         bytesPerRow: Int,
         isBigEndian: Bool,
         isPremultiplied: Bool,
+        forceOpaqueAlpha: Bool = false,
         iccProfileData: Data?,
         cicp: (UInt8, UInt8, UInt8, UInt8)?,
         sourcePointer: UnsafePointer<UInt8>
@@ -629,14 +630,16 @@ public enum StreamingPNGEncoder {
                 dRow[0] = 1 // PNG Sub filter (bpp = 8 bytes)
                 let s16 = sRow.assumingMemoryBound(to: UInt16.self)
 
-                var allOpaque = true
-                var px = 0
-                while px < width {
-                    if s16[px &* 4 &+ 3] != 0xFFFF {
-                        allOpaque = false
-                        break
+                var allOpaque = !forceOpaqueAlpha
+                if allOpaque {
+                    var px = 0
+                    while px < width {
+                        if s16[px &* 4 &+ 3] != 0xFFFF {
+                            allOpaque = false
+                            break
+                        }
+                        px &+= 1
                     }
-                    px &+= 1
                 }
 
                 let dRaw = UnsafeMutableRawPointer(dRow.advanced(by: 1))
@@ -659,7 +662,9 @@ public enum StreamingPNGEncoder {
                         let rawR = isBigEndian ? UInt16(bigEndian: s16[i &* 4]) : s16[i &* 4]
                         let rawG = isBigEndian ? UInt16(bigEndian: s16[i &* 4 &+ 1]) : s16[i &* 4 &+ 1]
                         let rawB = isBigEndian ? UInt16(bigEndian: s16[i &* 4 &+ 2]) : s16[i &* 4 &+ 2]
-                        let a = isBigEndian ? UInt16(bigEndian: s16[i &* 4 &+ 3]) : s16[i &* 4 &+ 3]
+                        let a: UInt16 = forceOpaqueAlpha
+                            ? 65_535
+                            : (isBigEndian ? UInt16(bigEndian: s16[i &* 4 &+ 3]) : s16[i &* 4 &+ 3])
                         let ur: UInt16
                         let ug: UInt16
                         let ub: UInt16

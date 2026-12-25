@@ -89,7 +89,7 @@ public enum HDRExportEncoder {
         ]
 
         let tagged: CGImage
-        if image.contentHeadroom.isFinite && image.contentHeadroom > HDRSurfaceMetadata.hdrPeakThreshold {
+        if image.contentHeadroom.isFinite && image.contentHeadroom >= clampedHeadroom - 0.001 {
             tagged = image
         } else {
             tagged = BitmapContextFactory.attachingHeadroom(clampedHeadroom, to: image)
@@ -272,6 +272,7 @@ public enum HDRExportEncoder {
                    bytesPerRow: bpr,
                    isBigEndian: order == .byteOrder16Big,
                    isPremultiplied: alpha == .premultipliedLast,
+                   forceOpaqueAlpha: alpha == .noneSkipLast,
                    iccProfileData: pqICCData,
                    cicp: (9, 16, 0, 1),
                    sourcePointer: srcPtr

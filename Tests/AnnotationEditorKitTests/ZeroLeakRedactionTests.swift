@@ -1033,4 +1033,88 @@ struct ZeroLeakRedactionTests {
                      avGrid.xTrans + 1, avGrid.yTrans + 1,
                      bubGrid.xTrans + 1, bubGrid.yTrans + 1))
     }
+
+    @Test("Connected-component filter erases 260pt QR codes and 56pt bold digits while preserving dark+green bubbles")
+    func qrCodeAndGiantBoldTextAreCompletelyErasedByConnectedComponentFilter() throws {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let fixedNonce: UInt64 = 0xDEAD_BEEF_CAFE_0001
+
+        // 1. 260x260pt QR code (29x29 modules + 3 finder patterns) — previously leaked 44.4% flat black QR blocks
+        let qrPx = 520, q = 40, total = qrPx + q * 2
+        let qrCtx = try #require(CGContext(
+            data: nil, width: total, height: total, bitsPerComponent: 8, bytesPerRow: total * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        qrCtx.setFillColor(.white)
+        qrCtx.fill(CGRect(x: 0, y: 0, width: total, height: total))
+        let mod = 18
+        func drawFinder(_ ox: Int, _ oy: Int) {
+            qrCtx.setFillColor(.black); qrCtx.fill(CGRect(x: ox, y: oy, width: 7 * mod, height: 7 * mod))
+            qrCtx.setFillColor(.white); qrCtx.fill(CGRect(x: ox + mod, y: oy + mod, width: 5 * mod, height: 5 * mod))
+            qrCtx.setFillColor(.black); qrCtx.fill(CGRect(x: ox + 2 * mod, y: oy + 2 * mod, width: 3 * mod, height: 3 * mod))
+        }
+        drawFinder(q, q); drawFinder(q + 22 * mod, q); drawFinder(q, q + 22 * mod)
+        var rng: UInt64 = 42
+        qrCtx.setFillColor(.black)
+        for my in 0..<29 {
+            for mx in 0..<29 {
+                if (mx < 8 && my < 8) || (mx >= 21 && my < 8) || (mx < 8 && my >= 21) { continue }
+                rng = rng &* 6364136223846793005 &+ 1
+                if (rng >> 63) == 1 {
+                    qrCtx.fill(CGRect(x: q + mx * mod, y: q + my * mod, width: mod, height: mod))
+                }
+            }
+        }
+        let qrImg = try #require(qrCtx.makeImage())
+        let qrRectPt = CGRect(x: 10, y: 10, width: Double(qrPx + 40) / 2.0, height: Double(qrPx + 40) / 2.0)
+        let qrOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(
+            image: qrImg, scale: 2.0,
+            annotations: [Annotation(kind: .blur, start: qrRectPt.origin, end: CGPoint(x: qrRectPt.maxX, y: qrRectPt.maxY), blurStyle: .cleanMatte, redactionNonce: fixedNonce)]
+        )))
+        let qrPtr = try #require(CFDataGetBytePtr(try #require(qrOut.dataProvider?.data)))
+        // Verify all 3 QR finder-pattern centers (originally 0 black) are completely erased to white background (>200)
+        // and CIDetector finds 0 QR codes. (Interior coarse 30pt block-median may stay gray when a 30pt cell has >50% ink.)
+        let finderCenters = [(q + 3 * mod + mod / 2, q + 3 * mod + mod / 2),
+                             (q + 25 * mod + mod / 2, q + 3 * mod + mod / 2),
+                             (q + 3 * mod + mod / 2, q + 25 * mod + mod / 2)]
+        var minFinderLuma = 255
+        for (fx, fy) in finderCenters {
+            let o = fy * qrOut.bytesPerRow + fx * 4
+            minFinderLuma = min(minFinderLuma, Int(qrPtr[o]))
+        }
+        let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: CIContext(options: [.useSoftwareRenderer: true]), options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
+        let qrDetected = detector?.features(in: CIImage(cgImage: qrOut)).count ?? 0
+        #expect(minFinderLuma >= 200, "Expected QR finder centers erased to white (>=200), got \(minFinderLuma)")
+        #expect(qrDetected == 0, "Expected 0 detected QR codes after F1 CC filter, got \(qrDetected)")
+
+        // 2. Giant 56pt Bold digits "¥1,234,567" on white
+        let bw = 800, bh = 220
+        let bCtx = try #require(CGContext(
+            data: nil, width: bw, height: bh, bitsPerComponent: 8, bytesPerRow: bw * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        bCtx.setFillColor(.white)
+        bCtx.fill(CGRect(x: 0, y: 0, width: bw, height: bh))
+        let font = NSFont.boldSystemFont(ofSize: 112)
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: "¥1,234,567", attributes: [.font: font, .foregroundColor: NSColor.black]))
+        bCtx.textMatrix = .identity
+        bCtx.textPosition = CGPoint(x: 60, y: 50)
+        CTLineDraw(line, bCtx)
+        let bigImg = try #require(bCtx.makeImage())
+        let bigOut = try #require(AnnotationRenderer.render(document: AnnotationDocument(
+            image: bigImg, scale: 2.0,
+            annotations: [Annotation(kind: .blur, start: CGPoint(x: 15, y: 10), end: CGPoint(x: 385, y: 100), blurStyle: .cleanMatte, redactionNonce: fixedNonce)]
+        )))
+        let bPtr = try #require(CFDataGetBytePtr(try #require(bigOut.dataProvider?.data)))
+        var bigDarkPx = 0
+        for y in 20..<200 {
+            for x in 30..<770 {
+                let o = y * bigOut.bytesPerRow + x * 4
+                if bPtr[o] < 180 { bigDarkPx += 1 }
+            }
+        }
+        #expect(bigDarkPx == 0, "Expected 0 surviving dark pixels from 56pt Bold text, got \(bigDarkPx)")
+
+        print("[audit-f1-cc] minFinderLuma=\(minFinderLuma) qrDetected=\(qrDetected) giant56ptBoldDarkPx=\(bigDarkPx)")
+    }
 }

@@ -1,4 +1,5 @@
 import AnnotationEditorKit
+import CoreFoundationKit
 import OutputAndCloudKit
 import SwiftUI
 
@@ -48,7 +49,7 @@ struct InlineSelectionToolbar: View {
                                 iconSize: 15.5
                             ) {
                                 withAnimation(motionAnimation) {
-                                    editor.selectTool(editor.tool == tool ? .select : tool)
+                                    editor.selectTool((!editor.isTranslationActive && editor.tool == tool) ? .select : tool)
                                 }
                             }
                         }
@@ -138,10 +139,22 @@ struct InlineSelectionToolbar: View {
                         ImageIntelligenceActionBar(
                             store: editor.translationStore,
                             onSelectDirection: { dir in
-                                Task { await editor.translationStore.setDirection(dir, image: editor.document.image) }
+                                let image = editor.intelligenceImage
+                                let ctx = editor.sessionContext
+                                Task {
+                                    await CaptureSessionContext.$current.withValue(ctx) {
+                                        await editor.translationStore.setDirection(dir, image: image)
+                                    }
+                                }
                             },
                             onDownloadLanguagePack: {
-                                Task { await editor.translationStore.prepareTranslationDownload(image: editor.document.image) }
+                                let image = editor.intelligenceImage
+                                let ctx = editor.sessionContext
+                                Task {
+                                    await CaptureSessionContext.$current.withValue(ctx) {
+                                        await editor.translationStore.prepareTranslationDownload(image: image)
+                                    }
+                                }
                             },
                             onClose: {
                                 withAnimation(motionAnimation) {

@@ -77,6 +77,8 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
         var pixelHeight: Int = 0
         var sequence: UInt64 = 0
         var isActive = false
+        var isStarting = false
+        var startGeneration: UInt64 = 0
         var fallbackSeedTask: Task<Void, Never>?
     }
 
@@ -188,12 +190,27 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
         guard CaptureService.preflight() else {
             throw CaptureError.screenRecordingPermissionMissing
         }
-        let alreadyActive = lock.withLock { $0.isActive }
-        guard !alreadyActive else {
+        let gen: UInt64? = lock.withLock { state in
+            guard !state.isActive, !state.isStarting else { return nil }
+            state.isStarting = true
+            state.startGeneration &+= 1
+            return state.startGeneration
+        }
+        guard let gen else {
             throw CaptureError.sessionAlreadyActive
+        }
+        defer {
+            lock.withLock { state in
+                if state.startGeneration == gen {
+                    state.isStarting = false
+                }
+            }
         }
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard lock.withLock({ $0.startGeneration == gen }) else {
+            throw CaptureError.cancelled
+        }
         guard let display = content.displays.first(where: { $0.displayID == config.displayID }) else {
             throw CaptureError.displayNotFound
         }
@@ -217,6 +234,7 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
         streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(config.fps))
         streamConfig.queueDepth = config.queueDepth
         streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
+        streamConfig.colorSpaceName = CGColorSpace.sRGB
         streamConfig.showsCursor = false
         streamConfig.scalesToFit = false
 
@@ -227,7 +245,8 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
         let stream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
 
-        lock.withLock { state in
+        let installed = lock.withLock { state -> Bool in
+            guard state.startGeneration == gen else { return false }
             state.stream = stream
             state.filter = filter
             state.ring = ring
@@ -239,6 +258,13 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
             state.pixelHeight = geometry.pixelHeight
             state.sequence = 0
             state.isActive = true
+            state.isStarting = false
+            return true
+        }
+        guard installed else {
+            try? stream.removeStreamOutput(self, type: .screen)
+            ring.clearAndFinish()
+            throw CaptureError.cancelled
         }
 
         do {
@@ -246,6 +272,12 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
         } catch {
             await stop(discardBuffered: true)
             throw error
+        }
+        guard lock.withLock({ $0.startGeneration == gen && $0.isActive }) else {
+            try? stream.removeStreamOutput(self, type: .screen)
+            try? await stream.stopCapture()
+            ring.clearAndFinish()
+            throw CaptureError.cancelled
         }
 
         // Guarantee fast initial frame if display is stationary when stream starts
@@ -291,9 +323,11 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
 
         let sourceRect = snap.2
         let scale = snap.3
+        let cropX = min(max(0, Int((sourceRect.origin.x * scale).rounded())), max(0, fullImage.width - snap.4))
+        let cropY = min(max(0, Int((sourceRect.origin.y * scale).rounded())), max(0, fullImage.height - snap.5))
         let cropRect = CGRect(
-            x: Int((sourceRect.origin.x * scale).rounded()),
-            y: Int((sourceRect.origin.y * scale).rounded()),
+            x: cropX,
+            y: cropY,
             width: snap.4,
             height: snap.5
         )
@@ -360,6 +394,8 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
             state.bufferPool = nil
             state.fallbackSeedTask = nil
             state.isActive = false
+            state.isStarting = false
+            state.startGeneration &+= 1
             return (s, r, t)
         }
         seedTask?.cancel()

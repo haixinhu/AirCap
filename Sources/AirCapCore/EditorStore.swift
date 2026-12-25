@@ -679,8 +679,9 @@ public final class EditorStore: ObservableObject {
             return
         }
         if let prev = history.undo(current: document) {
+            let baseImageChanged = prev.image !== document.image
             document = prev
-            syncAfterHistoryChange()
+            syncAfterHistoryChange(baseImageChanged: baseImageChanged)
         }
     }
 
@@ -688,13 +689,14 @@ public final class EditorStore: ObservableObject {
         lastNudge = nil
         if isEditingInlineText { commitPendingInlineTextIfNeeded() }
         if let next = history.redo(current: document) {
+            let baseImageChanged = next.image !== document.image
             document = next
-            syncAfterHistoryChange()
+            syncAfterHistoryChange(baseImageChanged: baseImageChanged)
         }
     }
 
     func refreshHDRMetadataAfterBaseImageMutation() {
-        guard hdrMetadata.isHDR || (isHDRDisplayEnabled && BitmapContextFactory.isHDRCandidate(document.image)) else {
+        guard hdrMetadata.isHDR || sdrReferenceImage != nil || BitmapContextFactory.isHDRCandidate(document.image) else {
             return
         }
         let nextMeta = HDRImageInspector.inspect(document.image)
@@ -704,7 +706,7 @@ public final class EditorStore: ObservableObject {
             : nil
     }
 
-    func syncAfterHistoryChange() {
+    func syncAfterHistoryChange(baseImageChanged: Bool) {
         pendingCrop = nil
         backdropEditStart = nil
         inlineEditSession = nil
@@ -716,8 +718,14 @@ public final class EditorStore: ObservableObject {
         } else {
             isBackdropPanelActive = false
         }
-        refreshHDRMetadataAfterBaseImageMutation()
-        invalidateTextLineCache()
+        if baseImageChanged {
+            if isTranslationActive {
+                setTranslationActive(false)
+            }
+            translationStore.reset()
+            refreshHDRMetadataAfterBaseImageMutation()
+            invalidateTextLineCache()
+        }
         reapplyAutoFitIfNeeded()
         bumpRevision()
     }

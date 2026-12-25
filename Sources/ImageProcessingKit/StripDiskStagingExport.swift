@@ -111,7 +111,7 @@ extension StripDiskStagingBuffer {
                 y += validHeaderH
             }
             for entry in snapshot.orderedStrips {
-                spans.append(RowSpan(startY: y, height: entry.height, payload: entry.payload))
+                spans.append(RowSpan(startY: y, height: entry.height, rowOffset: entry.rowOffset, payload: entry.payload))
                 y += entry.height
             }
             if validFooterH > 0, let footerRGBA {

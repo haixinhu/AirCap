@@ -28,10 +28,12 @@ public enum HDRImageInspector {
         }
 
         let order = image.bitmapInfo.intersection(.byteOrderMask)
+        let alphaInfo = image.alphaInfo
         let isFloat16Linear = image.bitsPerComponent == 16
             && image.bitsPerPixel == 64
             && image.bitmapInfo.contains(.floatComponents)
             && (order == .byteOrder16Little || order.isEmpty)
+            && (alphaInfo == .premultipliedLast || alphaInfo == .last || alphaInfo == .noneSkipLast)
             && (csName == (CGColorSpace.extendedLinearDisplayP3 as String)
                 || csName == (CGColorSpace.extendedLinearSRGB as String))
 

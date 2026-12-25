@@ -362,13 +362,15 @@ public enum BackdropRenderer {
         let outSpace: CGColorSpace = precision == .hdrFloat16
             ? BitmapContextFactory.extendedLinearDisplayP3
             : resolvedColorSpace(for: image)
+        let backingScale = Double(pixelW) / Double(targetSize.width)
+        let metalZoom = zoom * backingScale
         if usesMetal,
            let metalImage = MetalRenderContext.shared.renderBackdrop(
                image: image,
                config: config,
                pixelWidth: pixelW,
                pixelHeight: pixelH,
-               zoom: zoom,
+               zoom: metalZoom,
                precision: precision,
                outputColorSpace: outSpace,
                sourceKnownOpaque: true

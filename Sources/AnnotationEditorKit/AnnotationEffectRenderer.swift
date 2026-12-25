@@ -723,45 +723,72 @@ extension AnnotationRenderer {
         }
         var isFlat = flatSample.isFlat
 
-        // Small-island rejection: require a contiguous flat run >= 12pt horizontally or vertically.
-        let minSurfaceRun = min(6, max(2, min(fCols, fRows) / 2))
-        var hRun = [Int](repeating: 0, count: cellCount)
-        var vRun = [Int](repeating: 0, count: cellCount)
-        for y in 0..<fRows {
-            let rb = y * fCols
-            var x = 0
-            while x < fCols {
-                if isFlat[rb + x] {
-                    var x1 = x
-                    while x1 < fCols && isFlat[rb + x1] { x1 += 1 }
-                    let len = x1 - x
-                    for k in x..<x1 { hRun[rb + k] = len }
-                    x = x1
-                } else {
-                    x += 1
-                }
+        @inline(__always)
+        func normDistSq(_ a: (r: Double, g: Double, b: Double), _ b: (r: Double, g: Double, b: Double)) -> Double {
+            let dr = a.r - b.r, dg = a.g - b.g, db = a.b - b.b
+            let d2 = dr * dr + dg * dg + db * db
+            if isHDR {
+                let lumA = 0.2126 * a.r + 0.7152 * a.g + 0.0722 * a.b
+                let lumB = 0.2126 * b.r + 0.7152 * b.g + 0.0722 * b.b
+                let denom = max(1.0, max(lumA, lumB))
+                return d2 / (denom * denom)
             }
+            return d2
         }
-        for x in 0..<fCols {
-            var y = 0
-            while y < fRows {
-                if isFlat[y * fCols + x] {
-                    var y1 = y
-                    while y1 < fRows && isFlat[y1 * fCols + x] { y1 += 1 }
-                    let len = y1 - y
-                    for k in y..<y1 { vRun[k * fCols + x] = len }
-                    y = y1
-                } else {
-                    y += 1
-                }
-            }
-        }
+
+        // Connected-component macro-surface filter: keep only 4-connected same-color flat regions
+        // covering >= 8% of the redaction box (min 12 cells). Rejects QR code finder squares,
+        // giant bold glyph interiors, badges, and logos while preserving real UI backgrounds/bubbles.
+        let minCompCells = max(12, Int((Double(cellCount) * 0.08).rounded()))
+        var visited = [Bool](repeating: false, count: cellCount)
+        var queue: [Int] = []
+        var comp: [Int] = []
+        queue.reserveCapacity(cellCount)
+        comp.reserveCapacity(cellCount)
         var flatCount = 0
-        for i in 0..<cellCount {
-            if isFlat[i] && hRun[i] < minSurfaceRun && vRun[i] < minSurfaceRun {
-                isFlat[i] = false
+        for i in 0..<cellCount where isFlat[i] && !visited[i] {
+            queue.removeAll(keepingCapacity: true)
+            comp.removeAll(keepingCapacity: true)
+            visited[i] = true
+            queue.append(i)
+            var head = 0
+            while head < queue.count {
+                let cur = queue[head]
+                head += 1
+                comp.append(cur)
+                let cx = cur % fCols
+                let cy = cur / fCols
+                let c0 = cellColors[cur]
+                if cx > 0 {
+                    let nb = cur - 1
+                    if isFlat[nb] && !visited[nb] && normDistSq(c0, cellColors[nb]) < 0.006 {
+                        visited[nb] = true; queue.append(nb)
+                    }
+                }
+                if cx + 1 < fCols {
+                    let nb = cur + 1
+                    if isFlat[nb] && !visited[nb] && normDistSq(c0, cellColors[nb]) < 0.006 {
+                        visited[nb] = true; queue.append(nb)
+                    }
+                }
+                if cy > 0 {
+                    let nb = cur - fCols
+                    if isFlat[nb] && !visited[nb] && normDistSq(c0, cellColors[nb]) < 0.006 {
+                        visited[nb] = true; queue.append(nb)
+                    }
+                }
+                if cy + 1 < fRows {
+                    let nb = cur + fCols
+                    if isFlat[nb] && !visited[nb] && normDistSq(c0, cellColors[nb]) < 0.006 {
+                        visited[nb] = true; queue.append(nb)
+                    }
+                }
             }
-            if isFlat[i] { flatCount += 1 }
+            if comp.count < minCompCells {
+                for idx in comp { isFlat[idx] = false }
+            } else {
+                flatCount += comp.count
+            }
         }
 
         var cachedFallback: [(r: Double, g: Double, b: Double)]?
@@ -818,19 +845,6 @@ extension AnnotationRenderer {
                     if isFlat[i] { last = i; d = 0 } else if last >= 0 { d += 1 }
                     downIdx[i] = last; downDist[i] = d
                 }
-            }
-
-            @inline(__always)
-            func normDistSq(_ a: (r: Double, g: Double, b: Double), _ b: (r: Double, g: Double, b: Double)) -> Double {
-                let dr = a.r - b.r, dg = a.g - b.g, db = a.b - b.b
-                let d2 = dr * dr + dg * dg + db * db
-                if isHDR {
-                    let lumA = 0.2126 * a.r + 0.7152 * a.g + 0.0722 * a.b
-                    let lumB = 0.2126 * b.r + 0.7152 * b.g + 0.0722 * b.b
-                    let denom = max(1.0, max(lumA, lumB))
-                    return d2 / (denom * denom)
-                }
-                return d2
             }
 
             let photoBlend = smoothstep(0.08, 0.25, flatRatio)

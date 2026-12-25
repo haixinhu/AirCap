@@ -432,6 +432,10 @@ public final class LiveTextOverlayController {
 
     public init() {}
 
+    public func clearSelection() {
+        overlayView?.resetSelection()
+    }
+
     public func sync(
         in hostView: NSView,
         below anchorView: NSView? = nil,

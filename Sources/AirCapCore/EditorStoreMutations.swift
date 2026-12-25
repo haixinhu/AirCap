@@ -200,7 +200,7 @@ extension EditorStore {
         }
     }
     func applyLiveSpotlightOpacity(isEditing: Bool) {
-        let indices = selectedID.flatMap { id in document.annotations.firstIndex { $0.id == id && $0.kind == .spotlight }.map { [$0] } } ?? document.annotations.indices.filter { document.annotations[$0].kind == .spotlight }
+        let indices = document.annotations.indices.filter { document.annotations[$0].kind == .spotlight }
         let v = spotlightDimOpacity; mutateStyleIndices(indices, isEditing: isEditing) { guard $0.dimOpacity != v else { return false }; $0.dimOpacity = v; return true }
     }
     public func applyLiveTextBackground() {
@@ -350,12 +350,17 @@ extension EditorStore {
     }
 
     func fittedClampedTextBounds(text: String, textSize: Double, origin: CGPoint) -> CGRect {
-        let c = document.canvasSize, m = 10.0
-        let sx = min(max(m, origin.x), max(m, c.width - 72)), sy = min(max(m, origin.y), max(m, c.height - max(32, textSize * 1.45) - m))
-        var f = AnnotationRenderer.fittedTextBounds(text: text, textSize: textSize, origin: CGPoint(x: sx, y: sy), maxWidth: max(120, c.width - sx - m))
-        if f.maxX > c.width - m { f.origin.x = max(m, c.width - m - f.width) }
-        if f.maxY > c.height - m { f.origin.y = max(m, c.height - m - f.height) }
-        f.size.width = min(f.width, max(40, c.width - f.minX)); f.size.height = min(f.height, max(20, c.height - f.minY))
+        let bounds = document.contentBounds
+        let m = min(10.0, min(bounds.width, bounds.height) * 0.1)
+        let maxOriginX = max(bounds.minX + m, bounds.maxX - 72)
+        let maxOriginY = max(bounds.minY + m, bounds.maxY - max(32, textSize * 1.45) - m)
+        let sx = min(max(bounds.minX + m, origin.x), maxOriginX)
+        let sy = min(max(bounds.minY + m, origin.y), maxOriginY)
+        var f = AnnotationRenderer.fittedTextBounds(text: text, textSize: textSize, origin: CGPoint(x: sx, y: sy), maxWidth: max(120, bounds.maxX - sx - m))
+        if f.maxX > bounds.maxX - m { f.origin.x = max(bounds.minX + m, bounds.maxX - m - f.width) }
+        if f.maxY > bounds.maxY - m { f.origin.y = max(bounds.minY + m, bounds.maxY - m - f.height) }
+        f.size.width = min(f.width, max(40, bounds.maxX - f.minX))
+        f.size.height = min(f.height, max(20, bounds.maxY - f.minY))
         return f
     }
 
@@ -375,7 +380,13 @@ extension EditorStore {
         guard document.canResetCrop else { return }
         performGeometryMutation {
             document.resetCrop()
-            if let backdrop = document.backdrop { backdropPadding = backdrop.padding }
+            if isTallImage, let cfg = document.backdrop {
+                translateAll(dx: -cfg.padding, dy: -cfg.padding)
+                document.backdrop = nil
+                isBackdropPanelActive = false
+            } else if let backdrop = document.backdrop {
+                backdropPadding = backdrop.padding
+            }
         }
     }
 
@@ -413,7 +424,7 @@ extension EditorStore {
         }
         let nextNum = sel.kind == .counter ? document.nextCounterNumber() : sel.counterNumber
         var clone = sel.duplicated(counterNumber: nextNum)
-        let canvas = CGRect(origin: .zero, size: document.canvasSize)
+        let canvas = document.contentBounds
         let b = sel.bounds
         let dx = (b.maxX + offset.dx > canvas.maxX && b.minX - offset.dx >= canvas.minX) ? -offset.dx : offset.dx
         let dy = (b.maxY + offset.dy > canvas.maxY && b.minY - offset.dy >= canvas.minY) ? -offset.dy : offset.dy
@@ -438,7 +449,7 @@ extension EditorStore {
               !document.annotations[i].isPositionLocked else {
             return
         }
-        let canvas = CGRect(origin: .zero, size: document.canvasSize)
+        let canvas = document.contentBounds
         let b = document.annotations[i].bounds
         let clampedDX = max(canvas.minX - b.minX, min(canvas.maxX - b.maxX, dx))
         let clampedDY = max(canvas.minY - b.minY, min(canvas.maxY - b.maxY, dy))
@@ -464,9 +475,12 @@ extension EditorStore {
 
 
     public func applySpotlightOpacity(_ key: Int) {
-        guard (1...9).contains(key) else { return }; spotlightDimOpacity = Double(key) / 10
+        guard (1...9).contains(key) else { return }
+        spotlightDimOpacity = Double(key) / 10
+        let indices = document.annotations.indices.filter { document.annotations[$0].kind == .spotlight }
+        guard !indices.isEmpty else { return }
         commit {
-            if let i = document.annotations.lastIndex(where: { $0.kind == .spotlight && (selectedID == nil || $0.id == selectedID) }) {
+            for i in indices {
                 document.annotations[i].dimOpacity = spotlightDimOpacity
             }
         }
@@ -508,8 +522,8 @@ extension EditorStore {
         if syncPadding { let d = backdropPadding - cur.padding; if abs(d) > 0.001 { translateAll(dx: d, dy: d) } }
         document.backdrop = makeBackdropConfig()
         if syncPadding { reapplyAutoFitIfNeeded() }
-        bumpRevision()
         if !isEditing, let start = backdropEditStart { backdropEditStart = nil; if start.backdrop != document.backdrop { history.push(start) } }
+        bumpRevision()
     }
 
 }

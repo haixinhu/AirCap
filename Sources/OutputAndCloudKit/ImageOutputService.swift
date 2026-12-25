@@ -324,9 +324,7 @@ public enum ImageOutputService {
 
     @concurrent
     public static func encodePasteboardPayload(image: CGImage, scale: Double) async throws -> PasteboardEncodedPayload {
-        let exportImage = HDRFeatureFlags.exportEnabled
-            ? HDRExportEncoder.preparePasteboardSDRImage(image)
-            : image
+        let exportImage = HDRExportEncoder.preparePasteboardSDRImage(image)
         let route = ImageExportRoutingPolicy.resolve(
             pixelWidth: exportImage.width,
             pixelHeight: exportImage.height,
@@ -408,10 +406,10 @@ public enum ImageOutputService {
             ? downscaleTo1xIfNeeded(image: image, scale: scale)
             : (image: image, scale: scale)
         var workingImage = prepared.image
-        if HDRFeatureFlags.exportEnabled && BitmapContextFactory.isHDRCandidate(workingImage) {
+        if BitmapContextFactory.isHDRCandidate(workingImage) {
             let meta = HDRImageInspector.inspect(workingImage)
-            if meta.isHDR {
-                let headroom = HDRExportEncoder.effectiveSourceHeadroom(for: workingImage, inspected: meta)
+            let headroom = HDRExportEncoder.effectiveSourceHeadroom(for: workingImage, inspected: meta)
+            if HDRFeatureFlags.exportEnabled && meta.isHDR {
                 switch route.effectiveFormat {
                 case .heic, .jpeg:
                     if let data = HDRExportEncoder.encodeISOGainMap(
@@ -428,7 +426,7 @@ public enum ImageOutputService {
                         return (data, .png)
                     }
                 }
-            } else if let sdrClean = HDRToneMapper.toneMapToSDRDisplayP3(workingImage, sourceHeadroom: 1.0) {
+            } else if let sdrClean = HDRToneMapper.toneMapToSDRDisplayP3(workingImage, sourceHeadroom: meta.isHDR ? headroom : 1.0) {
                 workingImage = sdrClean
             }
         }
@@ -635,6 +633,7 @@ public enum ImageOutputService {
             height: outputDims.height,
             format: route.effectiveFormat
         )
+        NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { throw ImageOutputError.saveCancelled }
         let encoded = try await encodeAsync(image: image, scale: scale, format: route.effectiveFormat, quality: quality)
         try encoded.data.write(to: url, options: .atomic)

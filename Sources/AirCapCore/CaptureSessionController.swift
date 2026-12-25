@@ -627,6 +627,9 @@ final class CaptureSessionController {
                 }
                 return nil
             }
+            guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
+                return event
+            }
             let delta: CGPoint? = switch event.keyCode {
             case 13: CGPoint(x: 0, y: 1)
             case 1: CGPoint(x: 0, y: -1)
@@ -658,9 +661,18 @@ final class CaptureSessionController {
             return
         }
         let isEditingTextInKeyPanel: Bool
-        if let active = activeAnnotatingView,
-           active.isInlineTextActive || active.isEditingHexField {
-            isEditingTextInKeyPanel = assumeKeyWindowForTesting || (active.window?.isKeyWindow == true)
+        if let active = activeAnnotatingView {
+            let hasChildPopover = !(active.window?.childWindows?.isEmpty ?? true)
+            let panelOrChildIsKey = assumeKeyWindowForTesting
+                || (active.window?.isKeyWindow == true)
+                || (active.window?.childWindows?.contains(where: \.isKeyWindow) == true)
+            if hasChildPopover && panelOrChildIsKey {
+                isEditingTextInKeyPanel = true
+            } else if active.isInlineTextActive || active.isEditingHexField {
+                isEditingTextInKeyPanel = panelOrChildIsKey
+            } else {
+                isEditingTextInKeyPanel = false
+            }
         } else {
             isEditingTextInKeyPanel = false
         }

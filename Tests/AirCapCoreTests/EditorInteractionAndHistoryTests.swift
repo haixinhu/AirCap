@@ -6,6 +6,7 @@ import Carbon.HIToolbox
 import CoreFoundationKit
 import CoreGraphics
 import Foundation
+import ImageProcessingKit
 import SwiftUI
 import Testing
 @testable import VisionIntelKit
@@ -1720,5 +1721,70 @@ extension UIInvariantTests {
             let inter = CaptureSessionController.validIntersection(validSpan, with: negDisplay)
             #expect(inter == CGRect(x: -200, y: -50, width: 200, height: 200))
         }
+    }
+
+    @Test("audit: counter edge shrink, ghost arrow/0x0 crop rejection, backdrop contentBounds clamp, and undo preserves SDR ref")
+    @MainActor
+    func editorAuditRegressions() throws {
+        // 1. Counter shrinks via .east edge handle
+        let counter = Annotation(kind: .counter, start: CGPoint(x: 100, y: 100), end: CGPoint(x: 148, y: 148), counterNumber: 1)
+        let shrunk = AnnotationResizeGeometry.resize(counter, handle: .east, to: CGPoint(x: 128, y: 124))
+        #expect(abs(shrunk.bounds.width - 28.0) < 0.01 && abs(shrunk.bounds.height - 28.0) < 0.01)
+
+        // 2. Ghost 0-length arrow and 0x0 crop are rejected
+        let cs = CGColorSpace(name: CGColorSpace.displayP3)!
+        let ctx = try #require(CGContext(
+            data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 400 * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(red: 0.9, green: 0.9, blue: 0.92, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
+        let img = try #require(ctx.makeImage())
+        let store = EditorStore(document: AnnotationDocument(image: img, scale: 1.0))
+        let engine = CanvasInteractionEngine(
+            supportsCropAndEffects: true,
+            docToView: { NSPoint(x: $0.x, y: 300 - $0.y) },
+            docRectToView: { NSRect(x: $0.minX, y: 300 - $0.maxY, width: $0.width, height: $0.height) },
+            zoomProvider: { 1.0 }
+        )
+        store.selectTool(.arrow)
+        engine.begin(at: CGPoint(x: 50, y: 50), in: store, onStartDraftText: { _ in })
+        engine.finish(in: store, isInlineTextActive: false)
+        #expect(store.document.annotations.isEmpty)
+
+        store.selectTool(.crop)
+        engine.begin(at: CGPoint(x: 80, y: 80), in: store, onStartDraftText: { _ in })
+        engine.finish(in: store, isInlineTextActive: false)
+        #expect(store.pendingCrop == nil)
+
+        // 3. duplicate/nudge/text clamp strictly inside document.contentBounds when backdrop.padding > 0
+        store.setBackdropEnabled(true)
+        let pad = store.document.backdrop?.padding ?? 0
+        #expect(pad > 0)
+        let textBounds = store.fittedClampedTextBounds(text: "Hello", textSize: 20, origin: CGPoint(x: 5, y: 5))
+        #expect(textBounds.minX >= store.document.contentBounds.minX && textBounds.minY >= store.document.contentBounds.minY)
+        let nearEdge = Annotation(kind: .rectangle, start: CGPoint(x: store.document.contentBounds.maxX - 30, y: store.document.contentBounds.maxY - 30), end: CGPoint(x: store.document.contentBounds.maxX - 2, y: store.document.contentBounds.maxY - 2))
+        store.addAnnotation(nearEdge)
+        store.selectAnnotation(id: nearEdge.id)
+        store.nudgeSelectedAnnotation(dx: 50, dy: 50)
+        #expect(store.selectedAnnotation!.bounds.maxX <= store.document.contentBounds.maxX + 0.01)
+
+        // 4. Annotation-only undo/redo preserves sdrReferenceImage identity (no full HDR re-scan/re-tonemap)
+        let hdrCtx = try #require(BitmapContextFactory.makeContext(
+            width: 200, height: 150, precision: .hdrFloat16,
+            colorSpace: BitmapContextFactory.extendedLinearDisplayP3
+        ))
+        hdrCtx.setFillColor(CGColor(colorSpace: BitmapContextFactory.extendedLinearDisplayP3, components: [2.5, 2.5, 2.5, 1.0])!)
+        hdrCtx.fill(CGRect(x: 0, y: 0, width: 200, height: 150))
+        let hdrImg = try #require(BitmapContextFactory.makeCGImage(from: hdrCtx, headroom: 2.5))
+        let hdrStore = EditorStore(
+            document: AnnotationDocument(image: hdrImg, scale: 1.0),
+            sdrReferenceImage: img,
+            hdrMetadata: HDRImageInspector.inspect(hdrImg)
+        )
+        hdrStore.addAnnotation(Annotation(kind: .rectangle, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 60, y: 60)))
+        let beforeUndoRef = hdrStore.sdrReferenceImage
+        hdrStore.undo()
+        #expect(hdrStore.sdrReferenceImage === beforeUndoRef)
     }
 }

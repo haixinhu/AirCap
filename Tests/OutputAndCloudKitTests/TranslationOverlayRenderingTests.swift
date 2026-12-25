@@ -1,6 +1,8 @@
 import AppKit
+import CoreFoundationKit
 import CoreGraphics
 import Foundation
+import ImageProcessingKit
 @testable import OutputAndCloudKit
 import Testing
 @testable import TranslationKit
@@ -560,4 +562,82 @@ func surfaceFallbackHandlesEmptyAndExtremeInputsWithoutRecursion() async throws 
     #expect(batch.count == 1)
     #expect(batch[0].startR == quantizedLight)
     #expect(batch[0].isComplex == BlockSurfaceProfile.defaultLight.isComplex)
+}
+
+@Test("audit: native 32-bit BGRA dark UI samples as dark (alphaOffset=3), complex cache miss falls back, and HDR inset composite preserves Float16")
+func bgraDarkSurfaceSamplingComplexFallbackAndHDRInsetComposite() throws {
+    // 1. Native macOS 32-bit BGRA dark surface RGB(30, 30, 35) (Blue=35 << 235; old alphaOffset=0 rejected every pixel -> white fallback)
+    let w = 240, h = 120
+    let bpr = w * 4
+    var bgraBytes = [UInt8](repeating: 0, count: h * bpr)
+    for y in 0..<h {
+        for x in 0..<w {
+            let o = y * bpr + x * 4
+            bgraBytes[o] = 35      // B
+            bgraBytes[o + 1] = 30  // G
+            bgraBytes[o + 2] = 30  // R
+            bgraBytes[o + 3] = 255 // A
+        }
+    }
+    let provider = try #require(CGDataProvider(data: Data(bgraBytes) as CFData))
+    let bgraInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+    let bgraImg = try #require(CGImage(
+        width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bpr,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: bgraInfo,
+        provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+    ))
+    let darkProfile = TranslationOverlayRenderer.sampleBlockSurfaceProfile(
+        image: bgraImg,
+        normalizedRect: CGRect(x: 0.2, y: 0.3, width: 0.6, height: 0.4)
+    )
+    #expect(darkProfile.startR < 0.25 && darkProfile.startG < 0.25 && darkProfile.startB < 0.25, "BGRA dark surface misread as light: \(darkProfile)")
+
+    // 2. Complex-background cache miss still paints frosted fallback instead of skipping erasure
+    TranslationOverlayRenderer.clearLayoutCache()
+    let cs = CGColorSpace(name: CGColorSpace.displayP3)!
+    let sdrCtx = try #require(CGContext(
+        data: nil, width: 400, height: 160, bitsPerComponent: 8, bytesPerRow: 400 * 4,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    sdrCtx.setFillColor(CGColor(red: 0.1, green: 0.1, blue: 0.12, alpha: 1))
+    sdrCtx.fill(CGRect(x: 0, y: 0, width: 400, height: 160))
+    let baseSDR = try #require(sdrCtx.makeImage())
+    let complexBlock = TranslatedTextBlock(
+        id: UUID(),
+        sourceText: "TEST",
+        translatedText: "测试",
+        normalizedRect: CGRect(x: 0.2, y: 0.3, width: 0.4, height: 0.3),
+        lineCount: 1,
+        backgroundRed: 0.92,
+        backgroundGreen: 0.92,
+        backgroundBlue: 0.94,
+        isDarkBackground: false,
+        isComplexBackground: true
+    )
+    let outComplex = try TranslationOverlayRenderer.renderCompositeImage(base: baseSDR, blocks: [complexBlock], imageInset: 0, scale: 1.0)
+    let cPtr = try #require(CFDataGetBytePtr(try #require(outComplex.dataProvider?.data)))
+    // Check edge pixel inside normalizedRect (x=88, y=72) — even on patchCache miss, must not stay dark (26) if erased/frosted
+    let edgeOff = 72 * outComplex.bytesPerRow + 88 * 4
+    #expect(cPtr[edgeOff] > 20 || cPtr[edgeOff + 1] > 20)
+
+    // 3. HDR Float16 renderCompositeImage with imageInset > 0 preserves 16-bit precision & headroom
+    try HDRFeatureFlags.withOverrides([HDRFeatureFlags.renderKey: true]) {
+        let hdrCtx = try #require(BitmapContextFactory.makeContext(
+            width: 240, height: 160, precision: .hdrFloat16,
+            colorSpace: BitmapContextFactory.extendedLinearDisplayP3
+        ))
+        hdrCtx.setFillColor(CGColor(colorSpace: BitmapContextFactory.extendedLinearDisplayP3, components: [0.25, 0.25, 0.25, 1.0])!)
+        hdrCtx.fill(CGRect(x: 0, y: 0, width: 240, height: 160))
+        hdrCtx.setFillColor(CGColor(colorSpace: BitmapContextFactory.extendedLinearDisplayP3, components: [3.5, 2.0, 1.0, 1.0])!)
+        hdrCtx.fill(CGRect(x: 20, y: 20, width: 20, height: 20))
+        let hdrBase = try #require(BitmapContextFactory.makeCGImage(from: hdrCtx, headroom: 3.5))
+        let hdrOut = try TranslationOverlayRenderer.renderCompositeImage(base: hdrBase, blocks: [complexBlock], imageInset: 10, scale: 1.0)
+        #expect(hdrOut.bitsPerComponent == 16)
+        #expect(hdrOut.contentHeadroom >= 3.4)
+        #expect(HDRImageInspector.inspect(hdrOut).peakLinear >= 3.0)
+
+        print(String(format: "[audit-translation] bgraDarkRGB=(%.2f,%.2f,%.2f) hdrOut=%dbpc hr=%.2f",
+                     darkProfile.startR, darkProfile.startG, darkProfile.startB,
+                     hdrOut.bitsPerComponent, hdrOut.contentHeadroom))
+    }
 }

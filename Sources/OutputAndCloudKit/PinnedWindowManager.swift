@@ -520,6 +520,7 @@ final class PinnedImageContentView: NSView {
 
 public final class PinnedImagePanel: NSPanel {
     public private(set) var state = PinnedImageState()
+    private var isSaving = false
 
     public var isEDRActiveForTesting: Bool {
         (contentView as? PinnedImageContentView)?.isEDRActive ?? false
@@ -741,23 +742,28 @@ public final class PinnedImagePanel: NSPanel {
     }
 
     public func saveImage() {
+        guard !isSaving else { return }
+        isSaving = true
         let image = sourceImage
         let scale = imageScale
         Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.isSaving = false }
             let preferences = self.exportPreferencesProvider?() ?? .fallback
             do {
                 if let saveHandler = self.saveHandler {
                     try await saveHandler(image, scale, preferences)
                 } else if preferences.usesAutoSaveDirectory, let directory = preferences.directoryURL {
-                    _ = try await ImageOutputService.saveDirectly(
-                        image: image,
-                        scale: scale,
-                        format: preferences.format,
-                        quality: preferences.quality,
-                        filenameTemplate: preferences.filenameTemplate,
-                        directory: directory
-                    )
+                    _ = try await SecurityScopedBookmarkStore.withScopedAccess(to: directory) { scopedDir in
+                        try await ImageOutputService.saveDirectly(
+                            image: image,
+                            scale: scale,
+                            format: preferences.format,
+                            quality: preferences.quality,
+                            filenameTemplate: preferences.filenameTemplate,
+                            directory: scopedDir
+                        )
+                    }
                 } else {
                     _ = try await ImageOutputService.saveWithPanel(
                         image: image,
@@ -848,6 +854,7 @@ public final class PinnedWindowManager: NSObject, NSWindowDelegate {
     public var exportPreferencesProvider: () -> PinnedExportPreferences = { .fallback }
     public var onOpenInEditor: ((CGImage, Double) -> Void)?
     public var onAllPanelsClosed: (() -> Void)?
+    public var onPanelCountChanged: ((Int) -> Void)?
 
     public override init() {}
 
@@ -868,6 +875,7 @@ public final class PinnedWindowManager: NSObject, NSWindowDelegate {
         panel.makeKeyAndOrderFront(nil)
         panel.orderFrontRegardless()
         panels.append(panel)
+        onPanelCountChanged?(panels.count)
         return panel
     }
 
@@ -877,6 +885,7 @@ public final class PinnedWindowManager: NSObject, NSWindowDelegate {
         let hadPanels = !panels.isEmpty
         let current = panels
         panels.removeAll()
+        onPanelCountChanged?(0)
         current.forEach { $0.close() }
         if hadPanels { onAllPanelsClosed?() }
     }
@@ -885,6 +894,7 @@ public final class PinnedWindowManager: NSObject, NSWindowDelegate {
         let hadPanels = !panels.isEmpty
         let closing = notification.object as? PinnedImagePanel
         panels.removeAll { $0 === closing || !$0.isVisible }
+        onPanelCountChanged?(panels.count)
         if hadPanels && panels.isEmpty { onAllPanelsClosed?() }
     }
 }

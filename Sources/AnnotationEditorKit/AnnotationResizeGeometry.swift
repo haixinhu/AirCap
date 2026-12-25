@@ -90,7 +90,9 @@ public enum AnnotationResizeGeometry {
         }
 
         if annotation.kind == .counter {
-            let side = max(24.0, max(rect.width, rect.height))
+            let isEdgeOnly = (movesWest || movesEast) != (movesNorth || movesSouth)
+            let rawSide = isEdgeOnly ? ((movesWest || movesEast) ? rect.width : rect.height) : max(rect.width, rect.height)
+            let side = max(24.0, rawSide)
             rect.origin.x = movesWest ? orig.maxX - side : (movesEast ? orig.minX : orig.midX - side / 2)
             rect.origin.y = movesNorth ? orig.maxY - side : (movesSouth ? orig.minY : orig.midY - side / 2)
             rect.size = CGSize(width: side, height: side)

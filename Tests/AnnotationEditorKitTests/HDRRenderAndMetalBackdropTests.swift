@@ -365,4 +365,82 @@ struct HDRRenderAndMetalBackdropTests {
             #expect(pipeline != nil)
         }
     }
+
+    @Test("audit: 2x Retina Backdrop Metal path matches CPU padding (80px), and HDRToneMapper handles noneSkipLast + +Inf")
+    func retinaBackdropMetalMatchesCPUPaddingAndHDRToneMapperHandlesNoneSkipLastAndInf() throws {
+        // 1. 2x Retina Metal backdrop padding must be 80px (40pt * 2x), not 40px
+        let imgW = 400, imgH = 240
+        let cs = CGColorSpace(name: CGColorSpace.displayP3)!
+        let imgCtx = try #require(CGContext(
+            data: nil, width: imgW, height: imgH, bitsPerComponent: 8, bytesPerRow: imgW * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        imgCtx.setFillColor(CGColor(red: 0.95, green: 0.15, blue: 0.15, alpha: 1))
+        imgCtx.fill(CGRect(x: 0, y: 0, width: imgW, height: imgH))
+        let srcImg = try #require(imgCtx.makeImage())
+        let cfg = BackdropConfig(padding: 40, cornerRadius: 0, shadowRadius: 0, outerCornerRadius: 0)
+        let logicalSize = CGSize(width: 200, height: 120)
+        let targetRect = CGRect(x: 0, y: 0, width: 280, height: 200)
+        let pw = 560, ph = 400 // 2x Retina backing pixels
+
+        func sampleBackdrop(metal: Bool) throws -> (Int, Int, Int) {
+            try HDRFeatureFlags.withOverrides([HDRFeatureFlags.metalBackdropKey: metal]) {
+                let outCtx = try #require(CGContext(
+                    data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: pw * 4,
+                    space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ))
+                // Simulate 2x Retina graphics context: user space is 280x200pt, device space is 560x400px
+                outCtx.scaleBy(x: 2.0, y: 2.0)
+                BackdropRenderer.draw(
+                    image: srcImg,
+                    logicalSize: logicalSize,
+                    config: cfg,
+                    in: targetRect,
+                    cg: outCtx,
+                    zoom: 1.0
+                )
+                let cg = try #require(outCtx.makeImage())
+                let ptr = try #require(CFDataGetBytePtr(try #require(cg.dataProvider?.data)))
+                // x=60px is inside the 80px padding band (should NOT be red!), x=100px IS inside the content image
+                let padOff = 200 * cg.bytesPerRow + 60 * 4
+                return (Int(ptr[padOff]), Int(ptr[padOff + 1]), Int(ptr[padOff + 2]))
+            }
+        }
+        let cpuPad = try sampleBackdrop(metal: false)
+        let metalPad = try sampleBackdrop(metal: true)
+        #expect(abs(cpuPad.0 - metalPad.0) <= 6 && abs(cpuPad.1 - metalPad.1) <= 6 && abs(cpuPad.2 - metalPad.2) <= 6,
+                "2x Retina Metal backdrop mismatch vs CPU at x=60px: metal=\(metalPad) cpu=\(cpuPad)")
+
+        // 2. HDRToneMapper handles .noneSkipLast with zeroed alpha byte and +Inf channel without wiping to black
+        let tw = 8, th = 8
+        var f16Buf = [UInt16](repeating: 0, count: tw * th * 4)
+        for i in 0..<(tw * th) {
+            if i == 0 {
+                f16Buf[i * 4] = Float16.infinity.bitPattern
+                f16Buf[i * 4 + 1] = Float16.infinity.bitPattern
+                f16Buf[i * 4 + 2] = Float16.infinity.bitPattern
+            } else {
+                f16Buf[i * 4] = Float16(0.5).bitPattern
+                f16Buf[i * 4 + 1] = Float16(0.5).bitPattern
+                f16Buf[i * 4 + 2] = Float16(0.5).bitPattern
+            }
+            f16Buf[i * 4 + 3] = 0 // undefined skipped alpha channel!
+        }
+        let f16Data = f16Buf.withUnsafeBytes { Data($0) }
+        let skipInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)
+        let skipProvider = try #require(CGDataProvider(data: f16Data as CFData))
+        let skipImg = try #require(CGImage(
+            width: tw, height: th, bitsPerComponent: 16, bitsPerPixel: 64, bytesPerRow: tw * 8,
+            space: BitmapContextFactory.extendedLinearDisplayP3, bitmapInfo: skipInfo,
+            provider: skipProvider,
+            decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        ))
+        let mapped = try #require(HDRToneMapper.toneMapToSDRDisplayP3(skipImg, sourceHeadroom: 2.0))
+        let mPtr = try #require(CFDataGetBytePtr(try #require(mapped.dataProvider?.data)))
+        // Pixel 0 (+Inf) must map to white (255,255,255,255); pixel 1 (0.5 linear) must stay opaque mid-bright (>150, alpha=255)
+        #expect(mPtr[0] == 255 && mPtr[1] == 255 && mPtr[2] == 255 && mPtr[3] == 255, "+Inf pixel mapped wrong: (\(mPtr[0]),\(mPtr[1]),\(mPtr[2]),\(mPtr[3]))")
+        #expect(mPtr[4] > 150 && mPtr[7] == 255, ".noneSkipLast pixel wiped: (\(mPtr[4]),\(mPtr[5]),\(mPtr[6]),\(mPtr[7]))")
+
+        print("[audit-backdrop-hdr] metalPad=\(metalPad) cpuPad=\(cpuPad) infPx=(\(mPtr[0]),\(mPtr[3])) skipPx=(\(mPtr[4]),\(mPtr[7]))")
+    }
 }

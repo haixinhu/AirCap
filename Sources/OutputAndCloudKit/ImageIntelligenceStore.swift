@@ -49,6 +49,8 @@ public final class ImageIntelligenceStore: ObservableObject {
         runGeneration &+= 1
         activeTask?.cancel()
         activeTask = nil
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
         toastTask?.cancel()
         blocks = []
         recognizedText = ""
@@ -66,7 +68,9 @@ public final class ImageIntelligenceStore: ObservableObject {
 
     @discardableResult
     public func extractFullText(from image: CGImage) async -> String {
+        let gen = runGeneration
         let ocr = try? await OCRService.recognize(image: image)
+        guard !Task.isCancelled, runGeneration == gen else { return "" }
         let ordered = ocr?.layout.orderedPlainText ?? ""
         let merged = ordered.isEmpty
             ? OCRTextFormatter.mergeNewlines((ocr?.lines ?? []).joined(separator: "\n"))
@@ -214,13 +218,19 @@ public final class ImageIntelligenceStore: ObservableObject {
             return
         }
         guard let source = downloadSource, let target = downloadTarget else { return }
+        let gen = runGeneration
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.activeDownloadTask = nil }
+            defer {
+                if self.runGeneration == gen {
+                    self.activeDownloadTask = nil
+                }
+            }
             self.isRunning = true
             self.errorMessage = nil
             self.status = "正在调用系统界面准备语言包…"
             let prepared = await self.downloadCoordinator.prepare(source: source, target: target)
+            guard self.runGeneration == gen, !Task.isCancelled else { return }
             self.isRunning = false
             guard prepared else {
                 self.errorMessage = "语言包准备未完成，请重试或前往系统设置下载"

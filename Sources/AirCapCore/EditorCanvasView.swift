@@ -419,7 +419,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
             return false
         }
         switch ann.kind {
-        case .blur, .magnifier, .spotlight:
+        case .blur, .magnifier, .spotlight, .highlighter:
             return false
         default:
             return true
@@ -591,6 +591,11 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
 
     public override func mouseDown(with event: NSEvent) {
         if store.isLiveTextActive { return }
+        window?.makeFirstResponder(self)
+        if !store.liveTextSelectedText.isEmpty {
+            liveTextController.clearSelection()
+            store.liveTextSelectedText = ""
+        }
         if TranslationHoverHelper.handleClickCopy(
             at: convert(event.locationInWindow, from: nil),
             store: store,
@@ -599,7 +604,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
             return
         }
         if textSession.isActive { textSession.commit() }
-        window?.makeFirstResponder(self); if store.isBackdropPanelActive { return }
+        if store.isBackdropPanelActive { return }
         let pt = documentPoint(event)
         if event.clickCount == 2, store.tool != .crop, let text = store.document.hitTestAnnotation(at: pt, matching: .text) {
             store.selectAnnotation(id: text.id); textSession.begin(text, isDraft: false); return
@@ -650,7 +655,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     }
 
     public override func mouseDragged(with event: NSEvent) {
-        guard !store.isLiveTextActive && !store.isTranslationActive else { return }
+        guard !store.isLiveTextActive && !store.isTranslationActive && !store.isBackdropPanelActive && !textSession.isActive else { return }
         let oldSelectionRect = currentInteractionBounds()
         interactionEngine.update(
             to: documentPoint(event),
@@ -661,7 +666,8 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         )
         let newSelectionRect = currentInteractionBounds()
         let affected = Self.combinedDirtyRect(oldSelectionRect, newSelectionRect)
-        let dirty = affected.map { viewRect($0).insetBy(dx: -64, dy: -64) }
+        let pad = max(64.0, (store.selectedAnnotation?.lineWidth ?? 6.0) * store.zoom * 4.5 + 24.0)
+        let dirty = affected.map { viewRect($0).insetBy(dx: -pad, dy: -pad) }
         if store.tool == .crop || activeDragVectorID != nil {
             invalidateInteractiveOverlay(dirtyRect: dirty)
         } else {
@@ -669,7 +675,7 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         }
     }
     public override func mouseUp(with event: NSEvent) {
-        guard !store.isLiveTextActive && !store.isTranslationActive else { return }
+        guard !store.isLiveTextActive && !store.isTranslationActive && !store.isBackdropPanelActive && !textSession.isActive else { return }
         activeDragVectorID = nil
         interactionEngine.finish(in: store, isInlineTextActive: textSession.isActive); invalidateCanvas()
     }
@@ -750,7 +756,8 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
             invalidateCanvas()
             return
         }
-        if let sel = store.document.annotations.first(where: { $0.id == store.selectedID }), sel.kind == .spotlight, let ch = event.charactersIgnoringModifiers, ch.count == 1, let key = Int(ch) {
+        if event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+           let sel = store.document.annotations.first(where: { $0.id == store.selectedID }), sel.kind == .spotlight, let ch = event.charactersIgnoringModifiers, ch.count == 1, let key = Int(ch) {
             store.applySpotlightOpacity(key); return
         }
         if event.keyCode == 51 || event.keyCode == 117 {
@@ -765,6 +772,10 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
             textSession.cancel()
             return
         }
+        if store.isBackdropPanelActive {
+            store.isBackdropPanelActive = false
+            return
+        }
         if store.isTranslationActive || store.isLiveTextActive {
             clearHoveredTranslationBlock()
             store.setTranslationActive(false)
@@ -772,6 +783,11 @@ public final class EditorCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
             syncLiveTextOverlay()
             window?.invalidateCursorRects(for: self)
             invalidateCanvas()
+            return
+        }
+        if !store.liveTextSelectedText.isEmpty {
+            liveTextController.clearSelection()
+            store.liveTextSelectedText = ""
             return
         }
         store.pendingCrop = nil

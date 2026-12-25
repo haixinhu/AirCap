@@ -712,7 +712,7 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     }
 
     func nudgeSelection(dx: CGFloat, dy: CGFloat) -> Bool {
-        guard !isAnnotating, let rect = selection else { return false }
+        guard !isAnnotating, !isQuickTranslating, let rect = selection else { return false }
         selection = SelectionRectGeometry.move(rect, delta: CGPoint(x: dx, y: dy), in: bounds); syncSelectionLayers(); return true
     }
 
@@ -809,13 +809,14 @@ final class AreaSelectionView: NSView, ImageAnalysisOverlayViewDelegate {
     }
 
     func cancelInlineTextOrHexForEscape() -> Bool {
-        if textSession.isActive {
-            textSession.cancel()
-            return true
-        }
         if isEditingHexField {
             editor?.isEditingHexField = false
             window?.makeFirstResponder(self)
+            textSession.syncLifecycle()
+            return true
+        }
+        if textSession.isActive {
+            textSession.cancel()
             return true
         }
         return false

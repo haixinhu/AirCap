@@ -405,6 +405,7 @@ public final class ScrollingCaptureCoordinator {
     private var fallbackLocalEscapeMonitor: Any?
     private var fallbackGlobalEscapeMonitor: Any?
     private var startClock: ContinuousClock.Instant?
+    private var sessionID: UInt64 = 0
 
     public init() {
         self.streamEngine = ScrollingFrameStreamEngine()
@@ -440,6 +441,8 @@ public final class ScrollingCaptureCoordinator {
         activeTarget = target
         activeHotKeyManager = hotKeyManager
         startClock = .now
+        sessionID &+= 1
+        let currentSessionID = sessionID
 
         let model = ScrollingHUDModel()
         model.phase = .preparing
@@ -490,7 +493,7 @@ public final class ScrollingCaptureCoordinator {
             try await withCheckedThrowingContinuation { cont in
                 self.continuation = cont
                 Task { @MainActor [weak self] in
-                    await self?.startStreamAndStitcher(target: target, model: model)
+                    await self?.startStreamAndStitcher(target: target, model: model, expectedSessionID: currentSessionID)
                 }
             }
         } onCancel: {
@@ -500,7 +503,7 @@ public final class ScrollingCaptureCoordinator {
         }
     }
 
-    private func startStreamAndStitcher(target: ScrollingCaptureTarget, model: ScrollingHUDModel) async {
+    private func startStreamAndStitcher(target: ScrollingCaptureTarget, model: ScrollingHUDModel, expectedSessionID: UInt64) async {
         do {
             let streamConfig = ScrollingStreamConfig(
                 displayID: target.displayID,
@@ -511,6 +514,10 @@ public final class ScrollingCaptureCoordinator {
                 deliveryMode: .zeroCopyPixelBuffer
             )
             let startInfo = try await streamEngine.start(config: streamConfig)
+            guard self.sessionID == expectedSessionID, self.continuation != nil else {
+                await self.streamEngine.stop(discardBuffered: true)
+                return
+            }
             let stitch = ScrollingStitcher(config: ScrollingStitchConfig(
                 scale: startInfo.scale,
                 spillThresholdPixels: 4096,
@@ -525,8 +532,6 @@ public final class ScrollingCaptureCoordinator {
             }
 
             model.pixelWidth = startInfo.pixelWidth
-            model.initialHeight = startInfo.pixelHeight
-            model.totalHeight = startInfo.pixelHeight
 
             streamEngine.onStreamStopped = { [weak self] error in
                 guard error != nil else { return }
@@ -709,23 +714,34 @@ public final class ScrollingCaptureCoordinator {
                     && (mode == .save || mode == .copy)
                 if useStreamingExport {
                     let exportScale = target?.scale ?? 2.0
-                    let cont = self.continuation
-                    self.continuation = nil
                     switch mode {
                     case .copy:
                         let streamed = try await Task.detached(priority: .userInitiated) {
                             try stitcher.finalizeStreamingPNGData(scale: exportScale)
                         }.value
+                        let cont = self.continuation
+                        self.continuation = nil
                         self.teardownUIAndState(cancelStitcher: false)
                         cont?.resume(returning: .streamedCopy(pngData: streamed.data, width: streamed.width, height: streamed.height, scale: exportScale))
                     case .save:
                         let tempURL = FileManager.default.temporaryDirectory
                             .appendingPathComponent("aircap-stream-\(UUID().uuidString).png")
-                        let streamed = try await Task.detached(priority: .userInitiated) {
-                            try stitcher.finalizeStreamingPNG(to: tempURL, scale: exportScale)
-                        }.value
-                        self.teardownUIAndState(cancelStitcher: false)
-                        cont?.resume(returning: .streamedSave(tempFileURL: tempURL, width: streamed.width, height: streamed.height, scale: exportScale))
+                        do {
+                            let streamed = try await Task.detached(priority: .userInitiated) {
+                                try stitcher.finalizeStreamingPNG(to: tempURL, scale: exportScale)
+                            }.value
+                            let cont = self.continuation
+                            self.continuation = nil
+                            self.teardownUIAndState(cancelStitcher: false)
+                            if let cont {
+                                cont.resume(returning: .streamedSave(tempFileURL: tempURL, width: streamed.width, height: streamed.height, scale: exportScale))
+                            } else {
+                                try? FileManager.default.removeItem(at: tempURL)
+                            }
+                        } catch {
+                            try? FileManager.default.removeItem(at: tempURL)
+                            throw error
+                        }
                     case .edit:
                         break
                     }
@@ -761,18 +777,15 @@ public final class ScrollingCaptureCoordinator {
 
     func cancel() {
         guard continuation != nil, hudModel?.phase != .finalizing else { return }
-        let consumer = consumerTask
-        consumerTask = nil
-        consumer?.cancel()
-        Task { @MainActor [weak self] in
-            await self?.streamEngine.stop(discardBuffered: true)
-        }
         failAndCleanup(error: CaptureError.cancelled)
     }
 
     private func failAndCleanup(error: Error) {
         let cont = continuation
         continuation = nil
+        Task { [streamEngine] in
+            await streamEngine.stop(discardBuffered: true)
+        }
         teardownUIAndState(cancelStitcher: true)
         cont?.resume(throwing: error)
     }

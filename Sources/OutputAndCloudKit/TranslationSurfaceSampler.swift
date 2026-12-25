@@ -167,13 +167,15 @@ extension TranslationOverlayRenderer {
         guard !rects.isEmpty, image.width > 0, image.height > 0, !isCancelled(cancelledFlag) else {
             return Array(repeating: .defaultLight, count: rects.count)
         }
-        let isDisplayP3 = image.colorSpace?.name == CGColorSpace.displayP3
+        var effectiveIsDisplayP3 = image.colorSpace?.name == CGColorSpace.displayP3
         if let direct = directSurfaceBuffer(for: image) {
-            return collectSurfaceProfiles(
-                bytes: direct.ptr, bytesPerRow: direct.bytesPerRow, isBGRA: direct.isBGRA,
-                alphaOffset: direct.alphaOffset, width: image.width, height: image.height,
-                rects: rects, isDisplayP3: isDisplayP3, cancelledFlag: cancelledFlag
-            )
+            return withExtendedLifetime(direct.data) {
+                collectSurfaceProfiles(
+                    bytes: direct.ptr, bytesPerRow: direct.bytesPerRow, isBGRA: direct.isBGRA,
+                    alphaOffset: direct.alphaOffset, width: image.width, height: image.height,
+                    rects: rects, isDisplayP3: effectiveIsDisplayP3, cancelledFlag: cancelledFlag
+                )
+            }
         }
         let scale = min(1.0, 2048.0 / Double(max(image.width, image.height)))
         let width = max(1, Int((Double(image.width) * scale).rounded()))
@@ -185,6 +187,7 @@ extension TranslationOverlayRenderer {
             space: sourceSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         )
         if context == nil, sourceSpace.name != CGColorSpace.displayP3 {
+            effectiveIsDisplayP3 = true
             context = CGContext(
                 data: &bytes, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
                 space: CGColorSpace(name: CGColorSpace.displayP3)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
@@ -198,7 +201,7 @@ extension TranslationOverlayRenderer {
             guard let base = raw.baseAddress else { return Array(repeating: .defaultLight, count: rects.count) }
             return collectSurfaceProfiles(
                 bytes: base, bytesPerRow: width * 4, isBGRA: false, alphaOffset: 3,
-                width: width, height: height, rects: rects, isDisplayP3: isDisplayP3, cancelledFlag: cancelledFlag
+                width: width, height: height, rects: rects, isDisplayP3: effectiveIsDisplayP3, cancelledFlag: cancelledFlag
             )
         }
     }
@@ -222,9 +225,8 @@ extension TranslationOverlayRenderer {
         let isBGRA = (order == .byteOrder32Little)
             && (alpha == .premultipliedFirst || alpha == .first || alpha == .noneSkipFirst)
         guard isRGBA || isBGRA else { return nil }
-        let alphaOffset: Int? = if alpha == .premultipliedFirst || alpha == .first { 0 }
-            else if alpha == .premultipliedLast || alpha == .last { 3 }
-            else { nil }
+        // Little-endian BGRA ([B,G,R,A]) and big-endian RGBA ([R,G,B,A]) both store alpha at byte offset 3.
+        let alphaOffset: Int? = (alpha == .noneSkipFirst || alpha == .noneSkipLast) ? nil : 3
         return DirectSurfaceBuffer(
             data: data, ptr: ptr, bytesPerRow: image.bytesPerRow, isBGRA: isBGRA, alphaOffset: alphaOffset
         )
