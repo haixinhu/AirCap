@@ -62,10 +62,10 @@ extension CaptureStore {
             }
 
             let rendered = try activeEditor.renderedImage()
-            try await ImageOutputService.saveForVerification(
+            try await VerificationPaths.savePNG(
                 image: rendered,
                 scale: activeEditor.document.scale,
-                url: VerificationPaths.outputURL(filename: "prismshot-phaseb-handoff.png")
+                to: VerificationPaths.outputURL(filename: "prismshot-phaseb-handoff.png")
             )
 
             // 3. OCRTextFormatter newline merge

@@ -580,12 +580,15 @@ struct ImageOutputAsyncTests {
 
     @Test
     func asynchronousSaveWritesReadablePNG() async throws {
-        let url = URL(fileURLWithPath: "/tmp/prismshot-automated-output-test.png")
-        defer { try? FileManager.default.removeItem(at: url) }
-        try await ImageOutputService.saveForVerification(
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aircap-output-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = try await ImageOutputService.saveDirectly(
             image: try makeImage(width: 8, height: 6),
             scale: 2,
-            url: url
+            format: .png,
+            filenameTemplate: "automated-output-test",
+            directory: dir
         )
         let data = try Data(contentsOf: url)
         try requirePNGDimensionsAndDPI(data, expectedWidth: 8, expectedHeight: 6, expectedDPI: 144)

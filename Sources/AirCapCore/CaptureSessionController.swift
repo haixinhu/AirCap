@@ -43,6 +43,7 @@ final class CaptureSessionController {
         let hasSelection: Bool
     }
 
+    #if DEBUG
     enum TestSessionMode: Sendable {
         case scrolling
         case quickArea
@@ -50,6 +51,7 @@ final class CaptureSessionController {
         case delayedArea
         case interactiveArea
     }
+    #endif
 
     nonisolated static func shouldShowLoupe(
         isAnnotating: Bool,
@@ -118,6 +120,7 @@ final class CaptureSessionController {
         return inter
     }
 
+    #if DEBUG
     func makeInlineEditorViewForTesting(image: CGImage, scale: Double) -> (view: AreaSelectionView, editor: EditorStore) {
         let normalizedScale = max(1.0, scale)
         let frame = ScreenRect(
@@ -141,6 +144,7 @@ final class CaptureSessionController {
         let store = view.editor!
         return (view, store)
     }
+    #endif
 
     nonisolated static var isRunningUnderAutomatedTests: Bool {
         let info = ProcessInfo.processInfo
@@ -152,6 +156,7 @@ final class CaptureSessionController {
             || info.environment["AIRCAP_DISABLE_LIVE_CAPTURE_OVERLAY"] == "1"
     }
 
+    #if DEBUG
     static var overlayLevelForTesting: NSWindow.Level { CapturePanel.overlayLevel }
     static var inspectorLevelForTesting: NSWindow.Level { CapturePanel.inspectorLevel }
 
@@ -160,6 +165,7 @@ final class CaptureSessionController {
         panel.onCancel = onCancel
         return panel
     }
+    #endif
 
     private nonisolated static let escapeHotKeySignature = OSType(0x41435343)
     private nonisolated static let escapeHotKeyID: UInt32 = 1
@@ -205,6 +211,7 @@ final class CaptureSessionController {
             || interactiveCont != nil
     }
 
+    #if DEBUG
     var hasActiveEscapeMonitorsForTesting: Bool {
         keyMonitor != nil
             || globalEscapeHotKey.isActive
@@ -214,6 +221,7 @@ final class CaptureSessionController {
     var hasActiveGlobalEscapeHotKeyForTesting: Bool {
         globalEscapeHotKey.isActive
     }
+    #endif
 
     isolated deinit {
         cleanupSession()
@@ -352,6 +360,7 @@ final class CaptureSessionController {
         }
     }
 
+    #if DEBUG
     func runNonEmptyDisplayGuardForTesting(mode: TestSessionMode, image: CGImage) async throws {
         try ensureIdle()
         let fakeDisplayID = CGMainDisplayID()
@@ -492,6 +501,7 @@ final class CaptureSessionController {
             }
         }
     }
+    #endif
 
     @discardableResult
     func handleEscapeKeyEvent() -> Bool {
@@ -660,7 +670,17 @@ final class CaptureSessionController {
         syncGlobalEscapeHotKeySuspension()
     }
 
-    func syncGlobalEscapeHotKeySuspension(assumeKeyWindowForTesting: Bool = false) {
+    func syncGlobalEscapeHotKeySuspension() {
+        applyGlobalEscapeHotKeySuspension(assumeKeyWindow: false)
+    }
+
+    #if DEBUG
+    func syncGlobalEscapeHotKeySuspension(assumeKeyWindowForTesting: Bool) {
+        applyGlobalEscapeHotKeySuspension(assumeKeyWindow: assumeKeyWindowForTesting)
+    }
+    #endif
+
+    private func applyGlobalEscapeHotKeySuspension(assumeKeyWindow: Bool) {
         guard keyMonitor != nil else {
             globalEscapeHotKey.uninstall()
             return
@@ -668,7 +688,7 @@ final class CaptureSessionController {
         let isEditingTextInKeyPanel: Bool
         if let active = activeAnnotatingView {
             let hasChildPopover = !(active.window?.childWindows?.isEmpty ?? true)
-            let panelOrChildIsKey = assumeKeyWindowForTesting
+            let panelOrChildIsKey = assumeKeyWindow
                 || (active.window?.isKeyWindow == true)
                 || (active.window?.childWindows?.contains(where: \.isKeyWindow) == true)
             if hasChildPopover && panelOrChildIsKey {

@@ -1569,7 +1569,7 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
                 let s = EditorStore(document: AnnotationDocument(image: taggedPatch, scale: 1.0))
                 s.zoom = 1.0
                 let v = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: winSize, height: winSize))
-                v.configureForVerification(store: s)
+                EditorCanvasVerificationDriver(canvas: v).attach(store: s)
                 canvasWindow.contentView = v
                 canvasWindow.orderFrontRegardless()
                 canvasWindow.displayIfNeeded()
@@ -1583,7 +1583,7 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
 
             HDRFeatureFlags.withOverrides([HDRFeatureFlags.displayKey: true]) {
                 canvasStore.isHDRPreviewEnabled = false
-                canvasView.refreshEDRForVerification()
+                EditorCanvasVerificationDriver(canvas: canvasView).refreshEDR()
                 canvasWindow.displayIfNeeded()
                 CATransaction.flush()
             }

@@ -144,27 +144,31 @@ struct ArchitectureFlagsTests {
         #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
         #expect(ArchitectureFlags.scopedCachesEnabled == true)
         #expect(ArchitectureFlags.typedAnnotationEnabled == true)
-        #expect(ArchitectureFlags.scrollingV3FacadeEnabled == false)
+        #expect(ArchitectureFlags.scrollingV3FacadeEnabled == true)
 
         ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.observableEditorKey)
         ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.unifiedCanvasKey)
         ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.scopedCachesKey)
         ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.typedAnnotationKey)
+        ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.scrollingV3FacadeKey)
         #expect(ArchitectureFlags.observableEditorEnabled == false)
         #expect(ArchitectureFlags.unifiedCanvasEnabled == false)
         #expect(ArchitectureFlags.scopedCachesEnabled == false)
         #expect(ArchitectureFlags.typedAnnotationEnabled == false)
+        #expect(ArchitectureFlags.scrollingV3FacadeEnabled == false)
 
         ArchitectureFlags.withOverrides([
             ArchitectureFlags.observableEditorKey: true,
             ArchitectureFlags.unifiedCanvasKey: true,
             ArchitectureFlags.scopedCachesKey: true,
-            ArchitectureFlags.typedAnnotationKey: true
+            ArchitectureFlags.typedAnnotationKey: true,
+            ArchitectureFlags.scrollingV3FacadeKey: true
         ]) {
             #expect(ArchitectureFlags.observableEditorEnabled == true)
             #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
             #expect(ArchitectureFlags.scopedCachesEnabled == true)
             #expect(ArchitectureFlags.typedAnnotationEnabled == true)
+            #expect(ArchitectureFlags.scrollingV3FacadeEnabled == true)
         }
 
         ArchitectureFlags.clearRuntimeDefaults()
@@ -172,5 +176,6 @@ struct ArchitectureFlagsTests {
         #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
         #expect(ArchitectureFlags.scopedCachesEnabled == true)
         #expect(ArchitectureFlags.typedAnnotationEnabled == true)
+        #expect(ArchitectureFlags.scrollingV3FacadeEnabled == true)
     }
 }

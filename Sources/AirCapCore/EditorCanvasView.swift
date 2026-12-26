@@ -18,9 +18,6 @@ struct EditorCanvasRepresentable: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let canvas = EditorCanvasView(); canvas.clipsToBounds = true; canvas.store = store
         canvas.annotationController.bindInlineTextCallbacks(to: store)
-        if CommandLine.arguments.contains("--editor-ui-test") || CommandLine.arguments.contains("--advanced-editor-self-test") {
-            EditorCanvasView.verificationCanvas = canvas
-        }
         let scroll = ZoomableScrollView(); scroll.editorStore = store
         let clip = CenteringClipView(); clip.drawsBackground = false; clip.automaticallyAdjustsContentInsets = false
         clip.postsBoundsChangedNotifications = true; clip.postsFrameChangedNotifications = true
@@ -93,7 +90,6 @@ private final class ZoomableScrollView: NSScrollView {
 
 @MainActor
 public final class EditorCanvasView: NSView {
-    public static weak var verificationCanvas: EditorCanvasView?
     var store: EditorStore!
     var lastRenderedRevision: Int?
     private var hoverTrackingArea: NSTrackingArea?
@@ -127,6 +123,7 @@ public final class EditorCanvasView: NSView {
         return created
     }
 
+    #if DEBUG
     internal var staticLayerDynamicRangeForTesting: CALayer.DynamicRange? {
         dualLayerController?.staticLayerDynamicRangeForTesting
     }
@@ -146,6 +143,7 @@ public final class EditorCanvasView: NSView {
         guard let ctrl = dualLayerController else { return nil }
         return (ctrl.staticLayerDrawCount, ctrl.overlayLayerDrawCount)
     }
+    #endif
 
     private var activeLayerFrame: NSRect {
         guard store?.isTallImage == true else { return bounds }
@@ -454,6 +452,7 @@ public final class EditorCanvasView: NSView {
         invalidateCanvas()
     }
 
+    #if DEBUG
     internal func simulateDualLayerDragForTesting(from start: CGPoint, to end: CGPoint, steps: Int = 60, tool: EditorTool) {
         let ctrl = annotationController
         store.selectTool(tool)
@@ -487,41 +486,7 @@ public final class EditorCanvasView: NSView {
         invalidateCanvas()
         dualLayerController?.displayIfNeededForTesting()
     }
-
-    public func performVerificationDrag(from start: CGPoint, to end: CGPoint) { runVerificationStroke(from: start, to: end) }
-    public func configureForVerification(store: EditorStore) {
-        self.store = store; syncLayerMode(); syncEDRDisplayState()
-    }
-    public func refreshEDRForVerification() {
-        syncEDRDisplayState(); invalidateCanvas()
-    }
-    public func performVerificationClick(at point: CGPoint) { runVerificationStroke(from: point, to: nil) }
-    public func performVerificationResizeSouthEast(to point: CGPoint) {
-        guard let sel = store.document.annotations.first(where: { $0.id == store.selectedID }) else { return }
-        runVerificationStroke(from: CGPoint(x: sel.visualBounds.maxX, y: sel.visualBounds.maxY), to: point)
-    }
-    private func runVerificationStroke(from start: CGPoint, to end: CGPoint?) {
-        let ctrl = annotationController
-        ctrl.interactionEngine.begin(at: start, in: store) { [weak ctrl] in ctrl?.textSession.begin($0, isDraft: true) }
-        if let end { ctrl.interactionEngine.update(to: end, square: false, in: store) }
-        ctrl.interactionEngine.finish(in: store, isInlineTextActive: ctrl.isInlineTextActive)
-        needsDisplay = true
-    }
-
-    public func performInlineTextEdit(id: UUID, text: String) {
-        guard let ann = store.document.annotations.first(where: { $0.id == id && $0.kind == .text }) else { return }
-        annotationController.textSession.begin(ann, isDraft: false)
-        annotationController.textSession.setTextForVerification(text)
-        annotationController.textSession.commit()
-    }
-
-    public func performDraftTextInputForVerification(at point: CGPoint, text: String, styleMutation: (() -> Void)? = nil, commitViaStore: Bool = false, cancel: Bool = false) {
-        let ctrl = annotationController
-        store.selectTool(.text)
-        ctrl.interactionEngine.begin(at: point, in: store) { [weak ctrl] in ctrl?.textSession.begin($0, isDraft: true) }
-        ctrl.textSession.setTextForVerification(text); styleMutation?(); syncInlineEditorLifecycle()
-        if cancel { ctrl.textSession.cancel() } else if commitViaStore { store.commitPendingInlineTextIfNeeded() } else { ctrl.textSession.commit() }
-    }
+    #endif
 
     public override func keyDown(with event: NSEvent) {
         if annotationController.handleEditingKeyDown(event: event) { return }

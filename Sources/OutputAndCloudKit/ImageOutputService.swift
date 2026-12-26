@@ -709,9 +709,4 @@ public enum ImageOutputService {
 
         throw CocoaError(.fileWriteFileExists)
     }
-
-    @concurrent
-    public static func saveForVerification(image: CGImage, scale: Double, url: URL) async throws {
-        try (await encodedPNG(image: image, scale: scale)).write(to: url, options: .atomic)
-    }
 }

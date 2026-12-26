@@ -35,10 +35,12 @@ public final class AirCapAppBootstrap {
         }
     }
 
+    #if DEBUG
     internal func resetProductionHDRRuntimeForTesting() {
         isProductionHDRRuntimeConfigured = false
         HDRPolicy.clearRuntimeDefaults()
     }
+    #endif
 
     public func start(launchSelfTestHandler: (@MainActor @Sendable ([String]) -> Bool)? = nil) {
         guard !hasStarted else { return }

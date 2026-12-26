@@ -53,7 +53,9 @@ public final class PermissionOnboardingWindowController: NSObject, NSWindowDeleg
     private var window: NSWindow?
     private var lifecycle: PermissionOnboardingLifecycle?
     var captureExemptWindow: NSWindow? { window }
+    #if DEBUG
     var isLifecycleActiveForTesting: Bool { lifecycle?.isActive == true }
+    #endif
 
     public init(onOpenScreenRecordingSettings: (@MainActor () -> Void)? = nil) {
         self.onOpenScreenRecordingSettings = onOpenScreenRecordingSettings

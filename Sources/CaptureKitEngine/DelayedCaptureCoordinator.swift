@@ -153,9 +153,11 @@ public final class DelayedCaptureCoordinator {
 
     public init() {}
 
+    #if DEBUG
     var hasActiveEscapeMonitorsForTesting: Bool {
         localKeyMonitor != nil || globalEscapeMonitor.isActive
     }
+    #endif
 
     isolated deinit {
         cleanupPanelsAndMonitor()

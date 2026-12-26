@@ -99,8 +99,10 @@ final class AreaSelectionView: NSView {
     var isInlineTextActive: Bool { _annotationController?.isInlineTextActive == true }
     var hasActiveMarkedText: Bool { _annotationController?.hasMarkedText == true }
     var isEditingHexField: Bool { editor?.isEditingHexField == true }
+    #if DEBUG
     internal var snapshotLayerDynamicRangeForTesting: CALayer.DynamicRange? { snapshotLayerView.layer?.preferredDynamicRange }
     internal var snapshotLayerHeadroomForTesting: CGFloat? { snapshotLayerView.layer?.contentsHeadroom }
+    #endif
 
     convenience init(snapshot: DisplaySnapshot, mode: Mode, preferences: AppPreferences = .shared) {
         self.init(snapshot: snapshot, image: snapshot.image, scale: snapshot.scale, cgFrame: snapshot.cgFrame, displayID: snapshot.displayID, mode: mode, preferences: preferences)
@@ -438,10 +440,12 @@ final class AreaSelectionView: NSView {
         onCompleteOutcome?(make(captured, editor))
     }
 
+    #if DEBUG
     func setEditorForTesting(_ editor: EditorStore) {
         self.editor = editor
         annotationController.bindInlineTextCallbacks(to: editor)
     }
+    #endif
 
     func teardownInlineAnnotation(preserveTranslation: Bool = false) {
         if let ctrl = _annotationController {

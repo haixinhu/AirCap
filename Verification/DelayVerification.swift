@@ -17,10 +17,10 @@ extension CaptureStore {
             guard start.duration(to: .now) >= .seconds(1), captured.image.width > 0 else {
                 throw DelayVerificationError.delayNotObserved
             }
-            try await ImageOutputService.saveForVerification(
+            try await VerificationPaths.savePNG(
                 image: captured.image,
                 scale: captured.scale,
-                url: VerificationPaths.outputURL(filename: "prismshot-delay.png")
+                to: VerificationPaths.outputURL(filename: "prismshot-delay.png")
             )
 
             do {

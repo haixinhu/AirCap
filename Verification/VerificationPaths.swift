@@ -1,5 +1,7 @@
+import CoreGraphics
 import Darwin
 import Foundation
+import OutputAndCloudKit
 
 enum VerificationPaths {
     static func outputURL(filename: String) -> URL {
@@ -11,6 +13,11 @@ enum VerificationPaths {
         )
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dirURL.path)
         return dirURL.appendingPathComponent(filename, isDirectory: false)
+    }
+
+    @concurrent
+    static func savePNG(image: CGImage, scale: Double, to url: URL) async throws {
+        try ImageOutputService.pngData(image: image, scale: scale).write(to: url, options: .atomic)
     }
 
     private static func resolvedDirectoryURL() -> URL {

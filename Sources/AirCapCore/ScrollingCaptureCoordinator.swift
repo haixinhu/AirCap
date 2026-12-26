@@ -394,7 +394,7 @@ internal final class ScrollingFloatingHUDPanel: NSPanel {
 public final class ScrollingCaptureCoordinator {
     private let streamEngine: any ScrollingFrameStreamControlling
     private let showsOverlayUI: Bool
-    private var stitcher: ScrollingStitcher?
+    private var pipeline: ScrollingPipelineFacade?
     private var consumerTask: Task<Void, Never>?
     private var continuation: CheckedContinuation<ScrollingCaptureOutcome, Error>?
     private var borderPanel: ScrollingBorderOverlayPanel?
@@ -518,14 +518,14 @@ public final class ScrollingCaptureCoordinator {
                 await self.streamEngine.stop(discardBuffered: true)
                 return
             }
-            let stitch = ScrollingStitcher(config: ScrollingStitchConfig(
+            let pipeline = ScrollingPipelineFacade(config: ScrollingStitchConfig(
                 scale: startInfo.scale,
                 spillThresholdPixels: 4096,
                 recoveryGraceFrames: 4,
                 minCommitStridePixels: 48
             ))
-            self.stitcher = stitch
-            stitch.onError = { [weak self] error in
+            self.pipeline = pipeline
+            pipeline.onError = { [weak self] error in
                 Task { @MainActor [weak self] in
                     self?.failAndCleanup(error: error)
                 }
@@ -555,7 +555,7 @@ public final class ScrollingCaptureCoordinator {
                 var lastDispatchedTag = ""
                 while !Task.isCancelled {
                     let step: FrameStep = await {
-                        await stitch.waitForMemoryCapacity()
+                        await pipeline.waitForMemoryCapacity()
                         guard let active = await startInfo.ring.nextAdaptiveFrameWithBackpressure(
                             maxSkip: 1,
                             minimumBuffered: 5
@@ -564,7 +564,7 @@ public final class ScrollingCaptureCoordinator {
                         defer { active.frame.pooledBuffer?.release() }
                         do {
                             let progress = try active.frame.withBGRABytes { base, bpr in
-                                try stitch.appendBGRA(
+                                try pipeline.ingestBGRA(
                                     base,
                                     width: active.frame.width,
                                     height: active.frame.height,
@@ -626,7 +626,7 @@ public final class ScrollingCaptureCoordinator {
                         lastThumbTime = now
                         thumbDirty = false
                     }
-                    let preview = shouldRefreshThumb ? stitch.previewTailImage(maxWidth: 380, maxHeight: 640, focusEdge: activeFocusEdge) : nil
+                    let preview = shouldRefreshThumb ? pipeline.previewTailImage(maxWidth: 380, maxHeight: 640, focusEdge: activeFocusEdge) : nil
                     let shouldDispatchUI = preview != nil
                         || progress.totalHeight != lastDispatchedHeight
                         || statusTag != lastDispatchedTag
@@ -696,7 +696,7 @@ public final class ScrollingCaptureCoordinator {
     }
 
     private func complete(mode: CompletionMode) {
-        guard let stitcher, hudModel?.phase != .finalizing else { return }
+        guard let pipeline, hudModel?.phase != .finalizing else { return }
         hudModel?.phase = .finalizing
         hudModel?.statusHint = "正在合成长截图…"
 
@@ -710,14 +710,14 @@ public final class ScrollingCaptureCoordinator {
             await self.streamEngine.stop(discardBuffered: false)
             await consumer?.value
             do {
-                let useStreamingExport = stitcher.currentTotalHeight > ScrollingStitcher.legacyMaxOutputHeightPixels
+                let useStreamingExport = pipeline.requiresStreamingExport
                     && (mode == .save || mode == .copy)
                 if useStreamingExport {
                     let exportScale = target?.scale ?? 2.0
                     switch mode {
                     case .copy:
                         let streamed = try await Task.detached(priority: .userInitiated) {
-                            try stitcher.finalizeStreamingPNGData(scale: exportScale)
+                            try pipeline.finalizeStreamingPNGData(scale: exportScale)
                         }.value
                         let cont = self.continuation
                         self.continuation = nil
@@ -728,7 +728,7 @@ public final class ScrollingCaptureCoordinator {
                             .appendingPathComponent("aircap-stream-\(UUID().uuidString).png")
                         do {
                             let streamed = try await Task.detached(priority: .userInitiated) {
-                                try stitcher.finalizeStreamingPNG(to: tempURL, scale: exportScale)
+                                try pipeline.finalizeStreamingPNG(to: tempURL, scale: exportScale)
                             }.value
                             let cont = self.continuation
                             self.continuation = nil
@@ -748,7 +748,7 @@ public final class ScrollingCaptureCoordinator {
                     return
                 }
                 let finalImage = try await Task.detached(priority: .userInitiated) {
-                    try stitcher.finalize()
+                    try pipeline.finalize()
                 }.value
                 let elapsed = startedAt?.duration(to: .now)
                 let result = CapturedImage(
@@ -804,9 +804,9 @@ public final class ScrollingCaptureCoordinator {
         consumerTask?.cancel()
         consumerTask = nil
         if cancelStitcher {
-            stitcher?.cancel()
+            pipeline?.cancel()
         }
-        stitcher = nil
+        pipeline = nil
         streamEngine.onStreamStopped = nil
         hudModel?.thumbnail = nil
         borderPanel?.contentView = nil

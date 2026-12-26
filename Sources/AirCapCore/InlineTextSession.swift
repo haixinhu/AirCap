@@ -77,7 +77,7 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
         return true
     }
 
-    func setTextForVerification(_ text: String) {
+    func replaceText(_ text: String) {
         if let ed = field?.currentEditor() { ed.string = text } else { field?.stringValue = text }
     }
 

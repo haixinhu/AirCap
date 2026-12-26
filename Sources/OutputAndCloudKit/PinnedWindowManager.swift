@@ -551,12 +551,14 @@ public final class PinnedImagePanel: NSPanel {
     public private(set) var state = PinnedImageState()
     private var isSaving = false
 
+    #if DEBUG
     public var isEDRActiveForTesting: Bool {
         (contentView as? PinnedImageContentView)?.isEDRActive ?? false
     }
     public var edrHeadroomForTesting: CGFloat {
         (contentView as? PinnedImageContentView)?.edrHeadroom ?? 0
     }
+    #endif
 
     private let baseContentSize: NSSize
     private let sourceImage: CGImage

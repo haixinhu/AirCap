@@ -54,7 +54,9 @@ public final class CaptureStore: ObservableObject {
     private let editorWindow = EditorWindowController()
     private let hotKeys = HotKeyManager()
     private var isHotKeysSuspended = false
+    #if DEBUG
     var isHotKeysSuspendedForTesting: Bool { isHotKeysSuspended }
+    #endif
     private(set) var hasCompletedCurrentSession = false
     public private(set) var activeSessionContext: CaptureSessionContext?
 
@@ -126,9 +128,11 @@ public final class CaptureStore: ObservableObject {
         }
     }
 
+    #if DEBUG
     func resetSessionFlagForTesting() {
         hasCompletedCurrentSession = false
     }
+    #endif
 
     public init(
         preferences: AppPreferences = .shared,
@@ -173,9 +177,11 @@ public final class CaptureStore: ObservableObject {
     var isEditorWindowVisible: Bool { editorWindow.allNonPanelWindow?.isVisible == true }
     @Published public private(set) var pinnedCount: Int = 0
 
+    #if DEBUG
     func registeredHotKeyBindingForTesting(_ action: HotKeyAction) -> (keyCode: UInt32, modifiers: UInt32)? {
         hotKeys.registeredBinding(for: action)
     }
+    #endif
 
     func setHotKeysSuspended(_ suspended: Bool) {
         isHotKeysSuspended = suspended

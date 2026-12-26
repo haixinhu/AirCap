@@ -62,6 +62,7 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
     private var isEDRActive = false
     private var activeEDRHeadroom: Float = 1.0
 
+    #if DEBUG
     var staticLayerDynamicRangeForTesting: CALayer.DynamicRange { staticLayer.preferredDynamicRange }
     var staticLayerHeadroomForTesting: CGFloat { staticLayer.contentsHeadroom }
     var overlayLayerDynamicRangeForTesting: CALayer.DynamicRange { overlayLayer.preferredDynamicRange }
@@ -74,6 +75,7 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
         guard CFGetTypeID(ref) == CGImage.typeID else { return nil }
         return unsafeDowncast(ref, to: CGImage.self)
     }
+    #endif
 
     override init() {
         self.hostView = DualLayerCanvasHostView(frame: .zero)
@@ -279,10 +281,12 @@ final class InteractiveCanvasLayerController: NSObject, CALayerDelegate {
         overlayLayer.setNeedsDisplay()
     }
 
+    #if DEBUG
     func displayIfNeededForTesting() {
         staticLayer.displayIfNeeded()
         overlayLayer.displayIfNeeded()
     }
+    #endif
 
     nonisolated func draw(_ layer: CALayer, in ctx: CGContext) {
         nonisolated(unsafe) let layerRef = layer

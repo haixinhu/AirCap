@@ -670,7 +670,7 @@ extension UIInvariantTests {
         #expect(canvas.hitTest(outsideSuperviewPt) == nil)
 
         // Clicking blank document point clears selectedID
-        canvas.performVerificationClick(at: CGPoint(x: 350, y: 220))
+        EditorCanvasVerificationDriver(canvas: canvas).click(at: CGPoint(x: 350, y: 220))
         #expect(store.selectedID == nil)
 
         // Esc (cancelOperation) clears selectedID when non-nil
@@ -722,7 +722,7 @@ extension UIInvariantTests {
             #expect(canvas.hitTest(blankSuperviewPt) === canvas)
 
             if rng.nextBool() {
-                canvas.performVerificationClick(at: CGPoint(x: blankDocX, y: blankDocY))
+                EditorCanvasVerificationDriver(canvas: canvas).click(at: CGPoint(x: blankDocX, y: blankDocY))
             } else {
                 canvas.cancelOperation(nil)
             }
@@ -1444,7 +1444,7 @@ extension UIInvariantTests {
             // 1. Delete while editing a DRAFT text discards draft with ZERO undo push
             let undoBeforeDraftDelete = store.undoCountForTesting
             store.selectTool(.text)
-            canvas.performVerificationClick(at: CGPoint(x: 240, y: 160))
+            EditorCanvasVerificationDriver(canvas: canvas).click(at: CGPoint(x: 240, y: 160))
             #expect(store.isEditingInlineText)
             #expect(store.document.annotations.count == 2)
             store.deleteSelected()

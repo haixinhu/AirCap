@@ -208,7 +208,8 @@ extension CaptureStore {
                 let canvasStore = EditorStore(document: AnnotationDocument(image: rendered, scale: 1.0))
                 canvasStore.zoom = 1.0
                 let canvasView = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: rendered.width, height: rendered.height))
-                canvasView.configureForVerification(store: canvasStore)
+                let canvasDriver = EditorCanvasVerificationDriver(canvas: canvasView)
+                canvasDriver.attach(store: canvasStore)
                 canvasWin.contentView = canvasView
                 canvasWin.orderFrontRegardless()
                 canvasWin.displayIfNeeded()
@@ -225,7 +226,7 @@ extension CaptureStore {
                 }
 
                 canvasStore.isHDRPreviewEnabled = false
-                canvasView.refreshEDRForVerification()
+                canvasDriver.refreshEDR()
                 canvasWin.displayIfNeeded()
                 CATransaction.flush()
                 try await Task.sleep(for: .milliseconds(250))

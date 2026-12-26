@@ -15,9 +15,10 @@ extension CaptureStore {
             status = "正在执行高级编辑器自动验收"
             showMainWindow()
             try await Task.sleep(for: .seconds(1))
-            guard let canvas = EditorCanvasView.verificationCanvas else {
+            guard let canvas = EditorCanvasVerificationDriver.locateCanvas(in: NSApp.windows) else {
                 throw AdvancedEditorVerificationError.canvasUnavailable
             }
+            let driver = EditorCanvasVerificationDriver(canvas: canvas)
 
             let text = Annotation(
                 kind: .text,
@@ -27,7 +28,7 @@ extension CaptureStore {
                 textSize: 20
             )
             editor.addAnnotation(text)
-            canvas.performInlineTextEdit(id: text.id, text: "高级编辑器")
+            driver.editInlineText(id: text.id, text: "高级编辑器")
             let editedText = editor.document.annotations.first(where: { $0.id == text.id })?.text
             guard editedText == "高级编辑器" else {
                 throw AdvancedEditorVerificationError.detail("inlineText got: \(String(describing: editedText))")
@@ -54,7 +55,7 @@ extension CaptureStore {
             }
 
             // Regression: changing background/size/color while drafting text must NOT pollute undo stack
-            canvas.performDraftTextInputForVerification(
+            driver.inputDraftText(
                 at: CGPoint(x: 200, y: 180),
                 text: "草稿样式测试",
                 styleMutation: {
@@ -83,7 +84,7 @@ extension CaptureStore {
 
             // Regression: canceling a styled draft must leave zero ghost undo entries
             let canUndoBeforeCancel = editor.canUndo
-            canvas.performDraftTextInputForVerification(
+            driver.inputDraftText(
                 at: CGPoint(x: 200, y: 180),
                 text: "已取消草稿",
                 styleMutation: {
@@ -121,13 +122,13 @@ extension CaptureStore {
                 end: CGPoint(x: 200, y: 90)
             )
             editor.addAnnotation(rectangle)
-            canvas.performVerificationResizeSouthEast(to: CGPoint(x: 240, y: 140))
+            driver.resizeSelectedSouthEast(to: CGPoint(x: 240, y: 140))
             guard editor.document.annotations.first(where: { $0.id == rectangle.id })?.bounds.size == CGSize(width: 100, height: 110) else {
                 throw AdvancedEditorVerificationError.resizeFailed
             }
 
             editor.tool = .freehand
-            canvas.performVerificationDrag(
+            driver.drag(
                 from: CGPoint(x: 20, y: 120),
                 to: CGPoint(x: 150, y: 180)
             )
@@ -138,15 +139,15 @@ extension CaptureStore {
             }
 
             editor.tool = .counter
-            canvas.performVerificationClick(at: CGPoint(x: 170, y: 155))
-            canvas.performVerificationClick(at: CGPoint(x: 220, y: 155))
+            driver.click(at: CGPoint(x: 170, y: 155))
+            driver.click(at: CGPoint(x: 220, y: 155))
             let counters = editor.document.annotations.filter { $0.kind == .counter }.map(\.counterNumber)
             guard counters == [1, 2] else {
                 throw AdvancedEditorVerificationError.counterFailed
             }
 
             // Clicking an existing counter in counter mode should select & resize it, not drop #3
-            canvas.performVerificationClick(at: CGPoint(x: 220, y: 155))
+            driver.click(at: CGPoint(x: 220, y: 155))
             let countersAfterExistingClick = editor.document.annotations.filter { $0.kind == .counter }
             guard countersAfterExistingClick.count == 2,
                   editor.selectedID == countersAfterExistingClick.last?.id else {
@@ -161,7 +162,7 @@ extension CaptureStore {
             editor.counterDiameter = 32
 
             editor.tool = .blur
-            canvas.performVerificationDrag(
+            driver.drag(
                 from: CGPoint(x: 20, y: 195),
                 to: CGPoint(x: 150, y: 225)
             )
@@ -170,7 +171,7 @@ extension CaptureStore {
             }
 
             editor.tool = .magnifier
-            canvas.performVerificationDrag(
+            driver.drag(
                 from: CGPoint(x: 260, y: 130),
                 to: CGPoint(x: 340, y: 210)
             )
@@ -181,7 +182,7 @@ extension CaptureStore {
             }
 
             editor.tool = .spotlight
-            canvas.performVerificationDrag(
+            driver.drag(
                 from: CGPoint(x: 260, y: 30),
                 to: CGPoint(x: 360, y: 110)
             )
@@ -243,7 +244,7 @@ extension CaptureStore {
             }
             let countBeforeBackdropDrag = editor.document.annotations.count
             editor.tool = .freehand
-            canvas.performVerificationDrag(
+            driver.drag(
                 from: CGPoint(x: 80, y: 80),
                 to: CGPoint(x: 140, y: 120)
             )
@@ -291,7 +292,7 @@ extension CaptureStore {
             guard editor.isBackdropPanelActive, editor.selectedID == nil else {
                 throw AdvancedEditorVerificationError.detail("Backdrop panel did not clear selection")
             }
-            canvas.performVerificationClick(at: CGPoint(x: 180, y: 140))
+            driver.click(at: CGPoint(x: 180, y: 140))
             guard editor.document.annotations.count == countWhileBackdropOpen else {
                 throw AdvancedEditorVerificationError.detail("Canvas click mutated annotations while backdrop panel active")
             }
@@ -307,10 +308,10 @@ extension CaptureStore {
             guard c1.counterNumber == 1 && c2.counterNumber == 2 else {
                 throw AdvancedEditorVerificationError.detail("Duplicate counter number produced: c1=\(c1.counterNumber) c2=\(c2.counterNumber)")
             }
-            try await ImageOutputService.saveForVerification(
+            try await VerificationPaths.savePNG(
                 image: rendered,
                 scale: editor.document.scale,
-                url: VerificationPaths.outputURL(filename: "prismshot-advanced-editor.png")
+                to: VerificationPaths.outputURL(filename: "prismshot-advanced-editor.png")
             )
             try "文本原位编辑通过；8 向缩放通过；自由画笔通过；步骤编号通过；模糊打码通过；放大镜通过；聚光灯暗度通过；Backdrop 开关与导出通过\n".write(
                 to: VerificationPaths.outputURL(filename: "prismshot-advanced-editor-verification.log"),

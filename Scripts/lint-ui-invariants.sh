@@ -122,9 +122,71 @@ if [[ "${stored_static_cache_count:-0}" -gt 0 ]]; then
     printf '[LINT FAIL] Stored global static cache count regressed: %s (ratchet max: 0 — route all caches through SessionCacheScope)\n' "$stored_static_cache_count" >&2
     fail=1
 fi
-test_hook_count=$( (grep -rnE 'ForTesting|ForVerification|verificationCanvas|--[a-z-]+-test' Sources 2>/dev/null || true) | wc -l | tr -d ' ' )
-if [[ "${test_hook_count:-0}" -gt 57 ]]; then
-    printf '[LINT FAIL] Production test/verification hook count regressed: %s (ratchet max: 57)\n' "$test_hook_count" >&2
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+hook_re = re.compile(r'ForTesting|ForVerification|verificationCanvas|--[a-z-]+-test')
+for_testing_re = re.compile(r'ForTesting')
+if_re = re.compile(r'^\s*#if\b(.*)$')
+else_re = re.compile(r'^\s*#else\b')
+elseif_re = re.compile(r'^\s*#elseif\b(.*)$')
+endif_re = re.compile(r'^\s*#endif\b')
+
+unguarded_testing = []
+release_hooks = []
+debug_hooks = []
+
+for path in sorted(pathlib.Path('Sources').rglob('*.swift')):
+    stack = []  # list of bool: whether current branch is a DEBUG-only branch
+    for lineno, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+        m_if = if_re.match(line)
+        if m_if:
+            cond = re.sub(r'//.*$', '', m_if.group(1)).strip()
+            is_debug = (cond == 'DEBUG')
+            stack.append(is_debug)
+            continue
+        if else_re.match(line):
+            if stack:
+                stack[-1] = False
+            continue
+        m_elif = elseif_re.match(line)
+        if m_elif:
+            if stack:
+                cond = re.sub(r'//.*$', '', m_elif.group(1)).strip()
+                stack[-1] = (cond == 'DEBUG')
+            continue
+        if endif_re.match(line):
+            if stack:
+                stack.pop()
+            continue
+
+        in_debug = any(stack)
+        if hook_re.search(line):
+            loc = f'{path}:{lineno}: {line.strip()}'
+            if in_debug:
+                debug_hooks.append(loc)
+            else:
+                release_hooks.append(loc)
+                if for_testing_re.search(line):
+                    unguarded_testing.append(loc)
+
+fail = 0
+if unguarded_testing:
+    print(f'[LINT FAIL] Unguarded *ForTesting hooks found outside #if DEBUG ({len(unguarded_testing)}):', file=sys.stderr)
+    for item in unguarded_testing:
+        print('  ' + item, file=sys.stderr)
+    fail = 1
+if len(release_hooks) > 0:
+    print(f'[LINT FAIL] Release-compiled test/verification hook count regressed: {len(release_hooks)} (ratchet max: 0):', file=sys.stderr)
+    for item in release_hooks:
+        print('  ' + item, file=sys.stderr)
+    fail = 1
+if len(debug_hooks) > 47:
+    print(f'[LINT FAIL] #if DEBUG test hook count regressed: {len(debug_hooks)} (ratchet max: 47)', file=sys.stderr)
+    fail = 1
+sys.exit(fail)
+PY
+then
     fail=1
 fi
 
@@ -164,6 +226,19 @@ for annotation_file in Sources/AnnotationEditorKit/*.swift; do
     annotation_loc=$(wc -l < "$annotation_file" | tr -d ' ')
     if [[ "${annotation_loc:-0}" -gt 650 ]]; then
         printf '[LINT FAIL] %s LOC regressed: %s (ratchet max: 650)\n' "$annotation_file" "$annotation_loc" >&2
+        fail=1
+    fi
+done
+
+# 14. Step 6 scrolling facade & decomposition ratchet: every scrolling/staging file in ImageProcessingKit <= 650 LOC
+if [[ ! -f Sources/ImageProcessingKit/ScrollingPipelineFacade.swift ]]; then
+    printf '[LINT FAIL] Missing Sources/ImageProcessingKit/ScrollingPipelineFacade.swift\n' >&2
+    fail=1
+fi
+for scroll_file in Sources/ImageProcessingKit/Scrolling*.swift Sources/ImageProcessingKit/StripDiskStaging*.swift; do
+    scroll_loc=$(wc -l < "$scroll_file" | tr -d ' ')
+    if [[ "${scroll_loc:-0}" -gt 650 ]]; then
+        printf '[LINT FAIL] %s LOC regressed: %s (ratchet max: 650)\n' "$scroll_file" "$scroll_loc" >&2
         fail=1
     fi
 done

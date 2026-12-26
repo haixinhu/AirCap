@@ -372,9 +372,11 @@ public final class EditorStore: ObservableObject {
     var shouldYieldCopyShortcut: Bool { isEditingTextInput || !liveTextSelectedText.isEmpty }
 
     var history = AnnotationHistory()
+    #if DEBUG
     var undoCountForTesting: Int {
         history.undoCount
     }
+    #endif
     var pendingNextCounterValue = 1
     var pendingBlurStyle: BlurStyle
     var pendingMagnifierShape: EffectShape = .oval
@@ -389,9 +391,11 @@ public final class EditorStore: ObservableObject {
     var cachedTextLineFingerprint: CGImageContentFingerprint?
     var cachedRawTextLines: [TextLineLayout] = []
     var textLineLoadTask: Task<Void, Never>?
+    #if DEBUG
     var cachedRawTextLineCountForTesting: Int {
         cachedRawTextLines.count
     }
+    #endif
     var detectedTextLines: [TextLineLayout] {
         let pad = document.backdrop?.padding ?? 0
         guard pad != 0 else { return cachedRawTextLines }
@@ -685,12 +689,14 @@ public final class EditorStore: ObservableObject {
         }
     }
 
+    #if DEBUG
     internal func setDetectedTextLinesForTesting(_ lines: [TextLineLayout]) {
         textLineLoadTask?.cancel()
         textLineLoadTask = nil
         cachedTextLineFingerprint = CGImageContentFingerprint.forSession(intelligenceImage)
         cachedRawTextLines = lines
     }
+    #endif
 
     func preloadTextLayoutIfNeeded() {
         let image = intelligenceImage

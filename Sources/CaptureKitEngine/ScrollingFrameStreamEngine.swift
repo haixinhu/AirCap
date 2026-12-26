@@ -375,12 +375,14 @@ public final class ScrollingFrameStreamEngine: NSObject, @unchecked Sendable, SC
         return installed
     }
 
+    #if DEBUG
     internal func attachActiveRingForTesting(_ ring: ScrollingCaptureFrameRing) {
         lock.withLock { state in
             state.ring = ring
             state.isActive = true
         }
     }
+    #endif
 
     @concurrent
     public func stop(discardBuffered: Bool = true) async {
