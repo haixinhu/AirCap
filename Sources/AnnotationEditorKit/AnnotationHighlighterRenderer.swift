@@ -96,7 +96,7 @@ internal enum AnnotationHighlighterRenderer {
     ) {
         var bucketOrder: [HighlighterBucketKey] = []
         var bucketPaths: [HighlighterBucketKey: [CGPath]] = [:]
-        var bucketColors: [HighlighterBucketKey: CGColor] = [:]
+        var bucketSpecs: [HighlighterBucketKey: HighlighterRenderingSpec] = [:]
 
         let padding = document.backdrop?.padding ?? 0
         let baseSize = document.baseCanvasSize
@@ -125,24 +125,23 @@ internal enum AnnotationHighlighterRenderer {
             if bucketPaths[key] == nil {
                 bucketOrder.append(key)
                 bucketPaths[key] = [clipPath]
-                bucketColors[key] = AnnotationRenderer.cgColor(from: item.color).copy(alpha: 1.0)
-                    ?? AnnotationRenderer.cgColor(from: item.color)
+                bucketSpecs[key] = HighlighterRenderingSpec.resolve(for: item.color, isDarkSurface: isDarkSurface)
             } else {
                 bucketPaths[key]?.append(clipPath)
             }
         }
 
         for key in bucketOrder {
-            guard let paths = bucketPaths[key], let fillColor = bucketColors[key], !paths.isEmpty else {
+            guard let paths = bucketPaths[key], let spec = bucketSpecs[key], !paths.isEmpty else {
                 continue
             }
             cg.saveGState()
             if !rawHighlighterFill {
-                cg.setBlendMode(blendMode(isDarkSurface: key.isDarkSurface))
+                cg.setBlendMode(spec.blendMode)
             }
-            cg.setAlpha(opacity(isDarkSurface: key.isDarkSurface))
+            cg.setAlpha(spec.alpha)
             cg.beginTransparencyLayer(auxiliaryInfo: nil)
-            cg.setFillColor(fillColor)
+            cg.setFillColor(spec.cgFillColor)
             for path in paths {
                 cg.addPath(path)
             }

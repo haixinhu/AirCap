@@ -314,12 +314,16 @@ struct InlineAnnotationColorPicker: View {
     ]
 
     static let highlighterPresets: [PresetColor] = [
-        PresetColor(name: "柠檬黄", color: Color(.sRGB, red: 1.000, green: 0.945, blue: 0.463, opacity: 1)),
-        PresetColor(name: "青草绿", color: Color(.sRGB, red: 0.698, green: 0.949, blue: 0.733, opacity: 1)),
-        PresetColor(name: "天青蓝", color: Color(.sRGB, red: 0.647, green: 0.847, blue: 1.000, opacity: 1)),
-        PresetColor(name: "蔷薇粉", color: Color(.sRGB, red: 0.988, green: 0.761, blue: 0.843, opacity: 1)),
-        PresetColor(name: "薰衣草紫", color: Color(.sRGB, red: 0.816, green: 0.749, blue: 1.000, opacity: 1))
+        PresetColor(name: "荧光黄", color: Color(.sRGB, red: 1.000, green: 224.0 / 255.0, blue: 27.0 / 255.0, opacity: 1)),
+        PresetColor(name: "活力绿", color: Color(.sRGB, red: 90.0 / 255.0, green: 232.0 / 255.0, blue: 110.0 / 255.0, opacity: 1)),
+        PresetColor(name: "晴空蓝", color: Color(.sRGB, red: 51.0 / 255.0, green: 186.0 / 255.0, blue: 1.000, opacity: 1)),
+        PresetColor(name: "珊瑚粉", color: Color(.sRGB, red: 1.000, green: 90.0 / 255.0, blue: 141.0 / 255.0, opacity: 1)),
+        PresetColor(name: "丁香紫", color: Color(.sRGB, red: 176.0 / 255.0, green: 107.0 / 255.0, blue: 1.000, opacity: 1))
     ]
+
+    static var defaultHighlighterColor: Color {
+        highlighterPresets[0].color
+    }
 
     var body: some View {
         let isCustomSelected = !presets.contains { isClose(selectedColor, $0.color) }

@@ -384,7 +384,7 @@ public final class EditorStore: ObservableObject {
     var pendingTextBackgroundEnabled = false
     var standardToolColor = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
     var standardToolLineWidth = 3.5
-    var highlighterToolColor = Color(.sRGB, red: 1.000, green: 0.945, blue: 0.463, opacity: 1)
+    var highlighterToolColor = InlineAnnotationColorPicker.defaultHighlighterColor
     var highlighterToolLineWidth = 22.0
     var cachedTextLineFingerprint: CGImageContentFingerprint?
     var cachedRawTextLines: [TextLineLayout] = []
