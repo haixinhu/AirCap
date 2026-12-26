@@ -838,3 +838,109 @@ func openChevronArrowHasCompactWingsRecessedShaftAndWideAngle() throws {
     let angleDiff = abs(atan2(tipTan.dy, tipTan.dx) - atan2(shaftTan.dy, shaftTan.dx))
     #expect(angleDiff < 0.08)
 }
+
+@Test
+func bareColoredTextRendersCrispSinglePassWithoutDirtyShadowSmudge() async throws {
+    let whiteBase = try solidImage(width: 640, height: 360, color: .white)
+    let brandRed = RGBAColor(red: 1.0, green: 0.23, blue: 0.19, alpha: 1.0)
+
+    func scanMetrics(in image: CGImage, rect: CGRect) throws -> (redPx: Int, neutralGrayPx: Int, dirtySmudgePx: Int, minGrayLuma: Int) {
+        let bytes = try #require(CFDataGetBytePtr(try #require(image.dataProvider?.data)))
+        let bpr = image.bytesPerRow
+        let x0 = max(0, Int(rect.minX.rounded(.down)))
+        let x1 = min(image.width, Int(rect.maxX.rounded(.up)))
+        let y0 = max(0, Int(rect.minY.rounded(.down)))
+        let y1 = min(image.height, Int(rect.maxY.rounded(.up)))
+        var redPx = 0
+        var neutralGrayPx = 0
+        var dirtySmudgePx = 0
+        var minGrayLuma = 255
+        for y in y0..<y1 {
+            for x in x0..<x1 {
+                let off = y * bpr + x * 4
+                let r = Int(bytes[off]), g = Int(bytes[off + 1]), b = Int(bytes[off + 2])
+                let luma = (299 * r + 587 * g + 114 * b) / 1000
+                let chroma = max(r, max(g, b)) - min(r, min(g, b))
+                if r > 165 && r - g > 40 && r - b > 40 {
+                    redPx += 1
+                } else if 140 <= luma && luma <= 246 && chroma <= 8 {
+                    neutralGrayPx += 1
+                    dirtySmudgePx += 1
+                    minGrayLuma = min(minGrayLuma, luma)
+                } else if 140 <= luma && luma <= 246 && chroma <= 22 && r < 252 {
+                    dirtySmudgePx += 1
+                    minGrayLuma = min(minGrayLuma, luma)
+                }
+            }
+        }
+        return (redPx, neutralGrayPx, dirtySmudgePx, minGrayLuma)
+    }
+
+    // 1. Bare red text at 20pt and 40pt on 2x Retina white canvas -> zero gray smudge
+    let smallBounds = AnnotationRenderer.fittedTextBounds(text: "端到端", textSize: 20, origin: CGPoint(x: 40, y: 40))
+    let largeBounds = AnnotationRenderer.fittedTextBounds(text: "端到端", textSize: 40, origin: CGPoint(x: 180, y: 30))
+    let redDoc = AnnotationDocument(
+        image: whiteBase,
+        scale: 2.0,
+        annotations: [
+            Annotation(kind: .text, start: smallBounds.origin, end: CGPoint(x: smallBounds.maxX, y: smallBounds.maxY), color: brandRed, text: "端到端", textSize: 20, textBackground: nil),
+            Annotation(kind: .text, start: largeBounds.origin, end: CGPoint(x: largeBounds.maxX, y: largeBounds.maxY), color: brandRed, text: "端到端", textSize: 40, textBackground: nil)
+        ]
+    )
+    let redImg = try await AnnotationRenderer.renderOffscreen(document: redDoc)
+    let smallRect = CGRect(x: (smallBounds.minX - 12) * 2, y: (smallBounds.minY - 12) * 2, width: (smallBounds.width + 24) * 2, height: (smallBounds.height + 24) * 2)
+    let largeRect = CGRect(x: (largeBounds.minX - 12) * 2, y: (largeBounds.minY - 12) * 2, width: (largeBounds.width + 24) * 2, height: (largeBounds.height + 24) * 2)
+    let smallStats = try scanMetrics(in: redImg, rect: smallRect)
+    let largeStats = try scanMetrics(in: redImg, rect: largeRect)
+    #expect(smallStats.redPx > 500)
+    #expect(largeStats.redPx > 2000)
+    #expect(smallStats.neutralGrayPx == 0)
+    #expect(largeStats.neutralGrayPx == 0)
+    #expect(smallStats.dirtySmudgePx == 0)
+    #expect(largeStats.dirtySmudgePx == 0)
+
+    // 2. White bare text on white -> crisp tight contrast halo near glyphs, clean white 10pt below
+    let whiteColor = RGBAColor(red: 1, green: 1, blue: 1, alpha: 1)
+    let whiteBounds = AnnotationRenderer.fittedTextBounds(text: "端到端", textSize: 24, origin: CGPoint(x: 40, y: 110))
+    let whiteDoc = AnnotationDocument(
+        image: whiteBase,
+        scale: 2.0,
+        annotations: [
+            Annotation(kind: .text, start: whiteBounds.origin, end: CGPoint(x: whiteBounds.maxX, y: whiteBounds.maxY), color: whiteColor, text: "端到端", textSize: 24, textBackground: nil)
+        ]
+    )
+    let whiteImg = try await AnnotationRenderer.renderOffscreen(document: whiteDoc)
+    let wBytes = try #require(CFDataGetBytePtr(try #require(whiteImg.dataProvider?.data)))
+    let wBpr = whiteImg.bytesPerRow
+    var whiteNearMinLuma = 255
+    for y in Int(whiteBounds.minY * 2)..<Int(whiteBounds.maxY * 2) {
+        for x in Int(whiteBounds.minX * 2)..<Int(whiteBounds.maxX * 2) {
+            let off = y * wBpr + x * 4
+            let luma = (299 * Int(wBytes[off]) + 587 * Int(wBytes[off + 1]) + 114 * Int(wBytes[off + 2])) / 1000
+            whiteNearMinLuma = min(whiteNearMinLuma, luma)
+        }
+    }
+    var whiteFarMinLuma = 255
+    let farY = min(whiteImg.height - 1, Int((whiteBounds.maxY + 10.0) * 2))
+    for x in Int(whiteBounds.minX * 2)..<Int(whiteBounds.maxX * 2) {
+        let off = farY * wBpr + x * 4
+        let luma = (299 * Int(wBytes[off]) + 587 * Int(wBytes[off + 1]) + 114 * Int(wBytes[off + 2])) / 1000
+        whiteFarMinLuma = min(whiteFarMinLuma, luma)
+    }
+    #expect(whiteNearMinLuma < 245)
+    #expect(whiteFarMinLuma == 255)
+
+    // 3. Red pill badge keeps its floating card shadow
+    let pillBounds = AnnotationRenderer.fittedTextBounds(text: "端到端", textSize: 20, origin: CGPoint(x: 240, y: 110))
+    let pillAnn = Annotation(kind: .text, start: pillBounds.origin, end: CGPoint(x: pillBounds.maxX, y: pillBounds.maxY), color: brandRed, text: "端到端", textSize: 20, textBackground: brandRed)
+    let pillDoc = AnnotationDocument(image: whiteBase, scale: 2.0, annotations: [pillAnn])
+    let pillImg = try await AnnotationRenderer.renderOffscreen(document: pillDoc)
+    let pBytes = try #require(CFDataGetBytePtr(try #require(pillImg.dataProvider?.data)))
+    let sampleY = Int((pillAnn.visualBounds.maxY + 6.0) * 2)
+    let sampleX = Int(pillAnn.visualBounds.midX * 2)
+    let pOff = sampleY * pillImg.bytesPerRow + sampleX * 4
+    let pillShadowDrop = 255 - Int(pBytes[pOff])
+    #expect(pillShadowDrop > 0)
+
+    print("[text-crisp-after] small_red_px=\(smallStats.redPx) small_smudge_px=\(smallStats.dirtySmudgePx) large_red_px=\(largeStats.redPx) large_smudge_px=\(largeStats.dirtySmudgePx) white_near_min_luma=\(whiteNearMinLuma) white_far_min_luma=\(whiteFarMinLuma) pill_shadow_drop=\(pillShadowDrop)")
+}

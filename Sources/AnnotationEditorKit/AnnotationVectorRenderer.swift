@@ -251,6 +251,7 @@ internal enum AnnotationVectorRenderer {
                 var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
                 let lineW = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
                 cg.saveGState()
+                configureCrispTextContext(cg)
                 cg.textMatrix = .identity
                 cg.textPosition = CGPoint(
                     x: pillRect.midX - lineW * 0.5,
@@ -291,9 +292,7 @@ internal enum AnnotationVectorRenderer {
                     .font: nsFont,
                     .foregroundColor: AnnotationRenderer.cgColor(from: color)
                 ]
-                AnnotationRenderStyle.withDualShadow(cg: cg, zoom: zoom) {
-                    drawCoreText(NSAttributedString(string: text, attributes: fillAttrs), in: rect, cg: cg)
-                }
+                drawCoreText(NSAttributedString(string: text, attributes: fillAttrs), in: rect, cg: cg)
             }
         }
     }
@@ -343,6 +342,7 @@ internal enum AnnotationVectorRenderer {
         var leading: CGFloat = 0
         let width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
         cg.saveGState()
+        configureCrispTextContext(cg)
         cg.textMatrix = .identity
         cg.textPosition = CGPoint(
             x: circleRect.midX - width * 0.5,
@@ -352,6 +352,15 @@ internal enum AnnotationVectorRenderer {
         cg.restoreGState()
     }
 
+    private static func configureCrispTextContext(_ cg: CGContext) {
+        cg.setAllowsAntialiasing(true)
+        cg.setShouldAntialias(true)
+        cg.setAllowsFontSmoothing(false)
+        cg.setShouldSmoothFonts(false)
+        cg.setAllowsFontSubpixelPositioning(true)
+        cg.setShouldSubpixelPositionFonts(true)
+    }
+
     static func drawCoreText(_ attrStr: NSAttributedString, in rect: CGRect, cg: CGContext) {
         guard rect.width > 0.5, rect.height > 0.5 else { return }
         let framesetter = CTFramesetterCreateWithAttributedString(attrStr)
@@ -359,6 +368,7 @@ internal enum AnnotationVectorRenderer {
         let path = CGPath(rect: frameRect, transform: nil)
         let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
         cg.saveGState()
+        configureCrispTextContext(cg)
         cg.textMatrix = .identity
         CTFrameDraw(frame, cg)
         cg.restoreGState()

@@ -41,12 +41,26 @@ internal enum AnnotationRenderStyle {
 
     static func contrastHaloStyle(for color: RGBAColor, zoom: Double, textSize: Double? = nil) -> ContrastHaloStyle {
         let isUltraLightInk = relativeLuminance(of: color) > 0.85
-        let strokeWidth: Double
-        if isUltraLightInk {
-            strokeWidth = textSize != nil ? max(0.55, min(0.85, (textSize ?? 24) * 0.03)) * zoom : max(0.6, 0.7 * zoom)
-        } else {
-            strokeWidth = 0.0
+        if let textSize {
+            if isUltraLightInk {
+                let strokeWidth = max(0.45, min(0.75, textSize * 0.024)) * zoom
+                return ContrastHaloStyle(
+                    strokeWidth: strokeWidth,
+                    strokeColor: RGBAColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.20),
+                    shadowBlur: max(1.5, 2.0 * zoom),
+                    shadowOffsetY: -max(0.5, 0.75 * zoom),
+                    shadowOpacity: 0.18
+                )
+            }
+            return ContrastHaloStyle(
+                strokeWidth: 0.0,
+                strokeColor: RGBAColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0),
+                shadowBlur: 0.0,
+                shadowOffsetY: 0.0,
+                shadowOpacity: 0.0
+            )
         }
+        let strokeWidth = isUltraLightInk ? max(0.6, 0.7 * zoom) : 0.0
         let strokeColor = isUltraLightInk
             ? RGBAColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.18)
             : RGBAColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0)
