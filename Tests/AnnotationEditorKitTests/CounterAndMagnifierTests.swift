@@ -170,9 +170,9 @@ func magnifierAndSpotlightSupportOvalAndRoundedRectShapes() async throws {
     let darkBase = try #require(ctx.makeImage())
 
     let ovalMag = Annotation(kind: .magnifier, start: CGPoint(x: 20, y: 30), end: CGPoint(x: 100, y: 90), magnification: 2.0)
-    #expect(ovalMag.effectShape == .oval)
+    #expect(ovalMag.payload == .magnifier(magnification: 2.0, shape: .oval))
     let rectMag = Annotation(kind: .magnifier, start: CGPoint(x: 20, y: 30), end: CGPoint(x: 100, y: 90), magnification: 2.0, effectShape: .roundedRect)
-    #expect(rectMag.effectShape == .roundedRect)
+    #expect(rectMag.payload == .magnifier(magnification: 2.0, shape: .roundedRect))
 
     let ovalMagImg = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(image: darkBase, scale: 1, annotations: [ovalMag]))
     let rectMagImg = try await AnnotationRenderer.renderOffscreen(document: AnnotationDocument(image: darkBase, scale: 1, annotations: [rectMag]))
@@ -184,9 +184,9 @@ func magnifierAndSpotlightSupportOvalAndRoundedRectShapes() async throws {
     #expect(ovalBytes[edgeOff] < 90 && rectBytes[edgeOff] < 90)
 
     let rectSpot = Annotation(kind: .spotlight, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 100, y: 100), dimOpacity: 0.6)
-    #expect(rectSpot.effectShape == .roundedRect)
+    #expect(rectSpot.payload == .spotlight(dimOpacity: 0.6, shape: .roundedRect))
     let ovalSpot = Annotation(kind: .spotlight, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 100, y: 100), dimOpacity: 0.6, effectShape: .oval)
-    #expect(ovalSpot.effectShape == .oval)
+    #expect(ovalSpot.payload == .spotlight(dimOpacity: 0.6, shape: .oval))
 }
 
 @Test

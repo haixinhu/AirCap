@@ -54,37 +54,6 @@ internal enum AnnotationHighlighterRenderer {
         )
     }
 
-    static func drawHighlightersLegacy(
-        _ highlighters: [Annotation],
-        document: AnnotationDocument,
-        canvasRect: CGRect,
-        cg: CGContext,
-        zoom: Double,
-        layers: RenderLayerMask,
-        rawHighlighterFill: Bool
-    ) {
-        let items = highlighters.map { annotation in
-            HighlighterRenderItem(
-                visualBounds: annotation.visualBounds,
-                color: annotation.color,
-                lineWidth: annotation.lineWidth,
-                points: annotation.points,
-                style: annotation.freehandStyle,
-                extraStrokes: annotation.extraStrokes,
-                highlightRects: annotation.highlightRects
-            )
-        }
-        renderHighlighters(
-            items,
-            document: document,
-            canvasRect: canvasRect,
-            cg: cg,
-            zoom: zoom,
-            layers: layers,
-            rawHighlighterFill: rawHighlighterFill
-        )
-    }
-
     private static func renderHighlighters(
         _ items: [HighlighterRenderItem],
         document: AnnotationDocument,

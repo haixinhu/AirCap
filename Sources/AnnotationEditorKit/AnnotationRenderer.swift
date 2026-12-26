@@ -255,8 +255,6 @@ public enum AnnotationRenderer {
             }
         )
 
-        let useTypedDispatch = ArchitectureFlags.typedAnnotationEnabled
-
         cg.saveGState()
         cg.addPath(clipPath)
         cg.clip()
@@ -266,22 +264,11 @@ public enum AnnotationRenderer {
         // Z = 0: Pixel redactions (.blur)
         if layers.contains(.blurs) {
             for blurAnnotation in plan.visibleBlurs {
-                if useTypedDispatch {
-                    if case .blur(let style, let nonce) = blurAnnotation.payload {
-                        AnnotationBlurRedactionRenderer.drawBlur(
-                            bounds: blurAnnotation.bounds,
-                            style: style,
-                            redactionNonce: nonce,
-                            document: document,
-                            imageFingerprint: imageFingerprint,
-                            canvasRect: rect,
-                            cg: cg,
-                            zoom: zoom
-                        )
-                    }
-                } else {
-                    AnnotationBlurRedactionRenderer.drawBlurLegacy(
-                        blurAnnotation,
+                if case .blur(let style, let nonce) = blurAnnotation.payload {
+                    AnnotationBlurRedactionRenderer.drawBlur(
+                        bounds: blurAnnotation.bounds,
+                        style: style,
+                        redactionNonce: nonce,
                         document: document,
                         imageFingerprint: imageFingerprint,
                         canvasRect: rect,
@@ -294,48 +281,26 @@ public enum AnnotationRenderer {
 
         // Z = 1: Merged union spotlight dimming veil (cutout union across all spotlights)
         if layers.contains(.spotlights) && !plan.spotlights.isEmpty {
-            if useTypedDispatch {
-                AnnotationSpotlightRenderer.drawSpotlightVeil(
-                    plan.spotlights,
-                    canvasRect: rect,
-                    visibleRect: visibleRect,
-                    cg: cg,
-                    zoom: zoom
-                )
-            } else {
-                AnnotationSpotlightRenderer.drawSpotlightVeilLegacy(
-                    plan.spotlights,
-                    canvasRect: rect,
-                    visibleRect: visibleRect,
-                    cg: cg,
-                    zoom: zoom
-                )
-            }
+            AnnotationSpotlightRenderer.drawSpotlightVeil(
+                plan.spotlights,
+                canvasRect: rect,
+                visibleRect: visibleRect,
+                cg: cg,
+                zoom: zoom
+            )
         }
 
         // Z = 2a: Text highlighters (bucketed by surface polarity & color for idempotent same-color compositing)
         if layers.contains(.lightHighlighters) || layers.contains(.darkHighlighters) {
-            if useTypedDispatch {
-                AnnotationHighlighterRenderer.drawHighlighters(
-                    plan.highlighters,
-                    document: document,
-                    canvasRect: rect,
-                    cg: cg,
-                    zoom: zoom,
-                    layers: layers,
-                    rawHighlighterFill: rawHighlighterFill
-                )
-            } else {
-                AnnotationHighlighterRenderer.drawHighlightersLegacy(
-                    plan.highlighters,
-                    document: document,
-                    canvasRect: rect,
-                    cg: cg,
-                    zoom: zoom,
-                    layers: layers,
-                    rawHighlighterFill: rawHighlighterFill
-                )
-            }
+            AnnotationHighlighterRenderer.drawHighlighters(
+                plan.highlighters,
+                document: document,
+                canvasRect: rect,
+                cg: cg,
+                zoom: zoom,
+                layers: layers,
+                rawHighlighterFill: rawHighlighterFill
+            )
         }
 
         if layers.contains(.foreground) {
@@ -347,8 +312,7 @@ public enum AnnotationRenderer {
                     imageFingerprint: imageFingerprint,
                     canvasRect: rect,
                     cg: cg,
-                    zoom: zoom,
-                    useTypedDispatch: useTypedDispatch
+                    zoom: zoom
                 )
             }
         }
@@ -374,30 +338,17 @@ public enum AnnotationRenderer {
         imageFingerprint: CGImageContentFingerprint?,
         canvasRect: CGRect,
         cg: CGContext,
-        zoom: Double,
-        useTypedDispatch: Bool = ArchitectureFlags.typedAnnotationEnabled
+        zoom: Double
     ) {
-        if useTypedDispatch {
-            drawTyped(
-                annotation,
-                document: document,
-                activeBlurs: activeBlurs,
-                imageFingerprint: imageFingerprint,
-                canvasRect: canvasRect,
-                cg: cg,
-                zoom: zoom
-            )
-        } else {
-            drawLegacy(
-                annotation,
-                document: document,
-                activeBlurs: activeBlurs,
-                imageFingerprint: imageFingerprint,
-                canvasRect: canvasRect,
-                cg: cg,
-                zoom: zoom
-            )
-        }
+        drawTyped(
+            annotation,
+            document: document,
+            activeBlurs: activeBlurs,
+            imageFingerprint: imageFingerprint,
+            canvasRect: canvasRect,
+            cg: cg,
+            zoom: zoom
+        )
     }
 
     private static func drawTyped(

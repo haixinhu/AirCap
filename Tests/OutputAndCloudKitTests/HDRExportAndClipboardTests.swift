@@ -103,7 +103,7 @@ func defaultFlagOffPreservesLegacyFormatsAndNoGainMap() throws {
     let sdr = try makeSyntheticSDRDisplayP3Image(width: 256, height: 192)
     let hdr = try makeSyntheticHDRImage(width: 256, height: 192, headroom: 4.0)
 
-    try HDRFeatureFlags.withOverrides([HDRFeatureFlags.exportKey: false]) {
+    try HDRPolicy.withOverrides([HDRPolicy.exportKey: false]) {
         #expect(ImageExportFormat.allCases == [.png, .jpeg])
 
         let sdrJPEG = try ImageOutputService.encodedData(image: sdr, scale: 2.0, format: .jpeg, quality: 0.88)
@@ -127,7 +127,7 @@ func hdrHEICAndJPEGExportEncodeValidISOGainMapsAndPreserveDPIAndAlpha() async th
     let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("aircap-hdr-step4-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
-    try await HDRFeatureFlags.withOverrides([HDRFeatureFlags.exportKey: true]) {
+    try await HDRPolicy.withOverrides([HDRPolicy.exportKey: true]) {
         #expect(ImageExportFormat.allCases == [.png, .jpeg, .heic])
 
         let heic = try ImageOutputService.encodedData(image: hdr, scale: 2.0, format: .heic, quality: 0.88)
@@ -195,7 +195,7 @@ func hdrPNGExportPreservesPQ16LosslessPeakAndFalseHDRDowngradesToSDR() throws {
     let sdr = try makeSyntheticSDRDisplayP3Image(width: 256, height: 192)
     let falseHDR = try makeSyntheticHDRImage(width: 256, height: 192, headroom: 0.7, fill: 0.5, includeAlpha: false)
 
-    try HDRFeatureFlags.withOverrides([HDRFeatureFlags.exportKey: true]) {
+    try HDRPolicy.withOverrides([HDRPolicy.exportKey: true]) {
         let png = try ImageOutputService.encodedData(image: hdr, scale: 2.0, format: .png, quality: 1.0)
         #expect(png.effectiveFormat == .png)
         let pngSrc = try #require(CGImageSourceCreateWithData(png.data as CFData, nil))
@@ -229,7 +229,7 @@ func hdrPNGExportPreservesPQ16LosslessPeakAndFalseHDRDowngradesToSDR() throws {
 func option1PasteboardAlwaysProducesClean8BitDisplayP3SDR() async throws {
     let hdr = try makeSyntheticHDRImage(width: 512, height: 384, headroom: 4.0, includeAlpha: true)
 
-    let payload = try await HDRFeatureFlags.withOverrides([HDRFeatureFlags.exportKey: true]) {
+    let payload = try await HDRPolicy.withOverrides([HDRPolicy.exportKey: true]) {
         try await ImageOutputService.encodePasteboardPayload(image: hdr, scale: 2.0)
     }
     #expect(!payload.pngData.isEmpty)
@@ -255,7 +255,7 @@ func option1PasteboardAlwaysProducesClean8BitDisplayP3SDR() async throws {
 func hdrDownscaleTo1xPreservesFloat16AndHeadroom() throws {
     let hdr = try makeSyntheticHDRImage(width: 400, height: 300, headroom: 4.0, includeAlpha: true)
 
-    let scaled = HDRFeatureFlags.withOverrides([HDRFeatureFlags.exportKey: true]) {
+    let scaled = HDRPolicy.withOverrides([HDRPolicy.exportKey: true]) {
         ImageOutputService.downscaleTo1xIfNeeded(image: hdr, scale: 2.0)
     }
     #expect(scaled.image.width == 200)

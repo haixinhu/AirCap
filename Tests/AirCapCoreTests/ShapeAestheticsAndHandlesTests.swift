@@ -60,7 +60,7 @@ struct ShapeAestheticsAndHandlesTests {
     @Test("Default stroke width is 3.5pt and activeFillableShapeKind matches rectangle/ellipse with undo/redo")
     func defaultStrokeAndFillableShapeKind() throws {
         let store = EditorStore(document: AnnotationDocument(image: try Self.makeCanvas(), scale: 1.0))
-        #expect(abs(store.lineWidth - 3.5) < 1e-6)
+        #expect(abs(store.inspectorState.lineWidth - 3.5) < 1e-6)
         #expect(store.activeFillableShapeKind == nil)
 
         store.selectTool(.arrow)
@@ -82,17 +82,17 @@ struct ShapeAestheticsAndHandlesTests {
 
         let rect = try #require(store.document.annotations.first)
         #expect(abs(rect.lineWidth - 3.5) < 1e-6)
-        #expect(rect.isFilled == false)
+        #expect(rect.payload == .rectangle(isFilled: false))
         #expect(store.activeFillableShapeKind == .rectangle)
 
-        store.shapeFillEnabled = true
+        store.inspectorState.shapeFillEnabled = true
         store.applyLiveShapeFill()
-        #expect(store.document.annotations.first?.isFilled == true)
+        #expect(store.document.annotations.first?.payload == .rectangle(isFilled: true))
 
         store.undo()
-        #expect(store.document.annotations.first?.isFilled == false)
+        #expect(store.document.annotations.first?.payload == .rectangle(isFilled: false))
         store.redo()
-        #expect(store.document.annotations.first?.isFilled == true)
+        #expect(store.document.annotations.first?.payload == .rectangle(isFilled: true))
 
         // Switching to ellipse reports .ellipse and supports live fill toggle + undo/redo
         store.selectAnnotation(id: nil)
@@ -102,11 +102,11 @@ struct ShapeAestheticsAndHandlesTests {
         store.addAnnotation(ellipse)
         store.selectAnnotation(id: ellipse.id)
         #expect(store.activeFillableShapeKind == .ellipse)
-        store.shapeFillEnabled = true
+        store.inspectorState.shapeFillEnabled = true
         store.applyLiveShapeFill()
-        #expect(store.document.annotations.last?.isFilled == true)
+        #expect(store.document.annotations.last?.payload == .ellipse(isFilled: true))
         store.undo()
-        #expect(store.document.annotations.last?.isFilled == false)
+        #expect(store.document.annotations.last?.payload == .ellipse(isFilled: false))
     }
 
     @Test("All box-bounded annotations share 4 corner handles visually and byte-for-byte identical overlay pixels")
@@ -259,7 +259,7 @@ struct ShapeAestheticsAndHandlesTests {
         engine.update(to: CGPoint(x: 130, y: 60), square: false, in: store)
         engine.finish(in: store, isInlineTextActive: false)
         let arrow = try #require(store.document.annotations.first)
-        #expect(arrow.arrowStyle == .tapered)
+        #expect(arrow.payload == .arrow(controlPoint: nil, style: .tapered))
 
         let arrowImg = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: base, scale: 1.0, annotations: [arrow])))
         let aPtr = try #require(CFDataGetBytePtr(try #require(arrowImg.dataProvider?.data)))
@@ -319,7 +319,7 @@ struct ShapeAestheticsAndHandlesTests {
         engine.begin(at: CGPoint(x: 80, y: 60), in: store, onStartDraftText: { _ in })
         engine.update(to: CGPoint(x: 240, y: 180), square: false, in: store)
         engine.finish(in: store, isInlineTextActive: false)
-        let initial = try #require(store.pendingCrop)
+        let initial = try #require(store.inspectorState.pendingCrop)
         #expect(initial == CGRect(x: 80, y: 60, width: 160, height: 120))
 
         // Directional cursors on handle, interior move hand, and exterior crosshair
@@ -331,13 +331,13 @@ struct ShapeAestheticsAndHandlesTests {
         engine.begin(at: CGPoint(x: 240, y: 120), in: store, onStartDraftText: { _ in })
         engine.update(to: CGPoint(x: 290, y: 120), square: false, in: store)
         engine.finish(in: store, isInlineTextActive: false)
-        #expect(try #require(store.pendingCrop).width == 210)
+        #expect(try #require(store.inspectorState.pendingCrop).width == 210)
 
         // Interior move clamped to imageBounds (cannot exceed width=400)
         engine.begin(at: CGPoint(x: 150, y: 120), in: store, onStartDraftText: { _ in })
         engine.update(to: CGPoint(x: 500, y: 120), square: false, in: store)
         engine.finish(in: store, isInlineTextActive: false)
-        let moved = try #require(store.pendingCrop)
+        let moved = try #require(store.inspectorState.pendingCrop)
         #expect(moved.width == 210 && moved.maxX == 400)
 
         // CleanShot X single-key tool shortcuts (inline excludes m/s/c)
@@ -402,7 +402,7 @@ struct ShapeAestheticsAndHandlesTests {
                 onCursorStateChanged: {}
             )
             store.selectTool(.crop)
-            store.pendingCrop = CGRect(x: 50, y: 40, width: 200, height: 150)
+            store.inspectorState.pendingCrop = CGRect(x: 50, y: 40, width: 200, height: 150)
 
             let event = try #require(NSEvent.keyEvent(
                 with: .keyDown,
@@ -417,7 +417,7 @@ struct ShapeAestheticsAndHandlesTests {
                 keyCode: keyCode
             ))
             #expect(controller.handleEditingKeyDown(event: event))
-            #expect(store.pendingCrop == nil)
+            #expect(store.inspectorState.pendingCrop == nil)
             #expect(store.canResetCrop)
             #expect(store.document.baseCanvasSize == CGSize(width: 200, height: 150))
         }
@@ -428,7 +428,7 @@ struct ShapeAestheticsAndHandlesTests {
         let base = try Self.makeCanvas(width: 400, height: 300)
         let store = EditorStore(document: AnnotationDocument(image: base, scale: 2.0))
         store.selectTool(.crop)
-        store.pendingCrop = CGRect(x: 20, y: 20, width: 180, height: 120)
+        store.inspectorState.pendingCrop = CGRect(x: 20, y: 20, width: 180, height: 120)
 
         let pillHost = NSHostingView(rootView: EditorSecondaryPillsView(
             store: store,

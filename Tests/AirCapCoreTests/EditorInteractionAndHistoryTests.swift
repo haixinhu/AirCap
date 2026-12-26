@@ -95,9 +95,9 @@ extension UIInvariantTests {
         engine.update(to: CGPoint(x: 190, y: 150), square: false, fromCenter: false, bypassSnap: true, in: store)
         engine.finish(in: store, isInlineTextActive: false)
 
-        #expect(store.selectedID == snapped.id)
+        #expect(store.inspectorState.selectedID == snapped.id)
         #expect(store.document.annotations.count == 1)
-        #expect(store.document.annotations[0].highlightRects == origRects)
+        #expect(store.document.annotations[0].payload == snapped.payload)
         #expect(!store.canUndo)
 
         // 2. Option+drag does NOT clone or move a text-snapped highlighter
@@ -106,18 +106,18 @@ extension UIInvariantTests {
         engine.finish(in: store, isInlineTextActive: false)
 
         #expect(store.document.annotations.count == 1)
-        #expect(store.document.annotations[0].highlightRects == origRects)
+        #expect(store.document.annotations[0].payload == snapped.payload)
         #expect(!store.canUndo)
 
         // 3. Arrow nudge and duplicate are no-ops on text-snapped highlighter
         store.nudgeSelectedAnnotation(dx: 12, dy: -8)
-        #expect(store.document.annotations[0].highlightRects == origRects)
+        #expect(store.document.annotations[0].payload == snapped.payload)
         #expect(!store.canUndo)
         #expect(store.duplicateSelectedAnnotation() == nil)
         #expect(store.document.annotations.count == 1)
 
         // 4. Recolor, delete, and undo/redo work cleanly
-        store.color = Color(.sRGB, red: 0.2, green: 0.8, blue: 0.3, opacity: 1.0)
+        store.inspectorState.color = Color(.sRGB, red: 0.2, green: 0.8, blue: 0.3, opacity: 1.0)
         store.applyLiveColor()
         #expect(abs(store.document.annotations[0].color.green - 0.8) < 0.02)
         #expect(store.canUndo)
@@ -127,7 +127,7 @@ extension UIInvariantTests {
 
         store.undo()
         #expect(store.document.annotations.count == 1)
-        #expect(store.document.annotations[0].highlightRects == origRects)
+        #expect(store.document.annotations[0].payload == snapped.payload)
     }
 
     // W2-T3-1: Freehand non-snapped highlighter remains freely draggable, nudgeable, and duplicatable
@@ -151,13 +151,21 @@ extension UIInvariantTests {
         engine.update(to: CGPoint(x: 125, y: 110), square: false, fromCenter: false, bypassSnap: true, in: store)
         engine.finish(in: store, isInlineTextActive: false)
 
-        #expect(abs(store.document.annotations[0].points[0].x - 85) < 1e-4)
-        #expect(abs(store.document.annotations[0].points[0].y - 110) < 1e-4)
+        guard case .highlighter(let movedPoints, _, _) = store.document.annotations[0].payload else {
+            Issue.record("Expected highlighter payload")
+            return
+        }
+        #expect(abs(movedPoints[0].x - 85) < 1e-4)
+        #expect(abs(movedPoints[0].y - 110) < 1e-4)
         #expect(store.canUndo)
 
         store.nudgeSelectedAnnotation(dx: 10, dy: -5)
-        #expect(abs(store.document.annotations[0].points[0].x - 95) < 1e-4)
-        #expect(abs(store.document.annotations[0].points[0].y - 105) < 1e-4)
+        guard case .highlighter(let nudgedPoints, _, _) = store.document.annotations[0].payload else {
+            Issue.record("Expected highlighter payload")
+            return
+        }
+        #expect(abs(nudgedPoints[0].x - 95) < 1e-4)
+        #expect(abs(nudgedPoints[0].y - 105) < 1e-4)
 
         let dup = try #require(store.duplicateSelectedAnnotation())
         #expect(dup.id != freehand.id)
@@ -208,7 +216,7 @@ extension UIInvariantTests {
                 #expect(store.document.annotations.count == 2)
             }
             #expect(store.document.annotations[0].id == snapped.id)
-            #expect(store.document.annotations[0].highlightRects == origRects)
+            #expect(store.document.annotations[0].payload == snapped.payload)
         }
     }
 
@@ -251,18 +259,22 @@ extension UIInvariantTests {
             engine.update(to: CGPoint(x: hitSnapped.x + dx, y: hitSnapped.y + dy), square: false, fromCenter: false, bypassSnap: true, in: store)
             engine.finish(in: store, isInlineTextActive: false)
 
-            #expect(store.document.annotations[0].highlightRects == snapped.highlightRects)
+            #expect(store.document.annotations[0].payload == snapped.payload)
             store.selectAnnotation(id: snapped.id)
             store.nudgeSelectedAnnotation(dx: 5, dy: 5)
-            #expect(store.document.annotations[0].highlightRects == snapped.highlightRects)
+            #expect(store.document.annotations[0].payload == snapped.payload)
 
             // Freehand highlighter moves by exact drag delta
             let hitFree = CGPoint(x: x + w * 0.5, y: y + 60)
             engine.begin(at: hitFree, in: store, optionClone: false) { _ in }
             engine.update(to: CGPoint(x: hitFree.x + dx, y: hitFree.y + dy), square: false, fromCenter: false, bypassSnap: true, in: store)
             engine.finish(in: store, isInlineTextActive: false)
-            #expect(abs(store.document.annotations[1].points[0].x - (x + dx)) < 1e-4)
-            #expect(abs(store.document.annotations[1].points[0].y - (y + 60 + dy)) < 1e-4)
+            guard case .highlighter(let freePoints, _, _) = store.document.annotations[1].payload else {
+                Issue.record("Expected highlighter payload")
+                return
+            }
+            #expect(abs(freePoints[0].x - (x + dx)) < 1e-4)
+            #expect(abs(freePoints[0].y - (y + 60 + dy)) < 1e-4)
 
             // Any drawing tool over snapped highlighter creates a new annotation
             let tool = rng.pick(drawingTools)
@@ -317,7 +329,7 @@ extension UIInvariantTests {
             #expect(await waitUntilCachedLinesPopulated(in: store))
 
             // 2. applyCrop() immediately clears cachedRawTextLines
-            store.pendingCrop = CGRect(x: 10, y: 10, width: 160, height: 140)
+            store.inspectorState.pendingCrop = CGRect(x: 10, y: 10, width: 160, height: 140)
             store.applyCrop()
             #expect(store.cachedRawTextLineCountForTesting == 0)
 
@@ -458,7 +470,7 @@ extension UIInvariantTests {
                 case 2:
                     let sz = store.document.baseCanvasSize
                     if sz.width > 100 && sz.height > 100 {
-                        store.pendingCrop = CGRect(x: 10, y: 10, width: sz.width - 30, height: sz.height - 30)
+                        store.inspectorState.pendingCrop = CGRect(x: 10, y: 10, width: sz.width - 30, height: sz.height - 30)
                         store.applyCrop()
                         #expect(store.cachedRawTextLineCountForTesting == 0)
                     }
@@ -479,7 +491,7 @@ extension UIInvariantTests {
                     }
                 }
 
-                if store.tool == .highlighter {
+                if store.inspectorState.tool == .highlighter {
                     _ = await waitUntilCachedLinesPopulated(in: store)
                 }
                 if let line = store.detectedTextLines.first {
@@ -524,23 +536,27 @@ extension UIInvariantTests {
             engine.update(to: CGPoint(x: 150, y: midY), square: false, in: store)
             engine.finish(in: store, isInlineTextActive: false)
             #expect(store.document.annotations.count == 1)
+            let originalPayload = store.document.annotations[0].payload
 
             // Second same-color overlapping stroke extends existing highlight without creating duplicate
             engine.begin(at: CGPoint(x: 130, y: midY), in: store) { _ in }
             engine.update(to: CGPoint(x: 270, y: midY), square: false, in: store)
             engine.finish(in: store, isInlineTextActive: false)
             #expect(store.document.annotations.count == 1)
-            let mergedRects = store.document.annotations[0].highlightRects
+            guard case .highlighter(_, _, let mergedRects) = store.document.annotations[0].payload else {
+                Issue.record("Expected highlighter payload")
+                return
+            }
             #expect(mergedRects.count == 1)
             #expect(mergedRects[0].minX <= 41 && mergedRects[0].maxX >= 295)
 
             // Undo restores previous single highlight cleanly
             store.undo()
             #expect(store.document.annotations.count == 1)
-            #expect(store.document.annotations[0].highlightRects[0].maxX < 210)
+            #expect(store.document.annotations[0].payload == originalPayload)
 
             // Distinct color creates a separate second annotation
-            store.color = Color(.sRGB, red: 0.988, green: 0.761, blue: 0.843, opacity: 1)
+            store.inspectorState.color = Color(.sRGB, red: 0.988, green: 0.761, blue: 0.843, opacity: 1)
             engine.begin(at: CGPoint(x: 50, y: midY), in: store) { _ in }
             engine.update(to: CGPoint(x: 150, y: midY), square: false, in: store)
             engine.finish(in: store, isInlineTextActive: false)
@@ -615,7 +631,7 @@ extension UIInvariantTests {
         NSApplication.shared.setActivationPolicy(.accessory)
         let img = try makeTestImage(width: width, height: height)
         let store = EditorStore(document: AnnotationDocument(image: img, scale: 1, annotations: annotations))
-        store.zoom = 1.0
+        store.viewportState.zoom = 1.0
 
         let container = NSView(frame: NSRect(x: 0, y: 0, width: CGFloat(width) + 120, height: CGFloat(height) + 120))
         let canvas = EditorCanvasView(frame: NSRect(x: 60, y: 60, width: CGFloat(width), height: CGFloat(height)))
@@ -659,7 +675,7 @@ extension UIInvariantTests {
 
         store.selectTool(.select)
         store.selectAnnotation(id: rect.id)
-        #expect(store.selectedID == rect.id)
+        #expect(store.inspectorState.selectedID == rect.id)
 
         // Blank click inside canvas bounds (in superview coordinates: canvas origin is (60, 60))
         let blankSuperviewPt = NSPoint(x: 60 + 350, y: 60 + 220)
@@ -671,13 +687,13 @@ extension UIInvariantTests {
 
         // Clicking blank document point clears selectedID
         EditorCanvasVerificationDriver(canvas: canvas).click(at: CGPoint(x: 350, y: 220))
-        #expect(store.selectedID == nil)
+        #expect(store.inspectorState.selectedID == nil)
 
         // Esc (cancelOperation) clears selectedID when non-nil
         store.selectAnnotation(id: rect.id)
-        #expect(store.selectedID == rect.id)
+        #expect(store.inspectorState.selectedID == rect.id)
         canvas.cancelOperation(nil)
-        #expect(store.selectedID == nil)
+        #expect(store.inspectorState.selectedID == nil)
         #expect(store.document.annotations.count == 1)
     }
 
@@ -726,7 +742,7 @@ extension UIInvariantTests {
             } else {
                 canvas.cancelOperation(nil)
             }
-            #expect(store.selectedID == nil)
+            #expect(store.inspectorState.selectedID == nil)
             #expect(store.document.annotations == [rect])
         }
     }
@@ -840,11 +856,11 @@ extension UIInvariantTests {
 
         // 1. Mutate color + textSize + text, then Esc cancels with zero Undo entries and restores original text + style
         try doubleClickTextAnnotation()
-        #expect(store.isEditingInlineText)
+        #expect(store.overlayState.isEditingInlineText)
         let tf1 = try #require(activeInlineTextField(in: canvas))
-        store.color = Color(.sRGB, red: 0.1, green: 0.7, blue: 0.9, opacity: 1.0)
+        store.inspectorState.color = Color(.sRGB, red: 0.1, green: 0.7, blue: 0.9, opacity: 1.0)
         store.applyLiveColor()
-        store.textSize = 44
+        store.inspectorState.textSize = 44
         store.applyLiveTextSize()
         canvas.syncInlineEditorLifecycle()
         if let ed = tf1.currentEditor() {
@@ -854,29 +870,28 @@ extension UIInvariantTests {
         }
 
         canvas.cancelOperation(nil)
-        #expect(!store.isEditingInlineText)
+        #expect(!store.overlayState.isEditingInlineText)
         #expect(store.undoCountForTesting == undoCountBefore)
         let afterCancel = try #require(store.document.annotations.first(where: { $0.id == textAnn.id }))
-        #expect(afterCancel.text == "Original")
-        #expect(abs(afterCancel.textSize - 22) < 0.01)
+        #expect(afterCancel.payload == textAnn.payload)
         #expect(afterCancel.color == initialColor)
 
         // 2. While editing text, isEditingHexField = true + controlTextDidEndEditing preserves session
         try doubleClickTextAnnotation()
-        #expect(store.isEditingInlineText)
+        #expect(store.overlayState.isEditingInlineText)
         let tf2 = try #require(activeInlineTextField(in: canvas))
-        store.isEditingHexField = true
+        store.overlayState.isEditingHexField = true
         tf2.delegate?.controlTextDidEndEditing?(
             Notification(name: NSControl.textDidEndEditingNotification, object: tf2)
         )
-        #expect(store.isEditingInlineText)
+        #expect(store.overlayState.isEditingInlineText)
         #expect(tf2.superview != nil)
-        store.isEditingHexField = false
+        store.overlayState.isEditingHexField = false
 
         // 3. Mutate color + textSize + text, commit, then single store.undo() reverts all 3 atomically
-        store.color = Color(.sRGB, red: 0.15, green: 0.75, blue: 0.35, opacity: 1.0)
+        store.inspectorState.color = Color(.sRGB, red: 0.15, green: 0.75, blue: 0.35, opacity: 1.0)
         store.applyLiveColor()
-        store.textSize = 38
+        store.inspectorState.textSize = 38
         store.applyLiveTextSize()
         canvas.syncInlineEditorLifecycle()
         if let ed = tf2.currentEditor() {
@@ -886,17 +901,15 @@ extension UIInvariantTests {
         }
 
         canvas.commitInlineTextEditing()
-        #expect(!store.isEditingInlineText)
+        #expect(!store.overlayState.isEditingInlineText)
         #expect(store.undoCountForTesting == undoCountBefore + 1)
         let committed = try #require(store.document.annotations.first(where: { $0.id == textAnn.id }))
-        #expect(committed.text == "CommittedEdit")
-        #expect(abs(committed.textSize - 38) < 0.01)
+        #expect(committed.payload == .text(text: "CommittedEdit", size: 38, background: nil, boxWidth: nil))
         #expect(abs(committed.color.green - 0.75) < 0.02)
 
         store.undo()
         let reverted = try #require(store.document.annotations.first(where: { $0.id == textAnn.id }))
-        #expect(reverted.text == "Original")
-        #expect(abs(reverted.textSize - 22) < 0.01)
+        #expect(reverted.payload == textAnn.payload)
         #expect(reverted.color == initialColor)
     }
 
@@ -967,7 +980,7 @@ extension UIInvariantTests {
 
             for _ in 0..<runCount {
                 let targetID = rng.nextBool() ? mover1.id : mover2.id
-                if store.selectedID != targetID {
+                if store.inspectorState.selectedID != targetID {
                     store.selectAnnotation(id: targetID)
                     prevRun = nil
                 }
@@ -1047,21 +1060,21 @@ extension UIInvariantTests {
         let cyanColor = RGBAColor(red: 0.10, green: 0.80, blue: 0.92)
 
         store.selectTool(.rectangle)
-        store.color = stdColor
+        store.inspectorState.color = stdColor
         store.applyLiveColor()
-        store.lineWidth = 5.5
+        store.inspectorState.lineWidth = 5.5
         store.applyLiveLineWidth(isEditing: false)
 
         store.selectTool(.highlighter)
-        store.color = Color(.sRGB, red: 1.0, green: 0.94, blue: 0.28, opacity: 1)
+        store.inspectorState.color = Color(.sRGB, red: 1.0, green: 0.94, blue: 0.28, opacity: 1)
         store.applyLiveColor()
-        store.lineWidth = 22.0
+        store.inspectorState.lineWidth = 22.0
         store.applyLiveLineWidth(isEditing: false)
 
         store.selectTool(.text)
-        store.textSize = 24.0
+        store.inspectorState.textSize = 24.0
         store.applyLiveTextSize()
-        store.textBackgroundEnabled = false
+        store.inspectorState.textBackgroundEnabled = false
         store.applyLiveTextBackground()
 
         let greenRect = Annotation(
@@ -1095,49 +1108,49 @@ extension UIInvariantTests {
         // 1. Selecting green 9pt rect then switching to .arrow restores red/5.5pt
         store.selectTool(.select)
         store.selectAnnotation(id: greenRect.id)
-        #expect(abs(store.lineWidth - 9.0) < 0.01)
+        #expect(abs(store.inspectorState.lineWidth - 9.0) < 0.01)
         store.selectTool(.arrow)
-        #expect(abs(store.lineWidth - 5.5) < 0.01)
+        #expect(abs(store.inspectorState.lineWidth - 5.5) < 0.01)
         #expect(abs(store.rgbaColor().red - 0.941) < 0.02)
         store.selectTool(.rectangle)
-        #expect(abs(store.lineWidth - 5.5) < 0.01)
+        #expect(abs(store.inspectorState.lineWidth - 5.5) < 0.01)
         #expect(abs(store.rgbaColor().red - 0.941) < 0.02)
 
         // 2. Selecting cyan 32pt highlighter then switching to .highlighter or .arrow restores clean presets
         store.selectAnnotation(id: cyanHighlighter.id)
-        #expect(abs(store.lineWidth - 32.0) < 0.01)
+        #expect(abs(store.inspectorState.lineWidth - 32.0) < 0.01)
         store.selectTool(.highlighter)
-        #expect(abs(store.lineWidth - 22.0) < 0.01)
+        #expect(abs(store.inspectorState.lineWidth - 22.0) < 0.01)
         #expect(abs(store.rgbaColor().red - 1.0) < 0.02)
 
         store.selectAnnotation(id: cyanHighlighter.id)
         store.selectTool(.arrow)
-        #expect(abs(store.lineWidth - 5.5) < 0.01)
+        #expect(abs(store.inspectorState.lineWidth - 5.5) < 0.01)
         #expect(abs(store.rgbaColor().red - 0.941) < 0.02)
 
         // 3. Selecting 48pt/bg=true text then switching tool restores text presets (24pt, bg=false)
         store.selectAnnotation(id: bigText.id)
-        #expect(abs(store.textSize - 48.0) < 0.01)
-        #expect(store.textBackgroundEnabled)
+        #expect(abs(store.inspectorState.textSize - 48.0) < 0.01)
+        #expect(store.inspectorState.textBackgroundEnabled)
         store.selectTool(.text)
-        #expect(abs(store.textSize - 24.0) < 0.01)
-        #expect(!store.textBackgroundEnabled)
+        #expect(abs(store.inspectorState.textSize - 24.0) < 0.01)
+        #expect(!store.inspectorState.textBackgroundEnabled)
         #expect(abs(store.rgbaColor().red - 0.941) < 0.02)
 
         // 4. Deleting or undoing/redoing while an annotation is selected also restores presets
         store.selectAnnotation(id: greenRect.id)
         store.deleteSelected()
-        #expect(abs(store.lineWidth - 5.5) < 0.01)
+        #expect(abs(store.inspectorState.lineWidth - 5.5) < 0.01)
         #expect(abs(store.rgbaColor().red - 0.941) < 0.02)
 
         store.undo()
         store.selectAnnotation(id: bigText.id)
         store.undo()
-        #expect(abs(store.textSize - 24.0) < 0.01)
-        #expect(!store.textBackgroundEnabled)
+        #expect(abs(store.inspectorState.textSize - 24.0) < 0.01)
+        #expect(!store.inspectorState.textBackgroundEnabled)
         store.selectAnnotation(id: greenRect.id)
         store.redo()
-        #expect(abs(store.lineWidth - 5.5) < 0.01)
+        #expect(abs(store.inspectorState.lineWidth - 5.5) < 0.01)
     }
 
     // W3-T3-5 Property: Seeded random sequences of (selectAnnotation, mutateSelectedStyle, selectTool) never pollute tool presets
@@ -1177,19 +1190,19 @@ extension UIInvariantTests {
 
         // Pin clean presets with no selection
         store.selectTool(.rectangle)
-        store.color = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
+        store.inspectorState.color = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
         store.applyLiveColor()
-        store.lineWidth = 5.5
+        store.inspectorState.lineWidth = 5.5
         store.applyLiveLineWidth(isEditing: false)
-        store.textSize = 24.0
+        store.inspectorState.textSize = 24.0
         store.applyLiveTextSize()
-        store.textBackgroundEnabled = false
+        store.inspectorState.textBackgroundEnabled = false
         store.applyLiveTextBackground()
 
         store.selectTool(.highlighter)
-        store.color = Color(.sRGB, red: 1.0, green: 0.94, blue: 0.28, opacity: 1)
+        store.inspectorState.color = Color(.sRGB, red: 1.0, green: 0.94, blue: 0.28, opacity: 1)
         store.applyLiveColor()
-        store.lineWidth = 22.0
+        store.inspectorState.lineWidth = 22.0
         store.applyLiveLineWidth(isEditing: false)
 
         let ids = [rect.id, hi.id, txt.id]
@@ -1200,27 +1213,27 @@ extension UIInvariantTests {
             case 0:
                 store.selectAnnotation(id: rng.pick(ids))
             case 1:
-                if store.selectedID != nil {
-                    store.color = Color(.sRGB, red: 0.05, green: 0.65, blue: 0.75, opacity: 1)
+                if store.inspectorState.selectedID != nil {
+                    store.inspectorState.color = Color(.sRGB, red: 0.05, green: 0.65, blue: 0.75, opacity: 1)
                     store.applyLiveColor()
-                    store.lineWidth = rng.nextDouble(in: 12...18)
+                    store.inspectorState.lineWidth = rng.nextDouble(in: 12...18)
                     store.applyLiveLineWidth(isEditing: false)
-                    store.textSize = 46.0
+                    store.inspectorState.textSize = 46.0
                     store.applyLiveTextSize()
-                    store.textBackgroundEnabled = true
+                    store.inspectorState.textBackgroundEnabled = true
                     store.applyLiveTextBackground()
                 }
             default:
                 let nextTool = rng.pick(tools)
                 store.selectTool(nextTool)
                 if nextTool == .highlighter {
-                    #expect(abs(store.lineWidth - 22.0) < 0.01)
+                    #expect(abs(store.inspectorState.lineWidth - 22.0) < 0.01)
                     #expect(abs(store.rgbaColor().red - 1.0) < 0.02)
                 } else {
-                    #expect(abs(store.lineWidth - 5.5) < 0.01)
+                    #expect(abs(store.inspectorState.lineWidth - 5.5) < 0.01)
                     #expect(abs(store.rgbaColor().red - 0.941) < 0.02)
-                    #expect(abs(store.textSize - 24.0) < 0.01)
-                    #expect(!store.textBackgroundEnabled)
+                    #expect(abs(store.inspectorState.textSize - 24.0) < 0.01)
+                    #expect(!store.inspectorState.textBackgroundEnabled)
                 }
             }
         }
@@ -1261,7 +1274,7 @@ extension UIInvariantTests {
             NSApplication.shared.setActivationPolicy(.accessory)
             let img = try makeTestImage(width: width, height: height)
             let store = EditorStore(document: AnnotationDocument(image: img, scale: 1, annotations: annotations))
-            store.zoom = 1.0
+            store.viewportState.zoom = 1.0
 
             let container = NSView(frame: NSRect(x: 0, y: 0, width: CGFloat(width) + 120, height: CGFloat(height) + 120))
             let canvas = EditorCanvasView(frame: NSRect(x: 60, y: 60, width: CGFloat(width), height: CGFloat(height)))
@@ -1394,9 +1407,9 @@ extension UIInvariantTests {
 
             // cancelOperation clears pendingCrop cleanly
             store.selectTool(.crop)
-            store.pendingCrop = CGRect(x: 20, y: 20, width: 100, height: 100)
+            store.inspectorState.pendingCrop = CGRect(x: 20, y: 20, width: 100, height: 100)
             canvas.cancelOperation(nil)
-            #expect(store.pendingCrop == nil)
+            #expect(store.inspectorState.pendingCrop == nil)
         }
 
         // Track 3: snapGuideDirtyRect handles negative, large, and zero-length guides
@@ -1445,12 +1458,12 @@ extension UIInvariantTests {
             let undoBeforeDraftDelete = store.undoCountForTesting
             store.selectTool(.text)
             EditorCanvasVerificationDriver(canvas: canvas).click(at: CGPoint(x: 240, y: 160))
-            #expect(store.isEditingInlineText)
+            #expect(store.overlayState.isEditingInlineText)
             #expect(store.document.annotations.count == 2)
             store.deleteSelected()
-            #expect(!store.isEditingInlineText)
+            #expect(!store.overlayState.isEditingInlineText)
             #expect(store.document.annotations.count == 1)
-            #expect(store.selectedID == nil)
+            #expect(store.inspectorState.selectedID == nil)
             #expect(store.undoCountForTesting == undoBeforeDraftDelete)
 
             // 2. Delete while editing an EXISTING text reverts uncommitted changes and pushes 1 clean delete Undo
@@ -1468,48 +1481,47 @@ extension UIInvariantTests {
                 pressure: 1
             ))
             canvas.mouseDown(with: dbl)
-            #expect(store.isEditingInlineText)
+            #expect(store.overlayState.isEditingInlineText)
             let tf1 = try #require(activeInlineTextField(in: canvas))
-            store.textSize = 48
+            store.inspectorState.textSize = 48
             store.applyLiveTextSize()
             if let ed = tf1.currentEditor() { ed.string = "Mutated" }
 
             let undoBeforeExistingDelete = store.undoCountForTesting
             store.deleteSelected()
-            #expect(!store.isEditingInlineText)
+            #expect(!store.overlayState.isEditingInlineText)
             #expect(store.document.annotations.isEmpty)
             #expect(store.undoCountForTesting == undoBeforeExistingDelete + 1)
 
             // Undo restores ORIGINAL pre-edit annotation ("KeepMe", size 22)
             store.undo()
             #expect(store.document.annotations.count == 1)
-            #expect(store.document.annotations[0].text == "KeepMe")
-            #expect(abs(store.document.annotations[0].textSize - 22) < 0.01)
+            #expect(store.document.annotations[0].payload == existingText.payload)
 
             // 3. Undo while inline text active: with no field undo actions, cancels inline edit cleanly
             canvas.mouseDown(with: dbl)
-            #expect(store.isEditingInlineText)
+            #expect(store.overlayState.isEditingInlineText)
             if let ed = activeInlineTextField(in: canvas)?.currentEditor() {
                 ed.string = "Uncommitted"
             }
             store.undo()
-            #expect(!store.isEditingInlineText)
-            #expect(store.document.annotations[0].text == "KeepMe")
+            #expect(!store.overlayState.isEditingInlineText)
+            #expect(store.document.annotations[0].payload == existingText.payload)
 
             // 4. Undo while inline text active WITH field typing undo action undoes typing without cancelling session
             canvas.mouseDown(with: dbl)
-            #expect(store.isEditingInlineText)
+            #expect(store.overlayState.isEditingInlineText)
             let tf2 = try #require(activeInlineTextField(in: canvas))
             if let tv = tf2.currentEditor() as? NSTextView {
                 tv.insertText("Typed", replacementRange: NSRange(location: (tv.string as NSString).length, length: 0))
             }
             store.undo()
-            #expect(store.isEditingInlineText)
+            #expect(store.overlayState.isEditingInlineText)
             canvas.cancelInlineTextEditing()
 
             // 5. Child window (popover) open prevents controlTextDidEndEditing from committing
             canvas.mouseDown(with: dbl)
-            #expect(store.isEditingInlineText)
+            #expect(store.overlayState.isEditingInlineText)
             let tf3 = try #require(activeInlineTextField(in: canvas))
             let childWin = NSPanel(
                 contentRect: NSRect(x: 0, y: 0, width: 80, height: 80),
@@ -1521,7 +1533,7 @@ extension UIInvariantTests {
             tf3.delegate?.controlTextDidEndEditing?(
                 Notification(name: NSControl.textDidEndEditingNotification, object: tf3)
             )
-            #expect(store.isEditingInlineText)
+            #expect(store.overlayState.isEditingInlineText)
             hosted.window.removeChildWindow(childWin)
             childWin.close()
             canvas.cancelInlineTextEditing()
@@ -1557,17 +1569,17 @@ extension UIInvariantTests {
                 pressure: 1
             ))
             canvas.mouseDown(with: dbl)
-            #expect(store.isEditingInlineText)
+            #expect(store.overlayState.isEditingInlineText)
             let tf = try #require(activeInlineTextField(in: canvas))
 
             // Simulate hex field stealing focus, then ending hex edit
-            store.isEditingHexField = true
+            store.overlayState.isEditingHexField = true
             let dummyField = NSTextField(frame: NSRect(x: 0, y: 0, width: 60, height: 20))
             hosted.container.addSubview(dummyField)
             hosted.window.makeFirstResponder(dummyField)
-            #expect(store.isEditingInlineText)
+            #expect(store.overlayState.isEditingInlineText)
 
-            store.isEditingHexField = false
+            store.overlayState.isEditingHexField = false
             canvas.syncInlineEditorLifecycle()
             let fr = hosted.window.firstResponder
             #expect(fr === tf || fr === tf.currentEditor())
@@ -1617,7 +1629,7 @@ extension UIInvariantTests {
             ))
             inline2.view.mouseDown(with: ev)
             inline2.view.mouseUp(with: ev)
-            #expect(inline2.editor.isEditingInlineText)
+            #expect(inline2.editor.overlayState.isEditingInlineText)
 
             let tf = try #require(activeInlineTextField(in: inline2.view))
             let tv = try #require(tf.currentEditor() as? NSTextView)
@@ -1626,7 +1638,7 @@ extension UIInvariantTests {
 
             // Clicking the Undo toolbar button calls editor.undo(): must undo typing, NOT destroy the inline session!
             inline2.editor.undo()
-            #expect(inline2.editor.isEditingInlineText, "Inline floating panel editor.undo() cancelled inline text instead of undoing typing")
+            #expect(inline2.editor.overlayState.isEditingInlineText, "Inline floating panel editor.undo() cancelled inline text instead of undoing typing")
             inline2.view.teardownForDealloc()
         }
 
@@ -1657,7 +1669,7 @@ extension UIInvariantTests {
             #expect(store.undoCountForTesting == baseUndo + 4)
 
             // commit (via applyLiveColor) breaks coalescing
-            store.color = Color(.sRGB, red: 0.1, green: 0.8, blue: 0.2, opacity: 1)
+            store.inspectorState.color = Color(.sRGB, red: 0.1, green: 0.8, blue: 0.2, opacity: 1)
             store.applyLiveColor()
             store.nudgeSelectedAnnotation(dx: 1, dy: 0)
             #expect(store.undoCountForTesting == baseUndo + 6)
@@ -1671,9 +1683,9 @@ extension UIInvariantTests {
 
             // Establish clean standard preset (red, 5.5pt)
             store.selectTool(.rectangle)
-            store.color = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
+            store.inspectorState.color = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
             store.applyLiveColor()
-            store.lineWidth = 5.5
+            store.inspectorState.lineWidth = 5.5
             store.applyLiveLineWidth(isEditing: false)
 
             let greenRect = Annotation(
@@ -1685,18 +1697,18 @@ extension UIInvariantTests {
             )
             store.addAnnotation(greenRect)
             store.selectAnnotation(id: greenRect.id)
-            #expect(abs(store.lineWidth - 11.0) < 0.01)
+            #expect(abs(store.inspectorState.lineWidth - 11.0) < 0.01)
 
-            // Rotating clears selectedID; must restore clean presets instead of leaving green 11pt in store.color/lineWidth
+            // Rotating clears selectedID; must restore clean presets instead of leaving green 11pt in store.inspectorState.color/lineWidth
             store.rotate()
-            #expect(store.selectedID == nil)
+            #expect(store.inspectorState.selectedID == nil)
             store.selectTool(.arrow)
-            #expect(abs(store.lineWidth - 5.5) < 0.01, "rotate() leaked selected lineWidth \(store.lineWidth) into tool presets")
+            #expect(abs(store.inspectorState.lineWidth - 5.5) < 0.01, "rotate() leaked selected lineWidth \(store.inspectorState.lineWidth) into tool presets")
             #expect(abs(store.rgbaColor().red - 0.941) < 0.02, "rotate() leaked selected color into tool presets")
 
             // Switching back to rectangle must also preserve clean presets
             store.selectTool(.rectangle)
-            #expect(abs(store.lineWidth - 5.5) < 0.01)
+            #expect(abs(store.inspectorState.lineWidth - 5.5) < 0.01)
             #expect(abs(store.rgbaColor().red - 0.941) < 0.02)
         }
 
@@ -1755,13 +1767,13 @@ extension UIInvariantTests {
         store.selectTool(.crop)
         engine.begin(at: CGPoint(x: 80, y: 80), in: store, onStartDraftText: { _ in })
         engine.finish(in: store, isInlineTextActive: false)
-        #expect(store.pendingCrop == nil)
+        #expect(store.inspectorState.pendingCrop == nil)
 
         // 3. duplicate/nudge/text clamp strictly inside document.contentBounds when backdrop.padding > 0
         store.setBackdropEnabled(true)
         let pad = store.document.backdrop?.padding ?? 0
         #expect(pad > 0)
-        let textBounds = store.fittedClampedTextBounds(text: "Hello", textSize: 20, origin: CGPoint(x: 5, y: 5))
+        let textBounds = store.fittedClampedTextBounds(text: "Hello", textSize: 20, origin: CGPoint(x: 5, y: 5), canvasBounds: store.document.contentBounds)
         #expect(textBounds.minX >= store.document.contentBounds.minX && textBounds.minY >= store.document.contentBounds.minY)
         let nearEdge = Annotation(kind: .rectangle, start: CGPoint(x: store.document.contentBounds.maxX - 30, y: store.document.contentBounds.maxY - 30), end: CGPoint(x: store.document.contentBounds.maxX - 2, y: store.document.contentBounds.maxY - 2))
         store.addAnnotation(nearEdge)

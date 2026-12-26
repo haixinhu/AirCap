@@ -50,12 +50,12 @@ struct HDRPolicyTests {
         #expect(defaultPolicy == .disabled)
 
         let allOnEnv: [String: String] = [
-            HDRFeatureFlags.pipelineKey: "1",
-            HDRFeatureFlags.captureKey: "1",
-            HDRFeatureFlags.renderKey: "1",
-            HDRFeatureFlags.displayKey: "1",
-            HDRFeatureFlags.exportKey: "1",
-            HDRFeatureFlags.metalBackdropKey: "1"
+            HDRPolicy.pipelineKey: "1",
+            HDRPolicy.captureKey: "1",
+            HDRPolicy.renderKey: "1",
+            HDRPolicy.displayKey: "1",
+            HDRPolicy.exportKey: "1",
+            HDRPolicy.metalBackdropKey: "1"
         ]
         let enabledPolicy = HDRPolicy.resolve(environment: allOnEnv)
         #expect(enabledPolicy.isEnabled)
@@ -104,8 +104,8 @@ struct HDRPolicyTests {
         #expect(runtimeRestored.allowsMetalBackdrop)
     }
 
-    @Test("Scoped HDRPolicy.withKillSwitch interoperates cleanly with HDRFeatureFlags.withOverrides in both nesting orders")
-    func scopedKillSwitchAndLegacyShimInteroperability() async throws {
+    @Test("Scoped HDRPolicy.withKillSwitch interoperates cleanly with HDRPolicy.withOverrides in both nesting orders")
+    func scopedKillSwitchAndOverridesInteroperability() async throws {
         defer { HDRPolicy.clearRuntimeDefaults() }
         HDRPolicy.clearRuntimeDefaults()
         let hdrImage = try Self.makeFloat16HDRImage()
@@ -115,31 +115,31 @@ struct HDRPolicyTests {
         #expect(HDRPolicy.current.isEnabled)
         #expect(BitmapContextFactory.resolvedPrecision(for: hdrImage) == .hdrFloat16)
 
-        // Sync withKillSwitch(true) overrides runtime defaults and legacy shim getters.
+        // Sync withKillSwitch(true) overrides runtime defaults and policy getters.
         HDRPolicy.withKillSwitch(true) {
             #expect(HDRPolicy.isKillSwitchEngaged)
             #expect(HDRPolicy.current == .disabled)
-            #expect(!HDRFeatureFlags.pipelineEnabled)
-            #expect(!HDRFeatureFlags.captureEnabled)
-            #expect(!HDRFeatureFlags.renderEnabled)
-            #expect(!HDRFeatureFlags.displayEnabled)
-            #expect(!HDRFeatureFlags.exportEnabled)
-            #expect(!HDRFeatureFlags.metalBackdropEnabled)
+            #expect(!HDRPolicy.pipelineEnabled)
+            #expect(!HDRPolicy.captureEnabled)
+            #expect(!HDRPolicy.renderEnabled)
+            #expect(!HDRPolicy.displayEnabled)
+            #expect(!HDRPolicy.exportEnabled)
+            #expect(!HDRPolicy.metalBackdropEnabled)
             #expect(BitmapContextFactory.resolvedPrecision(for: hdrImage) == .sdr8Bit)
 
-            // Even inner legacy HDRFeatureFlags.withOverrides cannot defeat an active kill switch.
-            HDRFeatureFlags.withOverrides([
-                HDRFeatureFlags.pipelineKey: true,
-                HDRFeatureFlags.captureKey: true,
-                HDRFeatureFlags.renderKey: true,
-                HDRFeatureFlags.displayKey: true,
-                HDRFeatureFlags.exportKey: true,
-                HDRFeatureFlags.metalBackdropKey: true
+            // Even inner HDRPolicy.withOverrides cannot defeat an active kill switch.
+            HDRPolicy.withOverrides([
+                HDRPolicy.pipelineKey: true,
+                HDRPolicy.captureKey: true,
+                HDRPolicy.renderKey: true,
+                HDRPolicy.displayKey: true,
+                HDRPolicy.exportKey: true,
+                HDRPolicy.metalBackdropKey: true
             ]) {
                 #expect(HDRPolicy.current == .disabled)
-                #expect(!HDRFeatureFlags.captureEnabled)
-                #expect(!HDRFeatureFlags.renderEnabled)
-                #expect(!HDRFeatureFlags.metalBackdropEnabled)
+                #expect(!HDRPolicy.captureEnabled)
+                #expect(!HDRPolicy.renderEnabled)
+                #expect(!HDRPolicy.metalBackdropEnabled)
             }
 
             // Explicitly disengaging kill switch in an inner scope restores HDR cleanly.
@@ -155,24 +155,24 @@ struct HDRPolicyTests {
             }
         }
 
-        // Reversed nesting: outer legacy overrides + inner withKillSwitch(true) async.
-        await HDRFeatureFlags.withOverrides([
-            HDRFeatureFlags.pipelineKey: true,
-            HDRFeatureFlags.renderKey: true,
-            HDRFeatureFlags.exportKey: true
+        // Reversed nesting: outer scoped overrides + inner withKillSwitch(true) async.
+        await HDRPolicy.withOverrides([
+            HDRPolicy.pipelineKey: true,
+            HDRPolicy.renderKey: true,
+            HDRPolicy.exportKey: true
         ]) {
             await HDRPolicy.withKillSwitch(true) {
                 await Task.yield()
                 #expect(HDRPolicy.current == .disabled)
-                #expect(!HDRFeatureFlags.exportEnabled)
+                #expect(!HDRPolicy.exportEnabled)
             }
             #expect(HDRPolicy.current.isEnabled)
             #expect(HDRPolicy.current.allowsRender)
             #expect(HDRPolicy.current.allowsExport)
         }
 
-        // Per-stage legacy override still works when kill switch is off.
-        HDRFeatureFlags.withOverrides([HDRFeatureFlags.renderKey: false]) {
+        // Per-stage scoped override still works when kill switch is off.
+        HDRPolicy.withOverrides([HDRPolicy.renderKey: false]) {
             #expect(HDRPolicy.current.isEnabled)
             #expect(HDRPolicy.current.allowsCapture)
             #expect(!HDRPolicy.current.allowsRender)

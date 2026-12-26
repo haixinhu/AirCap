@@ -1,6 +1,67 @@
 import AnnotationEditorKit
 import AppKit
 
+private func canvasControlPoint(of annotation: Annotation) -> CGPoint? {
+    if case .arrow(let controlPoint, _) = annotation.payload { return controlPoint }
+    return nil
+}
+
+private func canvasPoints(of annotation: Annotation) -> [CGPoint] {
+    switch annotation.payload {
+    case .freehand(let points, _, _), .highlighter(let points, _, _): points
+    default: []
+    }
+}
+
+private func canvasSetPoints(_ points: [CGPoint], on annotation: inout Annotation) {
+    switch annotation.payload {
+    case .freehand(_, let style, let extraStrokes):
+        annotation.payload = .freehand(points: points, style: style, extraStrokes: extraStrokes)
+    case .highlighter(_, let style, let highlightRects):
+        annotation.payload = .highlighter(points: points, style: style, highlightRects: highlightRects)
+    default: break
+    }
+}
+
+private func canvasFreehandStyle(of annotation: Annotation) -> FreehandStrokeStyle {
+    switch annotation.payload {
+    case .freehand(_, let style, _), .highlighter(_, let style, _): style
+    default: .smooth
+    }
+}
+
+private func canvasSetFreehandStyle(_ style: FreehandStrokeStyle, on annotation: inout Annotation) {
+    switch annotation.payload {
+    case .freehand(let points, _, let extraStrokes):
+        annotation.payload = .freehand(points: points, style: style, extraStrokes: extraStrokes)
+    case .highlighter(let points, _, let highlightRects):
+        annotation.payload = .highlighter(points: points, style: style, highlightRects: highlightRects)
+    default: break
+    }
+}
+
+private func canvasSetExtraStrokes(_ extraStrokes: [[CGPoint]], on annotation: inout Annotation) {
+    if case .freehand(let points, let style, _) = annotation.payload {
+        annotation.payload = .freehand(points: points, style: style, extraStrokes: extraStrokes)
+    }
+}
+
+private func canvasHighlightRects(of annotation: Annotation) -> [CGRect] {
+    if case .highlighter(_, _, let highlightRects) = annotation.payload { return highlightRects }
+    return []
+}
+
+private func canvasSetHighlightRects(_ highlightRects: [CGRect], on annotation: inout Annotation) {
+    if case .highlighter(let points, let style, _) = annotation.payload {
+        annotation.payload = .highlighter(points: points, style: style, highlightRects: highlightRects)
+    }
+}
+
+private func canvasTextSize(of annotation: Annotation) -> Double {
+    if case .text(_, let size, _, _) = annotation.payload { return size }
+    return 24
+}
+
 @MainActor
 final class CanvasInteractionEngine {
     private enum ArrowHandle { case start, end, midpoint }
@@ -68,7 +129,7 @@ final class CanvasInteractionEngine {
             return
         }
         if optionClone {
-            let nextNum = hit.kind == .counter ? store.document.nextCounterNumber() : hit.counterNumber
+            let nextNum: Int? = if case .counter = hit.payload { store.document.nextCounterNumber() } else { nil }
             let clone = hit.duplicated(counterNumber: nextNum)
             store.document.annotations.append(clone)
             store.selectAnnotation(id: clone.id)
@@ -91,11 +152,11 @@ final class CanvasInteractionEngine {
         store.beginGesture(); changed = false; dragStart = point; dragLast = point
         lastDragTimestamp = .now; smoothedDragSpeed = 0
 
-        if store.tool != .crop, let sel = store.document.annotations.first(where: { $0.id == store.selectedID }) {
+        if store.inspectorState.tool != .crop, let sel = store.document.annotations.first(where: { $0.id == store.inspectorState.selectedID }) {
             let vpt = docToView(point)
             if sel.kind == .arrow, let handle = arrowHandle(at: vpt, for: sel) {
                 draggingArrowHandle = handle
-                arrowWasSnappedStraight = (sel.controlPoint == nil)
+                arrowWasSnappedStraight = (canvasControlPoint(of: sel) == nil)
                 draggingID = sel.id
                 return
             }
@@ -104,14 +165,14 @@ final class CanvasInteractionEngine {
             }
         }
 
-        if store.tool == .select {
+        if store.inspectorState.tool == .select {
             if let hit = store.document.hitTestAnnotation(at: point) {
                 selectOrOptionClone(hit, optionClone: optionClone, in: store)
                 return
             }
             store.selectAnnotation(id: nil); draggingID = nil; return
         }
-        if store.tool == .text {
+        if store.inspectorState.tool == .text {
             if let hit = store.document.hitTestForegroundAnnotation(at: point) {
                 selectOrOptionClone(hit, optionClone: optionClone, in: store)
                 return
@@ -120,7 +181,7 @@ final class CanvasInteractionEngine {
             draggingID = nil; onStartDraftText(store.beginDraftTextAnnotation(at: point)); return
         }
 
-        switch store.tool {
+        switch store.inspectorState.tool {
         case .select, .text: break
         case .counter:
             if let hit = store.document.hitTestForegroundAnnotation(at: point) {
@@ -132,7 +193,7 @@ final class CanvasInteractionEngine {
             store.beginInteractiveDrag()
         case .crop:
             if supportsCropAndEffects {
-                if let existing = store.pendingCrop {
+                if let existing = store.inspectorState.pendingCrop {
                     if let h = cropHandle(at: docToView(point), for: existing) {
                         cropDragMode = .resize(h, point, existing)
                         dragRect = existing
@@ -153,8 +214,8 @@ final class CanvasInteractionEngine {
                 return
             }
             store.clearSelectionAndRestorePresets()
-            let ann = Annotation(kind: .freehand, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, points: [point], freehandStyle: .smooth)
-            store.document.annotations.append(ann); store.selectedID = ann.id; draggingID = ann.id; creating = true
+            let ann = Annotation(kind: .freehand, start: point, end: point, color: store.rgbaColor(), lineWidth: store.inspectorState.lineWidth, points: [point], freehandStyle: .smooth)
+            store.document.annotations.append(ann); store.inspectorState.selectedID = ann.id; draggingID = ann.id; creating = true
             dwellTask?.cancel(); dwellTask = nil
             dwellAnchorViewPoint = docToView(point)
             smartShapeSnapped = false
@@ -171,7 +232,7 @@ final class CanvasInteractionEngine {
                 current: point,
                 rawPoints: rawHighlighterPoints,
                 textLines: store.detectedTextLines,
-                fallbackLineWidth: store.lineWidth,
+                fallbackLineWidth: store.inspectorState.lineWidth,
                 lockStraight: false,
                 forceFreehand: optionClone
             )
@@ -186,7 +247,7 @@ final class CanvasInteractionEngine {
                 highlightRects: resolved.highlightRects
             )
             store.document.annotations.append(ann)
-            store.selectedID = ann.id
+            store.inspectorState.selectedID = ann.id
             draggingID = ann.id
             creating = true
             dwellTask?.cancel()
@@ -199,7 +260,7 @@ final class CanvasInteractionEngine {
                 return
             }
             store.clearSelectionAndRestorePresets()
-            let kind: AnnotationKind = switch store.tool {
+            let kind: AnnotationKind = switch store.inspectorState.tool {
             case .arrow: .arrow
             case .rectangle: .rectangle
             default: .ellipse
@@ -209,35 +270,35 @@ final class CanvasInteractionEngine {
                 start: point,
                 end: point,
                 color: store.rgbaColor(),
-                lineWidth: store.lineWidth,
-                dimOpacity: store.spotlightDimOpacity,
-                magnification: store.magnification,
+                lineWidth: store.inspectorState.lineWidth,
+                dimOpacity: store.inspectorState.spotlightDimOpacity,
+                magnification: store.inspectorState.magnification,
                 effectShape: nil,
-                isFilled: kind.supportsFill ? store.shapeFillEnabled : false,
+                isFilled: kind.supportsFill ? store.inspectorState.shapeFillEnabled : false,
                 arrowStyle: .tapered
             )
             store.document.annotations.append(ann)
-            store.selectedID = ann.id
+            store.inspectorState.selectedID = ann.id
             draggingID = ann.id
             creating = true
         case .blur, .magnifier, .spotlight:
-            guard supportsCropAndEffects || (store.tool != .magnifier && store.tool != .spotlight) else { break }
-            let kind: AnnotationKind = switch store.tool {
+            guard supportsCropAndEffects || (store.inspectorState.tool != .magnifier && store.inspectorState.tool != .spotlight) else { break }
+            let kind: AnnotationKind = switch store.inspectorState.tool {
             case .blur: .blur; case .magnifier: .magnifier; default: .spotlight
             }
             if let hit = store.document.hitTestAnnotation(at: point, matching: kind) {
                 selectOrOptionClone(hit, optionClone: optionClone, in: store)
                 return
             }
-            let shape: EffectShape? = kind == .magnifier ? store.magnifierShape : (kind == .spotlight ? store.spotlightShape : nil)
-            let ann = Annotation(kind: kind, start: point, end: point, color: store.rgbaColor(), lineWidth: store.lineWidth, dimOpacity: store.spotlightDimOpacity, magnification: store.magnification, effectShape: shape, blurStyle: kind == .blur ? store.blurStyle : .cleanMatte)
-            store.document.annotations.append(ann); store.selectedID = ann.id; draggingID = ann.id; creating = true
+            let shape: EffectShape? = kind == .magnifier ? store.inspectorState.magnifierShape : (kind == .spotlight ? store.inspectorState.spotlightShape : nil)
+            let ann = Annotation(kind: kind, start: point, end: point, color: store.rgbaColor(), lineWidth: store.inspectorState.lineWidth, dimOpacity: store.inspectorState.spotlightDimOpacity, magnification: store.inspectorState.magnification, effectShape: shape, blurStyle: kind == .blur ? store.inspectorState.blurStyle : .cleanMatte)
+            store.document.annotations.append(ann); store.inspectorState.selectedID = ann.id; draggingID = ann.id; creating = true
         }
     }
 
     func update(to point: CGPoint, square: Bool, fromCenter: Bool = false, bypassSnap: Bool = false, in store: EditorStore) {
         defer { dragLast = point }
-        if supportsCropAndEffects, store.tool == .crop {
+        if supportsCropAndEffects, store.inspectorState.tool == .crop {
             let inset = store.document.backdrop?.padding ?? 0
             let imageBounds = CGRect(origin: CGPoint(x: inset, y: inset), size: store.document.baseCanvasSize)
             switch cropDragMode {
@@ -297,28 +358,28 @@ final class CanvasInteractionEngine {
         if let h = activeResizeHandle, let origin = resizeOriginAnnotation, let draggingID, let i = store.document.annotations.firstIndex(where: { $0.id == draggingID }) {
             let resized = AnnotationResizeGeometry.resizeFromVisualPoint(origin, handle: h, to: point)
             store.document.annotations[i] = resized
-            if resized.kind == .text, abs(store.textSize - resized.textSize) > 0.001 {
-                store.textSize = resized.textSize
+            if resized.kind == .text, abs(store.inspectorState.textSize - canvasTextSize(of: resized)) > 0.001 {
+                store.inspectorState.textSize = canvasTextSize(of: resized)
             } else if resized.kind == .counter {
                 let d = max(24, min(64, resized.bounds.width))
-                if abs(store.counterDiameter - d) > 0.001 { store.counterDiameter = d }
+                if abs(store.inspectorState.counterDiameter - d) > 0.001 { store.inspectorState.counterDiameter = d }
             }
             changed = true; return
         }
         guard let draggingID, let i = store.document.annotations.firstIndex(where: { $0.id == draggingID }) else { return }
 
-        if creating, store.tool == .counter, let dragStart {
+        if creating, store.inspectorState.tool == .counter, let dragStart {
             let dist = hypot(point.x - dragStart.x, point.y - dragStart.y)
             if dist > 8.0 {
                 let r = max(12.0, min(48.0, dist))
                 store.document.annotations[i].start = CGPoint(x: dragStart.x - r, y: dragStart.y - r)
                 store.document.annotations[i].end = CGPoint(x: dragStart.x + r, y: dragStart.y + r)
                 let nextDiam = max(24.0, min(64.0, r * 2.0))
-                if abs(store.counterDiameter - nextDiam) > 0.001 { store.counterDiameter = nextDiam }
+                if abs(store.inspectorState.counterDiameter - nextDiam) > 0.001 { store.inspectorState.counterDiameter = nextDiam }
             }
             return
         }
-        if creating, store.tool == .highlighter, let dragStart {
+        if creating, store.inspectorState.tool == .highlighter, let dragStart {
             if let prev = rawHighlighterPoints.last {
                 if hypot(point.x - prev.x, point.y - prev.y) >= 2.0 {
                     rawHighlighterPoints.append(point)
@@ -331,25 +392,29 @@ final class CanvasInteractionEngine {
                 current: point,
                 rawPoints: rawHighlighterPoints,
                 textLines: store.detectedTextLines,
-                fallbackLineWidth: store.lineWidth,
+                fallbackLineWidth: store.inspectorState.lineWidth,
                 lockStraight: square,
                 forceFreehand: fromCenter
             )
-            store.document.annotations[i].points = resolved.points
+            canvasSetPoints(resolved.points, on: &store.document.annotations[i])
             store.document.annotations[i].start = resolved.start
             store.document.annotations[i].end = resolved.end
             store.document.annotations[i].lineWidth = resolved.lineWidth
-            store.document.annotations[i].freehandStyle = resolved.style
-            store.document.annotations[i].highlightRects = resolved.highlightRects
+            canvasSetFreehandStyle(resolved.style, on: &store.document.annotations[i])
+            canvasSetHighlightRects(resolved.highlightRects, on: &store.document.annotations[i])
             changed = true
             return
         }
-        if creating, store.tool == .freehand {
+        if creating, store.inspectorState.tool == .freehand {
             if smartShapeSnapped { return }
-            let last = store.document.annotations[i].points.last
+            let last = canvasPoints(of: store.document.annotations[i]).last
             let threshold = max(1.0, 1.5 / max(0.25, zoomProvider()))
             if last == nil || hypot(point.x - last!.x, point.y - last!.y) >= threshold {
-                store.document.annotations[i].points.append(point); store.document.annotations[i].end = point; changed = true
+                var points = canvasPoints(of: store.document.annotations[i])
+                points.append(point)
+                canvasSetPoints(points, on: &store.document.annotations[i])
+                store.document.annotations[i].end = point
+                changed = true
             }
             let vpt = docToView(point)
             if dwellAnchorViewPoint == nil || hypot(vpt.x - dwellAnchorViewPoint!.x, vpt.y - dwellAnchorViewPoint!.y) >= 4.0 {
@@ -361,11 +426,11 @@ final class CanvasInteractionEngine {
         if creating, let dragStart {
             var startPt = dragStart
             var end = point
-            if square && store.tool != .arrow {
+            if square && store.inspectorState.tool != .arrow {
                 let side = max(abs(point.x - dragStart.x), abs(point.y - dragStart.y))
                 end = CGPoint(x: dragStart.x + (point.x >= dragStart.x ? side : -side), y: dragStart.y + (point.y >= dragStart.y ? side : -side))
             }
-            if fromCenter && (store.tool == .rectangle || store.tool == .ellipse) {
+            if fromCenter && (store.inspectorState.tool == .rectangle || store.inspectorState.tool == .ellipse) {
                 startPt = CGPoint(x: dragStart.x - (end.x - dragStart.x), y: dragStart.y - (end.y - dragStart.y))
             }
             store.document.annotations[i].start = startPt
@@ -419,8 +484,8 @@ final class CanvasInteractionEngine {
     func finish(in store: EditorStore, isInlineTextActive: Bool) {
         if isInlineTextActive && draggingID == nil && !creating { return }
         dwellTask?.cancel(); dwellTask = nil
-        if supportsCropAndEffects, store.tool == .crop {
-            store.pendingCrop = dragRect.flatMap { ($0.width > 1 && $0.height > 1) ? $0 : nil }
+        if supportsCropAndEffects, store.inspectorState.tool == .crop {
+            store.inspectorState.pendingCrop = dragRect.flatMap { ($0.width > 1 && $0.height > 1) ? $0 : nil }
             dragRect = nil
             cropDragMode = .none
         }
@@ -440,7 +505,7 @@ final class CanvasInteractionEngine {
                 store.deselectAfterCancelledDraft()
             } else if ann.kind == .counter {
                 changed = false
-            } else if ann.kind == .highlighter, !ann.highlightRects.isEmpty {
+            } else if ann.kind == .highlighter, !canvasHighlightRects(of: ann).isEmpty {
                 let targetR = Int((ann.color.red * 255.0).rounded())
                 let targetG = Int((ann.color.green * 255.0).rounded())
                 let targetB = Int((ann.color.blue * 255.0).rounded())
@@ -448,32 +513,32 @@ final class CanvasInteractionEngine {
                     let existing = store.document.annotations[idx]
                     guard existing.id != ann.id,
                           existing.kind == .highlighter,
-                          !existing.highlightRects.isEmpty else {
+                          !canvasHighlightRects(of: existing).isEmpty else {
                         return false
                     }
                     let er = Int((existing.color.red * 255.0).rounded())
                     let eg = Int((existing.color.green * 255.0).rounded())
                     let eb = Int((existing.color.blue * 255.0).rounded())
                     return er == targetR && eg == targetG && eb == targetB
-                        && HighlighterTextSnapper.highlightRectsOverlapOrTouch(existing.highlightRects, ann.highlightRects)
+                        && HighlighterTextSnapper.highlightRectsOverlapOrTouch(canvasHighlightRects(of: existing), canvasHighlightRects(of: ann))
                 }
                 if let primaryIdx = matchingIndices.first {
-                    let previousRects = store.document.annotations[primaryIdx].highlightRects
-                    var combinedRects = previousRects + ann.highlightRects
+                    let previousRects = canvasHighlightRects(of: store.document.annotations[primaryIdx])
+                    var combinedRects = previousRects + canvasHighlightRects(of: ann)
                     var idsToRemove: Set<UUID> = [ann.id]
                     for extraIdx in matchingIndices.dropFirst() {
-                        combinedRects.append(contentsOf: store.document.annotations[extraIdx].highlightRects)
+                        combinedRects.append(contentsOf: canvasHighlightRects(of: store.document.annotations[extraIdx]))
                         idsToRemove.insert(store.document.annotations[extraIdx].id)
                     }
                     let mergedRects = HighlighterTextSnapper.mergeHighlightRects(combinedRects)
                     if let unionRect = mergedRects.dropFirst().reduce(mergedRects.first, { acc, r in acc?.union(r) }) {
-                        store.document.annotations[primaryIdx].highlightRects = mergedRects
+                        canvasSetHighlightRects(mergedRects, on: &store.document.annotations[primaryIdx])
                         store.document.annotations[primaryIdx].start = CGPoint(x: unionRect.minX, y: unionRect.midY)
                         store.document.annotations[primaryIdx].end = CGPoint(x: unionRect.maxX, y: unionRect.midY)
-                        store.document.annotations[primaryIdx].points = [
+                        canvasSetPoints([
                             CGPoint(x: unionRect.minX, y: unionRect.midY),
                             CGPoint(x: unionRect.maxX, y: unionRect.midY)
-                        ]
+                        ], on: &store.document.annotations[primaryIdx])
                     }
                     store.document.annotations.removeAll { idsToRemove.contains($0.id) }
                     store.clearSelectionAndRestorePresets()
@@ -495,10 +560,10 @@ final class CanvasInteractionEngine {
     }
 
     func handleDoubleClick(at point: CGPoint, in store: EditorStore) -> Bool {
-        guard store.tool != .crop,
-              let sel = store.document.annotations.first(where: { $0.id == store.selectedID }),
+        guard store.inspectorState.tool != .crop,
+              let sel = store.document.annotations.first(where: { $0.id == store.inspectorState.selectedID }),
               sel.kind == .arrow,
-              sel.controlPoint != nil,
+              canvasControlPoint(of: sel) != nil,
               arrowHandle(at: docToView(point), for: sel) == .midpoint else {
             return false
         }
@@ -523,7 +588,7 @@ final class CanvasInteractionEngine {
         let current = store.document.annotations[idx]
         guard current.kind == .freehand else { return }
 
-        guard let result = FreehandShapeRecognizer.recognize(points: current.points) else {
+        guard let result = FreehandShapeRecognizer.recognize(points: canvasPoints(of: current)) else {
             return
         }
 
@@ -532,11 +597,11 @@ final class CanvasInteractionEngine {
         switch result.shape {
         case .line(let s, let e):
             snapped.kind = .freehand
-            snapped.freehandStyle = .crispPolyline
+            canvasSetFreehandStyle(.crispPolyline, on: &snapped)
             snapped.start = s
             snapped.end = e
-            snapped.points = [s, e]
-            snapped.extraStrokes = []
+            canvasSetPoints([s, e], on: &snapped)
+            canvasSetExtraStrokes([], on: &snapped)
         }
 
         store.document.annotations[idx] = snapped
@@ -570,12 +635,13 @@ final class CanvasInteractionEngine {
             NSGraphicsContext.restoreGraphicsState()
         }
         if creating || activeResizeHandle != nil || draggingArrowHandle != nil || draggingID != nil { return }
-        guard let sel = store.document.annotations.first(where: { $0.id == store.selectedID }) else { return }
+        guard let sel = store.document.annotations.first(where: { $0.id == store.inspectorState.selectedID }) else { return }
         if sel.kind == .arrow {
             let s = docToView(sel.start)
             let e = docToView(sel.end)
-            if hypot(e.x - s.x, e.y - s.y) >= 24 || sel.controlPoint != nil {
-                let mid = docToView(ArrowGeometry.curveMidpoint(start: sel.start, controlPoint: sel.controlPoint, end: sel.end))
+            let controlPoint = canvasControlPoint(of: sel)
+            if hypot(e.x - s.x, e.y - s.y) >= 24 || controlPoint != nil {
+                let mid = docToView(ArrowGeometry.curveMidpoint(start: sel.start, controlPoint: controlPoint, end: sel.end))
                 let mp = NSBezierPath(ovalIn: NSRect(x: mid.x - 4.25, y: mid.y - 4.25, width: 8.5, height: 8.5))
                 NSGraphicsContext.saveGraphicsState()
                 let shadow = NSShadow()
@@ -777,8 +843,9 @@ final class CanvasInteractionEngine {
         let s = docToView(ann.start), e = docToView(ann.end)
         if hypot(e.x - pt.x, e.y - pt.y) <= 12 { return .end }
         if hypot(s.x - pt.x, s.y - pt.y) <= 12 { return .start }
-        if hypot(e.x - s.x, e.y - s.y) >= 24 || ann.controlPoint != nil {
-            let mid = docToView(ArrowGeometry.curveMidpoint(start: ann.start, controlPoint: ann.controlPoint, end: ann.end))
+        let controlPoint = canvasControlPoint(of: ann)
+        if hypot(e.x - s.x, e.y - s.y) >= 24 || controlPoint != nil {
+            let mid = docToView(ArrowGeometry.curveMidpoint(start: ann.start, controlPoint: controlPoint, end: ann.end))
             if hypot(mid.x - pt.x, mid.y - pt.y) <= 12 { return .midpoint }
         }
         return nil

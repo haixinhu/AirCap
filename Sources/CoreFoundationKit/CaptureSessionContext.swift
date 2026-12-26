@@ -134,25 +134,16 @@ public final class CaptureSessionContext: Sendable {
 }
 
 public enum SessionCacheScope: Sendable {
-    /// Single central process-wide fallback container used ONLY when
-    /// `ArchitectureFlags.scopedCachesEnabled == false` or when no
-    /// `CaptureSessionContext.current` is bound on the current task.
+    /// Central process-wide container used only when no session is bound to the current task.
     public static let processFallback = CaptureSessionContext()
 
-    /// Resolves the active cache container for the current execution context.
-    /// When `ArchitectureFlags.scopedCachesEnabled` is `true` and a
-    /// `CaptureSessionContext.current` is bound, returns that session context.
-    /// Otherwise routes to `processFallback` (including instant `AIRCAP_ARCH_SCOPED_CACHES=0` rollback).
     @inline(__always)
     public static var activeContext: CaptureSessionContext {
-        guard let ctx = CaptureSessionContext.current else {
-            return processFallback
-        }
-        return ArchitectureFlags.scopedCachesEnabled ? ctx : processFallback
+        CaptureSessionContext.current ?? processFallback
     }
 
     public static var isUsingScopedSession: Bool {
-        ArchitectureFlags.scopedCachesEnabled && CaptureSessionContext.current != nil
+        CaptureSessionContext.current != nil
     }
 
     public static func lru<Key: Hashable & Sendable, Value: Sendable>(

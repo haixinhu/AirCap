@@ -139,10 +139,10 @@ struct HDRRenderAndMetalBackdropTests {
             ],
             backdrop: backdrop
         )
-        let rendered = HDRFeatureFlags.withOverrides([
-            HDRFeatureFlags.pipelineKey: false,
-            HDRFeatureFlags.renderKey: false,
-            HDRFeatureFlags.metalBackdropKey: false
+        let rendered = HDRPolicy.withOverrides([
+            HDRPolicy.pipelineKey: false,
+            HDRPolicy.renderKey: false,
+            HDRPolicy.metalBackdropKey: false
         ]) {
             AnnotationRenderer.render(document: doc)
         }
@@ -168,9 +168,9 @@ struct HDRRenderAndMetalBackdropTests {
         let srcH = 90
         let src = Self.makeFloat16P3(width: srcW, height: srcH, fill: (0.25, 0.25, 0.25, 1.0), hotPixels: hot, headroom: 4.0)
 
-        try HDRFeatureFlags.withOverrides([
-            HDRFeatureFlags.renderKey: true,
-            HDRFeatureFlags.metalBackdropKey: false
+        try HDRPolicy.withOverrides([
+            HDRPolicy.renderKey: true,
+            HDRPolicy.metalBackdropKey: false
         ]) {
             let doc = AnnotationDocument(
                 image: src,
@@ -268,9 +268,9 @@ struct HDRRenderAndMetalBackdropTests {
         let outW = 240 + Int(pad * 2)
         let outH = 160 + Int(pad * 2)
 
-        let cpuSDR = try #require(HDRFeatureFlags.withOverrides([
-            HDRFeatureFlags.renderKey: false,
-            HDRFeatureFlags.metalBackdropKey: false
+        let cpuSDR = try #require(HDRPolicy.withOverrides([
+            HDRPolicy.renderKey: false,
+            HDRPolicy.metalBackdropKey: false
         ]) {
             BackdropRenderer.renderedImage(
                 image: sdr,
@@ -281,9 +281,9 @@ struct HDRRenderAndMetalBackdropTests {
                 zoom: 1.0
             )
         })
-        let metalSDR = try #require(HDRFeatureFlags.withOverrides([
-            HDRFeatureFlags.renderKey: false,
-            HDRFeatureFlags.metalBackdropKey: true
+        let metalSDR = try #require(HDRPolicy.withOverrides([
+            HDRPolicy.renderKey: false,
+            HDRPolicy.metalBackdropKey: true
         ]) {
             BackdropRenderer.renderedImage(
                 image: sdr,
@@ -308,9 +308,9 @@ struct HDRRenderAndMetalBackdropTests {
             hotPixels: [(x: 120, y: 80, r: 4.0, g: 1.2, b: 1.0)],
             headroom: 4.0
         )
-        let metalHDR = try #require(HDRFeatureFlags.withOverrides([
-            HDRFeatureFlags.renderKey: true,
-            HDRFeatureFlags.metalBackdropKey: true
+        let metalHDR = try #require(HDRPolicy.withOverrides([
+            HDRPolicy.renderKey: true,
+            HDRPolicy.metalBackdropKey: true
         ]) {
             BackdropRenderer.renderedImage(
                 image: hdr,
@@ -329,8 +329,8 @@ struct HDRRenderAndMetalBackdropTests {
         // Transparent border forces CPU fallback so backdrop shows cleanly through transparent pixels
         let transparentSDR = Self.makeSDRDisplayP3(width: 120, height: 80, alphaBorder: true)
         let transCfg = BackdropPalette.config(for: .warmSunset, padding: 20, logicalSize: CGSize(width: 120, height: 80))
-        let transOut = try #require(HDRFeatureFlags.withOverrides([
-            HDRFeatureFlags.metalBackdropKey: true
+        let transOut = try #require(HDRPolicy.withOverrides([
+            HDRPolicy.metalBackdropKey: true
         ]) {
             BackdropRenderer.renderedImage(
                 image: transparentSDR,
@@ -384,7 +384,7 @@ struct HDRRenderAndMetalBackdropTests {
         let pw = 560, ph = 400 // 2x Retina backing pixels
 
         func sampleBackdrop(metal: Bool) throws -> (Int, Int, Int) {
-            try HDRFeatureFlags.withOverrides([HDRFeatureFlags.metalBackdropKey: metal]) {
+            try HDRPolicy.withOverrides([HDRPolicy.metalBackdropKey: metal]) {
                 let outCtx = try #require(CGContext(
                     data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: pw * 4,
                     space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue

@@ -5,7 +5,6 @@ import os
 
 public enum ScrollingPipelineMode: String, Sendable, Equatable {
     case v3Facade
-    case legacyStitcher
 }
 
 public struct ScrollingPipelineMetrics: Sendable, Equatable {
@@ -23,9 +22,6 @@ public struct ScrollingPipelineMetrics: Sendable, Equatable {
 /// `ScrollingFeatureExtractor` -> `ScrollingRegistrationEngine` ->
 /// `ScrollingResidualAnalyzer` -> `ScrollingStitcherCommitEngine` ->
 /// `StripDiskStagingBuffer` (`Mutations` / `SpillCoordinator` / `DiskWriter` / `Thumbnails` / `Export`).
-///
-/// Controlled by `ArchitectureFlags.scrollingV3FacadeEnabled` (default `true`;
-/// set `AIRCAP_ARCH_SCROLLING_V3_FACADE=0` for instant rollback to `.legacyStitcher`).
 public final class ScrollingPipelineFacade: @unchecked Sendable {
     public let config: ScrollingStitchConfig
     public let activeMode: ScrollingPipelineMode
@@ -33,12 +29,9 @@ public final class ScrollingPipelineFacade: @unchecked Sendable {
     private let stitcher: ScrollingStitcher
     private let metricsLock = OSAllocatedUnfairLock(initialState: 0)
 
-    public init(
-        config: ScrollingStitchConfig = ScrollingStitchConfig(),
-        useV3Facade: Bool = ArchitectureFlags.scrollingV3FacadeEnabled
-    ) {
+    public init(config: ScrollingStitchConfig = ScrollingStitchConfig()) {
         self.config = config
-        self.activeMode = useV3Facade ? .v3Facade : .legacyStitcher
+        self.activeMode = .v3Facade
         self.stitcher = ScrollingStitcher(config: config)
     }
 
@@ -81,16 +74,9 @@ public final class ScrollingPipelineFacade: @unchecked Sendable {
 
     @discardableResult
     public nonisolated func ingest(image: CGImage) throws -> ScrollingStitchProgress {
-        switch activeMode {
-        case .v3Facade:
-            let progress = try ingestV3Image(image)
-            metricsLock.withLock { $0 += 1 }
-            return progress
-        case .legacyStitcher:
-            let progress = try stitcher.append(image: image)
-            metricsLock.withLock { $0 += 1 }
-            return progress
-        }
+        let progress = try ingestV3Image(image)
+        metricsLock.withLock { $0 += 1 }
+        return progress
     }
 
     @discardableResult
@@ -101,28 +87,15 @@ public final class ScrollingPipelineFacade: @unchecked Sendable {
         bytesPerRow: Int,
         hadBackpressureDrop: Bool = false
     ) throws -> ScrollingStitchProgress {
-        switch activeMode {
-        case .v3Facade:
-            let progress = try ingestV3BGRA(
-                bgraPointer,
-                width: width,
-                height: height,
-                bytesPerRow: bytesPerRow,
-                hadBackpressureDrop: hadBackpressureDrop
-            )
-            metricsLock.withLock { $0 += 1 }
-            return progress
-        case .legacyStitcher:
-            let progress = try stitcher.appendBGRA(
-                bgraPointer,
-                width: width,
-                height: height,
-                bytesPerRow: bytesPerRow,
-                hadBackpressureDrop: hadBackpressureDrop
-            )
-            metricsLock.withLock { $0 += 1 }
-            return progress
-        }
+        let progress = try ingestV3BGRA(
+            bgraPointer,
+            width: width,
+            height: height,
+            bytesPerRow: bytesPerRow,
+            hadBackpressureDrop: hadBackpressureDrop
+        )
+        metricsLock.withLock { $0 += 1 }
+        return progress
     }
 
     public nonisolated func undoLastSegment() -> ScrollingStitchProgress? {

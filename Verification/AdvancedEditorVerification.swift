@@ -29,21 +29,27 @@ extension CaptureStore {
             )
             editor.addAnnotation(text)
             driver.editInlineText(id: text.id, text: "高级编辑器")
-            let editedText = editor.document.annotations.first(where: { $0.id == text.id })?.text
+            let editedText = editor.document.annotations.first(where: { $0.id == text.id }).flatMap {
+                if case .text(let value, _, _, _) = $0.payload { value } else { nil }
+            }
             guard editedText == "高级编辑器" else {
                 throw AdvancedEditorVerificationError.detail("inlineText got: \(String(describing: editedText))")
             }
 
             // Verify live text size + background toggle + draft text discard/commit
             editor.selectAnnotation(id: text.id)
-            editor.textSize = 36
+            editor.inspectorState.textSize = 36
             editor.applyLiveTextSize()
-            let resizedSize = editor.document.annotations.first(where: { $0.id == text.id })?.textSize
+            let resizedSize = editor.document.annotations.first(where: { $0.id == text.id }).flatMap {
+                if case .text(_, let size, _, _) = $0.payload { size } else { nil }
+            }
             guard resizedSize == 36 else {
                 throw AdvancedEditorVerificationError.detail("textSize got: \(String(describing: resizedSize))")
             }
             editor.undo()
-            let undoneSize = editor.document.annotations.first(where: { $0.id == text.id })?.textSize
+            let undoneSize = editor.document.annotations.first(where: { $0.id == text.id }).flatMap {
+                if case .text(_, let size, _, _) = $0.payload { size } else { nil }
+            }
             guard undoneSize == 20 else {
                 throw AdvancedEditorVerificationError.detail("undoneSize got: \(String(describing: undoneSize))")
             }
@@ -59,26 +65,28 @@ extension CaptureStore {
                 at: CGPoint(x: 200, y: 180),
                 text: "草稿样式测试",
                 styleMutation: {
-                    editor.textBackgroundEnabled = true
+                    editor.inspectorState.textBackgroundEnabled = true
                     editor.applyLiveTextBackground()
-                    editor.textSize = 36
+                    editor.inspectorState.textSize = 36
                     editor.applyLiveTextSize()
-                    editor.color = .blue
+                    editor.inspectorState.color = .blue
                     editor.applyLiveColor(isEditing: false)
                 },
                 commitViaStore: true
             )
             guard let committedDraft = editor.document.annotations.last,
-                  committedDraft.kind == .text,
-                  committedDraft.text == "草稿样式测试",
-                  committedDraft.textBackground != nil,
-                  abs(committedDraft.textSize - 36) < 0.01 else {
-                let lastDesc = editor.document.annotations.last.map { "kind=\($0.kind) text='\($0.text)' bg=\($0.textBackground != nil) size=\($0.textSize)" } ?? "none"
+                  case .text(let committedText, let committedSize, let committedBackground, _) = committedDraft.payload,
+                  committedText == "草稿样式测试",
+                  committedBackground != nil,
+                  abs(committedSize - 36) < 0.01 else {
+                let lastDesc = editor.document.annotations.last.map { String(describing: $0.payload) } ?? "none"
                 throw AdvancedEditorVerificationError.detail("Draft style commit failed: count=\(editor.document.annotations.count) last=\(lastDesc)")
             }
             editor.undo()
             guard editor.document.annotations.count == countBeforeDraft,
-                  !editor.document.annotations.contains(where: { $0.text.isEmpty && $0.kind == .text }) else {
+                  !editor.document.annotations.contains(where: {
+                      if case .text(let value, _, _, _) = $0.payload { value.isEmpty } else { false }
+                  }) else {
                 throw AdvancedEditorVerificationError.detail("Single undo after styled draft left ghost annotation")
             }
 
@@ -88,9 +96,9 @@ extension CaptureStore {
                 at: CGPoint(x: 200, y: 180),
                 text: "已取消草稿",
                 styleMutation: {
-                    editor.textBackgroundEnabled = true
+                    editor.inspectorState.textBackgroundEnabled = true
                     editor.applyLiveTextBackground()
-                    editor.textSize = 36
+                    editor.inspectorState.textSize = 36
                     editor.applyLiveTextSize()
                 },
                 cancel: true
@@ -103,18 +111,18 @@ extension CaptureStore {
             // Regression: switching tool away from selected text clears selection so bottom context matches new tool
             editor.selectAnnotation(id: text.id)
             editor.selectTool(.blur)
-            guard editor.selectedID == nil && editor.tool == .blur else {
+            guard editor.inspectorState.selectedID == nil && editor.inspectorState.tool == .blur else {
                 throw AdvancedEditorVerificationError.detail("selectTool(.blur) did not clear selected text annotation")
             }
             editor.selectTool(.select)
-            editor.textBackgroundEnabled = false
+            editor.inspectorState.textBackgroundEnabled = false
 
             // Regression: Hex field focus disables document keyboard shortcuts
-            editor.isEditingHexField = true
+            editor.overlayState.isEditingHexField = true
             guard editor.isEditingTextInput else {
                 throw AdvancedEditorVerificationError.detail("isEditingTextInput did not track isEditingHexField")
             }
-            editor.isEditingHexField = false
+            editor.overlayState.isEditingHexField = false
 
             let rectangle = Annotation(
                 kind: .rectangle,
@@ -127,21 +135,23 @@ extension CaptureStore {
                 throw AdvancedEditorVerificationError.resizeFailed
             }
 
-            editor.tool = .freehand
+            editor.inspectorState.tool = .freehand
             driver.drag(
                 from: CGPoint(x: 20, y: 120),
                 to: CGPoint(x: 150, y: 180)
             )
             guard editor.document.annotations.contains(where: {
-                $0.kind == .freehand && $0.points.count == 2
+                if case .freehand(let points, _, _) = $0.payload { points.count == 2 } else { false }
             }) else {
                 throw AdvancedEditorVerificationError.freehandFailed
             }
 
-            editor.tool = .counter
+            editor.inspectorState.tool = .counter
             driver.click(at: CGPoint(x: 170, y: 155))
             driver.click(at: CGPoint(x: 220, y: 155))
-            let counters = editor.document.annotations.filter { $0.kind == .counter }.map(\.counterNumber)
+            let counters = editor.document.annotations.compactMap {
+                if case .counter(let number, _) = $0.payload { number } else { nil }
+            }
             guard counters == [1, 2] else {
                 throw AdvancedEditorVerificationError.counterFailed
             }
@@ -150,18 +160,18 @@ extension CaptureStore {
             driver.click(at: CGPoint(x: 220, y: 155))
             let countersAfterExistingClick = editor.document.annotations.filter { $0.kind == .counter }
             guard countersAfterExistingClick.count == 2,
-                  editor.selectedID == countersAfterExistingClick.last?.id else {
+                  editor.inspectorState.selectedID == countersAfterExistingClick.last?.id else {
                 throw AdvancedEditorVerificationError.counterFailed
             }
-            editor.counterDiameter = 44
+            editor.inspectorState.counterDiameter = 44
             editor.applyLiveCounterDiameter()
-            guard let resizedCounter = editor.document.annotations.first(where: { $0.id == editor.selectedID }),
+            guard let resizedCounter = editor.document.annotations.first(where: { $0.id == editor.inspectorState.selectedID }),
                   abs(resizedCounter.bounds.width - 44) < 0.1 else {
                 throw AdvancedEditorVerificationError.counterFailed
             }
-            editor.counterDiameter = 32
+            editor.inspectorState.counterDiameter = 32
 
-            editor.tool = .blur
+            editor.inspectorState.tool = .blur
             driver.drag(
                 from: CGPoint(x: 20, y: 195),
                 to: CGPoint(x: 150, y: 225)
@@ -170,7 +180,7 @@ extension CaptureStore {
                 throw AdvancedEditorVerificationError.blurFailed
             }
 
-            editor.tool = .magnifier
+            editor.inspectorState.tool = .magnifier
             driver.drag(
                 from: CGPoint(x: 260, y: 130),
                 to: CGPoint(x: 340, y: 210)
@@ -181,7 +191,7 @@ extension CaptureStore {
                 throw AdvancedEditorVerificationError.magnifierFailed
             }
 
-            editor.tool = .spotlight
+            editor.inspectorState.tool = .spotlight
             driver.drag(
                 from: CGPoint(x: 260, y: 30),
                 to: CGPoint(x: 360, y: 110)
@@ -191,9 +201,11 @@ extension CaptureStore {
             })?.id else {
                 throw AdvancedEditorVerificationError.spotlightFailed
             }
-            editor.selectedID = spotlightID
+            editor.inspectorState.selectedID = spotlightID
             editor.applySpotlightOpacity(5)
-            guard editor.document.annotations.first(where: { $0.id == spotlightID })?.dimOpacity == 0.5 else {
+            guard let spotlight = editor.document.annotations.first(where: { $0.id == spotlightID }),
+                  case .spotlight(let opacity, _) = spotlight.payload,
+                  opacity == 0.5 else {
                 throw AdvancedEditorVerificationError.spotlightFailed
             }
 
@@ -207,18 +219,18 @@ extension CaptureStore {
                 throw AdvancedEditorVerificationError.backdropFailed
             }
             editor.setZoomPercentage(125)
-            guard abs(editor.zoom - 1.25) < 0.001, !editor.isAutoFitZoom else {
+            guard abs(editor.viewportState.zoom - 1.25) < 0.001, !editor.viewportState.isAutoFitZoom else {
                 throw AdvancedEditorVerificationError.backdropFailed
             }
             editor.multiplyZoom(by: 1.2)
-            guard abs(editor.zoom - 1.5) < 0.001 else {
+            guard abs(editor.viewportState.zoom - 1.5) < 0.001 else {
                 throw AdvancedEditorVerificationError.backdropFailed
             }
             editor.resetZoomToFit()
-            guard editor.isAutoFitZoom else {
+            guard editor.viewportState.isAutoFitZoom else {
                 throw AdvancedEditorVerificationError.backdropFailed
             }
-            editor.backdropPadding = 60
+            editor.inspectorState.backdropPadding = 60
             editor.updateBackdropStyle()
             guard editor.document.canvasSize == CGSize(
                 width: originalSize.width + 120,
@@ -233,17 +245,17 @@ extension CaptureStore {
                 throw AdvancedEditorVerificationError.backdropFailed
             }
             editor.setBackdropEnabled(true)
-            editor.backdropPadding = 60
+            editor.inspectorState.backdropPadding = 60
             editor.updateBackdropStyle()
 
             // Verify strict mutual exclusion between backdrop panel mode and annotation tools
             editor.isBackdropPanelActive = false
             editor.toggleBackdropPanel()
-            guard editor.isBackdropPanelActive, editor.selectedID == nil else {
+            guard editor.isBackdropPanelActive, editor.inspectorState.selectedID == nil else {
                 throw AdvancedEditorVerificationError.backdropFailed
             }
             let countBeforeBackdropDrag = editor.document.annotations.count
-            editor.tool = .freehand
+            editor.inspectorState.tool = .freehand
             driver.drag(
                 from: CGPoint(x: 80, y: 80),
                 to: CGPoint(x: 140, y: 120)
@@ -264,7 +276,7 @@ extension CaptureStore {
                 throw AdvancedEditorVerificationError.backdropFailed
             }
             editor.setBackdropEnabled(true)
-            editor.backdropPadding = 60
+            editor.inspectorState.backdropPadding = 60
             editor.updateBackdropStyle()
 
             // Verify native macOS unified toolbar is populated by SwiftUI .toolbar
@@ -273,11 +285,11 @@ extension CaptureStore {
             }
 
             // Verify undo syncs backdropPadding & nextCounterValue
-            editor.backdropPadding = 32
+            editor.inspectorState.backdropPadding = 32
             editor.updateBackdropStyle()
             editor.undo()
-            guard abs(editor.backdropPadding - 60) < 0.01 else {
-                throw AdvancedEditorVerificationError.detail("Undo did not restore backdropPadding: \(editor.backdropPadding)")
+            guard abs(editor.inspectorState.backdropPadding - 60) < 0.01 else {
+                throw AdvancedEditorVerificationError.detail("Undo did not restore backdropPadding: \(editor.inspectorState.backdropPadding)")
             }
 
             let rendered = try editor.renderedImage()
@@ -289,7 +301,7 @@ extension CaptureStore {
             editor.selectAnnotation(id: editor.document.annotations.first?.id)
             editor.toggleBackdropPanel()
             let countWhileBackdropOpen = editor.document.annotations.count
-            guard editor.isBackdropPanelActive, editor.selectedID == nil else {
+            guard editor.isBackdropPanelActive, editor.inspectorState.selectedID == nil else {
                 throw AdvancedEditorVerificationError.detail("Backdrop panel did not clear selection")
             }
             driver.click(at: CGPoint(x: 180, y: 140))
@@ -305,8 +317,9 @@ extension CaptureStore {
             counterEditor.selectAnnotation(id: c1.id)
             counterEditor.updateSelectedCounterNumber(1)
             let c2 = counterEditor.addCounter(at: CGPoint(x: 160, y: 80))
-            guard c1.counterNumber == 1 && c2.counterNumber == 2 else {
-                throw AdvancedEditorVerificationError.detail("Duplicate counter number produced: c1=\(c1.counterNumber) c2=\(c2.counterNumber)")
+            guard c1.payload == .counter(number: 1, customDiameter: nil),
+                  c2.payload == .counter(number: 2, customDiameter: nil) else {
+                throw AdvancedEditorVerificationError.detail("Duplicate counter number produced: c1=\(c1.payload) c2=\(c2.payload)")
             }
             try await VerificationPaths.savePNG(
                 image: rendered,

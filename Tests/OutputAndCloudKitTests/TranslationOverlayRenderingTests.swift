@@ -621,7 +621,7 @@ func bgraDarkSurfaceSamplingComplexFallbackAndHDRInsetComposite() throws {
     #expect(cPtr[edgeOff] > 20 || cPtr[edgeOff + 1] > 20)
 
     // 3. HDR Float16 renderCompositeImage with imageInset > 0 preserves 16-bit precision & headroom
-    try HDRFeatureFlags.withOverrides([HDRFeatureFlags.renderKey: true]) {
+    try HDRPolicy.withOverrides([HDRPolicy.renderKey: true]) {
         let hdrCtx = try #require(BitmapContextFactory.makeContext(
             width: 240, height: 160, precision: .hdrFloat16,
             colorSpace: BitmapContextFactory.extendedLinearDisplayP3

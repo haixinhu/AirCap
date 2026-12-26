@@ -116,8 +116,8 @@ func property1_cropGeometryZeroDriftAndBackdropAdaptation() throws {
 
         let newContent = doc.contentBounds
         for ann in doc.annotations {
-            if ann.kind == .freehand {
-                for pt in ann.points {
+            if case .freehand(let points, _, _) = ann.payload {
+                for pt in points {
                     #expect(pt.x >= newContent.minX - 1e-6 && pt.x <= newContent.maxX + 1e-6)
                     #expect(pt.y >= newContent.minY - 1e-6 && pt.y <= newContent.maxY + 1e-6)
                 }
@@ -369,7 +369,12 @@ func property8_wysiwygHitTestingAndCounterIdempotency() throws {
 
         // Next counter number must strictly exceed all existing counter numbers
         let nextNum = doc.nextCounterNumber()
-        #expect(nextNum > c1.counterNumber && nextNum > c2.counterNumber)
+        guard case .counter(let firstNumber, _) = c1.payload,
+              case .counter(let secondNumber, _) = c2.payload else {
+            Issue.record("Expected counter payloads")
+            return
+        }
+        #expect(nextNum > max(firstNumber, secondNumber))
     }
 }
 
@@ -392,8 +397,7 @@ func property15_magnifierConservationAndRimRendering() throws {
         let handle = rng.pick(ResizeHandle.allCases)
         let target = CGPoint(x: rng.nextDouble(in: 10...220), y: rng.nextDouble(in: 10...160))
         let resized = AnnotationResizeGeometry.resize(mag, handle: handle, to: target)
-        #expect(resized.effectShape == shape)
-        #expect(abs(resized.magnification - scaleFactor) < 1e-9)
+        #expect(resized.payload == .magnifier(magnification: scaleFactor, shape: shape))
         #expect(resized.bounds.width >= 32.0 - 1e-6)
         #expect(resized.bounds.height >= 32.0 - 1e-6)
 
@@ -401,15 +405,13 @@ func property15_magnifierConservationAndRimRendering() throws {
         let origBounds = resized.bounds
         for _ in 0..<4 { try doc.rotateClockwise() }
         #expect(doc.annotations.count == 1)
-        #expect(doc.annotations[0].effectShape == shape)
-        #expect(abs(doc.annotations[0].magnification - scaleFactor) < 1e-9)
+        #expect(doc.annotations[0].payload == .magnifier(magnification: scaleFactor, shape: shape))
         #expect(abs(doc.annotations[0].bounds.minX - origBounds.minX) < 1e-6)
         #expect(abs(doc.annotations[0].bounds.minY - origBounds.minY) < 1e-6)
 
         try doc.crop(to: CGRect(x: 20, y: 15, width: 200, height: 150))
         if let kept = doc.annotations.first {
-            #expect(kept.effectShape == shape)
-            #expect(abs(kept.magnification - scaleFactor) < 1e-9)
+            #expect(kept.payload == .magnifier(magnification: scaleFactor, shape: shape))
         }
     }
 }

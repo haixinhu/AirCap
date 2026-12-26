@@ -9,7 +9,7 @@ enum AnnotationContextKind: Equatable {
         if let sel = store.selectedAnnotation {
             return kind(for: sel.kind)
         }
-        switch store.tool {
+        switch store.inspectorState.tool {
         case .select, .crop: return nil
         case .counter: return .counter
         case .text: return .text
@@ -73,7 +73,7 @@ struct AnnotationAttributesBar: View {
                         ? InlineAnnotationColorPicker.highlighterPresets
                         : InlineAnnotationColorPicker.defaultPresets,
                     usePopover: true,
-                    onHexFocusChange: { store.isEditingHexField = $0 }
+                    onHexFocusChange: { store.overlayState.isEditingHexField = $0 }
                 ) {
                     store.applyLiveColor(isEditing: $0)
                 }

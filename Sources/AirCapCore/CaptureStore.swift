@@ -643,13 +643,13 @@ public final class CaptureStore: ObservableObject {
         } catch {
             let message = "复制失败：\(error.localizedDescription)"
             status = message
-            editor?.errorMessage = message
+            editor?.inspectorState.errorMessage = message
             return false
         }
     }
     private func failedOutput(_ message: String) -> CaptureOutputResult {
         status = message
-        editor?.errorMessage = message
+        editor?.inspectorState.errorMessage = message
         return .failed(message)
     }
 
@@ -750,7 +750,7 @@ public final class CaptureStore: ObservableObject {
             }
         case .failed(let message):
             status = message
-            editor?.errorMessage = message
+            editor?.inspectorState.errorMessage = message
             if !isEditorWindowVisible {
                 showMainWindow()
             }

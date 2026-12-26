@@ -60,29 +60,29 @@ private func makeSDR8BitImage(width: Int, height: Int, colorSpace: CGColorSpace)
 
 @Test
 func hdrFeatureFlagsDefaultOffAndSupportIsolatedTaskLocalOverridesAndRollback() {
-    #expect(!HDRFeatureFlags.pipelineEnabled)
-    #expect(!HDRFeatureFlags.captureEnabled)
-    #expect(!HDRFeatureFlags.renderEnabled)
-    #expect(!HDRFeatureFlags.displayEnabled)
-    #expect(!HDRFeatureFlags.exportEnabled)
-    #expect(!HDRFeatureFlags.metalBackdropEnabled)
+    #expect(!HDRPolicy.pipelineEnabled)
+    #expect(!HDRPolicy.captureEnabled)
+    #expect(!HDRPolicy.renderEnabled)
+    #expect(!HDRPolicy.displayEnabled)
+    #expect(!HDRPolicy.exportEnabled)
+    #expect(!HDRPolicy.metalBackdropEnabled)
 
-    HDRFeatureFlags.withOverrides([HDRFeatureFlags.pipelineKey: true]) {
-        #expect(HDRFeatureFlags.pipelineEnabled)
-        #expect(HDRFeatureFlags.captureEnabled)
-        #expect(HDRFeatureFlags.renderEnabled)
-        #expect(HDRFeatureFlags.displayEnabled)
-        #expect(HDRFeatureFlags.exportEnabled)
-        #expect(HDRFeatureFlags.metalBackdropEnabled)
+    HDRPolicy.withOverrides([HDRPolicy.pipelineKey: true]) {
+        #expect(HDRPolicy.pipelineEnabled)
+        #expect(HDRPolicy.captureEnabled)
+        #expect(HDRPolicy.renderEnabled)
+        #expect(HDRPolicy.displayEnabled)
+        #expect(HDRPolicy.exportEnabled)
+        #expect(HDRPolicy.metalBackdropEnabled)
 
-        HDRFeatureFlags.withOverrides([HDRFeatureFlags.renderKey: false]) {
-            #expect(HDRFeatureFlags.pipelineEnabled)
-            #expect(!HDRFeatureFlags.renderEnabled)
-            #expect(HDRFeatureFlags.captureEnabled)
+        HDRPolicy.withOverrides([HDRPolicy.renderKey: false]) {
+            #expect(HDRPolicy.pipelineEnabled)
+            #expect(!HDRPolicy.renderEnabled)
+            #expect(HDRPolicy.captureEnabled)
         }
-        #expect(HDRFeatureFlags.renderEnabled)
+        #expect(HDRPolicy.renderEnabled)
     }
-    #expect(!HDRFeatureFlags.pipelineEnabled)
+    #expect(!HDRPolicy.pipelineEnabled)
 }
 
 @Test
@@ -152,7 +152,7 @@ func bitmapContextFactoryRespectsFeatureFlagAndConservesContentHeadroom() throws
     #expect(BitmapContextFactory.resolvedPrecision(for: hdrInput) == .sdr8Bit)
     #expect(BitmapContextFactory.resolvedPrecision(for: hdrInput, forceHDR: true) == .hdrFloat16)
 
-    HDRFeatureFlags.withOverrides([HDRFeatureFlags.renderKey: true]) {
+    HDRPolicy.withOverrides([HDRPolicy.renderKey: true]) {
         #expect(BitmapContextFactory.resolvedPrecision(for: hdrInput) == .hdrFloat16)
     }
 

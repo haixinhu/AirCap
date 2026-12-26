@@ -1480,7 +1480,7 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
             let edrBefore = Double(targetScreen.maximumExtendedDynamicRangeColorComponentValue)
             let potEDR = Double(targetScreen.maximumPotentialExtendedDynamicRangeColorComponentValue)
             do {
-                let captured = try await HDRFeatureFlags.withOverrides(["AIRCAP_HDR_CAPTURE": true]) {
+                let captured = try await HDRPolicy.withOverrides(["AIRCAP_HDR_CAPTURE": true]) {
                     try await CaptureService.captureWindow(id: winID, ignoreShadows: true)
                 }
                 if let dur = captured.elapsed {
@@ -1523,7 +1523,7 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
                 let wID = CGWindowID(windowNumber)
                 let curEDR = Double(screen.maximumExtendedDynamicRangeColorComponentValue)
                 do {
-                    let cap = try await HDRFeatureFlags.withOverrides(["AIRCAP_HDR_CAPTURE": true]) {
+                    let cap = try await HDRPolicy.withOverrides(["AIRCAP_HDR_CAPTURE": true]) {
                         try await CaptureService.captureWindow(id: wID, ignoreShadows: true)
                     }
                     print(String(
@@ -1540,7 +1540,7 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
 
             // Step 3 Probe 1: Live PinnedImagePanel
             let anchorRect = NSRect(origin: origin, size: NSSize(width: winSize, height: winSize))
-            let pinnedPanel = HDRFeatureFlags.withOverrides([HDRFeatureFlags.displayKey: true]) {
+            let pinnedPanel = HDRPolicy.withOverrides([HDRPolicy.displayKey: true]) {
                 PinnedImagePanel(image: taggedPatch, scale: 1.0, anchorRect: anchorRect)
             }
             pinnedPanel.orderFrontRegardless()
@@ -1565,9 +1565,9 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
             canvasWindow.level = .floating
             canvasWindow.isOpaque = true
             canvasWindow.isReleasedWhenClosed = false
-            let (canvasStore, canvasView) = HDRFeatureFlags.withOverrides([HDRFeatureFlags.displayKey: true]) {
+            let (canvasStore, canvasView) = HDRPolicy.withOverrides([HDRPolicy.displayKey: true]) {
                 let s = EditorStore(document: AnnotationDocument(image: taggedPatch, scale: 1.0))
-                s.zoom = 1.0
+                s.viewportState.zoom = 1.0
                 let v = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: winSize, height: winSize))
                 EditorCanvasVerificationDriver(canvas: v).attach(store: s)
                 canvasWindow.contentView = v
@@ -1581,8 +1581,8 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
                 canvasEDRBPC = res.bpc
             }
 
-            HDRFeatureFlags.withOverrides([HDRFeatureFlags.displayKey: true]) {
-                canvasStore.isHDRPreviewEnabled = false
+            HDRPolicy.withOverrides([HDRPolicy.displayKey: true]) {
+                canvasStore.viewportState.isHDRPreviewEnabled = false
                 EditorCanvasVerificationDriver(canvas: canvasView).refreshEDR()
                 canvasWindow.displayIfNeeded()
                 CATransaction.flush()
@@ -1621,9 +1621,9 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
         var times: [Double] = []
         var last: CGImage?
         BackdropRenderer.clearCache()
-        _ = HDRFeatureFlags.withOverrides([
-            HDRFeatureFlags.renderKey: hdr,
-            HDRFeatureFlags.metalBackdropKey: useMetal
+        _ = HDRPolicy.withOverrides([
+            HDRPolicy.renderKey: hdr,
+            HDRPolicy.metalBackdropKey: useMetal
         ]) {
             BackdropRenderer.renderedImage(
                 image: image,
@@ -1637,9 +1637,9 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
         for _ in 0..<iters {
             BackdropRenderer.clearCache()
             let t0 = ContinuousClock.now
-            let img = HDRFeatureFlags.withOverrides([
-                HDRFeatureFlags.renderKey: hdr,
-                HDRFeatureFlags.metalBackdropKey: useMetal
+            let img = HDRPolicy.withOverrides([
+                HDRPolicy.renderKey: hdr,
+                HDRPolicy.metalBackdropKey: useMetal
             ]) {
                 BackdropRenderer.renderedImage(
                     image: image,
@@ -1690,14 +1690,14 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
             Annotation(kind: .magnifier, start: CGPoint(x: 2000, y: 300), end: CGPoint(x: 2440, y: 740), magnification: 2.0)
         ]
     )
-    _ = HDRFeatureFlags.withOverrides([HDRFeatureFlags.renderKey: true]) {
+    _ = HDRPolicy.withOverrides([HDRPolicy.renderKey: true]) {
         AnnotationRenderer.render(document: hdrAnnotDoc)
     }
     var hdrRenderTimes: [Double] = []
     for _ in 0..<5 {
         AnnotationRenderer.clearRenderCaches()
         let t0 = ContinuousClock.now
-        let out = HDRFeatureFlags.withOverrides([HDRFeatureFlags.renderKey: true]) {
+        let out = HDRPolicy.withOverrides([HDRPolicy.renderKey: true]) {
             AnnotationRenderer.render(document: hdrAnnotDoc)
         }
         if out != nil { hdrRenderTimes.append(benchMs(t0)) }
@@ -1708,7 +1708,7 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
     for _ in 0..<5 {
         var copy = AnnotationDocument(image: hdrTagged, scale: 1.0)
         let t0 = ContinuousClock.now
-        try? HDRFeatureFlags.withOverrides([HDRFeatureFlags.renderKey: true]) {
+        try? HDRPolicy.withOverrides([HDRPolicy.renderKey: true]) {
             try copy.rotateClockwise()
         }
         hdrRotTimes.append(benchMs(t0))
@@ -1737,14 +1737,14 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
     let exportHDRImg = BitmapContextFactory.makeCGImage(from: exportHDRCtx, headroom: 4.0)!
 
     func benchExport(_ img: CGImage, format: ImageExportFormat, quality: Double) -> (medianMs: Double?, lastData: Data?) {
-        _ = try? HDRFeatureFlags.withOverrides([HDRFeatureFlags.exportKey: true]) {
+        _ = try? HDRPolicy.withOverrides([HDRPolicy.exportKey: true]) {
             try ImageOutputService.encodedData(image: img, scale: 2.0, format: format, quality: quality)
         }
         var times: [Double] = []
         var lastData: Data?
         for _ in 0..<5 {
             let t0 = ContinuousClock.now
-            if let encoded = try? HDRFeatureFlags.withOverrides([HDRFeatureFlags.exportKey: true], operation: {
+            if let encoded = try? HDRPolicy.withOverrides([HDRPolicy.exportKey: true], operation: {
                 try ImageOutputService.encodedData(image: img, scale: 2.0, format: format, quality: quality)
             }) {
                 times.append(benchMs(t0))
@@ -1782,14 +1782,14 @@ private func runHDRBenchmarkSuite() async -> HDRBenchSummary {
         return HDRImageInspector.inspect(dec).peakLinear
     }
 
-    _ = try? await HDRFeatureFlags.withOverrides([HDRFeatureFlags.exportKey: true]) {
+    _ = try? await HDRPolicy.withOverrides([HDRPolicy.exportKey: true]) {
         try await ImageOutputService.encodePasteboardPayload(image: exportHDRImg, scale: 2.0)
     }
     var clipTimes: [Double] = []
     var lastClipPayload: PasteboardEncodedPayload?
     for _ in 0..<5 {
         let t0 = ContinuousClock.now
-        if let payload = try? await HDRFeatureFlags.withOverrides([HDRFeatureFlags.exportKey: true], operation: {
+        if let payload = try? await HDRPolicy.withOverrides([HDRPolicy.exportKey: true], operation: {
             try await ImageOutputService.encodePasteboardPayload(image: exportHDRImg, scale: 2.0)
         }) {
             clipTimes.append(benchMs(t0))
@@ -1866,7 +1866,7 @@ private func measureDisplayCaptureMs(
     displayID: CGDirectDisplayID,
     captureFlag: Bool
 ) async -> (times: [Double], lastBPC: Int, lastIsHDR: Bool, lastPeak: Float)? {
-    _ = try? await HDRFeatureFlags.withOverrides(["AIRCAP_HDR_CAPTURE": captureFlag]) {
+    _ = try? await HDRPolicy.withOverrides(["AIRCAP_HDR_CAPTURE": captureFlag]) {
         try await CaptureService.captureDisplay(id: displayID)
     }
     var times: [Double] = []
@@ -1875,7 +1875,7 @@ private func measureDisplayCaptureMs(
     var lastPeak: Float = 1.0
     for _ in 0..<5 {
         let t0 = ContinuousClock.now
-        guard let shot = try? await HDRFeatureFlags.withOverrides(["AIRCAP_HDR_CAPTURE": captureFlag], operation: {
+        guard let shot = try? await HDRPolicy.withOverrides(["AIRCAP_HDR_CAPTURE": captureFlag], operation: {
             try await CaptureService.captureDisplay(id: displayID)
         }) else {
             return nil

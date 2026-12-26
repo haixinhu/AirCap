@@ -84,8 +84,8 @@ extension UIInvariantTests {
         #expect(CaptureStore.shared.canCopyOrSave)
         #expect(!CaptureStore.shared.hasCompletedCurrentSession)
         #expect(CaptureStore.shared.isEditorWindowVisible)
-        #expect(CaptureStore.shared.editor?.errorMessage?.contains("保存失败") == true)
-        #expect(CaptureStore.shared.editor?.errorMessage?.contains("无法合成图像") == true)
+        #expect(CaptureStore.shared.editor?.inspectorState.errorMessage?.contains("保存失败") == true)
+        #expect(CaptureStore.shared.editor?.inspectorState.errorMessage?.contains("无法合成图像") == true)
     }
 
     @Test
@@ -127,7 +127,7 @@ extension UIInvariantTests {
         #expect(editor.document.annotations.count == 1)
         #expect(CaptureStore.shared.canCopyOrSave)
         #expect(CaptureStore.shared.isEditorWindowVisible)
-        #expect(editor.errorMessage?.contains("保存失败") == true)
+        #expect(editor.inspectorState.errorMessage?.contains("保存失败") == true)
     }
 
     @Test
@@ -146,7 +146,7 @@ extension UIInvariantTests {
         #expect(CaptureStore.shared.editor === editor)
         #expect(CaptureStore.shared.canCopyOrSave)
         #expect(CaptureStore.shared.isEditorWindowVisible)
-        #expect(editor.errorMessage?.contains("置顶失败") == true)
+        #expect(editor.inspectorState.errorMessage?.contains("置顶失败") == true)
     }
 
     @Test
@@ -164,7 +164,7 @@ extension UIInvariantTests {
             return
         }
         #expect(CaptureStore.shared.status == message)
-        #expect(editor.errorMessage == message)
+        #expect(editor.inspectorState.errorMessage == message)
         #expect(message.contains("保存失败"))
         #expect(CaptureStore.shared.editor === editor)
     }
@@ -184,7 +184,7 @@ extension UIInvariantTests {
             return
         }
         #expect(CaptureStore.shared.status == message)
-        #expect(editor.errorMessage == message)
+        #expect(editor.inspectorState.errorMessage == message)
         #expect(message.contains("置顶失败"))
         #expect(CaptureStore.shared.editor === editor)
     }

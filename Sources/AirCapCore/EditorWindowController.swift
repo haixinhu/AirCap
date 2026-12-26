@@ -39,28 +39,12 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) { onWindowWillClose?() }
 }
 
-struct LegacyObservedEditorBridge<Content: View>: View {
-    @ObservedObject var store: EditorStore
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        content()
-    }
-}
-
 private struct DeepEditorRootView: View {
     @ObservedObject var store: CaptureStore
     var body: some View {
         Group {
             if let editor = store.editor {
-                if ArchitectureFlags.observableEditorEnabled {
-                    EditorView(store: editor, captureStore: store, preferences: store.appPreferences).id(ObjectIdentifier(editor))
-                } else {
-                    LegacyObservedEditorBridge(store: editor) {
-                        EditorView(store: editor, captureStore: store, preferences: store.appPreferences)
-                    }
-                    .id(ObjectIdentifier(editor))
-                }
+                EditorView(store: editor, captureStore: store, preferences: store.appPreferences).id(ObjectIdentifier(editor))
             } else {
                 let areaShortcut = store.appPreferences.hotKeys[.captureArea]?.displayString ?? "⌃⌥⌘P"
                 VStack(spacing: 10) {

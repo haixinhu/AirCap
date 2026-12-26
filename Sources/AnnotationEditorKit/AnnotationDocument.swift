@@ -88,16 +88,17 @@ public struct AnnotationDocument: Sendable {
     }
 
     public func nextCounterNumber() -> Int {
-        (annotations.filter { $0.kind == .counter }.map(\.counterNumber).max() ?? 0) + 1
+        (annotations.compactMap { if case .counter(let number, _) = $0.payload { number } else { nil } }.max() ?? 0) + 1
     }
 
     @discardableResult
     public mutating func removeAnnotationAndCompactCounters(id: UUID) -> Annotation? {
         guard let idx = annotations.firstIndex(where: { $0.id == id }) else { return nil }
         let removed = annotations[idx]
+        let removedNumber = if case .counter(let number, _) = removed.payload { number } else { 0 }
         var shouldCompact = false
         if removed.kind == .counter {
-            let nums = annotations.filter { $0.kind == .counter }.map(\.counterNumber)
+            let nums = annotations.compactMap { if case .counter(let number, _) = $0.payload { number } else { nil } }
             if let minVal = nums.min(), let maxVal = nums.max() {
                 let unique = Set(nums)
                 shouldCompact = unique.count == nums.count && (maxVal - minVal + 1 == nums.count)
@@ -105,8 +106,9 @@ public struct AnnotationDocument: Sendable {
         }
         annotations.remove(at: idx)
         if shouldCompact {
-            for i in annotations.indices where annotations[i].kind == .counter && annotations[i].counterNumber > removed.counterNumber {
-                annotations[i].counterNumber = max(1, annotations[i].counterNumber - 1)
+            for i in annotations.indices {
+                guard case .counter(let number, let diameter) = annotations[i].payload, number > removedNumber else { continue }
+                annotations[i].payload = .counter(number: max(1, number - 1), customDiameter: diameter)
             }
         }
         return removed
@@ -170,11 +172,24 @@ public struct AnnotationDocument: Sendable {
             copy.start = CGPoint(x: oldSize.height - ann.start.y, y: ann.start.x)
             copy.end = CGPoint(x: oldSize.height - ann.end.y, y: ann.end.x)
         }
-        copy.controlPoint = ann.controlPoint.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) }
-        copy.points = ann.points.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) }
-        copy.extraStrokes = ann.extraStrokes.map { $0.map { CGPoint(x: oldSize.height - $0.y, y: $0.x) } }
-        copy.highlightRects = ann.highlightRects.map { r in
-            CGRect(x: oldSize.height - r.maxY, y: r.minX, width: r.height, height: r.width)
+        let rotatedPoint = { (point: CGPoint) in CGPoint(x: oldSize.height - point.y, y: point.x) }
+        switch ann.payload {
+        case .arrow(let controlPoint, let style):
+            copy.payload = .arrow(controlPoint: controlPoint.map(rotatedPoint), style: style)
+        case .freehand(let points, let style, let extraStrokes):
+            copy.payload = .freehand(
+                points: points.map(rotatedPoint), style: style,
+                extraStrokes: extraStrokes.map { $0.map(rotatedPoint) }
+            )
+        case .highlighter(let points, let style, let highlightRects):
+            copy.payload = .highlighter(
+                points: points.map(rotatedPoint), style: style,
+                highlightRects: highlightRects.map {
+                    CGRect(x: oldSize.height - $0.maxY, y: $0.minX, width: $0.height, height: $0.width)
+                }
+            )
+        case .rectangle, .ellipse, .text, .counter, .blur, .magnifier, .spotlight:
+            break
         }
         return copy
     }
@@ -415,29 +430,34 @@ public struct AnnotationDocument: Sendable {
         let croppedAnnotations: [Annotation] = annotations.flatMap { ann -> [Annotation] in
             switch ann.kind {
             case .freehand, .highlighter:
-                if ann.kind == .highlighter, !ann.highlightRects.isEmpty {
-                    let survivingRects = ann.highlightRects.compactMap { r -> CGRect? in
+                if case .highlighter(let points, let style, let highlightRects) = ann.payload, !highlightRects.isEmpty {
+                    let survivingRects = highlightRects.compactMap { r -> CGRect? in
                         let clipped = r.intersection(rect)
                         guard !clipped.isNull, clipped.width > 1, clipped.height > 1 else { return nil }
                         return clipped.offsetBy(dx: delta.dx, dy: delta.dy)
                     }
                     guard !survivingRects.isEmpty else { return [] }
                     var c = ann
-                    c.highlightRects = survivingRects
+                    c.payload = .highlighter(points: points, style: style, highlightRects: survivingRects)
                     let u = survivingRects.dropFirst().reduce(survivingRects[0]) { $0.union($1) }
                     c.start = u.origin
                     c.end = CGPoint(x: u.maxX, y: u.maxY)
                     return [c]
                 }
-                if ann.extraStrokes.isEmpty {
-                    guard !ann.points.isEmpty else { return [] }
-                    if ann.points.count == 1 {
-                        guard rect.contains(ann.points[0]) else { return [] }
+                let points: [CGPoint] = switch ann.payload {
+                case .freehand(let points, _, _), .highlighter(let points, _, _): points
+                default: []
+                }
+                let extraStrokes: [[CGPoint]] = if case .freehand(_, _, let strokes) = ann.payload { strokes } else { [] }
+                if extraStrokes.isEmpty {
+                    guard !points.isEmpty else { return [] }
+                    if points.count == 1 {
+                        guard rect.contains(points[0]) else { return [] }
                         var c = ann
                         c.translate(by: delta)
                         return [c]
                     }
-                    let segments = Self.clipPolyline(ann.points, to: rect, delta: delta)
+                    let segments = Self.clipPolyline(points, to: rect, delta: delta)
                     return segments.enumerated().map { idx, t in
                         let segID: UUID
                         if idx == 0 {
@@ -446,31 +466,25 @@ public struct AnnotationDocument: Sendable {
                             segID = UUID()
                             newlyGeneratedSplitIDs.insert(segID)
                         }
+                        let payload: AnnotationPayload = switch ann.payload {
+                        case .freehand(_, let style, _):
+                            .freehand(points: t, style: style, extraStrokes: [])
+                        case .highlighter(_, let style, _):
+                            .highlighter(points: t, style: style, highlightRects: [])
+                        default:
+                            ann.payload
+                        }
                         return Annotation(
                             id: segID,
-                            kind: ann.kind,
                             start: t[0],
                             end: t[t.count - 1],
                             color: ann.color,
                             lineWidth: ann.lineWidth,
-                            text: ann.text,
-                            textSize: ann.textSize,
-                            points: t,
-                            dimOpacity: ann.dimOpacity,
-                            counterNumber: ann.counterNumber,
-                            magnification: ann.magnification,
-                            effectShape: ann.effectShape,
-                            isFilled: ann.isFilled,
-                            textBackground: ann.textBackground,
-                            freehandStyle: ann.freehandStyle,
-                            arrowStyle: ann.arrowStyle,
-                            highlightRects: ann.highlightRects,
-                            blurStyle: ann.blurStyle,
-                            redactionNonce: ann.redactionNonce
+                            payload: payload
                         )
                     }
                 } else {
-                    let allStrokes = ([ann.points] + ann.extraStrokes).filter { !$0.isEmpty }
+                    let allStrokes = ([points] + extraStrokes).filter { !$0.isEmpty }
                     let surviving = allStrokes.flatMap { stroke -> [[CGPoint]] in
                         if stroke.count == 1 {
                             return rect.contains(stroke[0]) ? [[CGPoint(x: stroke[0].x + delta.dx, y: stroke[0].y + delta.dy)]] : []
@@ -479,14 +493,15 @@ public struct AnnotationDocument: Sendable {
                     }
                     guard let firstStroke = surviving.first, let firstPt = firstStroke.first, let lastPt = surviving.last?.last else { return [] }
                     var c = ann
-                    c.points = firstStroke
-                    c.extraStrokes = Array(surviving.dropFirst())
+                    if case .freehand(_, let style, _) = c.payload {
+                        c.payload = .freehand(points: firstStroke, style: style, extraStrokes: Array(surviving.dropFirst()))
+                    }
                     c.start = firstPt
                     c.end = lastPt
                     return [c]
                 }
             case .arrow:
-                if let cp = ann.controlPoint {
+                if case .arrow(let cp, _) = ann.payload, let cp {
                     let steps = 64
                     let samples = ArrowGeometry.sampleCurve(start: ann.start, controlPoint: cp, end: ann.end, steps: steps)
                     var tMin: Double?
@@ -510,7 +525,12 @@ public struct AnnotationDocument: Sendable {
                     guard hypot(clampedEnd.x - clampedStart.x, clampedEnd.y - clampedStart.y) >= 1.0 else { return [] }
                     var c = ann
                     c.start = CGPoint(x: clampedStart.x + delta.dx, y: clampedStart.y + delta.dy)
-                    c.controlPoint = CGPoint(x: sub.controlPoint.x + delta.dx, y: sub.controlPoint.y + delta.dy)
+                    if case .arrow(_, let style) = c.payload {
+                        c.payload = .arrow(
+                            controlPoint: CGPoint(x: sub.controlPoint.x + delta.dx, y: sub.controlPoint.y + delta.dy),
+                            style: style
+                        )
+                    }
                     c.end = CGPoint(x: clampedEnd.x + delta.dx, y: clampedEnd.y + delta.dy)
                     return [c]
                 }

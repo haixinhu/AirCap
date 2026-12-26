@@ -85,7 +85,11 @@ struct AnnotationEditorHistoricalBugPropertyTests {
             let eastOvershot = AnnotationResizeGeometry.resize(curved, handle: .east, to: CGPoint(x: orig.minX - 50, y: orig.midY))
             #expect(abs(eastOvershot.bounds.minX - orig.minX) < 1e-6)
             #expect(eastOvershot.bounds.width >= 4.0)
-            #expect(eastOvershot.controlPoint != nil)
+            guard case .arrow(let controlPoint, _) = eastOvershot.payload else {
+                Issue.record("Expected arrow payload")
+                return
+            }
+            #expect(controlPoint != nil)
 
             let westOvershot = AnnotationResizeGeometry.resize(curved, handle: .west, to: CGPoint(x: orig.maxX + 50, y: orig.midY))
             #expect(abs(westOvershot.bounds.maxX - orig.maxX) < 1e-6)

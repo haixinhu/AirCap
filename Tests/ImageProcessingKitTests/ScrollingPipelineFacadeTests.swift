@@ -103,23 +103,15 @@ struct ScrollingPipelineFacadeTests {
         return (out, bpr)
     }
 
-    @Test("ScrollingPipelineFacade resolves mode from ArchitectureFlags and supports instant rollback")
-    func facadeModeResolvesFromArchitectureFlag() {
-        ArchitectureFlags.withOverrides([ArchitectureFlags.scrollingV3FacadeKey: true]) {
-            let facade = ScrollingPipelineFacade()
-            #expect(facade.activeMode == .v3Facade)
-            #expect(facade.metrics.mode == .v3Facade)
-            facade.cancel()
-        }
-        ArchitectureFlags.withOverrides([ArchitectureFlags.scrollingV3FacadeKey: false]) {
-            let facade = ScrollingPipelineFacade()
-            #expect(facade.activeMode == .legacyStitcher)
-            #expect(facade.metrics.mode == .legacyStitcher)
-            facade.cancel()
-        }
+    @Test("ScrollingPipelineFacade always resolves the V3 mode")
+    func facadeModeIsAlwaysV3() {
+        let facade = ScrollingPipelineFacade()
+        #expect(facade.activeMode == .v3Facade)
+        #expect(facade.metrics.mode == .v3Facade)
+        facade.cancel()
     }
 
-    @Test("ScrollingPipelineFacade produces bit-exact identical output across v3Facade=true and rollback=false (with disk spill & BGRA)")
+    @Test("ScrollingPipelineFacade produces bit-exact output across independent V3 sessions with disk spill and BGRA")
     func bitExactParityAcrossFacadeAndRollbackWithDiskSpill() throws {
         let width = 640
         let viewportH = 560
@@ -132,10 +124,10 @@ struct ScrollingPipelineFacadeTests {
         }
         let cfg = ScrollingStitchConfig(scale: 2.0, spillThresholdPixels: 1024)
 
-        func runSession(enabled: Bool) throws -> (rgba: Data, width: Int, height: Int, statuses: [ScrollingStitchStatus], metrics: ScrollingPipelineMetrics, pngBytes: Int) {
-            try ArchitectureFlags.withOverrides([ArchitectureFlags.scrollingV3FacadeKey: enabled]) {
+        func runSession() throws -> (rgba: Data, width: Int, height: Int, statuses: [ScrollingStitchStatus], metrics: ScrollingPipelineMetrics, pngBytes: Int) {
+            do {
                 let facade = ScrollingPipelineFacade(config: cfg)
-                #expect(facade.activeMode == (enabled ? .v3Facade : .legacyStitcher))
+                #expect(facade.activeMode == .v3Facade)
                 var statuses: [ScrollingStitchStatus] = []
                 for frame in bgraFrames {
                     let p = try frame.bytes.withUnsafeBytes { raw in
@@ -161,24 +153,24 @@ struct ScrollingPipelineFacadeTests {
             }
         }
 
-        let v3 = try runSession(enabled: true)
-        let legacy = try runSession(enabled: false)
+        let v3 = try runSession()
+        let repeated = try runSession()
 
-        #expect(v3.width == width && legacy.width == width)
-        #expect(v3.height == legacy.height)
+        #expect(v3.width == width && repeated.width == width)
+        #expect(v3.height == repeated.height)
         #expect(abs(v3.height - totalH) <= 2)
-        #expect(v3.statuses == legacy.statuses)
-        #expect(v3.rgba == legacy.rgba)
-        #expect(v3.pngBytes == legacy.pngBytes)
+        #expect(v3.statuses == repeated.statuses)
+        #expect(v3.rgba == repeated.rgba)
+        #expect(v3.pngBytes == repeated.pngBytes)
         #expect(v3.metrics.framesIngested == offsets.count)
-        #expect(legacy.metrics.framesIngested == offsets.count)
-        #expect(v3.metrics.spilledToDisk == legacy.metrics.spilledToDisk)
+        #expect(repeated.metrics.framesIngested == offsets.count)
+        #expect(v3.metrics.spilledToDisk == repeated.metrics.spilledToDisk)
         #expect(v3.metrics.spilledToDisk == true)
 
-        print("[arch-step6-after] facade_parity=BIT_EXACT width=\(v3.width) height=\(v3.height) frames=\(offsets.count) spilled=\(v3.metrics.spilledToDisk) png_bytes=\(v3.pngBytes) v3_mode=\(v3.metrics.mode.rawValue) rollback_mode=\(legacy.metrics.mode.rawValue)")
+        print("[arch-step6-after] facade_parity=BIT_EXACT width=\(v3.width) height=\(v3.height) frames=\(offsets.count) spilled=\(v3.metrics.spilledToDisk) png_bytes=\(v3.pngBytes) v3_mode=\(v3.metrics.mode.rawValue) repeat_mode=\(repeated.metrics.mode.rawValue)")
     }
 
-    @Test("ScrollingPipelineFacade bidirectional scroll, undoLastSegment, and finalizeTiles match rollback bit-for-bit")
+    @Test("ScrollingPipelineFacade bidirectional scroll, undoLastSegment, and finalizeTiles match independent V3 sessions bit-for-bit")
     func bidirectionalUndoAndTilesBitExactParity() throws {
         let width = 480
         let viewportH = 420
@@ -189,8 +181,8 @@ struct ScrollingPipelineFacadeTests {
         let upOffsets = [560, 400, 240, 80]
         let cfg = ScrollingStitchConfig(scale: 1.0, spillThresholdPixels: 2048, allowBidirectional: true)
 
-        func run(enabled: Bool) throws -> (fullRGBA: Data, tileRGBAs: [Data]) {
-            try ArchitectureFlags.withOverrides([ArchitectureFlags.scrollingV3FacadeKey: enabled]) {
+        func run() throws -> (fullRGBA: Data, tileRGBAs: [Data]) {
+            do {
                 let fFull = ScrollingPipelineFacade(config: cfg)
                 let fTiles = ScrollingPipelineFacade(config: cfg)
                 for off in downOffsets {
@@ -214,11 +206,11 @@ struct ScrollingPipelineFacadeTests {
             }
         }
 
-        let v3 = try run(enabled: true)
-        let legacy = try run(enabled: false)
-        #expect(v3.fullRGBA == legacy.fullRGBA)
-        #expect(v3.tileRGBAs.count == legacy.tileRGBAs.count)
-        for (a, b) in zip(v3.tileRGBAs, legacy.tileRGBAs) {
+        let v3 = try run()
+        let repeated = try run()
+        #expect(v3.fullRGBA == repeated.fullRGBA)
+        #expect(v3.tileRGBAs.count == repeated.tileRGBAs.count)
+        for (a, b) in zip(v3.tileRGBAs, repeated.tileRGBAs) {
             #expect(a == b)
         }
     }

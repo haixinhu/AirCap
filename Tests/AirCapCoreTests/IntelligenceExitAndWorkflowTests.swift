@@ -112,9 +112,9 @@ extension UIInvariantTests {
         store.selectAnnotation(id: nil)
 
         #expect(!store.shouldYieldCopyShortcut)
-        store.liveTextSelectedText = "selected snippet"
+        store.overlayState.liveTextSelectedText = "selected snippet"
         #expect(store.shouldYieldCopyShortcut)
-        store.liveTextSelectedText = ""
+        store.overlayState.liveTextSelectedText = ""
         #expect(!store.shouldYieldCopyShortcut)
 
         store.setTranslationActive(true)
@@ -652,7 +652,7 @@ extension UIInvariantTests {
         let image = try makeSyntheticImage(width: 120, height: 80)
         let store = EditorStore(document: AnnotationDocument(image: image, scale: 1))
         store.selectTool(.highlighter)
-        let selected = NSColor(store.color).usingColorSpace(.sRGB)
+        let selected = NSColor(store.inspectorState.color).usingColorSpace(.sRGB)
         let firstPreset = NSColor(presets[0].color).usingColorSpace(.sRGB)
         #expect(selected != nil && firstPreset != nil)
         if let selected, let firstPreset {
@@ -1352,7 +1352,7 @@ extension UIInvariantTests {
         #expect(controller.hasActiveGlobalEscapeHotKeyForTesting)
 
         // When editing hex/text in key capture panel: global Carbon Esc yields so IME handles Esc natively
-        editor.isEditingHexField = true
+        editor.overlayState.isEditingHexField = true
         controller.syncGlobalEscapeHotKeySuspension(assumeKeyWindowForTesting: true)
         #expect(!controller.hasActiveGlobalEscapeHotKeyForTesting)
 
@@ -1361,7 +1361,7 @@ extension UIInvariantTests {
         #expect(controller.hasActiveGlobalEscapeHotKeyForTesting)
 
         // When text/hex editing ends: global Esc stays active
-        editor.isEditingHexField = false
+        editor.overlayState.isEditingHexField = false
         controller.syncGlobalEscapeHotKeySuspension(assumeKeyWindowForTesting: true)
         #expect(controller.hasActiveGlobalEscapeHotKeyForTesting)
 

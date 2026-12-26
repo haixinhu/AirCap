@@ -109,11 +109,6 @@ public final class EditorStore: ObservableObject {
     var isInteractiveDragActive: Bool { interactiveDragDepth > 0 }
 
     public var document: AnnotationDocument {
-        willSet {
-            if interactiveDragDepth == 0 {
-                notifyLegacyObserverIfNeeded()
-            }
-        }
         didSet {
             if interactiveDragDepth == 0 {
                 syncViewportDocumentMetrics()
@@ -125,230 +120,16 @@ public final class EditorStore: ObservableObject {
     public private(set) var hdrMetadata: HDRSurfaceMetadata
     public let isHDRDisplayEnabled: Bool
 
-    public var isHDRPreviewEnabled: Bool {
-        get { viewportState.isHDRPreviewEnabled }
-        set {
-            guard viewportState.isHDRPreviewEnabled != newValue else { return }
-            viewportState.isHDRPreviewEnabled = newValue
-            bumpRevision()
-        }
-    }
-    public var screenCurrentEDR: Double {
-        get { viewportState.screenCurrentEDR }
-        set {
-            guard viewportState.screenCurrentEDR != newValue else { return }
-            viewportState.screenCurrentEDR = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var screenPotentialEDR: Double {
-        get { viewportState.screenPotentialEDR }
-        set {
-            guard viewportState.screenPotentialEDR != newValue else { return }
-            viewportState.screenPotentialEDR = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
     public var intelligenceImage: CGImage { sdrReferenceImage ?? document.image }
     public var isHDRDocument: Bool { hdrMetadata.isHDR }
     public var effectiveHDRHeadroom: Float {
         hdrMetadata.isHDR ? max(hdrMetadata.contentHeadroom, hdrMetadata.peakLinear) : 1.0
     }
     public var displayBaseImage: CGImage {
-        (isHDRDocument && !isHDRPreviewEnabled) ? intelligenceImage : document.image
+        (isHDRDocument && !viewportState.isHDRPreviewEnabled) ? intelligenceImage : document.image
     }
 
-    public var selectedID: UUID? {
-        get { inspectorState.selectedID }
-        set {
-            guard inspectorState.selectedID != newValue else { return }
-            inspectorState.selectedID = newValue
-            notifyLegacyObserverIfNeeded()
-            onInteractionModeChanged?()
-        }
-    }
-    public var tool: EditorTool {
-        get { inspectorState.tool }
-        set {
-            guard inspectorState.tool != newValue else { return }
-            inspectorState.tool = newValue
-            notifyLegacyObserverIfNeeded()
-            onInteractionModeChanged?()
-        }
-    }
-    public var color: Color {
-        get { inspectorState.color }
-        set {
-            guard inspectorState.color != newValue else { return }
-            inspectorState.color = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var lineWidth: Double {
-        get { inspectorState.lineWidth }
-        set {
-            guard inspectorState.lineWidth != newValue else { return }
-            inspectorState.lineWidth = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var text: String {
-        get { inspectorState.text }
-        set {
-            guard inspectorState.text != newValue else { return }
-            inspectorState.text = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var textSize: Double {
-        get { inspectorState.textSize }
-        set {
-            guard inspectorState.textSize != newValue else { return }
-            inspectorState.textSize = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var isEditingInlineText: Bool {
-        get { overlayState.isEditingInlineText }
-        set {
-            guard overlayState.isEditingInlineText != newValue else { return }
-            overlayState.isEditingInlineText = newValue
-            notifyLegacyObserverIfNeeded()
-            onTextInputFocusChanged?()
-        }
-    }
-    public var isEditingHexField: Bool {
-        get { overlayState.isEditingHexField }
-        set {
-            guard overlayState.isEditingHexField != newValue else { return }
-            overlayState.isEditingHexField = newValue
-            notifyLegacyObserverIfNeeded()
-            onTextInputFocusChanged?()
-        }
-    }
-    public var zoom: Double {
-        get { viewportState.zoom }
-        set {
-            guard viewportState.zoom != newValue else { return }
-            viewportState.zoom = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var pendingCrop: CGRect? {
-        get { inspectorState.pendingCrop }
-        set {
-            guard inspectorState.pendingCrop != newValue else { return }
-            inspectorState.pendingCrop = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var errorMessage: String? {
-        get { inspectorState.errorMessage }
-        set {
-            guard inspectorState.errorMessage != newValue else { return }
-            inspectorState.errorMessage = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var nextCounterValue: Int {
-        get { inspectorState.nextCounterValue }
-        set {
-            guard inspectorState.nextCounterValue != newValue else { return }
-            inspectorState.nextCounterValue = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var blurStyle: BlurStyle {
-        get { inspectorState.blurStyle }
-        set {
-            guard inspectorState.blurStyle != newValue else { return }
-            inspectorState.blurStyle = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var magnification: Double {
-        get { inspectorState.magnification }
-        set {
-            guard inspectorState.magnification != newValue else { return }
-            inspectorState.magnification = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var magnifierShape: EffectShape {
-        get { inspectorState.magnifierShape }
-        set {
-            guard inspectorState.magnifierShape != newValue else { return }
-            inspectorState.magnifierShape = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var spotlightShape: EffectShape {
-        get { inspectorState.spotlightShape }
-        set {
-            guard inspectorState.spotlightShape != newValue else { return }
-            inspectorState.spotlightShape = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var shapeFillEnabled: Bool {
-        get { inspectorState.shapeFillEnabled }
-        set {
-            guard inspectorState.shapeFillEnabled != newValue else { return }
-            inspectorState.shapeFillEnabled = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var spotlightDimOpacity: Double {
-        get { inspectorState.spotlightDimOpacity }
-        set {
-            guard inspectorState.spotlightDimOpacity != newValue else { return }
-            inspectorState.spotlightDimOpacity = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var renderRevision: Int {
-        revisionState.renderRevision
-    }
-    public var textBackgroundEnabled: Bool {
-        get { inspectorState.textBackgroundEnabled }
-        set {
-            guard inspectorState.textBackgroundEnabled != newValue else { return }
-            inspectorState.textBackgroundEnabled = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var backdropPreset: BackdropStylePreset {
-        get { inspectorState.backdropPreset }
-        set {
-            guard inspectorState.backdropPreset != newValue else { return }
-            inspectorState.backdropPreset = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var customBackdropColor: Color {
-        get { inspectorState.customBackdropColor }
-        set {
-            guard inspectorState.customBackdropColor != newValue else { return }
-            inspectorState.customBackdropColor = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var backdropPadding: Double {
-        get { inspectorState.backdropPadding }
-        set {
-            guard inspectorState.backdropPadding != newValue else { return }
-            inspectorState.backdropPadding = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var counterDiameter: Double {
-        get { inspectorState.counterDiameter }
-        set {
-            guard inspectorState.counterDiameter != newValue else { return }
-            inspectorState.counterDiameter = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
+    public var renderRevision: Int { revisionState.renderRevision }
     public var overlayMode: EditorOverlayMode {
         overlayState.mode
     }
@@ -370,22 +151,6 @@ public final class EditorStore: ObservableObject {
             } else if overlayState.mode == .liveText {
                 setOverlayMode(.none)
             }
-        }
-    }
-    public var liveTextSelectedText: String {
-        get { overlayState.liveTextSelectedText }
-        set {
-            guard overlayState.liveTextSelectedText != newValue else { return }
-            overlayState.liveTextSelectedText = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
-    public var isLiveTextAnalyzing: Bool {
-        get { overlayState.isLiveTextAnalyzing }
-        set {
-            guard overlayState.isLiveTextAnalyzing != newValue else { return }
-            overlayState.isLiveTextAnalyzing = newValue
-            notifyLegacyObserverIfNeeded()
         }
     }
     public var isTranslationActive: Bool {
@@ -411,7 +176,7 @@ public final class EditorStore: ObservableObject {
     var onTextInputFocusChanged: (() -> Void)?
 
     public var isEditingTextInput: Bool { overlayState.isEditingTextInput }
-    var shouldYieldCopyShortcut: Bool { isEditingTextInput || !liveTextSelectedText.isEmpty }
+    var shouldYieldCopyShortcut: Bool { isEditingTextInput || !overlayState.liveTextSelectedText.isEmpty }
 
     var history = AnnotationHistory()
     #if DEBUG
@@ -454,14 +219,6 @@ public final class EditorStore: ObservableObject {
     var backdropEditStart: AnnotationDocument?
     var inlineEditSession: (startDoc: AnnotationDocument, id: UUID, isDraft: Bool)?
     var lastNudge: (id: UUID, dx: Double, dy: Double, time: ContinuousClock.Instant)?
-    public var isAutoFitZoom: Bool {
-        get { viewportState.isAutoFitZoom }
-        set {
-            guard viewportState.isAutoFitZoom != newValue else { return }
-            viewportState.isAutoFitZoom = newValue
-            notifyLegacyObserverIfNeeded()
-        }
-    }
     var lastViewportSize: CGSize = .zero
     var lastZoomHapticTime: ContinuousClock.Instant?
 
@@ -533,6 +290,9 @@ public final class EditorStore: ObservableObject {
             self.sdrReferenceImage = sdrReferenceImage
             self.hdrMetadata = hdrMetadata
         }
+        self.inspectorState.onInteractionModeChanged = { [weak self] in self?.onInteractionModeChanged?() }
+        self.overlayState.onTextInputFocusChanged = { [weak self] in self?.onTextInputFocusChanged?() }
+        self.viewportState.onHDRPreviewChanged = { [weak self] in self?.bumpRevision() }
         self.inspectorState.nextCounterValue = document.nextCounterNumber()
         let r = BackdropPalette.paddingRange(for: document.baseCanvasSize)
         self.inspectorState.backdropPadding = (r.lowerBound + (r.upperBound - r.lowerBound) * 0.35).rounded()
@@ -543,12 +303,6 @@ public final class EditorStore: ObservableObject {
         )
         .receive(on: RunLoop.main)
         .sink { [weak self] in self?.bumpRevision() }
-    }
-
-    private func notifyLegacyObserverIfNeeded() {
-        if !ArchitectureFlags.observableEditorEnabled && interactiveDragDepth == 0 {
-            objectWillChange.send()
-        }
     }
 
     private func syncViewportDocumentMetrics() {
@@ -565,7 +319,6 @@ public final class EditorStore: ObservableObject {
     public func setOverlayMode(_ mode: EditorOverlayMode) {
         guard overlayState.mode != mode else { return }
         overlayState.mode = mode
-        notifyLegacyObserverIfNeeded()
         onInteractionModeChanged?()
     }
 
@@ -576,14 +329,13 @@ public final class EditorStore: ObservableObject {
         if revisionState.canRedo != nextCanRedo { revisionState.canRedo = nextCanRedo }
         syncViewportDocumentMetrics()
         revisionState.renderRevision &+= 1
-        notifyLegacyObserverIfNeeded()
         onRevisionChanged?()
     }
 
     func updateAutoFit(for viewportSize: CGSize) {
         guard viewportSize.width > 40, viewportSize.height > 40 else { return }
         lastViewportSize = viewportSize
-        guard isAutoFitZoom else { return }
+        guard viewportState.isAutoFitZoom else { return }
         let s = document.canvasSize
         let target: Double
         if s.height > s.width * 2.2 {
@@ -591,21 +343,21 @@ public final class EditorStore: ObservableObject {
         } else {
             target = min(maxAutoFitZoom, max(0.25, min(max(120.0, viewportSize.width - 24) / max(1.0, s.width), max(120.0, viewportSize.height - 24) / max(1.0, s.height))))
         }
-        if abs(zoom - target) > 0.005 { zoom = target; bumpRevision() }
+        if abs(viewportState.zoom - target) > 0.005 { viewportState.zoom = target; bumpRevision() }
     }
 
     public func resetZoomToFit() {
-        isAutoFitZoom = true
+        viewportState.isAutoFitZoom = true
         if lastViewportSize.width > 40, lastViewportSize.height > 40 { updateAutoFit(for: lastViewportSize) }
-        else { let s = document.canvasSize; zoom = min(maxAutoFitZoom, max(0.25, min(860.0 / max(1.0, s.width), 380.0 / max(1.0, s.height)))); bumpRevision() }
+        else { let s = document.canvasSize; viewportState.zoom = min(maxAutoFitZoom, max(0.25, min(860.0 / max(1.0, s.width), 380.0 / max(1.0, s.height)))); bumpRevision() }
     }
 
-    func stepZoom(by delta: Double) { setZoom(zoom + delta) }
+    func stepZoom(by delta: Double) { setZoom(viewportState.zoom + delta) }
     func setZoom(_ value: Double) {
-        let prev = zoom
+        let prev = viewportState.zoom
         let clamped = min(4.0, max(0.25, value))
-        isAutoFitZoom = false
-        zoom = clamped
+        viewportState.isAutoFitZoom = false
+        viewportState.zoom = clamped
         if (prev < 1.0 && clamped >= 1.0) || (prev > 1.0 && clamped <= 1.0) {
             let now = ContinuousClock.now
             if lastZoomHapticTime == nil || lastZoomHapticTime!.duration(to: now) >= .milliseconds(250) {
@@ -616,8 +368,8 @@ public final class EditorStore: ObservableObject {
         bumpRevision()
     }
     public func setZoomPercentage(_ percent: Double) { setZoom(percent / 100.0) }
-    public func multiplyZoom(by factor: Double) { setZoom(zoom * factor) }
-    func reapplyAutoFitIfNeeded() { if isAutoFitZoom, lastViewportSize.width > 40, lastViewportSize.height > 40 { updateAutoFit(for: lastViewportSize) } }
+    public func multiplyZoom(by factor: Double) { setZoom(viewportState.zoom * factor) }
+    func reapplyAutoFitIfNeeded() { if viewportState.isAutoFitZoom, lastViewportSize.width > 40, lastViewportSize.height > 40 { updateAutoFit(for: lastViewportSize) } }
 
     func beginInteractiveDrag() { interactiveDragDepth += 1 }
     func endInteractiveDrag() {
@@ -642,11 +394,17 @@ public final class EditorStore: ObservableObject {
         bumpRevision()
     }
     public func straightenArrow(id: UUID) {
-        guard let i = document.annotations.firstIndex(where: { $0.id == id && $0.kind == .arrow && $0.controlPoint != nil }) else { return }
-        commit { document.annotations[i].controlPoint = nil }
+        guard let i = document.annotations.firstIndex(where: { $0.id == id }),
+              case .arrow(let controlPoint, _) = document.annotations[i].payload,
+              controlPoint != nil else { return }
+        commit {
+            if case .arrow(_, let style) = document.annotations[i].payload {
+                document.annotations[i].payload = .arrow(controlPoint: nil, style: style)
+            }
+        }
     }
-    public func commitPendingInlineTextIfNeeded() { if isEditingInlineText { onCommitInlineText?() } }
-    func cancelPendingInlineTextIfNeeded() { if isEditingInlineText { onCancelInlineText?() } }
+    public func commitPendingInlineTextIfNeeded() { if overlayState.isEditingInlineText { onCommitInlineText?() } }
+    func cancelPendingInlineTextIfNeeded() { if overlayState.isEditingInlineText { onCancelInlineText?() } }
 
     func deactivateModes(except keeper: ActiveMode? = nil) {
         let nextMode: EditorOverlayMode = switch keeper {
@@ -659,25 +417,25 @@ public final class EditorStore: ObservableObject {
     }
 
     func restoreToolPresets() {
-        nextCounterValue = pendingNextCounterValue
-        blurStyle = pendingBlurStyle
-        magnifierShape = pendingMagnifierShape
-        spotlightShape = pendingSpotlightShape
-        shapeFillEnabled = pendingShapeFillEnabled
-        textSize = pendingTextSize
-        textBackgroundEnabled = pendingTextBackgroundEnabled
-        if tool == .highlighter {
-            color = highlighterToolColor
-            lineWidth = highlighterToolLineWidth
+        inspectorState.nextCounterValue = pendingNextCounterValue
+        inspectorState.blurStyle = pendingBlurStyle
+        inspectorState.magnifierShape = pendingMagnifierShape
+        inspectorState.spotlightShape = pendingSpotlightShape
+        inspectorState.shapeFillEnabled = pendingShapeFillEnabled
+        inspectorState.textSize = pendingTextSize
+        inspectorState.textBackgroundEnabled = pendingTextBackgroundEnabled
+        if inspectorState.tool == .highlighter {
+            inspectorState.color = highlighterToolColor
+            inspectorState.lineWidth = highlighterToolLineWidth
         } else {
-            color = standardToolColor
-            lineWidth = standardToolLineWidth
+            inspectorState.color = standardToolColor
+            inspectorState.lineWidth = standardToolLineWidth
         }
     }
 
     func clearSelectionAndRestorePresets(forceRestore: Bool = false) {
-        let hadSelection = selectedID != nil
-        if hadSelection { selectedID = nil }
+        let hadSelection = inspectorState.selectedID != nil
+        if hadSelection { inspectorState.selectedID = nil }
         styleEditStart = nil
         lastNudge = nil
         if hadSelection || forceRestore {
@@ -693,31 +451,31 @@ public final class EditorStore: ObservableObject {
 
     public func selectTool(_ newTool: EditorTool) {
         resetInteractiveDrag()
-        if isEditingInlineText && newTool != .text { commitPendingInlineTextIfNeeded() }
-        let oldTool = tool
-        if selectedID == nil {
+        if overlayState.isEditingInlineText && newTool != .text { commitPendingInlineTextIfNeeded() }
+        let oldTool = inspectorState.tool
+        if inspectorState.selectedID == nil {
             if oldTool == .highlighter {
-                highlighterToolColor = color
-                highlighterToolLineWidth = lineWidth
+                highlighterToolColor = inspectorState.color
+                highlighterToolLineWidth = inspectorState.lineWidth
             } else if oldTool != .select && oldTool != .crop {
-                standardToolColor = color
-                standardToolLineWidth = lineWidth
+                standardToolColor = inspectorState.color
+                standardToolLineWidth = inspectorState.lineWidth
             }
             if oldTool == .text {
-                pendingTextSize = textSize
-                pendingTextBackgroundEnabled = textBackgroundEnabled
+                pendingTextSize = inspectorState.textSize
+                pendingTextBackgroundEnabled = inspectorState.textBackgroundEnabled
             }
         }
         deactivateModes()
-        if tool != newTool { tool = newTool }
-        if !(newTool == .text && isEditingInlineText) {
-            let needsHighlighterSync = selectedID == nil && ((oldTool == .highlighter) != (newTool == .highlighter))
+        if inspectorState.tool != newTool { inspectorState.tool = newTool }
+        if !(newTool == .text && overlayState.isEditingInlineText) {
+            let needsHighlighterSync = inspectorState.selectedID == nil && ((oldTool == .highlighter) != (newTool == .highlighter))
             clearSelectionAndRestorePresets(forceRestore: needsHighlighterSync)
         }
         if newTool == .highlighter {
             preloadTextLayoutIfNeeded()
         }
-        if newTool != .crop, pendingCrop != nil { pendingCrop = nil }
+        if newTool != .crop, inspectorState.pendingCrop != nil { inspectorState.pendingCrop = nil }
         bumpRevision()
     }
 
@@ -726,7 +484,7 @@ public final class EditorStore: ObservableObject {
         textLineLoadTask = nil
         cachedTextLineFingerprint = nil
         cachedRawTextLines = []
-        if reloadIfHighlighter && tool == .highlighter {
+        if reloadIfHighlighter && inspectorState.tool == .highlighter {
             preloadTextLayoutIfNeeded()
         }
     }
@@ -796,7 +554,7 @@ public final class EditorStore: ObservableObject {
             deactivateModes(except: .backdrop)
             isBackdropPanelActive = true
             clearSelectionAndRestorePresets()
-            pendingCrop = nil
+            inspectorState.pendingCrop = nil
         } else {
             isBackdropPanelActive = false
         }
@@ -822,7 +580,7 @@ public final class EditorStore: ObservableObject {
         if active {
             commitPendingInlineTextIfNeeded()
             clearSelectionAndRestorePresets()
-            pendingCrop = nil
+            inspectorState.pendingCrop = nil
             deactivateModes(except: .liveText)
             isLiveTextActive = true
         } else {
@@ -835,7 +593,7 @@ public final class EditorStore: ObservableObject {
         if active {
             commitPendingInlineTextIfNeeded()
             clearSelectionAndRestorePresets()
-            pendingCrop = nil
+            inspectorState.pendingCrop = nil
             deactivateModes(except: .translation)
             isTranslationActive = true
             let img = intelligenceImage
@@ -865,18 +623,18 @@ public final class EditorStore: ObservableObject {
         document = AnnotationDocument(image: image, scale: scale)
         self.sdrReferenceImage = sdrReferenceImage
         self.hdrMetadata = hdrMetadata
-        self.isHDRPreviewEnabled = true
+        self.viewportState.isHDRPreviewEnabled = true
         sessionContext.purge()
         sessionContext = CaptureSessionContext()
         invalidateTextLineCache()
-        pendingCrop = nil
-        nextCounterValue = 1
+        inspectorState.pendingCrop = nil
+        inspectorState.nextCounterValue = 1
         pendingNextCounterValue = 1
         clearSelectionAndRestorePresets(forceRestore: true)
-        pendingBlurStyle = blurStyle
-        pendingMagnifierShape = magnifierShape
-        pendingSpotlightShape = spotlightShape
-        pendingShapeFillEnabled = shapeFillEnabled
+        pendingBlurStyle = inspectorState.blurStyle
+        pendingMagnifierShape = inspectorState.magnifierShape
+        pendingSpotlightShape = inspectorState.spotlightShape
+        pendingShapeFillEnabled = inspectorState.shapeFillEnabled
         deactivateModes()
         translationStore.reset()
         bumpRevision()
@@ -894,51 +652,45 @@ public final class EditorStore: ObservableObject {
         if id != nil { isBackdropPanelActive = false }
         styleEditStart = nil
         lastNudge = nil
-        selectedID = id
+        inspectorState.selectedID = id
         if let id, let ann = document.annotations.first(where: { $0.id == id }) {
-            color = Color(.sRGB, red: ann.color.red, green: ann.color.green, blue: ann.color.blue, opacity: ann.color.alpha)
-            lineWidth = ann.lineWidth
-            magnification = ann.magnification
-            spotlightDimOpacity = ann.dimOpacity
-            if ann.kind == .blur {
-                if !wasBlur { pendingBlurStyle = blurStyle }
-                blurStyle = ann.blurStyle
-            } else if wasBlur {
-                blurStyle = pendingBlurStyle
+            inspectorState.color = Color(.sRGB, red: ann.color.red, green: ann.color.green, blue: ann.color.blue, opacity: ann.color.alpha)
+            inspectorState.lineWidth = ann.lineWidth
+            inspectorState.magnification = if case .magnifier(let value, _) = ann.payload { value } else { 2.0 }
+            inspectorState.spotlightDimOpacity = if case .spotlight(let value, _) = ann.payload { value } else { 0.55 }
+            switch ann.payload {
+            case .blur(let style, _):
+                if !wasBlur { pendingBlurStyle = inspectorState.blurStyle }
+                inspectorState.blurStyle = style
+            case .rectangle(let isFilled), .ellipse(let isFilled):
+                if !wasFillable { pendingShapeFillEnabled = inspectorState.shapeFillEnabled }
+                inspectorState.shapeFillEnabled = isFilled
+            case .magnifier(_, let shape):
+                if !wasMagnifier { pendingMagnifierShape = inspectorState.magnifierShape }
+                inspectorState.magnifierShape = shape
+            case .spotlight(_, let shape):
+                if !wasSpotlight { pendingSpotlightShape = inspectorState.spotlightShape }
+                inspectorState.spotlightShape = shape
+            case .text(let value, let size, let background, _):
+                inspectorState.textSize = size
+                inspectorState.text = value
+                inspectorState.textBackgroundEnabled = background != nil
+            case .counter(let number, _):
+                if !wasCounter { pendingNextCounterValue = inspectorState.nextCounterValue }
+                inspectorState.nextCounterValue = min(99, max(1, number))
+                inspectorState.counterDiameter = max(24, min(64, min(ann.bounds.width, ann.bounds.height)))
+            case .arrow, .freehand, .highlighter:
+                break
             }
-            if ann.kind.supportsFill {
-                if !wasFillable { pendingShapeFillEnabled = shapeFillEnabled }
-                shapeFillEnabled = ann.isFilled
-            } else if wasFillable {
-                shapeFillEnabled = pendingShapeFillEnabled
+            if ann.kind != .blur && wasBlur { inspectorState.blurStyle = pendingBlurStyle }
+            if !ann.kind.supportsFill && wasFillable { inspectorState.shapeFillEnabled = pendingShapeFillEnabled }
+            if ann.kind != .magnifier && wasMagnifier { inspectorState.magnifierShape = pendingMagnifierShape }
+            if ann.kind != .spotlight && wasSpotlight { inspectorState.spotlightShape = pendingSpotlightShape }
+            if ann.kind != .text {
+                inspectorState.textSize = pendingTextSize
+                inspectorState.textBackgroundEnabled = pendingTextBackgroundEnabled
             }
-            if ann.kind == .magnifier {
-                if !wasMagnifier { pendingMagnifierShape = magnifierShape }
-                magnifierShape = ann.effectShape
-            } else if wasMagnifier {
-                magnifierShape = pendingMagnifierShape
-            }
-            if ann.kind == .spotlight {
-                if !wasSpotlight { pendingSpotlightShape = spotlightShape }
-                spotlightShape = ann.effectShape
-            } else if wasSpotlight {
-                spotlightShape = pendingSpotlightShape
-            }
-            if ann.kind == .text {
-                textSize = ann.textSize
-                text = ann.text
-                textBackgroundEnabled = ann.textBackground != nil
-            } else {
-                textSize = pendingTextSize
-                textBackgroundEnabled = pendingTextBackgroundEnabled
-            }
-            if ann.kind == .counter {
-                if !wasCounter { pendingNextCounterValue = nextCounterValue }
-                nextCounterValue = min(99, max(1, ann.counterNumber))
-                counterDiameter = max(24, min(64, min(ann.bounds.width, ann.bounds.height)))
-            } else if wasCounter {
-                nextCounterValue = pendingNextCounterValue
-            }
+            if ann.kind != .counter && wasCounter { inspectorState.nextCounterValue = pendingNextCounterValue }
         } else {
             restoreToolPresets()
         }
@@ -948,7 +700,7 @@ public final class EditorStore: ObservableObject {
     public func undo() {
         resetInteractiveDrag()
         lastNudge = nil
-        if isEditingInlineText {
+        if overlayState.isEditingInlineText {
             if onUndoInlineText?() == true {
                 return
             }
@@ -965,7 +717,7 @@ public final class EditorStore: ObservableObject {
     func redo() {
         resetInteractiveDrag()
         lastNudge = nil
-        if isEditingInlineText { commitPendingInlineTextIfNeeded() }
+        if overlayState.isEditingInlineText { commitPendingInlineTextIfNeeded() }
         if let next = history.redo(current: document) {
             let baseImageChanged = next.image !== document.image
             document = next
@@ -985,14 +737,14 @@ public final class EditorStore: ObservableObject {
     }
 
     func syncAfterHistoryChange(baseImageChanged: Bool) {
-        pendingCrop = nil
+        inspectorState.pendingCrop = nil
         backdropEditStart = nil
         inlineEditSession = nil
         let next = min(99, max(1, document.nextCounterNumber()))
         pendingNextCounterValue = next
         clearSelectionAndRestorePresets(forceRestore: true)
         if let b = document.backdrop {
-            backdropPadding = b.padding
+            inspectorState.backdropPadding = b.padding
         } else {
             isBackdropPanelActive = false
         }
@@ -1021,7 +773,7 @@ public final class EditorStore: ObservableObject {
         let c = NSColor(color).usingColorSpace(.sRGB) ?? fallback
         return (Double(c.redComponent), Double(c.greenComponent), Double(c.blueComponent), Double(c.alphaComponent))
     }
-    func rgbaColor() -> RGBAColor { let c = srgbComponents(of: color, fallback: .red); return RGBAColor(red: c.red, green: c.green, blue: c.blue, alpha: c.alpha) }
+    func rgbaColor() -> RGBAColor { let c = srgbComponents(of: inspectorState.color, fallback: .red); return RGBAColor(red: c.red, green: c.green, blue: c.blue, alpha: c.alpha) }
     func commit(_ mutation: () throws -> Void) {
         resetInteractiveDrag()
         lastNudge = nil
@@ -1032,7 +784,7 @@ public final class EditorStore: ObservableObject {
             bumpRevision()
         } catch {
             document = prev
-            errorMessage = error.localizedDescription
+            inspectorState.errorMessage = error.localizedDescription
         }
     }
 }

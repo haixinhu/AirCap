@@ -57,7 +57,7 @@ struct HDRCaptureTests {
 
     @Test
     func hdrCaptureGateDefaultsOffAndRequiresActiveEDR() {
-        #expect(!HDRFeatureFlags.captureEnabled)
+        #expect(!HDRPolicy.captureEnabled)
         #expect(!CaptureService.shouldCaptureHDR(currentEDR: 4.0, captureEnabled: false))
         #expect(!CaptureService.shouldCaptureHDR(currentEDR: 1.0, captureEnabled: true))
         #expect(!CaptureService.shouldCaptureHDR(currentEDR: 1.02, captureEnabled: true))

@@ -98,7 +98,7 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
 
     var shouldEnablePassiveLiveText: Bool {
         guard config.supportsPassiveLiveText, let store = storeProvider() else { return false }
-        return store.tool == .select
+        return store.inspectorState.tool == .select
             && !store.isTranslationActive
             && !store.isBackdropPanelActive
             && !store.isTallImage
@@ -192,15 +192,14 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
         onAnalyzingChange: ((Bool) -> Void)? = nil
     ) {
         guard let hostView, let store = storeProvider() else { return }
-        if (config.supportsCropAndEffects || ArchitectureFlags.unifiedCanvasEnabled),
-           store.document.image.height > AnnotationRenderer.metalTextureSafeLimit {
-            if !store.liveTextSelectedText.isEmpty { store.liveTextSelectedText = "" }
+        if store.document.image.height > AnnotationRenderer.metalTextureSafeLimit {
+            if !store.overlayState.liveTextSelectedText.isEmpty { store.overlayState.liveTextSelectedText = "" }
             liveTextController.sync(in: hostView, below: anchorView, frame: frame, active: false, image: store.intelligenceImage, delegate: self) { _ in }
             return
         }
         let active = store.isLiveTextActive || shouldEnablePassiveLiveText
-        if !active && !store.liveTextSelectedText.isEmpty {
-            store.liveTextSelectedText = ""
+        if !active && !store.overlayState.liveTextSelectedText.isEmpty {
+            store.overlayState.liveTextSelectedText = ""
         }
         SessionCacheScope.withSession(store.sessionContext) {
             liveTextController.sync(
@@ -231,10 +230,8 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
 
     func handleLiveTextSelectionChanged(_ selected: String) {
         guard let store = storeProvider() else { return }
-        store.liveTextSelectedText = selected
-        if !selected.isEmpty,
-           (config.supportsCropAndEffects || ArchitectureFlags.unifiedCanvasEnabled),
-           store.selectedID != nil {
+        store.overlayState.liveTextSelectedText = selected
+        if !selected.isEmpty, store.inspectorState.selectedID != nil {
             store.selectAnnotation(id: nil)
         }
     }
@@ -278,8 +275,8 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
             return
         }
         clearHoveredTranslationBlock()
-        if config.supportsCropAndEffects && store.tool == .crop && !store.isLiveTextActive && !store.isBackdropPanelActive && !textSession.isActive {
-            let cropCursor = interactionEngine.cropCursor(at: localPoint, for: store.pendingCrop)
+        if config.supportsCropAndEffects && store.inspectorState.tool == .crop && !store.isLiveTextActive && !store.isBackdropPanelActive && !textSession.isActive {
+            let cropCursor = interactionEngine.cropCursor(at: localPoint, for: store.inspectorState.pendingCrop)
             if hoveredHandleCursor !== cropCursor || hoveredAnnotationCursor {
                 hoveredHandleCursor = cropCursor
                 hoveredAnnotationCursor = false
@@ -290,7 +287,7 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
         if suppressAnnotationHover
             || store.isLiveTextActive
             || store.isBackdropPanelActive
-            || (config.supportsCropAndEffects && store.tool == .crop)
+            || (config.supportsCropAndEffects && store.inspectorState.tool == .crop)
             || textSession.isActive {
             if hoveredHandleCursor != nil || hoveredAnnotationCursor {
                 hoveredHandleCursor = nil
@@ -302,9 +299,7 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
         let handleCursor = store.selectedAnnotation.flatMap {
             interactionEngine.cursorForSelectedHandle(at: localPoint, for: $0)
         }
-        let allowOpenHand = config.supportsCropAndEffects || ArchitectureFlags.unifiedCanvasEnabled
-        let onAnnotation = allowOpenHand
-            && handleCursor == nil
+        let onAnnotation = handleCursor == nil
             && geo.containerRect.contains(localPoint)
             && store.document.hitTestAnnotation(at: geo.docPoint(from: localPoint, canvasSize: store.document.canvasSize)) != nil
         if handleCursor !== hoveredHandleCursor || onAnnotation != hoveredAnnotationCursor {
@@ -315,9 +310,7 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
     }
 
     func handleMouseExited() {
-        if config.supportsCropAndEffects || ArchitectureFlags.unifiedCanvasEnabled {
-            clearHoveredTranslationBlock()
-        }
+        clearHoveredTranslationBlock()
         if hoveredHandleCursor != nil || hoveredAnnotationCursor {
             hoveredHandleCursor = nil
             hoveredAnnotationCursor = false
@@ -348,14 +341,12 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
 
     func handleTranslationClickIfActive(at localPoint: NSPoint) -> Bool {
         guard let store = storeProvider(), let geo = geometryProvider() else { return false }
-        if config.supportsCropAndEffects || ArchitectureFlags.unifiedCanvasEnabled {
-            if let hostView {
-                hostView.window?.makeFirstResponder(hostView)
-            }
-            if !store.liveTextSelectedText.isEmpty {
-                liveTextController.clearSelection()
-                store.liveTextSelectedText = ""
-            }
+        if let hostView {
+            hostView.window?.makeFirstResponder(hostView)
+        }
+        if !store.overlayState.liveTextSelectedText.isEmpty {
+            liveTextController.clearSelection()
+            store.overlayState.liveTextSelectedText = ""
         }
         return SessionCacheScope.withSession(store.sessionContext) {
             TranslationHoverHelper.handleClickCopy(at: localPoint, store: store, imageRect: geo.imageRect)
@@ -386,18 +377,16 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
               !store.isBackdropPanelActive else {
             return .ignored
         }
-        if config.supportsCropAndEffects || ArchitectureFlags.unifiedCanvasEnabled {
-            if let hostView {
-                hostView.window?.makeFirstResponder(hostView)
-            }
-            if !store.liveTextSelectedText.isEmpty {
-                liveTextController.clearSelection()
-                store.liveTextSelectedText = ""
-            }
+        if let hostView {
+            hostView.window?.makeFirstResponder(hostView)
+        }
+        if !store.overlayState.liveTextSelectedText.isEmpty {
+            liveTextController.clearSelection()
+            store.overlayState.liveTextSelectedText = ""
         }
         let pt = geo.docPoint(from: localPoint, canvasSize: store.document.canvasSize)
         if clickCount == 2 {
-            if (!config.supportsCropAndEffects || store.tool != .crop),
+            if (!config.supportsCropAndEffects || store.inspectorState.tool != .crop),
                let text = store.document.hitTestAnnotation(at: pt, matching: .text) {
                 store.selectAnnotation(id: text.id)
                 textSession.begin(text, isDraft: false)
@@ -407,7 +396,7 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
                 onInvalidateCanvas(nil)
                 return .handledWithoutDrag
             }
-            if !config.supportsCropAndEffects && store.tool == .select {
+            if !config.supportsCropAndEffects && store.inspectorState.tool == .select {
                 return .unhandledDoubleClickInSelectMode
             }
         }
@@ -416,7 +405,7 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
         }
         return .beganInteraction(
             draggingID: interactionEngine.draggingID,
-            isCrop: config.supportsCropAndEffects && store.tool == .crop
+            isCrop: config.supportsCropAndEffects && store.inspectorState.tool == .crop
         )
     }
 
@@ -441,7 +430,7 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
     }
 
     func currentInteractionBounds(for store: EditorStore) -> NSRect? {
-        var rect = interactionEngine.dragRect ?? store.pendingCrop ?? store.selectedAnnotation?.visualBounds
+        var rect = interactionEngine.dragRect ?? store.inspectorState.pendingCrop ?? store.selectedAnnotation?.visualBounds
         for guide in interactionEngine.activeSnapGuides {
             rect = Self.combinedDirtyRect(rect, Self.snapGuideDirtyRect(for: guide))
         }
@@ -480,13 +469,13 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
     }
 
     func handleEditingKeyDown(event: NSEvent) -> Bool {
-        guard let store = storeProvider(), !textSession.isActive, !store.isEditingHexField else { return false }
+        guard let store = storeProvider(), !textSession.isActive, !store.overlayState.isEditingHexField else { return false }
         if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "d" {
             _ = store.duplicateSelectedAnnotation()
             onInvalidateCanvas(nil)
             return true
         }
-        if store.selectedID != nil,
+        if store.inspectorState.selectedID != nil,
            let delta = CanvasNudgeKeyHelper.nudgeDelta(for: event.keyCode, shift: event.modifierFlags.contains(.shift)) {
             store.nudgeSelectedAnnotation(dx: delta.0, dy: delta.1)
             onInvalidateCanvas(nil)
@@ -494,7 +483,7 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
         }
         if config.supportsSpotlightOpacityHotkeys,
            event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
-           let sel = store.document.annotations.first(where: { $0.id == store.selectedID }),
+           let sel = store.document.annotations.first(where: { $0.id == store.inspectorState.selectedID }),
            sel.kind == .spotlight,
            let ch = event.charactersIgnoringModifiers,
            ch.count == 1,
@@ -503,7 +492,7 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
             return true
         }
         if config.supportsCropAndEffects,
-           store.pendingCrop != nil,
+           store.inspectorState.pendingCrop != nil,
            event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
            event.keyCode == 36 || event.keyCode == 76 {
             store.applyCrop()
@@ -535,8 +524,8 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
 
     func cancelInlineTextOrHexForEscape() -> Bool {
         guard let store = storeProvider() else { return false }
-        if store.isEditingHexField {
-            store.isEditingHexField = false
+        if store.overlayState.isEditingHexField {
+            store.overlayState.isEditingHexField = false
             if let hostView {
                 hostView.window?.makeFirstResponder(hostView)
             }
@@ -558,15 +547,11 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
         guard let store = storeProvider(), store.isIntelligenceActive || store.isTranslationActive else {
             return false
         }
-        if config.supportsCropAndEffects || ArchitectureFlags.unifiedCanvasEnabled {
-            clearHoveredTranslationBlock()
-            liveTextController.clearSelection()
-            store.liveTextSelectedText = ""
-            interactionEngine.dragRect = nil
-            store.resetInteractiveDrag()
-        } else {
-            translationInspector.hide()
-        }
+        clearHoveredTranslationBlock()
+        liveTextController.clearSelection()
+        store.overlayState.liveTextSelectedText = ""
+        interactionEngine.dragRect = nil
+        store.resetInteractiveDrag()
         store.setTranslationActive(false)
         store.setIntelligenceActive(false)
         syncLiveTextOverlay(below: anchorView, frame: frame, onAnalyzingChange: onAnalyzingChange)
@@ -577,8 +562,8 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
 
     func handleDeepEditorEscape(onAnalyzingChange: ((Bool) -> Void)? = nil) {
         guard let store = storeProvider() else { return }
-        if ArchitectureFlags.unifiedCanvasEnabled && store.isEditingHexField {
-            store.isEditingHexField = false
+        if store.overlayState.isEditingHexField {
+            store.overlayState.isEditingHexField = false
             if let hostView {
                 hostView.window?.makeFirstResponder(hostView)
             }
@@ -596,15 +581,15 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
         if exitIntelligenceModeIfActive(onAnalyzingChange: onAnalyzingChange) {
             return
         }
-        if !store.liveTextSelectedText.isEmpty {
+        if !store.overlayState.liveTextSelectedText.isEmpty {
             liveTextController.clearSelection()
-            store.liveTextSelectedText = ""
+            store.overlayState.liveTextSelectedText = ""
             return
         }
-        store.pendingCrop = nil
+        store.inspectorState.pendingCrop = nil
         interactionEngine.dragRect = nil
         store.resetInteractiveDrag()
-        if store.selectedID != nil {
+        if store.inspectorState.selectedID != nil {
             store.selectAnnotation(id: nil)
             onInvalidateCanvas(nil)
             return
@@ -623,7 +608,7 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
                 )
             }
         } else {
-            if config.supportsCropAndEffects, let rect = interactionEngine.dragRect ?? store.pendingCrop {
+            if config.supportsCropAndEffects, let rect = interactionEngine.dragRect ?? store.inspectorState.pendingCrop {
                 let vr = geo.viewRect(rect)
                 NSGraphicsContext.saveGraphicsState()
                 let mask = NSBezierPath(rect: geo.imageRect)
@@ -681,7 +666,7 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
                 handles.stroke()
                 NSGraphicsContext.restoreGraphicsState()
             }
-            if !textSession.isActive, (!config.supportsCropAndEffects || store.tool != .crop), !store.isIntelligenceActive {
+            if !textSession.isActive, (!config.supportsCropAndEffects || store.inspectorState.tool != .crop), !store.isIntelligenceActive {
                 interactionEngine.drawHandles(for: store)
             }
         }

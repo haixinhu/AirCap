@@ -17,7 +17,7 @@ final class AreaSelectionView: NSView {
     enum Mode: Equatable { case quickArea, quickTranslate, interactiveArea, window, delayedArea(seconds: Int) }
 
     private var isDelayedMode: Bool { if case .delayedArea = mode { true } else { false } }
-    private var canAdjustSelection: Bool { isAnnotating && editor?.isIntelligenceActive == false && editor?.tool == .select && editor?.document.annotations.isEmpty == true && !isInlineTextActive }
+    private var canAdjustSelection: Bool { isAnnotating && editor?.isIntelligenceActive == false && editor?.inspectorState.tool == .select && editor?.document.annotations.isEmpty == true && !isInlineTextActive }
     private var isDragNone: Bool { if case .none = dragMode { true } else { false } }
 
     let snapshot: DisplaySnapshot?
@@ -98,7 +98,7 @@ final class AreaSelectionView: NSView {
 
     var isInlineTextActive: Bool { _annotationController?.isInlineTextActive == true }
     var hasActiveMarkedText: Bool { _annotationController?.hasMarkedText == true }
-    var isEditingHexField: Bool { editor?.isEditingHexField == true }
+    var isEditingHexField: Bool { editor?.overlayState.isEditingHexField == true }
     #if DEBUG
     internal var snapshotLayerDynamicRangeForTesting: CALayer.DynamicRange? { snapshotLayerView.layer?.preferredDynamicRange }
     internal var snapshotLayerHeadroomForTesting: CGFloat? { snapshotLayerView.layer?.contentsHeadroom }
@@ -397,7 +397,7 @@ final class AreaSelectionView: NSView {
     func beginInlineAnnotation(captured: CapturedImage, rect: NSRect) {
         isAnnotating = true; capturedResult = captured; selection = rect; hudController.hideLoupe()
         let store = EditorStore(document: AnnotationDocument(image: captured.image, scale: captured.scale), sdrReferenceImage: captured.sdrReferenceImage, hdrMetadata: captured.hdrMetadata)
-        store.zoom = 1.0; editor = store; annotationController.bindInlineTextCallbacks(to: store)
+        store.viewportState.zoom = 1.0; editor = store; annotationController.bindInlineTextCallbacks(to: store)
         let toolbar = InlineSelectionToolbar(
             editor: store, model: toolbarModel, preferences: preferences,
             onPin: { [weak self] in self?.finishInline { img, ed in

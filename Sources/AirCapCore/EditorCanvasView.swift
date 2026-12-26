@@ -63,7 +63,7 @@ private final class CenteringClipView: NSClipView {
     override func draw(_ dirtyRect: NSRect) {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         guard let docFrame = documentView?.frame, docFrame.width > 0, docFrame.height > 0 else { return }
-        let canvas = documentView as? EditorCanvasView, backdrop = canvas?.store?.document.backdrop, zoom = canvas?.store?.zoom ?? 1.0
+        let canvas = documentView as? EditorCanvasView, backdrop = canvas?.store?.document.backdrop, zoom = canvas?.store?.viewportState.zoom ?? 1.0
         let outerR = backdrop.map { $0.outerCornerRadius > 0.5 ? min($0.outerCornerRadius * zoom, min(docFrame.width, docFrame.height) * 0.45) : 0 } ?? 0
         NSGraphicsContext.saveGraphicsState()
         let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.45 : 0.16); shadow.shadowBlurRadius = 24; shadow.shadowOffset = NSSize(width: 0, height: -6); shadow.set()
@@ -110,7 +110,7 @@ public final class EditorCanvasView: NSView {
             storeProvider: { [weak self] in self?.store },
             geometryProvider: { [weak self] in
                 guard let self, let store = self.store else { return nil }
-                return .deepEditor(bounds: self.bounds, document: store.document, zoom: store.zoom)
+                return .deepEditor(bounds: self.bounds, document: store.document, zoom: store.viewportState.zoom)
             },
             onInvalidateCanvas: { [weak self] rect in self?.invalidateCanvas(dirtyRect: rect) },
             onInvalidateOverlay: { [weak self] rect in self?.invalidateInteractiveOverlay(dirtyRect: rect) },
@@ -203,12 +203,12 @@ public final class EditorCanvasView: NSView {
     func syncEDRDisplayState() {
         guard let store else { return }
         let info = HDRDisplaySurfaceConfig.screenEDRInfo(for: window)
-        if abs(store.screenCurrentEDR - info.currentEDR) > 0.01 { store.screenCurrentEDR = info.currentEDR }
-        if abs(store.screenPotentialEDR - info.potentialEDR) > 0.01 { store.screenPotentialEDR = info.potentialEDR }
+        if abs(store.viewportState.screenCurrentEDR - info.currentEDR) > 0.01 { store.viewportState.screenCurrentEDR = info.currentEDR }
+        if abs(store.viewportState.screenPotentialEDR - info.potentialEDR) > 0.01 { store.viewportState.screenPotentialEDR = info.potentialEDR }
         dualLayerController?.syncDynamicRange(
             isHDR: store.isHDRDocument,
             headroom: store.effectiveHDRHeadroom,
-            previewAsSDR: !store.isHDRPreviewEnabled,
+            previewAsSDR: !store.viewportState.isHDRPreviewEnabled,
             displayEnabled: store.isHDRDisplayEnabled
         )
     }
@@ -295,14 +295,14 @@ public final class EditorCanvasView: NSView {
         }
         let hiddenID = _annotationController?.activeInlineTextAnnotationID ?? activeDragVectorID
         var doc = store.document
-        if store.isHDRDisplayEnabled && store.isHDRDocument && !store.isHDRPreviewEnabled {
+        if store.isHDRDisplayEnabled && store.isHDRDocument && !store.viewportState.isHDRPreviewEnabled {
             doc.image = store.intelligenceImage
         }
         SessionCacheScope.withSession(store.sessionContext) {
             if let cg {
-                AnnotationRenderer.draw(document: doc, in: canvasRect, cg: cg, zoom: store.zoom, selectedID: nil, hiddenID: hiddenID, visibleRect: localBounds)
+                AnnotationRenderer.draw(document: doc, in: canvasRect, cg: cg, zoom: store.viewportState.zoom, selectedID: nil, hiddenID: hiddenID, visibleRect: localBounds)
             } else {
-                AnnotationRenderer.draw(document: doc, in: canvasRect, zoom: store.zoom, selectedID: nil, hiddenID: hiddenID, visibleRect: localBounds)
+                AnnotationRenderer.draw(document: doc, in: canvasRect, zoom: store.viewportState.zoom, selectedID: nil, hiddenID: hiddenID, visibleRect: localBounds)
             }
         }
     }
@@ -315,7 +315,7 @@ public final class EditorCanvasView: NSView {
             if let dragID = activeDragVectorID, let ann = store.document.annotations.first(where: { $0.id == dragID }) {
                 var singleDoc = store.document
                 singleDoc.annotations = [ann]
-                AnnotationRenderer.drawVectorOverlay(document: singleDoc, in: canvasRect, zoom: store.zoom, selectedID: nil, hiddenID: nil, visibleRect: localBounds)
+                AnnotationRenderer.drawVectorOverlay(document: singleDoc, in: canvasRect, zoom: store.viewportState.zoom, selectedID: nil, hiddenID: nil, visibleRect: localBounds)
             }
             NSGraphicsContext.saveGraphicsState()
             let xform = NSAffineTransform(); xform.translateX(by: -origin.x, yBy: -origin.y); xform.concat()
@@ -356,7 +356,7 @@ public final class EditorCanvasView: NSView {
 
     func syncLiveTextOverlay() {
         annotationController.syncLiveTextOverlay { [weak self] analyzing in
-            if self?.store?.isLiveTextAnalyzing != analyzing { self?.store?.isLiveTextAnalyzing = analyzing }
+            if self?.store?.overlayState.isLiveTextAnalyzing != analyzing { self?.store?.overlayState.isLiveTextAnalyzing = analyzing }
         }
     }
 
@@ -366,7 +366,7 @@ public final class EditorCanvasView: NSView {
         }
         let local = convert(point, from: superview)
         guard bounds.contains(local) else { return super.hitTest(point) }
-        if store.selectedID != nil || annotationController.shouldCapturePassiveLiveTextHitTest(at: local) {
+        if store.inspectorState.selectedID != nil || annotationController.shouldCapturePassiveLiveTextHitTest(at: local) {
             return self
         }
         return super.hitTest(point)
@@ -377,7 +377,7 @@ public final class EditorCanvasView: NSView {
         PerfMetrics.measure("canvas.draw") {
             SessionCacheScope.withSession(store.sessionContext) {
                 if store.document.backdrop == nil { NSColor.white.setFill(); bounds.fill() }
-                AnnotationRenderer.draw(document: store.document, in: bounds, zoom: store.zoom, selectedID: nil, hiddenID: _annotationController?.activeInlineTextAnnotationID, visibleRect: dirtyRect)
+                AnnotationRenderer.draw(document: store.document, in: bounds, zoom: store.viewportState.zoom, selectedID: nil, hiddenID: _annotationController?.activeInlineTextAnnotationID, visibleRect: dirtyRect)
                 _annotationController?.drawOverlays()
             }
         }
@@ -439,7 +439,7 @@ public final class EditorCanvasView: NSView {
                 localPoint: convert(event.locationInWindow, from: nil),
                 modifierFlags: event.modifierFlags
               ) else { return }
-        if store.tool == .crop || activeDragVectorID != nil {
+        if store.inspectorState.tool == .crop || activeDragVectorID != nil {
             invalidateInteractiveOverlay(dirtyRect: dirty)
         } else {
             invalidateCanvas(dirtyRect: dirty)
@@ -467,7 +467,7 @@ public final class EditorCanvasView: NSView {
         }
         dualLayerController?.displayIfNeededForTesting()
         dualLayerController?.resetDrawCounters()
-        let geo = AnnotationCanvasGeometry.deepEditor(bounds: bounds, document: store.document, zoom: store.zoom)
+        let geo = AnnotationCanvasGeometry.deepEditor(bounds: bounds, document: store.document, zoom: store.viewportState.zoom)
         let denom = CGFloat(max(1, steps))
         for step in 1...max(1, steps) {
             let t = CGFloat(step) / denom
@@ -495,7 +495,7 @@ public final class EditorCanvasView: NSView {
 
     public override func cancelOperation(_ sender: Any?) {
         annotationController.handleDeepEditorEscape { [weak self] analyzing in
-            if self?.store?.isLiveTextAnalyzing != analyzing { self?.store?.isLiveTextAnalyzing = analyzing }
+            if self?.store?.overlayState.isLiveTextAnalyzing != analyzing { self?.store?.overlayState.isLiveTextAnalyzing = analyzing }
         }
     }
 }

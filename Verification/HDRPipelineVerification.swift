@@ -43,7 +43,7 @@ extension CaptureStore {
     func runHDRPipelineSelfTest() async {
         var stageLog: [String] = []
         do {
-            guard HDRFeatureFlags.pipelineEnabled else {
+            guard HDRPolicy.pipelineEnabled else {
                 throw HDRVerificationError.checkFailed("AIRCAP_HDR_PIPELINE 未启用")
             }
 
@@ -206,7 +206,7 @@ extension CaptureStore {
                 canvasWin.isOpaque = true
                 canvasWin.isReleasedWhenClosed = false
                 let canvasStore = EditorStore(document: AnnotationDocument(image: rendered, scale: 1.0))
-                canvasStore.zoom = 1.0
+                canvasStore.viewportState.zoom = 1.0
                 let canvasView = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: rendered.width, height: rendered.height))
                 let canvasDriver = EditorCanvasVerificationDriver(canvas: canvasView)
                 canvasDriver.attach(store: canvasStore)
@@ -225,7 +225,7 @@ extension CaptureStore {
                     )
                 }
 
-                canvasStore.isHDRPreviewEnabled = false
+                canvasStore.viewportState.isHDRPreviewEnabled = false
                 canvasDriver.refreshEDR()
                 canvasWin.displayIfNeeded()
                 CATransaction.flush()
@@ -360,7 +360,7 @@ extension CaptureStore {
             stageLog.append(String(format: "S5(soak20): deltaMiB=%.2f fdDelta=%d", deltaMiB, fdDelta))
 
             // Stage 6: Emergency kill-switch rollback check
-            try HDRFeatureFlags.withOverrides([HDRFeatureFlags.pipelineKey: false]) {
+            try HDRPolicy.withOverrides([HDRPolicy.pipelineKey: false]) {
                 guard ImageExportFormat.allCases == [.png, .jpeg] else {
                     throw HDRVerificationError.checkFailed("Stage 6 kill-switch allCases 校验失败")
                 }

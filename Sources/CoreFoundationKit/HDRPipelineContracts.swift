@@ -4,6 +4,12 @@ import os
 
 public struct HDRPolicy: Sendable, Equatable {
     public static let killSwitchKey = "AIRCAP_HDR_KILL_SWITCH"
+    public static let pipelineKey = "AIRCAP_HDR_PIPELINE"
+    public static let captureKey = "AIRCAP_HDR_CAPTURE"
+    public static let renderKey = "AIRCAP_HDR_RENDER"
+    public static let displayKey = "AIRCAP_HDR_DISPLAY"
+    public static let exportKey = "AIRCAP_HDR_EXPORT"
+    public static let metalBackdropKey = "AIRCAP_HDR_METAL_BACKDROP"
 
     public let isEnabled: Bool
     public let allowsCapture: Bool
@@ -53,26 +59,26 @@ public struct HDRPolicy: Sendable, Equatable {
         if resolveFlag(killSwitchKey, environment: environment) == true {
             return .disabled
         }
-        let pipeline = resolveFlag(HDRFeatureFlags.pipelineKey, environment: environment) ?? false
+        let pipeline = resolveFlag(HDRPolicy.pipelineKey, environment: environment) ?? false
         return HDRPolicy(
             isEnabled: pipeline,
-            allowsCapture: resolveFlag(HDRFeatureFlags.captureKey, environment: environment) ?? pipeline,
-            allowsRender: resolveFlag(HDRFeatureFlags.renderKey, environment: environment) ?? pipeline,
-            allowsDisplay: resolveFlag(HDRFeatureFlags.displayKey, environment: environment) ?? pipeline,
-            allowsExport: resolveFlag(HDRFeatureFlags.exportKey, environment: environment) ?? pipeline,
-            allowsMetalBackdrop: resolveFlag(HDRFeatureFlags.metalBackdropKey, environment: environment) ?? pipeline
+            allowsCapture: resolveFlag(HDRPolicy.captureKey, environment: environment) ?? pipeline,
+            allowsRender: resolveFlag(HDRPolicy.renderKey, environment: environment) ?? pipeline,
+            allowsDisplay: resolveFlag(HDRPolicy.displayKey, environment: environment) ?? pipeline,
+            allowsExport: resolveFlag(HDRPolicy.exportKey, environment: environment) ?? pipeline,
+            allowsMetalBackdrop: resolveFlag(HDRPolicy.metalBackdropKey, environment: environment) ?? pipeline
         )
     }
 
     public static func setRuntimeEnabled(_ enabled: Bool?) {
-        setRuntimeDefault(enabled, forKey: HDRFeatureFlags.pipelineKey)
+        setRuntimeDefault(enabled, forKey: HDRPolicy.pipelineKey)
     }
 
     public static func setRuntimeMetalBackdropEnabled(_ enabled: Bool?) {
-        setRuntimeDefault(enabled, forKey: HDRFeatureFlags.metalBackdropKey)
+        setRuntimeDefault(enabled, forKey: HDRPolicy.metalBackdropKey)
     }
 
-    internal static func setRuntimeDefault(_ value: Bool?, forKey key: String) {
+    public static func setRuntimeDefault(_ value: Bool?, forKey key: String) {
         runtimeDefaultsLock.withLock { state in
             if let value {
                 state[key] = value
@@ -92,9 +98,7 @@ public struct HDRPolicy: Sendable, Equatable {
     ) rethrows -> T {
         var merged = mergedOverrides()
         merged[killSwitchKey] = engaged
-        return try $scopedOverrides.withValue(merged) {
-            try HDRFeatureFlags.$overrides.withValue(merged, operation: operation)
-        }
+        return try $scopedOverrides.withValue(merged, operation: operation)
     }
 
     nonisolated(nonsending) public static func withKillSwitch<T: Sendable>(
@@ -103,21 +107,44 @@ public struct HDRPolicy: Sendable, Equatable {
     ) async rethrows -> T {
         var merged = mergedOverrides()
         merged[killSwitchKey] = engaged
-        return try await $scopedOverrides.withValue(merged) {
-            try await HDRFeatureFlags.$overrides.withValue(merged, operation: operation)
-        }
+        return try await $scopedOverrides.withValue(merged, operation: operation)
     }
 
     internal static func mergedOverrides() -> [String: Bool] {
-        var merged = HDRFeatureFlags.overrides
-        for (key, value) in scopedOverrides {
+        scopedOverrides
+    }
+
+    public static var pipelineEnabled: Bool { current.isEnabled }
+    public static var captureEnabled: Bool { current.allowsCapture }
+    public static var renderEnabled: Bool { current.allowsRender }
+    public static var displayEnabled: Bool { current.allowsDisplay }
+    public static var exportEnabled: Bool { current.allowsExport }
+    public static var metalBackdropEnabled: Bool { current.allowsMetalBackdrop }
+
+    public static func withOverrides<T>(
+        _ values: [String: Bool],
+        operation: () throws -> T
+    ) rethrows -> T {
+        var merged = scopedOverrides
+        for (key, value) in values {
             merged[key] = value
         }
-        return merged
+        return try $scopedOverrides.withValue(merged, operation: operation)
+    }
+
+    nonisolated(nonsending) public static func withOverrides<T: Sendable>(
+        _ values: [String: Bool],
+        operation: nonisolated(nonsending) () async throws -> T
+    ) async rethrows -> T {
+        var merged = scopedOverrides
+        for (key, value) in values {
+            merged[key] = value
+        }
+        return try await $scopedOverrides.withValue(merged, operation: operation)
     }
 
     private static func resolveFlag(_ key: String, environment: [String: String]) -> Bool? {
-        if let overridden = scopedOverrides[key] ?? HDRFeatureFlags.overrides[key] {
+        if let overridden = scopedOverrides[key] {
             return overridden
         }
         if let raw = environment[key]?
@@ -133,60 +160,6 @@ public struct HDRPolicy: Sendable, Equatable {
             }
         }
         return runtimeDefaultsLock.withLock { $0[key] }
-    }
-}
-
-/// Backward-compatible shim bridged to `HDRPolicy`.
-/// Production code outside this file must query `HDRPolicy.current` / `HDRPolicy.withKillSwitch`.
-public enum HDRFeatureFlags: Sendable {
-    public static let pipelineKey = "AIRCAP_HDR_PIPELINE"
-    public static let captureKey = "AIRCAP_HDR_CAPTURE"
-    public static let renderKey = "AIRCAP_HDR_RENDER"
-    public static let displayKey = "AIRCAP_HDR_DISPLAY"
-    public static let exportKey = "AIRCAP_HDR_EXPORT"
-    public static let metalBackdropKey = "AIRCAP_HDR_METAL_BACKDROP"
-
-    @TaskLocal public static var overrides: [String: Bool] = [:]
-
-    public static func setRuntimeDefault(_ value: Bool?, forKey key: String) {
-        HDRPolicy.setRuntimeDefault(value, forKey: key)
-    }
-
-    public static func clearRuntimeDefaults() {
-        HDRPolicy.clearRuntimeDefaults()
-    }
-
-    public static var pipelineEnabled: Bool { HDRPolicy.current.isEnabled }
-    public static var captureEnabled: Bool { HDRPolicy.current.allowsCapture }
-    public static var renderEnabled: Bool { HDRPolicy.current.allowsRender }
-    public static var displayEnabled: Bool { HDRPolicy.current.allowsDisplay }
-    public static var exportEnabled: Bool { HDRPolicy.current.allowsExport }
-    public static var metalBackdropEnabled: Bool { HDRPolicy.current.allowsMetalBackdrop }
-
-    public static func withOverrides<T>(
-        _ values: [String: Bool],
-        operation: () throws -> T
-    ) rethrows -> T {
-        var merged = HDRPolicy.mergedOverrides()
-        for (key, value) in values {
-            merged[key] = value
-        }
-        return try HDRPolicy.$scopedOverrides.withValue(merged) {
-            try $overrides.withValue(merged, operation: operation)
-        }
-    }
-
-    nonisolated(nonsending) public static func withOverrides<T: Sendable>(
-        _ values: [String: Bool],
-        operation: nonisolated(nonsending) () async throws -> T
-    ) async rethrows -> T {
-        var merged = HDRPolicy.mergedOverrides()
-        for (key, value) in values {
-            merged[key] = value
-        }
-        return try await HDRPolicy.$scopedOverrides.withValue(merged) {
-            try await $overrides.withValue(merged, operation: operation)
-        }
     }
 }
 

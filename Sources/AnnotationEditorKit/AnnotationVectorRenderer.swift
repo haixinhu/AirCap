@@ -179,12 +179,13 @@ internal enum AnnotationVectorRenderer {
     }
 
     static func drawTextAnnotation(_ annotation: Annotation, canvasRect: CGRect, cg: CGContext, zoom: Double) {
+        guard case .text(let text, let size, let background, let boxWidth) = annotation.payload else { return }
         drawText(
             bounds: annotation.bounds,
-            text: annotation.text,
-            size: annotation.textSize,
-            background: annotation.textBackground,
-            boxWidth: annotation.textBoxWidth,
+            text: text,
+            size: size,
+            background: background,
+            boxWidth: boxWidth,
             textPillPadding: annotation.textPillPadding,
             color: annotation.color,
             canvasRect: canvasRect,

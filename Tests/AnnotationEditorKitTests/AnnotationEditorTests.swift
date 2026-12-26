@@ -116,7 +116,7 @@ func taperedBezierArrowOutlineAndCurvedBoundsHitTestAndTransforms() throws {
 
     var translated = curvedArrow.duplicated()
     translated.translate(by: CGVector(dx: 10, dy: 15))
-    #expect(translated.controlPoint == CGPoint(x: 130, y: 35))
+    #expect(translated.payload == .arrow(controlPoint: CGPoint(x: 130, y: 35), style: .tapered))
 
     // 4x rotation restores curved arrow controlPoint and multi-stroke freehand extraStrokes
     let cross = Annotation(
@@ -126,16 +126,23 @@ func taperedBezierArrowOutlineAndCurvedBoundsHitTestAndTransforms() throws {
         points: [CGPoint(x: 40, y: 40), CGPoint(x: 90, y: 90)],
         extraStrokes: [[CGPoint(x: 90, y: 40), CGPoint(x: 40, y: 90)]]
     )
+    let curvedPayload = curvedArrow.payload
+    let crossPayload = cross.payload
     var doc = AnnotationDocument(image: try testImage(width: 260, height: 180), scale: 1, annotations: [curvedArrow, cross])
     for _ in 0..<4 { try doc.rotateClockwise() }
-    #expect(doc.annotations[0].controlPoint == cp)
-    #expect(doc.annotations[1].extraStrokes == cross.extraStrokes)
+    #expect(doc.annotations[0].payload == curvedPayload)
+    #expect(doc.annotations[1].payload == crossPayload)
 
     // Crop & resetCrop preserve curved arrow and multi-stroke freehand
     try doc.crop(to: CGRect(x: 10, y: 10, width: 220, height: 150))
     #expect(doc.annotations.count == 2)
-    #expect(doc.annotations[0].controlPoint != nil)
-    #expect(doc.annotations[1].extraStrokes.count == 1)
+    guard case .arrow(let croppedControlPoint, _) = doc.annotations[0].payload,
+          case .freehand(_, _, let croppedExtraStrokes) = doc.annotations[1].payload else {
+        Issue.record("Expected arrow and freehand payloads")
+        return
+    }
+    #expect(croppedControlPoint != nil)
+    #expect(croppedExtraStrokes.count == 1)
     doc.resetCrop()
     #expect(doc.annotations.count == 2)
 }

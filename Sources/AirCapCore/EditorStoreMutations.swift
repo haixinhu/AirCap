@@ -6,51 +6,63 @@ import ImageProcessingKit
 import OutputAndCloudKit
 import SwiftUI
 
+private func editorMutatePayload(_ annotation: inout Annotation, _ mutation: (inout AnnotationPayload) -> Void) {
+    var payload = annotation.payload
+    mutation(&payload)
+    annotation.payload = payload
+}
+
 @MainActor
 extension EditorStore {
-    public func addAnnotation(_ annotation: Annotation) { commit { document.annotations.append(annotation); selectedID = annotation.id } }
+    public func addAnnotation(_ annotation: Annotation) { commit { document.annotations.append(annotation); inspectorState.selectedID = annotation.id } }
 
     @discardableResult
     public func addCounter(at point: CGPoint) -> Annotation {
-        let rawNumber = (selectedAnnotation?.kind == .counter) ? pendingNextCounterValue : nextCounterValue
+        let rawNumber = (selectedAnnotation?.kind == .counter) ? pendingNextCounterValue : inspectorState.nextCounterValue
         let number = min(99, max(1, rawNumber))
-        let r = max(12.0, counterDiameter / 2.0)
+        let r = max(12.0, inspectorState.counterDiameter / 2.0)
         let ann = Annotation(kind: .counter, start: CGPoint(x: point.x - r, y: point.y - r), end: CGPoint(x: point.x + r, y: point.y + r), color: rgbaColor(), counterNumber: number)
-        let hadSelection = selectedID != nil
+        let hadSelection = inspectorState.selectedID != nil
         commit {
             document.annotations.append(ann)
-            selectedID = nil
+            inspectorState.selectedID = nil
         }
         let next = min(99, number + 1)
         pendingNextCounterValue = next
         if hadSelection {
             clearSelectionAndRestorePresets(forceRestore: true)
         } else {
-            nextCounterValue = next
+            inspectorState.nextCounterValue = next
         }
         return ann
     }
 
     public func applyLiveCounterDiameter() {
-        let clamped = max(24.0, min(64.0, counterDiameter)); counterDiameter = clamped
-        guard let selectedID, let i = document.annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .counter }) else { return }
+        let clamped = max(24.0, min(64.0, inspectorState.counterDiameter)); inspectorState.counterDiameter = clamped
+        guard let selectedID = inspectorState.selectedID, let i = document.annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .counter }) else { return }
         let b = document.annotations[i].bounds, r = clamped / 2.0
         commit { document.annotations[i].start = CGPoint(x: b.midX - r, y: b.midY - r); document.annotations[i].end = CGPoint(x: b.midX + r, y: b.midY + r) }
     }
 
     public func updateSelectedCounterNumber(_ value: Int) {
-        let clamped = min(99, max(1, value)); nextCounterValue = clamped
-        guard let selectedID, let i = document.annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .counter }) else {
+        let clamped = min(99, max(1, value)); inspectorState.nextCounterValue = clamped
+        guard let selectedID = inspectorState.selectedID, let i = document.annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .counter }) else {
             pendingNextCounterValue = clamped
             return
         }
-        guard document.annotations[i].counterNumber != clamped else { return }
-        commit { document.annotations[i].counterNumber = clamped }
+        if case .counter(let current, _) = document.annotations[i].payload, current == clamped { return }
+        commit {
+            editorMutatePayload(&document.annotations[i]) { payload in
+                if case .counter(_, let diameter) = payload {
+                    payload = .counter(number: clamped, customDiameter: diameter)
+                }
+            }
+        }
     }
 
     func deleteSelected() {
-        guard let selectedID else { return }
-        if let session = inlineEditSession, session.id == selectedID {
+        guard let selectedID = inspectorState.selectedID else { return }
+        if let session = inlineEditSession, session.id == inspectorState.selectedID {
             if session.isDraft {
                 cancelPendingInlineTextIfNeeded()
                 discardDraftTextAnnotation(id: selectedID)
@@ -59,14 +71,14 @@ extension EditorStore {
                 cancelPendingInlineTextIfNeeded()
                 cancelInlineTextEdit(id: selectedID)
             }
-        } else if isEditingInlineText {
+        } else if overlayState.isEditingInlineText {
             cancelPendingInlineTextIfNeeded()
         }
         let prevKind = selectedAnnotation?.kind
         let wasCounter = prevKind == .counter
         commit {
             document.removeAnnotationAndCompactCounters(id: selectedID)
-            self.selectedID = nil
+            self.inspectorState.selectedID = nil
         }
         if wasCounter {
             let next = min(99, max(1, document.nextCounterNumber()))
@@ -76,8 +88,8 @@ extension EditorStore {
     }
 
     func mutateSelectedStyle(matching predicate: (Annotation) -> Bool = { _ in true }, isEditing: Bool = false, _ mutation: (inout Annotation) -> Bool) {
-        guard let selectedID, let idx = document.annotations.firstIndex(where: { $0.id == selectedID && predicate($0) }) else { return }
-        let isInlineSession = inlineEditSession?.id == selectedID
+        guard let selectedID = inspectorState.selectedID, let idx = document.annotations.firstIndex(where: { $0.id == selectedID && predicate($0) }) else { return }
+        let isInlineSession = inlineEditSession?.id == inspectorState.selectedID
         if !isInlineSession && styleEditStart == nil {
             styleEditStart = document
         }
@@ -116,26 +128,28 @@ extension EditorStore {
 
     public func applyLiveColor(isEditing: Bool = false) {
         let rgba = rgbaColor()
-        if selectedID == nil {
-            if tool == .highlighter {
-                highlighterToolColor = color
+        if inspectorState.selectedID == nil {
+            if inspectorState.tool == .highlighter {
+                highlighterToolColor = inspectorState.color
             } else {
-                standardToolColor = color
+                standardToolColor = inspectorState.color
             }
         }
         mutateSelectedStyle(isEditing: isEditing) {
             guard $0.color != rgba else { return false }
             $0.color = rgba
-            if $0.kind == .text, $0.textBackground != nil {
-                $0.textBackground = rgba
+            if case .text(let text, let size, let background, let boxWidth) = $0.payload, background != nil {
+                editorMutatePayload(&$0) { payload in
+                    payload = .text(text: text, size: size, background: rgba, boxWidth: boxWidth)
+                }
             }
             return true
         }
     }
     func applyLiveLineWidth(isEditing: Bool) {
-        let v = lineWidth
-        if selectedID == nil {
-            if tool == .highlighter {
+        let v = inspectorState.lineWidth
+        if inspectorState.selectedID == nil {
+            if inspectorState.tool == .highlighter {
                 highlighterToolLineWidth = v
             } else {
                 standardToolLineWidth = v
@@ -148,84 +162,143 @@ extension EditorStore {
         }
     }
     public func applyLiveShapeFill() {
-        let filled = shapeFillEnabled
+        let filled = inspectorState.shapeFillEnabled
         guard selectedAnnotation?.kind.supportsFill == true else {
             pendingShapeFillEnabled = filled
             return
         }
         mutateSelectedStyle(matching: { $0.kind.supportsFill }) {
-            guard $0.isFilled != filled else { return false }; $0.isFilled = filled; return true
+            let current = switch $0.payload {
+            case .rectangle(let isFilled), .ellipse(let isFilled): isFilled
+            default: false
+            }
+            guard current != filled else { return false }
+            editorMutatePayload(&$0) { payload in
+                switch payload {
+                case .rectangle: payload = .rectangle(isFilled: filled)
+                case .ellipse: payload = .ellipse(isFilled: filled)
+                default: break
+                }
+            }
+            return true
         }
     }
 
     public func applyLiveBlurStyle() {
-        let style = blurStyle
+        let style = inspectorState.blurStyle
         guard selectedAnnotation?.kind == .blur else {
             pendingBlurStyle = style
             return
         }
         mutateSelectedStyle(matching: { $0.kind == .blur }) {
-            guard $0.blurStyle != style else { return false }
-            $0.blurStyle = style
+            let current = if case .blur(let currentStyle, _) = $0.payload { currentStyle } else { BlurStyle.cleanMatte }
+            guard current != style else { return false }
+            editorMutatePayload(&$0) { payload in
+                if case .blur(_, let nonce) = payload {
+                    payload = .blur(style: style, redactionNonce: nonce)
+                }
+            }
             return true
         }
     }
 
     func applyLiveMagnification(isEditing: Bool = false) {
-        let v = magnification
+        let v = inspectorState.magnification
         mutateSelectedStyle(matching: { $0.kind == .magnifier }, isEditing: isEditing) {
-            guard $0.magnification != v else { return false }; $0.magnification = v; return true
+            let current = if case .magnifier(let currentMagnification, _) = $0.payload { currentMagnification } else { 2.0 }
+            guard current != v else { return false }
+            editorMutatePayload(&$0) { payload in
+                if case .magnifier(_, let shape) = payload {
+                    payload = .magnifier(magnification: v, shape: shape)
+                }
+            }
+            return true
         }
     }
 
     public func applyLiveMagnifierShape() {
-        let shape = magnifierShape
+        let shape = inspectorState.magnifierShape
         guard selectedAnnotation?.kind == .magnifier else {
             pendingMagnifierShape = shape
             return
         }
         mutateSelectedStyle(matching: { $0.kind == .magnifier }) {
-            guard $0.effectShape != shape else { return false }; $0.effectShape = shape; return true
+            let current = if case .magnifier(_, let currentShape) = $0.payload { currentShape } else { EffectShape.roundedRect }
+            guard current != shape else { return false }
+            editorMutatePayload(&$0) { payload in
+                if case .magnifier(let magnification, _) = payload {
+                    payload = .magnifier(magnification: magnification, shape: shape)
+                }
+            }
+            return true
         }
     }
 
     public func applyLiveSpotlightShape() {
-        let shape = spotlightShape
+        let shape = inspectorState.spotlightShape
         guard selectedAnnotation?.kind == .spotlight else {
             pendingSpotlightShape = shape
             return
         }
         mutateSelectedStyle(matching: { $0.kind == .spotlight }) {
-            guard $0.effectShape != shape else { return false }; $0.effectShape = shape; return true
+            let current = if case .spotlight(_, let currentShape) = $0.payload { currentShape } else { EffectShape.roundedRect }
+            guard current != shape else { return false }
+            editorMutatePayload(&$0) { payload in
+                if case .spotlight(let opacity, _) = payload {
+                    payload = .spotlight(dimOpacity: opacity, shape: shape)
+                }
+            }
+            return true
         }
     }
     func applyLiveSpotlightOpacity(isEditing: Bool) {
         let indices = document.annotations.indices.filter { document.annotations[$0].kind == .spotlight }
-        let v = spotlightDimOpacity; mutateStyleIndices(indices, isEditing: isEditing) { guard $0.dimOpacity != v else { return false }; $0.dimOpacity = v; return true }
+        let v = inspectorState.spotlightDimOpacity
+        mutateStyleIndices(indices, isEditing: isEditing) {
+            let current = if case .spotlight(let opacity, _) = $0.payload { opacity } else { 0.55 }
+            guard current != v else { return false }
+            editorMutatePayload(&$0) { payload in
+                if case .spotlight(_, let shape) = payload {
+                    payload = .spotlight(dimOpacity: v, shape: shape)
+                }
+            }
+            return true
+        }
     }
     public func applyLiveTextBackground() {
-        if selectedID == nil {
-            pendingTextBackgroundEnabled = textBackgroundEnabled
+        if inspectorState.selectedID == nil {
+            pendingTextBackgroundEnabled = inspectorState.textBackgroundEnabled
         }
         let bg = defaultTextBackground()
         mutateSelectedStyle(matching: { $0.kind == .text }) {
-            guard $0.textBackground != bg else { return false }
-            $0.textBackground = bg
+            let current: RGBAColor? = if case .text(_, _, let background, _) = $0.payload { background } else { nil }
+            guard current != bg else { return false }
+            editorMutatePayload(&$0) { payload in
+                if case .text(let text, let size, _, let boxWidth) = payload {
+                    payload = .text(text: text, size: size, background: bg, boxWidth: boxWidth)
+                }
+            }
             return true
         }
     }
 
     public func applyLiveTextSize() {
-        let clamped = min(144, max(8, textSize))
-        let editingInline = isEditingInlineText
-        if selectedID == nil {
+        let clamped = min(144, max(8, inspectorState.textSize))
+        let editingInline = overlayState.isEditingInlineText
+        if inspectorState.selectedID == nil {
             pendingTextSize = clamped
         }
+        let canvasBounds = document.contentBounds
         mutateSelectedStyle(matching: { $0.kind == .text }) { ann in
-            guard abs(ann.textSize - clamped) > 0.01 else { return false }
-            ann.textSize = clamped
+            guard case .text(let currentText, let currentSize, _, _) = ann.payload,
+                  abs(currentSize - clamped) > 0.01 else { return false }
+            editorMutatePayload(&ann) { payload in
+                if case .text(let text, _, let background, let boxWidth) = payload {
+                    payload = .text(text: text, size: clamped, background: background, boxWidth: boxWidth)
+                }
+            }
             if !editingInline {
-                let f = fittedClampedTextBounds(text: ann.text, textSize: clamped, origin: ann.bounds.origin)
+                let f = fittedClampedTextBounds(text: currentText, textSize: clamped, origin: ann.bounds.origin, canvasBounds: canvasBounds)
                 ann.start = f.origin
                 ann.end = CGPoint(x: f.maxX, y: f.maxY)
             }
@@ -235,20 +308,20 @@ extension EditorStore {
 
     public func beginDraftTextAnnotation(at point: CGPoint) -> Annotation {
         let startDoc = document
-        let f = fittedClampedTextBounds(text: "", textSize: textSize, origin: point)
+        let f = fittedClampedTextBounds(text: "", textSize: inspectorState.textSize, origin: point, canvasBounds: document.contentBounds)
         let ann = Annotation(
             kind: .text,
             start: f.origin,
             end: CGPoint(x: f.maxX, y: f.maxY),
             color: rgbaColor(),
-            lineWidth: lineWidth,
+            lineWidth: inspectorState.lineWidth,
             text: "",
-            textSize: textSize,
+            textSize: inspectorState.textSize,
             textBackground: defaultTextBackground()
         )
         inlineEditSession = (startDoc: startDoc, id: ann.id, isDraft: true)
         document.annotations.append(ann)
-        selectedID = ann.id
+        inspectorState.selectedID = ann.id
         bumpRevision()
         return ann
     }
@@ -281,8 +354,8 @@ extension EditorStore {
             } else {
                 commit {
                     document.annotations.removeAll { $0.id == id }
-                    if selectedID == id {
-                        selectedID = nil
+                    if inspectorState.selectedID == id {
+                        inspectorState.selectedID = nil
                     }
                 }
                 clearSelectionAndRestorePresets(forceRestore: true)
@@ -292,41 +365,50 @@ extension EditorStore {
 
         guard let i = document.annotations.firstIndex(where: { $0.id == id && $0.kind == .text }) else { return }
         let cur = document.annotations[i]
-        let fitted = fittedClampedTextBounds(text: rawText, textSize: cur.textSize, origin: cur.bounds.origin)
+        guard case .text(let currentText, let currentSize, _, _) = cur.payload else { return }
+        let fitted = fittedClampedTextBounds(text: rawText, textSize: currentSize, origin: cur.bounds.origin, canvasBounds: document.contentBounds)
         if let session {
             if !isDraft,
                document.annotations == session.startDoc.annotations,
-               cur.text == rawText,
+               currentText == rawText,
                abs(cur.bounds.width - fitted.width) <= 0.5,
                abs(cur.bounds.height - fitted.height) <= 0.5 {
-                selectedID = id
+                inspectorState.selectedID = id
                 bumpRevision()
                 return
             }
-            document.annotations[i].text = rawText
+            editorMutatePayload(&document.annotations[i]) { payload in
+                if case .text(_, let size, let background, let boxWidth) = payload {
+                    payload = .text(text: rawText, size: size, background: background, boxWidth: boxWidth)
+                }
+            }
             document.annotations[i].start = fitted.origin
             document.annotations[i].end = CGPoint(x: fitted.maxX, y: fitted.maxY)
-            selectedID = id
-            text = rawText
+            inspectorState.selectedID = id
+            inspectorState.text = rawText
             if document.annotations != session.startDoc.annotations {
                 history.push(session.startDoc)
                 lastNudge = nil
             }
             bumpRevision()
         } else {
-            if cur.text == rawText,
+            if currentText == rawText,
                abs(cur.bounds.width - fitted.width) <= 0.5,
                abs(cur.bounds.height - fitted.height) <= 0.5 {
-                selectedID = id
+                inspectorState.selectedID = id
                 bumpRevision()
                 return
             }
             commit {
-                self.document.annotations[i].text = rawText
+                editorMutatePayload(&self.document.annotations[i]) { payload in
+                    if case .text(_, let size, let background, let boxWidth) = payload {
+                        payload = .text(text: rawText, size: size, background: background, boxWidth: boxWidth)
+                    }
+                }
                 self.document.annotations[i].start = fitted.origin
                 self.document.annotations[i].end = CGPoint(x: fitted.maxX, y: fitted.maxY)
-                self.selectedID = id
-                self.text = rawText
+                self.inspectorState.selectedID = id
+                self.inspectorState.text = rawText
             }
         }
     }
@@ -349,8 +431,8 @@ extension EditorStore {
         cancelInlineTextEdit(id: id)
     }
 
-    func fittedClampedTextBounds(text: String, textSize: Double, origin: CGPoint) -> CGRect {
-        let bounds = document.contentBounds
+    func fittedClampedTextBounds(text: String, textSize: Double, origin: CGPoint, canvasBounds: CGRect) -> CGRect {
+        let bounds = canvasBounds
         let m = min(10.0, min(bounds.width, bounds.height) * 0.1)
         let maxOriginX = max(bounds.minX + m, bounds.maxX - 72)
         let maxOriginY = max(bounds.minY + m, bounds.maxY - max(32, textSize * 1.45) - m)
@@ -364,16 +446,16 @@ extension EditorStore {
         return f
     }
 
-    func defaultTextBackground() -> RGBAColor? { textBackgroundEnabled ? rgbaColor() : nil }
+    func defaultTextBackground() -> RGBAColor? { inspectorState.textBackgroundEnabled ? rgbaColor() : nil }
 
     public var canResetCrop: Bool { document.canResetCrop }
 
     public func rotate() { performGeometryMutation { try document.rotateClockwise() } }
     public func applyCrop() {
-        guard let rect = pendingCrop else { return }
+        guard let rect = inspectorState.pendingCrop else { return }
         performGeometryMutation {
-            try document.crop(to: rect); tool = .select
-            if let backdrop = document.backdrop { backdropPadding = backdrop.padding }
+            try document.crop(to: rect); inspectorState.tool = .select
+            if let backdrop = document.backdrop { inspectorState.backdropPadding = backdrop.padding }
         }
     }
     public func resetCrop() {
@@ -385,7 +467,7 @@ extension EditorStore {
                 document.backdrop = nil
                 isBackdropPanelActive = false
             } else if let backdrop = document.backdrop {
-                backdropPadding = backdrop.padding
+                inspectorState.backdropPadding = backdrop.padding
             }
         }
     }
@@ -394,12 +476,12 @@ extension EditorStore {
         commitPendingInlineTextIfNeeded()
         deactivateModes()
         translationStore.reset()
-        let hadSelection = selectedID != nil
+        let hadSelection = inspectorState.selectedID != nil
         var didMutate = false
         commit {
             try work()
-            pendingCrop = nil
-            selectedID = nil
+            inspectorState.pendingCrop = nil
+            inspectorState.selectedID = nil
             didMutate = true
         }
         if didMutate {
@@ -408,7 +490,7 @@ extension EditorStore {
             if hadSelection {
                 clearSelectionAndRestorePresets(forceRestore: true)
             } else {
-                nextCounterValue = next
+                inspectorState.nextCounterValue = next
             }
             refreshHDRMetadataAfterBaseImageMutation()
             invalidateTextLineCache()
@@ -422,7 +504,7 @@ extension EditorStore {
         guard let sel = selectedAnnotation, !sel.isPositionLocked else {
             return nil
         }
-        let nextNum = sel.kind == .counter ? document.nextCounterNumber() : sel.counterNumber
+        let nextNum: Int? = if case .counter = sel.payload { document.nextCounterNumber() } else { nil }
         var clone = sel.duplicated(counterNumber: nextNum)
         let canvas = document.contentBounds
         let b = sel.bounds
@@ -444,7 +526,7 @@ extension EditorStore {
 
     public func nudgeSelectedAnnotation(dx: Double, dy: Double) {
         guard dx != 0 || dy != 0,
-              let id = selectedID,
+              let id = inspectorState.selectedID,
               let i = document.annotations.firstIndex(where: { $0.id == id }),
               !document.annotations[i].isPositionLocked else {
             return
@@ -476,27 +558,31 @@ extension EditorStore {
 
     public func applySpotlightOpacity(_ key: Int) {
         guard (1...9).contains(key) else { return }
-        spotlightDimOpacity = Double(key) / 10
+        inspectorState.spotlightDimOpacity = Double(key) / 10
         let indices = document.annotations.indices.filter { document.annotations[$0].kind == .spotlight }
         guard !indices.isEmpty else { return }
         commit {
             for i in indices {
-                document.annotations[i].dimOpacity = spotlightDimOpacity
+                if case .spotlight(_, let shape) = document.annotations[i].payload {
+                    editorMutatePayload(&document.annotations[i]) { payload in
+                        payload = .spotlight(dimOpacity: inspectorState.spotlightDimOpacity, shape: shape)
+                    }
+                }
             }
         }
     }
 
     func makeBackdropConfig() -> BackdropConfig {
-        let c = srgbComponents(of: customBackdropColor, fallback: .white)
+        let c = srgbComponents(of: inspectorState.customBackdropColor, fallback: .white)
         return SessionCacheScope.withSession(sessionContext) {
-            BackdropPalette.config(for: backdropPreset, image: document.image, customColor: BackdropColor(red: c.red, green: c.green, blue: c.blue, alpha: c.alpha), padding: backdropPadding, logicalSize: document.baseCanvasSize, outerRounded: true)
+            BackdropPalette.config(for: inspectorState.backdropPreset, image: document.image, customColor: BackdropColor(red: c.red, green: c.green, blue: c.blue, alpha: c.alpha), padding: inspectorState.backdropPadding, logicalSize: document.baseCanvasSize, outerRounded: true)
         }
     }
 
     public func setBackdropEnabled(_ enabled: Bool) {
         commit {
             if enabled, document.backdrop == nil {
-                let r = backdropPaddingRange; backdropPadding = min(r.upperBound, max(r.lowerBound, backdropPadding))
+                let r = backdropPaddingRange; inspectorState.backdropPadding = min(r.upperBound, max(r.lowerBound, inspectorState.backdropPadding))
                 let cfg = makeBackdropConfig(); translateAll(dx: cfg.padding, dy: cfg.padding); document.backdrop = cfg
             } else if !enabled, let cfg = document.backdrop {
                 translateAll(dx: -cfg.padding, dy: -cfg.padding); document.backdrop = nil
@@ -505,14 +591,14 @@ extension EditorStore {
         reapplyAutoFitIfNeeded()
     }
 
-    public func selectBackdropPreset(_ preset: BackdropStylePreset) { backdropPreset = preset; updateBackdropStyle() }
-    func selectCustomBackdropColor(isEditing: Bool = false) { backdropPreset = .custom; mutateBackdropLive(isEditing: isEditing) }
+    public func selectBackdropPreset(_ preset: BackdropStylePreset) { inspectorState.backdropPreset = preset; updateBackdropStyle() }
+    func selectCustomBackdropColor(isEditing: Bool = false) { inspectorState.backdropPreset = .custom; mutateBackdropLive(isEditing: isEditing) }
     func updateBackdropPaddingLive(isEditing: Bool) { mutateBackdropLive(isEditing: isEditing, syncPadding: true) }
 
     public func updateBackdropStyle() {
         commit {
             guard let cur = document.backdrop else { return }
-            let d = backdropPadding - cur.padding; if abs(d) > 0.001 { translateAll(dx: d, dy: d) }
+            let d = inspectorState.backdropPadding - cur.padding; if abs(d) > 0.001 { translateAll(dx: d, dy: d) }
             document.backdrop = makeBackdropConfig()
         }
         reapplyAutoFitIfNeeded()
@@ -521,7 +607,7 @@ extension EditorStore {
     func mutateBackdropLive(isEditing: Bool, syncPadding: Bool = false) {
         guard let cur = document.backdrop else { return }
         if backdropEditStart == nil { backdropEditStart = document }
-        if syncPadding { let d = backdropPadding - cur.padding; if abs(d) > 0.001 { translateAll(dx: d, dy: d) } }
+        if syncPadding { let d = inspectorState.backdropPadding - cur.padding; if abs(d) > 0.001 { translateAll(dx: d, dy: d) } }
         document.backdrop = makeBackdropConfig()
         if syncPadding { reapplyAutoFitIfNeeded() }
         if !isEditing, let start = backdropEditStart { backdropEditStart = nil; if start.backdrop != document.backdrop { history.push(start) } }

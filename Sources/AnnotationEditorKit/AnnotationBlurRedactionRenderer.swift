@@ -11,19 +11,11 @@ internal enum AnnotationBlurRedactionRenderer {
         document: AnnotationDocument,
         imageFingerprint: CGImageContentFingerprint? = nil
     ) -> (CGRect, CGImage)? {
-        if ArchitectureFlags.typedAnnotationEnabled, case .blur(let style, let nonce) = annotation.payload {
-            return blurPixelRectAndImage(
-                bounds: annotation.bounds,
-                style: style,
-                redactionNonce: nonce,
-                document: document,
-                imageFingerprint: imageFingerprint
-            )
-        }
+        guard case .blur(let style, let nonce) = annotation.payload else { return nil }
         return blurPixelRectAndImage(
             bounds: annotation.bounds,
-            style: annotation.blurStyle,
-            redactionNonce: annotation.redactionNonce,
+            style: style,
+            redactionNonce: nonce,
             document: document,
             imageFingerprint: imageFingerprint
         )
@@ -66,26 +58,6 @@ internal enum AnnotationBlurRedactionRenderer {
             }
         ) else { return nil }
         return (pixelRect, outputImage)
-    }
-
-    static func drawBlurLegacy(
-        _ annotation: Annotation,
-        document: AnnotationDocument,
-        imageFingerprint: CGImageContentFingerprint? = nil,
-        canvasRect: CGRect,
-        cg: CGContext,
-        zoom: Double
-    ) {
-        drawBlur(
-            bounds: annotation.bounds,
-            style: annotation.blurStyle,
-            redactionNonce: annotation.redactionNonce,
-            document: document,
-            imageFingerprint: imageFingerprint,
-            canvasRect: canvasRect,
-            cg: cg,
-            zoom: zoom
-        )
     }
 
     static func drawBlur(

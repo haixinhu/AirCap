@@ -84,7 +84,7 @@ struct SessionContextAndBookmarkTests {
         }
         #expect(asyncValue == "ExportsB")
     }
-    @Test("SessionCacheScope isolates stores, purges generation barriers, and supports rollback")
+    @Test("SessionCacheScope isolates stores and purges generation barriers")
     func sessionCacheScopeRoutingPurgeAndRollback() {
         SessionCacheScope.clearProcessFallback()
         defer { SessionCacheScope.clearProcessFallback() }
@@ -112,70 +112,5 @@ struct SessionContextAndBookmarkTests {
         #expect(!cacheA.insert(999, forKey: "key", ifGeneration: genBeforePurge))
         #expect(ctxA.activeCacheNamespaceCount == 0)
 
-        // Instant rollback via AIRCAP_ARCH_SCOPED_CACHES=0 routes both contexts to processFallback.
-        ArchitectureFlags.withOverrides([ArchitectureFlags.scopedCachesKey: false]) {
-            let ctxR1 = CaptureSessionContext()
-            let ctxR2 = CaptureSessionContext()
-            SessionCacheScope.withSession(ctxR1) {
-                let s: LRUCache<String, Int> = SessionCacheScope.lru(namespace: "test.rollback", capacity: 4)
-                s.insert(77, forKey: "shared")
-            }
-            let seenInR2 = SessionCacheScope.withSession(ctxR2) {
-                SessionCacheScope.lru(namespace: "test.rollback", capacity: 4).value(forKey: "shared") as Int?
-            }
-            #expect(seenInR2 == 77)
-            #expect(ctxR1.activeCacheNamespaceCount == 0)
-            #expect(ctxR2.activeCacheNamespaceCount == 0)
-            SessionCacheScope.clearProcessFallback()
-            let afterClear = SessionCacheScope.existingStore(namespace: "test.rollback", as: LRUCache<String, Int>.self)?.count ?? 0
-            #expect(afterClear == 0)
-        }
-    }
-}
-
-@Suite("ArchitectureFlagsTests", .serialized)
-struct ArchitectureFlagsTests {
-    @Test("ArchitectureFlags defaults, runtime defaults, and TaskLocal overrides follow precedence")
-    func architectureFlagsPrecedence() {
-        defer { ArchitectureFlags.clearRuntimeDefaults() }
-        ArchitectureFlags.clearRuntimeDefaults()
-
-        #expect(ArchitectureFlags.observableEditorEnabled == true)
-        #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
-        #expect(ArchitectureFlags.scopedCachesEnabled == true)
-        #expect(ArchitectureFlags.typedAnnotationEnabled == true)
-        #expect(ArchitectureFlags.scrollingV3FacadeEnabled == true)
-
-        ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.observableEditorKey)
-        ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.unifiedCanvasKey)
-        ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.scopedCachesKey)
-        ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.typedAnnotationKey)
-        ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.scrollingV3FacadeKey)
-        #expect(ArchitectureFlags.observableEditorEnabled == false)
-        #expect(ArchitectureFlags.unifiedCanvasEnabled == false)
-        #expect(ArchitectureFlags.scopedCachesEnabled == false)
-        #expect(ArchitectureFlags.typedAnnotationEnabled == false)
-        #expect(ArchitectureFlags.scrollingV3FacadeEnabled == false)
-
-        ArchitectureFlags.withOverrides([
-            ArchitectureFlags.observableEditorKey: true,
-            ArchitectureFlags.unifiedCanvasKey: true,
-            ArchitectureFlags.scopedCachesKey: true,
-            ArchitectureFlags.typedAnnotationKey: true,
-            ArchitectureFlags.scrollingV3FacadeKey: true
-        ]) {
-            #expect(ArchitectureFlags.observableEditorEnabled == true)
-            #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
-            #expect(ArchitectureFlags.scopedCachesEnabled == true)
-            #expect(ArchitectureFlags.typedAnnotationEnabled == true)
-            #expect(ArchitectureFlags.scrollingV3FacadeEnabled == true)
-        }
-
-        ArchitectureFlags.clearRuntimeDefaults()
-        #expect(ArchitectureFlags.observableEditorEnabled == true)
-        #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
-        #expect(ArchitectureFlags.scopedCachesEnabled == true)
-        #expect(ArchitectureFlags.typedAnnotationEnabled == true)
-        #expect(ArchitectureFlags.scrollingV3FacadeEnabled == true)
     }
 }

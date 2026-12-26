@@ -205,7 +205,7 @@ private struct EditorDimensionsAndHDRBadgeView: View {
                     ? String(format: "HDR %.1f×", peak)
                     : "SDR 预览"
                 Button {
-                    store.isHDRPreviewEnabled.toggle()
+                    store.viewportState.isHDRPreviewEnabled.toggle()
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: viewportState.isHDRPreviewEnabled ? "sun.max.fill" : "sun.min")
@@ -315,7 +315,7 @@ private struct EditorBackdropControlsView: View {
                 }.buttonStyle(.plain).help(preset.title)
             }
             FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-            InlineBackdropCustomColorButton(selectedColor: $inspectorState.customBackdropColor, isSelected: inspectorState.backdropPreset == .custom, onHexFocusChange: { store.isEditingHexField = $0 }) { store.selectCustomBackdropColor(isEditing: $0) }
+            InlineBackdropCustomColorButton(selectedColor: $inspectorState.customBackdropColor, isSelected: inspectorState.backdropPreset == .custom, onHexFocusChange: { store.overlayState.isEditingHexField = $0 }) { store.selectCustomBackdropColor(isEditing: $0) }
             FloatingToolbarDivider(height: 20, horizontalPadding: 3)
             LiquidGlassCompactSlider(
                 value: $inspectorState.backdropPadding, range: store.backdropPaddingRange,
@@ -388,7 +388,7 @@ struct EditorSecondaryPillsView: View {
                             horizontalPadding: 11,
                             fontSize: 12.5
                         ) {
-                            store.pendingCrop = nil
+                            store.inspectorState.pendingCrop = nil
                         }
                         if viewportState.canResetCrop {
                             FloatingToolbarButton(

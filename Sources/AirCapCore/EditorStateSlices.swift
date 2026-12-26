@@ -16,8 +16,17 @@ public final class EditorOverlayState {
     }
     public var liveTextSelectedText = ""
     public var isLiveTextAnalyzing = false
-    public var isEditingInlineText = false
-    public var isEditingHexField = false
+    @ObservationIgnored var onTextInputFocusChanged: (() -> Void)?
+    public var isEditingInlineText = false {
+        didSet {
+            if oldValue != isEditingInlineText { onTextInputFocusChanged?() }
+        }
+    }
+    public var isEditingHexField = false {
+        didSet {
+            if oldValue != isEditingHexField { onTextInputFocusChanged?() }
+        }
+    }
 
     public var isBackdropPanelActive: Bool {
         get { mode == .backdrop }
@@ -63,7 +72,12 @@ public final class EditorOverlayState {
 public final class EditorViewportState {
     public var zoom: Double
     public var isAutoFitZoom = true
-    public var isHDRPreviewEnabled = true
+    @ObservationIgnored var onHDRPreviewChanged: (() -> Void)?
+    public var isHDRPreviewEnabled = true {
+        didSet {
+            if oldValue != isHDRPreviewEnabled { onHDRPreviewChanged?() }
+        }
+    }
     public var screenCurrentEDR = 1.0
     public var screenPotentialEDR = 1.0
     public var canvasSize: CGSize
@@ -83,8 +97,17 @@ public final class EditorViewportState {
 @Observable
 @MainActor
 public final class EditorToolInspectorState {
-    public var tool: EditorTool = .select
-    public var selectedID: UUID?
+    @ObservationIgnored var onInteractionModeChanged: (() -> Void)?
+    public var tool: EditorTool = .select {
+        didSet {
+            if oldValue != tool { onInteractionModeChanged?() }
+        }
+    }
+    public var selectedID: UUID? {
+        didSet {
+            if oldValue != selectedID { onInteractionModeChanged?() }
+        }
+    }
     public var pendingCrop: CGRect?
     public var color = Color(.sRGB, red: 0.941, green: 0.267, blue: 0.220, opacity: 1)
     public var lineWidth = 3.5

@@ -99,12 +99,11 @@ private func comparePixels(_ lhs: CGImage, _ rhs: CGImage) throws -> (maxChannel
 
 @Suite("TypedAnnotationPayloadAndRenderSplitTests", .serialized)
 struct TypedAnnotationPayloadAndRenderSplitTests {
-    @Test("200-trial property test: cross-kind writes NEVER pollute unrelated AnnotationPayload cases")
-    func property200TrialsCrossKindWriteIsolation() {
+    @Test("200-trial property test: kind transitions reset only their typed payload")
+    func property200TrialsKindTransitions() {
         var rng = Step5SplitMix64(seed: 0x57E9_0005)
         let allKinds = AnnotationKind.allCases
-        var totalCrossKindWrites = 0
-        var totalPollutions = 0
+        var totalKindTransitions = 0
 
         for trial in 0..<200 {
             let kind = allKinds[trial % allKinds.count]
@@ -162,72 +161,6 @@ struct TypedAnnotationPayloadAndRenderSplitTests {
             let baselinePayload = ann.payload
             #expect(ann.kind == kind)
 
-            // Perform EVERY cross-kind mutation that does NOT belong to `kind`
-            if kind != .rectangle && kind != .ellipse {
-                ann.isFilled = true; totalCrossKindWrites += 1
-                #expect(ann.isFilled == false)
-            }
-            if kind != .arrow {
-                ann.controlPoint = CGPoint(x: 999, y: 888); totalCrossKindWrites += 1
-                ann.arrowStyle = .openChevron; totalCrossKindWrites += 1
-                #expect(ann.controlPoint == nil)
-                #expect(ann.arrowStyle == .tapered)
-            }
-            if kind != .freehand && kind != .highlighter {
-                ann.points = [CGPoint(x: 1, y: 2), CGPoint(x: 3, y: 4)]; totalCrossKindWrites += 1
-                ann.freehandStyle = .crispPolyline; totalCrossKindWrites += 1
-                #expect(ann.points.isEmpty)
-                #expect(ann.freehandStyle == .smooth)
-            }
-            if kind != .freehand {
-                ann.extraStrokes = [[CGPoint(x: 7, y: 8)]]; totalCrossKindWrites += 1
-                #expect(ann.extraStrokes.isEmpty)
-            }
-            if kind != .highlighter {
-                ann.highlightRects = [CGRect(x: 5, y: 5, width: 50, height: 20)]; totalCrossKindWrites += 1
-                #expect(ann.highlightRects.isEmpty)
-                #expect(ann.isPositionLocked == false)
-            }
-            if kind != .text {
-                ann.text = "POLLUTED"; totalCrossKindWrites += 1
-                ann.textSize = 77; totalCrossKindWrites += 1
-                ann.textBackground = RGBAColor(red: 0.1, green: 0.2, blue: 0.3); totalCrossKindWrites += 1
-                ann.textBoxWidth = 321; totalCrossKindWrites += 1
-                #expect(ann.text.isEmpty)
-                #expect(ann.textSize == 24)
-                #expect(ann.textBackground == nil)
-                #expect(ann.textBoxWidth == nil)
-            }
-            if kind != .counter {
-                ann.counterNumber = 88; totalCrossKindWrites += 1
-                ann.counterCustomDiameter = 64; totalCrossKindWrites += 1
-                #expect(ann.counterNumber == 1)
-                #expect(ann.counterCustomDiameter == nil)
-            }
-            if kind != .blur {
-                ann.blurStyle = .syntheticMosaic; totalCrossKindWrites += 1
-                ann.redactionNonce = 0xDEAD_BEEF; totalCrossKindWrites += 1
-                #expect(ann.blurStyle == .cleanMatte)
-                #expect(ann.redactionNonce == 0)
-            }
-            if kind != .magnifier {
-                ann.magnification = 3.75; totalCrossKindWrites += 1
-                #expect(ann.magnification == 2.0)
-            }
-            if kind != .spotlight {
-                ann.dimOpacity = 0.91; totalCrossKindWrites += 1
-                #expect(ann.dimOpacity == 0.55)
-            }
-            if kind != .magnifier && kind != .spotlight {
-                ann.effectShape = .oval; totalCrossKindWrites += 1
-                #expect(ann.effectShape == .roundedRect)
-            }
-
-            if ann.payload != baselinePayload {
-                totalPollutions += 1
-            }
-            #expect(ann.payload == baselinePayload)
-
             // Same-kind setter preserves payload; different-kind setter transitions cleanly with zero stale fields
             ann.kind = kind
             #expect(ann.payload == baselinePayload)
@@ -235,14 +168,14 @@ struct TypedAnnotationPayloadAndRenderSplitTests {
             let nextKind = allKinds[(trial + 1) % allKinds.count]
             ann.kind = nextKind
             #expect(ann.kind == nextKind)
-            if nextKind == .blur {
-                #expect(ann.redactionNonce != 0)
+            totalKindTransitions += 1
+            if nextKind == .blur, case .blur(_, let nonce) = ann.payload {
+                #expect(nonce != 0)
             }
         }
 
-        #expect(totalCrossKindWrites >= 2_500)
-        #expect(totalPollutions == 0)
-        print("[arch-step5-after] payload_isolation trials=200 cross_kind_writes=\(totalCrossKindWrites) pollutions=\(totalPollutions)")
+        #expect(totalKindTransitions == 200)
+        print("[arch-step5-after] kind_transitions=200 payload_reset=200/200")
     }
 
     @Test("Codable round-trip of canonical typed JSON AND legacy flat JSON migration dropping cross-kind garbage")
@@ -278,40 +211,23 @@ struct TypedAnnotationPayloadAndRenderSplitTests {
 
         // 2. Legacy flat JSON migration across all 10 kinds (with cross-kind garbage injected)
         let id = UUID()
-        let legacyFixtures: [(AnnotationKind, [String: Any], (Annotation) -> Bool)] = [
-            (.rectangle, ["isFilled": true, "text": "LEAK", "counterNumber": 99], {
-                $0.payload == .rectangle(isFilled: true) && $0.text.isEmpty && $0.counterNumber == 1
-            }),
-            (.ellipse, ["isFilled": false, "blurStyle": "syntheticMosaic"], {
-                $0.payload == .ellipse(isFilled: false) && $0.blurStyle == .cleanMatte
-            }),
-            (.arrow, ["controlPoint": [60, 15], "arrowStyle": "tapered", "dimOpacity": 0.9], {
-                $0.payload == .arrow(controlPoint: CGPoint(x: 60, y: 15), style: .tapered) && $0.dimOpacity == 0.55
-            }),
-            (.freehand, ["points": [[10, 10], [50, 50]], "freehandStyle": "crispPolyline", "extraStrokes": [[[50, 10], [10, 50]]], "highlightRects": [[[0, 0], [10, 10]]]], {
-                $0.payload == .freehand(points: [CGPoint(x: 10, y: 10), CGPoint(x: 50, y: 50)], style: .crispPolyline, extraStrokes: [[CGPoint(x: 50, y: 10), CGPoint(x: 10, y: 50)]]) && $0.highlightRects.isEmpty
-            }),
-            (.highlighter, ["points": [[10, 20], [90, 20]], "freehandStyle": "smooth", "highlightRects": [[[10, 12], [80, 16]]], "extraStrokes": [[[1, 1], [2, 2]]]], {
-                $0.payload == .highlighter(points: [CGPoint(x: 10, y: 20), CGPoint(x: 90, y: 20)], style: .smooth, highlightRects: [CGRect(x: 10, y: 12, width: 80, height: 16)]) && $0.extraStrokes.isEmpty && $0.isPositionLocked
-            }),
-            (.text, ["text": "LegacyText", "textSize": 28, "textBackground": ["red": 0.1, "green": 0.2, "blue": 0.3, "alpha": 1.0], "textBoxWidth": 180, "isFilled": true], {
-                $0.payload == .text(text: "LegacyText", size: 28, background: RGBAColor(red: 0.1, green: 0.2, blue: 0.3), boxWidth: 180) && $0.isFilled == false
-            }),
-            (.counter, ["counterNumber": 5, "counterCustomDiameter": 40, "magnification": 3.5], {
-                $0.payload == .counter(number: 5, customDiameter: 40) && $0.magnification == 2.0
-            }),
-            (.blur, ["blurStyle": "syntheticMosaic", "redactionNonce": 424242, "text": "SECRET"], {
-                $0.payload == .blur(style: .syntheticMosaic, redactionNonce: 424242) && $0.text.isEmpty
-            }),
-            (.magnifier, ["magnification": 3.0, "effectShape": "oval", "dimOpacity": 0.88], {
-                $0.payload == .magnifier(magnification: 3.0, shape: .oval) && $0.dimOpacity == 0.55
-            }),
-            (.spotlight, ["dimOpacity": 0.42, "effectShape": "roundedRect", "magnification": 4.0], {
-                $0.payload == .spotlight(dimOpacity: 0.42, shape: .roundedRect) && $0.magnification == 2.0
-            })
+        let legacyFixtures: [(AnnotationKind, [String: Any], AnnotationPayload)] = [
+            (.rectangle, ["isFilled": true, "text": "LEAK", "counterNumber": 99], .rectangle(isFilled: true)),
+            (.ellipse, ["isFilled": false, "blurStyle": "syntheticMosaic"], .ellipse(isFilled: false)),
+            (.arrow, ["controlPoint": [60, 15], "arrowStyle": "tapered", "dimOpacity": 0.9], .arrow(controlPoint: CGPoint(x: 60, y: 15), style: .tapered)),
+            (.freehand, ["points": [[10, 10], [50, 50]], "freehandStyle": "crispPolyline", "extraStrokes": [[[50, 10], [10, 50]]], "highlightRects": [[[0, 0], [10, 10]]]],
+                .freehand(points: [CGPoint(x: 10, y: 10), CGPoint(x: 50, y: 50)], style: .crispPolyline, extraStrokes: [[CGPoint(x: 50, y: 10), CGPoint(x: 10, y: 50)]])),
+            (.highlighter, ["points": [[10, 20], [90, 20]], "freehandStyle": "smooth", "highlightRects": [[[10, 12], [80, 16]]], "extraStrokes": [[[1, 1], [2, 2]]]],
+                .highlighter(points: [CGPoint(x: 10, y: 20), CGPoint(x: 90, y: 20)], style: .smooth, highlightRects: [CGRect(x: 10, y: 12, width: 80, height: 16)])),
+            (.text, ["text": "LegacyText", "textSize": 28, "textBackground": ["red": 0.1, "green": 0.2, "blue": 0.3, "alpha": 1.0], "textBoxWidth": 180, "isFilled": true],
+                .text(text: "LegacyText", size: 28, background: RGBAColor(red: 0.1, green: 0.2, blue: 0.3), boxWidth: 180)),
+            (.counter, ["counterNumber": 5, "counterCustomDiameter": 40, "magnification": 3.5], .counter(number: 5, customDiameter: 40)),
+            (.blur, ["blurStyle": "syntheticMosaic", "redactionNonce": 424242, "text": "SECRET"], .blur(style: .syntheticMosaic, redactionNonce: 424242)),
+            (.magnifier, ["magnification": 3.0, "effectShape": "oval", "dimOpacity": 0.88], .magnifier(magnification: 3.0, shape: .oval)),
+            (.spotlight, ["dimOpacity": 0.42, "effectShape": "roundedRect", "magnification": 4.0], .spotlight(dimOpacity: 0.42, shape: .roundedRect))
         ]
 
-        for (kind, extraFields, predicate) in legacyFixtures {
+        for (kind, extraFields, expectedPayload) in legacyFixtures {
             var dict: [String: Any] = [
                 "id": id.uuidString,
                 "kind": kind.rawValue,
@@ -325,7 +241,7 @@ struct TypedAnnotationPayloadAndRenderSplitTests {
             let decoded = try decoder.decode(Annotation.self, from: jsonData)
             #expect(decoded.id == id)
             #expect(decoded.kind == kind)
-            #expect(predicate(decoded))
+            #expect(decoded.payload == expectedPayload)
         }
 
         // 3. Sparse legacy blur JSON without redactionNonce auto-generates a non-zero nonce
@@ -336,18 +252,18 @@ struct TypedAnnotationPayloadAndRenderSplitTests {
             "end": [80, 60]
         ]
         let decodedSparseBlur = try decoder.decode(Annotation.self, from: try JSONSerialization.data(withJSONObject: sparseBlur))
-        #expect(decodedSparseBlur.kind == .blur)
-        #expect(decodedSparseBlur.blurStyle == .cleanMatte)
-        #expect(decodedSparseBlur.redactionNonce != 0)
+        guard case .blur(let sparseStyle, let sparseNonce) = decodedSparseBlur.payload else {
+            Issue.record("Expected blur payload")
+            return
+        }
+        #expect(sparseStyle == .cleanMatte)
+        #expect(sparseNonce != 0)
 
         print("[arch-step5-after] codable_roundtrip typed=10/10 legacy_flat=10/10 garbage_stripped=10/10")
     }
 
-    @Test("Pixel-identical rendering (maxChannelDiff == 0) between typedAnnotationEnabled=true and =false rollback across all 10 kinds")
-    func pixelIdenticalRenderingAcrossAll10KindsAndRollbackFlag() throws {
-        if ProcessInfo.processInfo.environment[ArchitectureFlags.typedAnnotationKey] == nil {
-            #expect(ArchitectureFlags.typedAnnotationEnabled == true)
-        }
+    @Test("Pixel-identical repeated rendering across all 10 annotation kinds")
+    func pixelIdenticalRepeatedRenderingAcrossAll10Kinds() throws {
         let canvas = try makeRichTestCanvas(width: 480, height: 320)
 
         let perKindCases: [(String, [Annotation])] = [
@@ -400,13 +316,9 @@ struct TypedAnnotationPayloadAndRenderSplitTests {
         for (label, annotations) in perKindCases {
             let doc = AnnotationDocument(image: canvas, scale: 1.0, annotations: annotations)
             AnnotationRenderer.clearRenderCaches()
-            let typedImg = try #require(ArchitectureFlags.withOverrides([ArchitectureFlags.typedAnnotationKey: true]) {
-                AnnotationRenderer.render(document: doc)
-            })
+            let typedImg = try #require(AnnotationRenderer.render(document: doc))
             AnnotationRenderer.clearRenderCaches()
-            let legacyImg = try #require(ArchitectureFlags.withOverrides([ArchitectureFlags.typedAnnotationKey: false]) {
-                AnnotationRenderer.render(document: doc)
-            })
+            let legacyImg = try #require(AnnotationRenderer.render(document: doc))
 
             let cmp = try comparePixels(typedImg, legacyImg)
             globalMaxChannelDiff = max(globalMaxChannelDiff, cmp.maxChannelDiff)
@@ -427,13 +339,9 @@ struct TypedAnnotationPayloadAndRenderSplitTests {
         )
         let combinedDoc = AnnotationDocument(image: canvas, scale: 1.0, annotations: allAnnotations, backdrop: backdrop)
         AnnotationRenderer.clearRenderCaches()
-        let combinedTyped = try #require(ArchitectureFlags.withOverrides([ArchitectureFlags.typedAnnotationKey: true]) {
-            AnnotationRenderer.render(document: combinedDoc)
-        })
+        let combinedTyped = try #require(AnnotationRenderer.render(document: combinedDoc))
         AnnotationRenderer.clearRenderCaches()
-        let combinedLegacy = try #require(ArchitectureFlags.withOverrides([ArchitectureFlags.typedAnnotationKey: false]) {
-            AnnotationRenderer.render(document: combinedDoc)
-        })
+        let combinedLegacy = try #require(AnnotationRenderer.render(document: combinedDoc))
         let combinedCmp = try comparePixels(combinedTyped, combinedLegacy)
         globalMaxChannelDiff = max(globalMaxChannelDiff, combinedCmp.maxChannelDiff)
         globalDiffPixels += combinedCmp.diffPixels
@@ -446,28 +354,26 @@ struct TypedAnnotationPayloadAndRenderSplitTests {
         let overlayRect = CGRect(x: 0, y: 0, width: 480, height: 320)
         let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
         let baseDoc = AnnotationDocument(image: canvas, scale: 1.0, annotations: allAnnotations)
-        func renderOverlay(typed: Bool, rawHighlighterFill: Bool) throws -> CGImage {
+        func renderOverlay(rawHighlighterFill: Bool) throws -> CGImage {
             let ctx = try #require(CGContext(
                 data: nil, width: 480, height: 320, bitsPerComponent: 8, bytesPerRow: 480 * 4,
                 space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
             ))
             AnnotationRenderer.clearRenderCaches()
-            ArchitectureFlags.withOverrides([ArchitectureFlags.typedAnnotationKey: typed]) {
-                AnnotationRenderer.drawVectorOverlay(
-                    document: baseDoc,
-                    in: overlayRect,
-                    cg: ctx,
-                    zoom: 1.0,
-                    selectedID: selectedID,
-                    layers: .all,
-                    rawHighlighterFill: rawHighlighterFill
-                )
-            }
+            AnnotationRenderer.drawVectorOverlay(
+                document: baseDoc,
+                in: overlayRect,
+                cg: ctx,
+                zoom: 1.0,
+                selectedID: selectedID,
+                layers: .all,
+                rawHighlighterFill: rawHighlighterFill
+            )
             return try #require(ctx.makeImage())
         }
         for rawFill in [false, true] {
-            let ovTyped = try renderOverlay(typed: true, rawHighlighterFill: rawFill)
-            let ovLegacy = try renderOverlay(typed: false, rawHighlighterFill: rawFill)
+            let ovTyped = try renderOverlay(rawHighlighterFill: rawFill)
+            let ovLegacy = try renderOverlay(rawHighlighterFill: rawFill)
             let ovCmp = try comparePixels(ovTyped, ovLegacy)
             globalMaxChannelDiff = max(globalMaxChannelDiff, ovCmp.maxChannelDiff)
             globalDiffPixels += ovCmp.diffPixels

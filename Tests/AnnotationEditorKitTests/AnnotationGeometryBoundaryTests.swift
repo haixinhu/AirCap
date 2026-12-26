@@ -152,13 +152,17 @@ func cropClipsFreehandAndArrowsAndDropsOutsideStrokes() throws {
     // Only the clipped freehand and clipped intersecting arrow should remain
     #expect(document.annotations.count == 2)
     let keptFreehand = try #require(document.annotations.first { $0.kind == .freehand })
-    #expect(!keptFreehand.points.isEmpty)
-    for pt in keptFreehand.points {
+    guard case .freehand(let points, _, _) = keptFreehand.payload else {
+        Issue.record("Expected freehand payload")
+        return
+    }
+    #expect(!points.isEmpty)
+    for pt in points {
         #expect(pt.x >= -0.001 && pt.x <= 100.001)
         #expect(pt.y >= -0.001 && pt.y <= 100.001)
     }
-    #expect(abs(keptFreehand.points[0].x - 0) < 0.01)
-    #expect(abs(keptFreehand.points[0].y - 30) < 0.01)
+    #expect(abs(points[0].x - 0) < 0.01)
+    #expect(abs(points[0].y - 30) < 0.01)
 
     let keptArrow = try #require(document.annotations.first { $0.kind == .arrow })
     #expect(abs(keptArrow.start.x - 0) < 0.01)
@@ -205,8 +209,12 @@ func cropWithBackdropAlignsAnnotationsAndClipsRenderedPadding() async throws {
     #expect(document.baseCanvasSize == CGSize(width: 100, height: 100))
     let kept = try #require(document.annotations.first)
     // Should be aligned inside the backdrop-padded canvas: x in [padding, padding + 100]
-    #expect(abs(kept.points[0].x - padding) < 0.01)
-    #expect(abs(kept.points[1].x - (padding + 100)) < 0.01)
+    guard case .freehand(let points, _, _) = kept.payload else {
+        Issue.record("Expected freehand payload")
+        return
+    }
+    #expect(abs(points[0].x - padding) < 0.01)
+    #expect(abs(points[1].x - (padding + 100)) < 0.01)
 
     // Render with backdrop and verify padding pixel at (5, 80) has zero red from the stroke (stays blue)
     let rendered = try await AnnotationRenderer.renderOffscreen(document: document)

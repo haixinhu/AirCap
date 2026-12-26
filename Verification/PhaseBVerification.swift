@@ -96,7 +96,7 @@ extension CaptureStore {
                 throw PhaseBError.modeInvariantFailed
             }
             activeEditor.setTranslationActive(true)
-            activeEditor.pendingCrop = CGRect(x: 10, y: 10, width: 120, height: 100)
+            activeEditor.inspectorState.pendingCrop = CGRect(x: 10, y: 10, width: 120, height: 100)
             activeEditor.applyCrop()
             guard !activeEditor.isLiveTextActive && !activeEditor.isTranslationActive else {
                 throw PhaseBError.modeInvariantFailed

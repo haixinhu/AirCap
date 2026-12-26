@@ -80,7 +80,7 @@ struct HDRDisplaySurfaceTests {
 
     @Test
     func displayFlagDefaultsOffKeepsCanvasPinnedAndSelectionStandard() {
-        #expect(!HDRFeatureFlags.displayEnabled)
+        #expect(!HDRPolicy.displayEnabled)
         let hdrImg = Self.makeFloat16P3(
             width: 96,
             height: 96,
@@ -89,7 +89,7 @@ struct HDRDisplaySurfaceTests {
             headroom: 4.0
         )
 
-        HDRFeatureFlags.withOverrides([HDRFeatureFlags.displayKey: false]) {
+        HDRPolicy.withOverrides([HDRPolicy.displayKey: false]) {
             let store = EditorStore(document: AnnotationDocument(image: hdrImg, scale: 1.0))
             let canvas = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: 96, height: 96))
             canvas.store = store
@@ -125,7 +125,7 @@ struct HDRDisplaySurfaceTests {
             headroom: 4.0
         )
 
-        HDRFeatureFlags.withOverrides([HDRFeatureFlags.displayKey: true]) {
+        HDRPolicy.withOverrides([HDRPolicy.displayKey: true]) {
             let store = EditorStore(document: AnnotationDocument(image: hdrImg, scale: 1.0))
             #expect(store.isHDRDocument)
             let canvas = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: 120, height: 120))
@@ -153,19 +153,19 @@ struct HDRDisplaySurfaceTests {
                 Issue.record("Expected headroom-tagged Float16 CGImage on staticLayer.contents")
             }
 
-            store.isHDRPreviewEnabled = false
+            store.viewportState.isHDRPreviewEnabled = false
             canvas.syncEDRDisplayState()
             #expect(canvas.staticLayerDynamicRangeForTesting == .standard)
             #expect(canvas.staticLayerHeadroomForTesting == 0)
             #expect(canvas.staticLayerContentsForTesting == nil)
 
-            store.isHDRPreviewEnabled = true
+            store.viewportState.isHDRPreviewEnabled = true
             canvas.syncEDRDisplayState()
             #expect(canvas.staticLayerDynamicRangeForTesting == .high)
             #expect((canvas.staticLayerHeadroomForTesting ?? 0) >= 3.9)
 
             // Crop strictly into the pure-SDR top-left region (0..40, 0..40)
-            store.pendingCrop = CGRect(x: 0, y: 0, width: 40, height: 40)
+            store.inspectorState.pendingCrop = CGRect(x: 0, y: 0, width: 40, height: 40)
             store.applyCrop()
             canvas.syncEDRDisplayState()
             #expect(!store.isHDRDocument)
@@ -185,7 +185,7 @@ struct HDRDisplaySurfaceTests {
         )
         let sdrImg = Self.makeSDRDisplayP3(width: 80, height: 80)
 
-        HDRFeatureFlags.withOverrides([HDRFeatureFlags.displayKey: true]) {
+        HDRPolicy.withOverrides([HDRPolicy.displayKey: true]) {
             let hdrPanel = PinnedImagePanel(image: hdrImg, scale: 1.0)
             #expect(hdrPanel.isEDRActiveForTesting)
             #expect(hdrPanel.edrHeadroomForTesting >= 3.9)
@@ -205,7 +205,7 @@ struct HDRDisplaySurfaceTests {
             hotRect: (x0: 20, y0: 20, x1: 50, y1: 50, value: 3.5),
             headroom: 3.5
         )
-        HDRFeatureFlags.withOverrides([HDRFeatureFlags.displayKey: true]) {
+        HDRPolicy.withOverrides([HDRPolicy.displayKey: true]) {
             let areaView = AreaSelectionView(
                 snapshot: nil,
                 image: hdrImg,
@@ -225,44 +225,44 @@ struct HDRDisplaySurfaceTests {
 struct HDRRuntimeAndRolloutTests {
     @Test
     func runtimeDefaultsRespectPrecedenceAndEmergencyKillSwitch() {
-        defer { HDRFeatureFlags.clearRuntimeDefaults() }
-        HDRFeatureFlags.clearRuntimeDefaults()
+        defer { HDRPolicy.clearRuntimeDefaults() }
+        HDRPolicy.clearRuntimeDefaults()
 
-        #expect(!HDRFeatureFlags.pipelineEnabled)
-        #expect(!HDRFeatureFlags.captureEnabled)
-        #expect(!HDRFeatureFlags.renderEnabled)
-        #expect(!HDRFeatureFlags.displayEnabled)
-        #expect(!HDRFeatureFlags.exportEnabled)
-        #expect(!HDRFeatureFlags.metalBackdropEnabled)
+        #expect(!HDRPolicy.pipelineEnabled)
+        #expect(!HDRPolicy.captureEnabled)
+        #expect(!HDRPolicy.renderEnabled)
+        #expect(!HDRPolicy.displayEnabled)
+        #expect(!HDRPolicy.exportEnabled)
+        #expect(!HDRPolicy.metalBackdropEnabled)
 
-        HDRFeatureFlags.setRuntimeDefault(true, forKey: HDRFeatureFlags.pipelineKey)
-        #expect(HDRFeatureFlags.pipelineEnabled)
-        #expect(HDRFeatureFlags.captureEnabled)
-        #expect(HDRFeatureFlags.renderEnabled)
-        #expect(HDRFeatureFlags.displayEnabled)
-        #expect(HDRFeatureFlags.exportEnabled)
-        #expect(HDRFeatureFlags.metalBackdropEnabled)
+        HDRPolicy.setRuntimeDefault(true, forKey: HDRPolicy.pipelineKey)
+        #expect(HDRPolicy.pipelineEnabled)
+        #expect(HDRPolicy.captureEnabled)
+        #expect(HDRPolicy.renderEnabled)
+        #expect(HDRPolicy.displayEnabled)
+        #expect(HDRPolicy.exportEnabled)
+        #expect(HDRPolicy.metalBackdropEnabled)
 
-        HDRFeatureFlags.withOverrides([HDRFeatureFlags.captureKey: false]) {
-            #expect(!HDRFeatureFlags.captureEnabled)
-            #expect(HDRFeatureFlags.renderEnabled)
-            #expect(HDRFeatureFlags.displayEnabled)
-            #expect(HDRFeatureFlags.exportEnabled)
-            #expect(HDRFeatureFlags.metalBackdropEnabled)
+        HDRPolicy.withOverrides([HDRPolicy.captureKey: false]) {
+            #expect(!HDRPolicy.captureEnabled)
+            #expect(HDRPolicy.renderEnabled)
+            #expect(HDRPolicy.displayEnabled)
+            #expect(HDRPolicy.exportEnabled)
+            #expect(HDRPolicy.metalBackdropEnabled)
         }
 
-        HDRFeatureFlags.withOverrides([HDRFeatureFlags.pipelineKey: false]) {
-            #expect(!HDRFeatureFlags.pipelineEnabled)
-            #expect(!HDRFeatureFlags.captureEnabled)
-            #expect(!HDRFeatureFlags.renderEnabled)
-            #expect(!HDRFeatureFlags.displayEnabled)
-            #expect(!HDRFeatureFlags.exportEnabled)
-            #expect(!HDRFeatureFlags.metalBackdropEnabled)
+        HDRPolicy.withOverrides([HDRPolicy.pipelineKey: false]) {
+            #expect(!HDRPolicy.pipelineEnabled)
+            #expect(!HDRPolicy.captureEnabled)
+            #expect(!HDRPolicy.renderEnabled)
+            #expect(!HDRPolicy.displayEnabled)
+            #expect(!HDRPolicy.exportEnabled)
+            #expect(!HDRPolicy.metalBackdropEnabled)
         }
 
-        HDRFeatureFlags.clearRuntimeDefaults()
-        #expect(!HDRFeatureFlags.pipelineEnabled)
-        #expect(!HDRFeatureFlags.metalBackdropEnabled)
+        HDRPolicy.clearRuntimeDefaults()
+        #expect(!HDRPolicy.pipelineEnabled)
+        #expect(!HDRPolicy.metalBackdropEnabled)
     }
 
     @Test
@@ -278,8 +278,8 @@ struct HDRRuntimeAndRolloutTests {
         #expect(initialPrefs.hdrEnabled)
 
         AirCapAppBootstrap.shared.configureProductionHDRRuntime(defaults: defaults)
-        #expect(HDRFeatureFlags.pipelineEnabled)
-        #expect(HDRFeatureFlags.metalBackdropEnabled)
+        #expect(HDRPolicy.pipelineEnabled)
+        #expect(HDRPolicy.metalBackdropEnabled)
         #expect(ImageExportFormat.allCases == [.png, .jpeg, .heic])
 
         let prefs = AppPreferences(defaults: defaults, manageSystemServices: false)
@@ -293,13 +293,13 @@ struct HDRRuntimeAndRolloutTests {
         #expect(abs(reloadedEnabled.exportQuality - 0.88) < 1e-6)
 
         prefs.onHDREnabledChanged = { enabled in
-            HDRFeatureFlags.setRuntimeDefault(enabled, forKey: HDRFeatureFlags.pipelineKey)
+            HDRPolicy.setRuntimeDefault(enabled, forKey: HDRPolicy.pipelineKey)
             if !enabled && prefs.exportFormat == .heic {
                 prefs.exportFormat = .jpeg
             }
         }
         prefs.hdrEnabled = false
-        #expect(!HDRFeatureFlags.pipelineEnabled)
+        #expect(!HDRPolicy.pipelineEnabled)
         #expect(ImageExportFormat.allCases == [.png, .jpeg])
         #expect(prefs.exportFormat == .jpeg)
         #expect(abs(prefs.exportQuality - 0.88) < 1e-6)

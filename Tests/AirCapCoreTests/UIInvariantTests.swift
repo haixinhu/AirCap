@@ -110,7 +110,7 @@ struct UIInvariantTests {
         #expect(!store.isIntelligenceActive)
 
         store.setIntelligenceActive(true)
-        store.pendingCrop = CGRect(x: 10, y: 10, width: 120, height: 100)
+        store.inspectorState.pendingCrop = CGRect(x: 10, y: 10, width: 120, height: 100)
         store.applyCrop()
         #expect(!store.isIntelligenceActive)
 
@@ -310,25 +310,25 @@ struct UIInvariantTests {
         store.selectTool(.counter)
         store.updateSelectedCounterNumber(5)
         let c5 = store.addCounter(at: CGPoint(x: 40, y: 40))
-        #expect(c5.counterNumber == 5)
-        #expect(store.selectedID == nil)
-        #expect(store.nextCounterValue == 6)
+        #expect(c5.payload == .counter(number: 5, customDiameter: nil))
+        #expect(store.inspectorState.selectedID == nil)
+        #expect(store.inspectorState.nextCounterValue == 6)
 
         // Adjusting stepper while no counter is selected sets NEXT counter without modifying c5
         store.updateSelectedCounterNumber(3)
-        #expect(store.document.annotations.first(where: { $0.id == c5.id })?.counterNumber == 5)
+        #expect(store.document.annotations.first(where: { $0.id == c5.id })?.payload == .counter(number: 5, customDiameter: nil))
         let c3 = store.addCounter(at: CGPoint(x: 100, y: 40))
-        #expect(c3.counterNumber == 3)
-        #expect(store.nextCounterValue == 4)
+        #expect(c3.payload == .counter(number: 3, customDiameter: nil))
+        #expect(store.inspectorState.nextCounterValue == 4)
 
         // Selecting an existing counter edits that counter and restores pending next value on deselect
         store.selectAnnotation(id: c5.id)
-        #expect(store.nextCounterValue == 5)
+        #expect(store.inspectorState.nextCounterValue == 5)
         store.updateSelectedCounterNumber(8)
-        #expect(store.document.annotations.first(where: { $0.id == c5.id })?.counterNumber == 8)
+        #expect(store.document.annotations.first(where: { $0.id == c5.id })?.payload == .counter(number: 8, customDiameter: nil))
 
         store.selectAnnotation(id: nil)
-        #expect(store.nextCounterValue == 4)
+        #expect(store.inspectorState.nextCounterValue == 4)
     }
 
     @Test
@@ -336,7 +336,7 @@ struct UIInvariantTests {
         let tallImage = try makeTestImage(width: 800, height: 18_000)
         let store = EditorStore(document: AnnotationDocument(image: tallImage, scale: 2.0))
         #expect(store.isTallImage)
-        #expect(store.zoom >= 0.8 && store.zoom <= 1.0)
+        #expect(store.viewportState.zoom >= 0.8 && store.viewportState.zoom <= 1.0)
         store.toggleBackdropPanel()
         #expect(!store.isBackdropPanelActive)
         #expect(store.document.backdrop == nil)
@@ -348,70 +348,70 @@ struct UIInvariantTests {
 
         // 1. Magnifier: toggling shape with no selection updates preset without mutating existing magnifiers
         store.selectTool(.magnifier)
-        let m1 = Annotation(kind: .magnifier, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 80, y: 80), effectShape: store.magnifierShape)
+        let m1 = Annotation(kind: .magnifier, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 80, y: 80), effectShape: store.inspectorState.magnifierShape)
         store.addAnnotation(m1)
-        #expect(m1.effectShape == .oval)
+        #expect(m1.payload == .magnifier(magnification: 2.0, shape: .oval))
 
         store.selectAnnotation(id: nil)
-        store.magnifierShape = .roundedRect
+        store.inspectorState.magnifierShape = .roundedRect
         store.applyLiveMagnifierShape()
-        #expect(store.document.annotations.first(where: { $0.id == m1.id })?.effectShape == .oval)
+        #expect(store.document.annotations.first(where: { $0.id == m1.id })?.payload == .magnifier(magnification: 2.0, shape: .oval))
 
-        let m2 = Annotation(kind: .magnifier, start: CGPoint(x: 100, y: 20), end: CGPoint(x: 160, y: 80), effectShape: store.magnifierShape)
+        let m2 = Annotation(kind: .magnifier, start: CGPoint(x: 100, y: 20), end: CGPoint(x: 160, y: 80), effectShape: store.inspectorState.magnifierShape)
         store.addAnnotation(m2)
-        #expect(m2.effectShape == .roundedRect)
+        #expect(m2.payload == .magnifier(magnification: 2.0, shape: .roundedRect))
 
         // Selecting m1 syncs bar to .oval, deselecting restores preset .roundedRect
         store.selectAnnotation(id: m1.id)
-        #expect(store.magnifierShape == .oval)
+        #expect(store.inspectorState.magnifierShape == .oval)
         store.selectAnnotation(id: nil)
-        #expect(store.magnifierShape == .roundedRect)
+        #expect(store.inspectorState.magnifierShape == .roundedRect)
 
         // Selecting m1 and toggling edits m1
         store.selectAnnotation(id: m1.id)
-        store.magnifierShape = .roundedRect
+        store.inspectorState.magnifierShape = .roundedRect
         store.applyLiveMagnifierShape()
-        #expect(store.document.annotations.first(where: { $0.id == m1.id })?.effectShape == .roundedRect)
+        #expect(store.document.annotations.first(where: { $0.id == m1.id })?.payload == .magnifier(magnification: 2.0, shape: .roundedRect))
 
         // 2. Spotlight: toggling shape with no selection updates preset without mutating existing spotlights
         store.selectTool(.spotlight)
-        let s1 = Annotation(kind: .spotlight, start: CGPoint(x: 20, y: 120), end: CGPoint(x: 100, y: 180), effectShape: store.spotlightShape)
+        let s1 = Annotation(kind: .spotlight, start: CGPoint(x: 20, y: 120), end: CGPoint(x: 100, y: 180), effectShape: store.inspectorState.spotlightShape)
         store.addAnnotation(s1)
-        #expect(s1.effectShape == .roundedRect)
+        #expect(s1.payload == .spotlight(dimOpacity: 0.55, shape: .roundedRect))
 
         store.selectAnnotation(id: nil)
-        store.spotlightShape = .oval
+        store.inspectorState.spotlightShape = .oval
         store.applyLiveSpotlightShape()
-        #expect(store.document.annotations.first(where: { $0.id == s1.id })?.effectShape == .roundedRect)
+        #expect(store.document.annotations.first(where: { $0.id == s1.id })?.payload == .spotlight(dimOpacity: 0.55, shape: .roundedRect))
 
-        let s2 = Annotation(kind: .spotlight, start: CGPoint(x: 120, y: 120), end: CGPoint(x: 200, y: 180), effectShape: store.spotlightShape)
+        let s2 = Annotation(kind: .spotlight, start: CGPoint(x: 120, y: 120), end: CGPoint(x: 200, y: 180), effectShape: store.inspectorState.spotlightShape)
         store.addAnnotation(s2)
-        #expect(s2.effectShape == .oval)
+        #expect(s2.payload == .spotlight(dimOpacity: 0.55, shape: .oval))
 
         store.selectAnnotation(id: s1.id)
-        #expect(store.spotlightShape == .roundedRect)
+        #expect(store.inspectorState.spotlightShape == .roundedRect)
         store.selectAnnotation(id: nil)
-        #expect(store.spotlightShape == .oval)
+        #expect(store.inspectorState.spotlightShape == .oval)
 
         store.selectAnnotation(id: s1.id)
-        store.spotlightShape = .oval
+        store.inspectorState.spotlightShape = .oval
         store.applyLiveSpotlightShape()
-        #expect(store.document.annotations.first(where: { $0.id == s1.id })?.effectShape == .oval)
+        #expect(store.document.annotations.first(where: { $0.id == s1.id })?.payload == .spotlight(dimOpacity: 0.55, shape: .oval))
 
         // 3. Unselected blur style / magnifier slider do not mutate existing annotations
         let blur = Annotation(kind: .blur, start: CGPoint(x: 220, y: 20), end: CGPoint(x: 280, y: 80), blurStyle: .cleanMatte)
         store.addAnnotation(blur)
         store.selectTool(.blur)
-        #expect(store.selectedID == nil)
-        store.blurStyle = .syntheticMosaic
+        #expect(store.inspectorState.selectedID == nil)
+        store.inspectorState.blurStyle = .syntheticMosaic
         store.applyLiveBlurStyle()
-        #expect(store.document.annotations.first(where: { $0.id == blur.id })?.blurStyle == .cleanMatte)
+        #expect(store.document.annotations.first(where: { $0.id == blur.id })?.payload == blur.payload)
 
         store.selectTool(.magnifier)
-        #expect(store.selectedID == nil)
-        store.magnification = 3.5
+        #expect(store.inspectorState.selectedID == nil)
+        store.inspectorState.magnification = 3.5
         store.applyLiveMagnification(isEditing: false)
-        #expect(abs((store.document.annotations.first(where: { $0.id == m1.id })?.magnification ?? 0) - 2.0) < 0.001)
+        #expect(store.document.annotations.first(where: { $0.id == m1.id })?.payload == .magnifier(magnification: 2.0, shape: .roundedRect))
 
         // 4. Practical Backdrop padding range bounds
         let smallRange = BackdropPalette.paddingRange(for: CGSize(width: 160, height: 120))
@@ -441,7 +441,7 @@ struct UIInvariantTests {
         // 1. Clicking rectangle border while in .rectangle tool selects the rectangle directly
         store.selectTool(.rectangle)
         engine.begin(at: CGPoint(x: 80, y: 130), in: store, onStartDraftText: { _ in })
-        #expect(store.selectedID == rect.id)
+        #expect(store.inspectorState.selectedID == rect.id)
         #expect(!engine.creating)
         engine.reset()
 
@@ -467,24 +467,24 @@ struct UIInvariantTests {
         #expect(!hollow.hitTest(CGPoint(x: 70, y: 60)))
 
         store.selectAnnotation(id: nil)
-        store.shapeFillEnabled = true
+        store.inspectorState.shapeFillEnabled = true
         store.applyLiveShapeFill()
-        #expect(store.document.annotations.first(where: { $0.id == hollow.id })?.isFilled == false)
+        #expect(store.document.annotations.first(where: { $0.id == hollow.id })?.payload == .rectangle(isFilled: false))
 
-        let filled = Annotation(kind: .ellipse, start: CGPoint(x: 150, y: 20), end: CGPoint(x: 250, y: 100), isFilled: store.shapeFillEnabled)
+        let filled = Annotation(kind: .ellipse, start: CGPoint(x: 150, y: 20), end: CGPoint(x: 250, y: 100), isFilled: store.inspectorState.shapeFillEnabled)
         store.addAnnotation(filled)
-        #expect(filled.isFilled)
+        #expect(filled.payload == .ellipse(isFilled: true))
         #expect(filled.hitTest(CGPoint(x: 200, y: 60)))
 
         store.selectAnnotation(id: hollow.id)
-        #expect(!store.shapeFillEnabled)
+        #expect(!store.inspectorState.shapeFillEnabled)
         store.selectAnnotation(id: nil)
-        #expect(store.shapeFillEnabled)
+        #expect(store.inspectorState.shapeFillEnabled)
 
         store.selectAnnotation(id: hollow.id)
-        store.shapeFillEnabled = true
+        store.inspectorState.shapeFillEnabled = true
         store.applyLiveShapeFill()
-        #expect(store.document.annotations.first(where: { $0.id == hollow.id })?.isFilled == true)
+        #expect(store.document.annotations.first(where: { $0.id == hollow.id })?.payload == .rectangle(isFilled: true))
     }
 
     @Test
@@ -492,15 +492,15 @@ struct UIInvariantTests {
         let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 500, height: 400), scale: 1))
         store.selectTool(.counter)
         let c1 = store.addCounter(at: CGPoint(x: 60, y: 60))
-        #expect(c1.counterNumber == 1)
+        #expect(c1.payload == .counter(number: 1, customDiameter: nil))
 
         // Duplicate selected counter (⌘D) -> increments counter number, offsets (+16,+16), selects copy, supports Undo
         store.selectAnnotation(id: c1.id)
         let c2 = try #require(store.duplicateSelectedAnnotation())
         #expect(c2.id != c1.id)
-        #expect(c2.counterNumber == 2)
+        #expect(c2.payload == .counter(number: 2, customDiameter: nil))
         #expect(abs(c2.bounds.minX - (c1.bounds.minX + 16)) < 1e-6)
-        #expect(store.selectedID == c2.id)
+        #expect(store.inspectorState.selectedID == c2.id)
 
         store.undo()
         #expect(store.document.annotations.count == 1)
@@ -592,17 +592,17 @@ struct UIInvariantTests {
         let c2 = store.addCounter(at: CGPoint(x: 120, y: 60))
         let c3 = store.addCounter(at: CGPoint(x: 180, y: 60))
         let c4 = store.addCounter(at: CGPoint(x: 240, y: 60))
-        #expect([c1, c2, c3, c4].map(\.counterNumber) == [1, 2, 3, 4])
+        #expect([c1, c2, c3, c4].compactMap { if case .counter(let number, _) = $0.payload { number } else { nil } } == [1, 2, 3, 4])
 
         store.selectAnnotation(id: c2.id)
         store.deleteSelected()
-        let compacted = store.document.annotations.filter { $0.kind == .counter }.map(\.counterNumber)
+        let compacted = store.document.annotations.compactMap { if case .counter(let number, _) = $0.payload { number } else { nil } }
         #expect(compacted == [1, 2, 3])
-        #expect(store.nextCounterValue == 4)
+        #expect(store.inspectorState.nextCounterValue == 4)
 
         // Single ⌘Z restores deleted counter AND original sequence [1, 2, 3, 4]
         store.undo()
-        let restored = store.document.annotations.filter { $0.kind == .counter }.map(\.counterNumber)
+        let restored = store.document.annotations.compactMap { if case .counter(let number, _) = $0.payload { number } else { nil } }
         #expect(restored == [1, 2, 3, 4])
 
         // Non-contiguous manual numbers are preserved when deleting one
@@ -615,7 +615,7 @@ struct UIInvariantTests {
         gapStore.addAnnotation(g9)
         gapStore.selectAnnotation(id: g5.id)
         gapStore.deleteSelected()
-        let nonContiguous = gapStore.document.annotations.filter { $0.kind == .counter }.map(\.counterNumber)
+        let nonContiguous = gapStore.document.annotations.compactMap { if case .counter(let number, _) = $0.payload { number } else { nil } }
         #expect(nonContiguous == [1, 9])
     }
 
@@ -636,7 +636,7 @@ struct UIInvariantTests {
         #expect(prefs.filenameTemplate == "截图 {date} {time}")
         #expect(prefs.filenameNamingPreset == .dateTime)
 
-        HDRFeatureFlags.withOverrides([HDRFeatureFlags.pipelineKey: false]) {
+        HDRPolicy.withOverrides([HDRPolicy.pipelineKey: false]) {
             #expect(ImageExportFormat.allCases == [.png, .jpeg])
 
             for rawDisabled in ["webp", "heic"] {
@@ -653,7 +653,7 @@ struct UIInvariantTests {
             }
         }
 
-        HDRFeatureFlags.withOverrides([HDRFeatureFlags.pipelineKey: true]) {
+        HDRPolicy.withOverrides([HDRPolicy.pipelineKey: true]) {
             #expect(ImageExportFormat.allCases == [.png, .jpeg, .heic])
         }
 
@@ -756,7 +756,7 @@ struct UIInvariantTests {
         let store = EditorStore(document: AnnotationDocument(image: try makeTestImage(width: 400, height: 300), scale: 1))
         #expect(!store.canResetCrop)
 
-        store.pendingCrop = CGRect(x: 50, y: 40, width: 200, height: 150)
+        store.inspectorState.pendingCrop = CGRect(x: 50, y: 40, width: 200, height: 150)
         store.applyCrop()
         #expect(store.canResetCrop)
         #expect(store.document.baseCanvasSize == CGSize(width: 200, height: 150))
@@ -794,14 +794,22 @@ struct UIInvariantTests {
         #expect(store.document.annotations.count == 1)
         let snappedLine = try #require(store.document.annotations.first)
         #expect(snappedLine.kind == .freehand)
-        #expect(snappedLine.freehandStyle == .crispPolyline)
-        #expect(snappedLine.points.count == 2)
-        #expect(abs(snappedLine.points[0].y - snappedLine.points[1].y) < 1e-6)
+        guard case .freehand(let snappedPoints, let snappedStyle, _) = snappedLine.payload else {
+            Issue.record("Expected freehand payload")
+            return
+        }
+        #expect(snappedStyle == .crispPolyline)
+        #expect(snappedPoints.count == 2)
+        #expect(abs(snappedPoints[0].y - snappedPoints[1].y) < 1e-6)
 
         store.undo()
         #expect(store.document.annotations.count == 1)
-        #expect(store.document.annotations[0].freehandStyle == .smooth)
-        #expect(store.document.annotations[0].points.count > 2)
+        guard case .freehand(let rawPoints, let rawStyle, _) = store.document.annotations[0].payload else {
+            Issue.record("Expected freehand payload")
+            return
+        }
+        #expect(rawStyle == .smooth)
+        #expect(rawPoints.count > 2)
 
         store.undo()
         #expect(store.document.annotations.isEmpty)
@@ -819,7 +827,11 @@ struct UIInvariantTests {
         engine.finish(in: store, isInlineTextActive: false)
         #expect(store.document.annotations.count == 1)
         #expect(store.document.annotations[0].kind == .freehand)
-        #expect(store.document.annotations[0].freehandStyle == .smooth)
+        guard case .freehand(_, let circleStyle, _) = store.document.annotations[0].payload else {
+            Issue.record("Expected freehand payload")
+            return
+        }
+        #expect(circleStyle == .smooth)
     }
 
     @Test
@@ -839,14 +851,14 @@ struct UIInvariantTests {
         engine.update(to: CGPoint(x: 120, y: 120), square: false, in: store)
         engine.finish(in: store, isInlineTextActive: false)
         #expect(store.document.annotations.count == 1)
-        #expect(store.selectedID == nil)
+        #expect(store.inspectorState.selectedID == nil)
 
         // 2. While STILL in .freehand tool, click directly on the stroke to select & drag it
         let origBounds = store.document.annotations[0].bounds
         engine.begin(at: CGPoint(x: 80, y: 80), in: store) { _ in }
         engine.update(to: CGPoint(x: 110, y: 100), square: false, bypassSnap: true, in: store)
         engine.finish(in: store, isInlineTextActive: false)
-        #expect(store.selectedID == store.document.annotations[0].id)
+        #expect(store.inspectorState.selectedID == store.document.annotations[0].id)
         #expect(abs(store.document.annotations[0].bounds.minX - (origBounds.minX + 30)) < 1e-6)
 
         // 3. Grab its southEast resize handle while STILL in .freehand tool -> expands bounds
@@ -866,15 +878,19 @@ struct UIInvariantTests {
         engine.finish(in: store, isInlineTextActive: false)
         #expect(store.document.annotations.count == 2)
         #expect(store.document.annotations[1].kind == .freehand)
-        #expect(store.document.annotations[1].freehandStyle == .crispPolyline)
-        #expect(store.selectedID == store.document.annotations[1].id)
+        guard case .freehand(_, let selectedStyle, _) = store.document.annotations[1].payload else {
+            Issue.record("Expected freehand payload")
+            return
+        }
+        #expect(selectedStyle == .crispPolyline)
+        #expect(store.inspectorState.selectedID == store.document.annotations[1].id)
 
         // 5. Highlighter tool isolates its own default width (22pt) and color from freehand (4pt)
-        let freehandWidth = store.lineWidth
+        let freehandWidth = store.inspectorState.lineWidth
         store.selectTool(.highlighter)
-        #expect(abs(store.lineWidth - 22.0) < 1e-6)
+        #expect(abs(store.inspectorState.lineWidth - 22.0) < 1e-6)
         store.selectTool(.freehand)
-        #expect(abs(store.lineWidth - freehandWidth) < 1e-6)
+        #expect(abs(store.inspectorState.lineWidth - freehandWidth) < 1e-6)
     }
 
     @Test
@@ -1095,11 +1111,11 @@ struct UIInvariantTests {
         #expect(CaptureStore.shared.canCopyOrSave)
         #expect(!CaptureStore.shared.hasCompletedCurrentSession)
         #expect(CaptureStore.shared.status.contains("复制失败"))
-        #expect(editor.errorMessage?.contains("复制失败") == true)
+        #expect(editor.inspectorState.errorMessage?.contains("复制失败") == true)
         #expect(NSPasteboard.general.string(forType: .string) == "sentinel")
 
         // 2. Encoding/pasteboard failure preserves editor session and allows retry
-        editor.errorMessage = nil
+        editor.inspectorState.errorMessage = nil
         CaptureStore.shared.resetOutputHandlersToDefault()
         CaptureStore.shared.pasteboardCopyHandler = { _, _ in
             throw ImageOutputError.encodingFailed(format: "PNG")
@@ -1110,11 +1126,11 @@ struct UIInvariantTests {
         #expect(CaptureStore.shared.canCopyOrSave)
         #expect(!CaptureStore.shared.hasCompletedCurrentSession)
         #expect(CaptureStore.shared.status.contains("复制失败"))
-        #expect(editor.errorMessage?.contains("复制失败") == true)
+        #expect(editor.inspectorState.errorMessage?.contains("复制失败") == true)
         #expect(NSPasteboard.general.string(forType: .string) == "sentinel")
 
         // 3. Retry succeeds cleanly once handlers are restored
-        editor.errorMessage = nil
+        editor.inspectorState.errorMessage = nil
         CaptureStore.shared.resetOutputHandlersToDefault()
         let retryOK = await CaptureStore.shared.copyImage()
         #expect(retryOK)
@@ -1154,9 +1170,9 @@ struct UIInvariantTests {
         #expect(!CaptureStore.shared.hasCompletedCurrentSession)
         #expect(CaptureStore.shared.isEditorWindowVisible)
         #expect(CaptureStore.shared.status.contains("复制失败"))
-        #expect(CaptureStore.shared.editor?.errorMessage?.contains("复制失败") == true)
+        #expect(CaptureStore.shared.editor?.inspectorState.errorMessage?.contains("复制失败") == true)
 
-        CaptureStore.shared.editor?.errorMessage = nil
+        CaptureStore.shared.editor?.inspectorState.errorMessage = nil
         CaptureStore.shared.resetOutputHandlersToDefault()
         let retried = await CaptureStore.shared.copyImage()
         #expect(retried)
@@ -1197,9 +1213,9 @@ struct UIInvariantTests {
         #expect(!CaptureStore.shared.hasCompletedCurrentSession)
         #expect(CaptureStore.shared.isEditorWindowVisible)
         #expect(CaptureStore.shared.status.contains("复制失败"))
-        #expect(inlineEditor.errorMessage?.contains("复制失败") == true)
+        #expect(inlineEditor.inspectorState.errorMessage?.contains("复制失败") == true)
 
-        inlineEditor.errorMessage = nil
+        inlineEditor.inspectorState.errorMessage = nil
         CaptureStore.shared.resetOutputHandlersToDefault()
         let retried = await CaptureStore.shared.copyImage()
         #expect(retried)
@@ -1287,16 +1303,20 @@ struct UIInvariantTests {
         engine.finish(in: store, isInlineTextActive: false)
 
         let bent = try #require(store.document.annotations.first)
-        #expect(bent.controlPoint != nil)
+        guard case .arrow(let controlPoint, _) = bent.payload else {
+            Issue.record("Expected arrow payload")
+            return
+        }
+        #expect(controlPoint != nil)
 
         // Double-click at curved midpoint (150, 90) straightens it
         let handled = engine.handleDoubleClick(at: CGPoint(x: 150, y: 90), in: store)
         #expect(handled)
-        #expect(store.document.annotations[0].controlPoint == nil)
+        #expect(store.document.annotations[0].payload == .arrow(controlPoint: nil, style: .tapered))
 
         // Undo restores curved state
         store.undo()
-        #expect(store.document.annotations[0].controlPoint != nil)
+        #expect(store.document.annotations[0].payload == bent.payload)
     }
 
     @Test @MainActor
@@ -1346,7 +1366,7 @@ struct UIInvariantTests {
         engine.begin(at: CGPoint(x: 200, y: 150), in: store) { _ in }
         engine.update(to: CGPoint(x: 240, y: 180), square: false, fromCenter: true, in: store)
         #expect(engine.creating)
-        let planWhileCreating = store.document.renderPlan(selectedID: engine.creating ? nil : store.selectedID)
+        let planWhileCreating = store.document.renderPlan(selectedID: engine.creating ? nil : store.inspectorState.selectedID)
         #expect(planWhileCreating.selectedOutlineAnnotation == nil)
         engine.finish(in: store, isInlineTextActive: false)
         let created = try #require(store.document.annotations.first)

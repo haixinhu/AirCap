@@ -61,7 +61,7 @@ public struct EditorCanvasVerificationDriver {
 
     public func resizeSelectedSouthEast(to point: CGPoint) {
         guard let store = canvas.store,
-              let selected = store.document.annotations.first(where: { $0.id == store.selectedID }) else {
+              let selected = store.document.annotations.first(where: { $0.id == store.inspectorState.selectedID }) else {
             return
         }
         runStroke(from: CGPoint(x: selected.visualBounds.maxX, y: selected.visualBounds.maxY), to: point)

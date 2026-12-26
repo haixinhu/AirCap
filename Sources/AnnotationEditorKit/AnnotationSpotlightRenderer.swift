@@ -22,19 +22,6 @@ internal enum AnnotationSpotlightRenderer {
         renderSpotlightVeil(cutouts, canvasRect: canvasRect, visibleRect: visibleRect, cg: cg, zoom: zoom)
     }
 
-    static func drawSpotlightVeilLegacy(
-        _ spotlights: [Annotation],
-        canvasRect: CGRect,
-        visibleRect: CGRect?,
-        cg: CGContext,
-        zoom: Double
-    ) {
-        let cutouts = spotlights.map { spot in
-            SpotlightCutout(bounds: spot.bounds, dimOpacity: spot.dimOpacity, shape: spot.effectShape)
-        }
-        renderSpotlightVeil(cutouts, canvasRect: canvasRect, visibleRect: visibleRect, cg: cg, zoom: zoom)
-    }
-
     private static func renderSpotlightVeil(
         _ cutouts: [SpotlightCutout],
         canvasRect: CGRect,

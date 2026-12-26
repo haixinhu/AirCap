@@ -28,20 +28,21 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
 
     func begin(_ annotation: Annotation, isDraft: Bool) {
         close()
-        guard let hostView, let store = storeProvider() else { return }
+        guard let hostView, let store = storeProvider(),
+              case .text(let text, _, _, _) = annotation.payload else { return }
         if !isDraft {
             store.beginExistingTextEdit(id: annotation.id)
         }
         self.isDraft = isDraft
         activeAnnotationID = annotation.id
         lastSelectedRange = nil
-        let layout = computeLayout(for: annotation, text: annotation.text)
+        let layout = computeLayout(for: annotation, text: text)
         let containerView = NSView(frame: layout.containerFrame)
         containerView.wantsLayer = true
 
         let tf = NSTextField(frame: layout.fieldFrame)
         tf.delegate = self
-        tf.stringValue = annotation.text
+        tf.stringValue = text
         tf.placeholderString = "输入文字…"
         tf.isBordered = false
         tf.isBezeled = false
@@ -59,11 +60,11 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
         field = tf
         styleEditor(for: annotation)
         hostView.addSubview(containerView)
-        store.isEditingInlineText = true
+        store.overlayState.isEditingInlineText = true
         hostView.window?.makeFirstResponder(tf)
         tf.currentEditor()?.undoManager?.removeAllActions()
         styleEditor(for: annotation)
-        if !annotation.text.isEmpty {
+        if !text.isEmpty {
             tf.currentEditor()?.selectAll(nil)
         }
         onNeedsDisplay()
@@ -84,13 +85,13 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
     func syncLifecycle() {
         guard let id = activeAnnotationID, let store = storeProvider() else { return }
         guard let ann = store.document.annotations.first(where: { $0.id == id && $0.kind == .text }),
-              !store.isBackdropPanelActive, store.tool != .crop, store.selectedID == id else {
+              !store.isBackdropPanelActive, store.inspectorState.tool != .crop, store.inspectorState.selectedID == id else {
             commit()
             return
         }
         styleEditor(for: ann)
-        if store.isEditingInlineText,
-           !store.isEditingHexField,
+        if store.overlayState.isEditingInlineText,
+           !store.overlayState.isEditingHexField,
            let win = hostView?.window,
            win.isKeyWindow,
            (win.childWindows?.isEmpty ?? true),
@@ -142,7 +143,7 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
         activeAnnotationID = nil
         isDraft = false
         lastSelectedRange = nil
-        storeProvider()?.isEditingInlineText = false
+        storeProvider()?.overlayState.isEditingInlineText = false
         if let hostView {
             hostView.window?.makeFirstResponder(hostView)
         }
@@ -150,14 +151,15 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
     }
 
     private func styleEditor(for annotation: Annotation) {
-        guard let container, let field else { return }
+        guard let container, let field,
+              case .text(_, let textSize, let textBackground, _) = annotation.payload else { return }
         let zoom = max(0.25, zoomProvider())
-        let targetFont = NSFont.systemFont(ofSize: annotation.textSize * zoom, weight: .semibold)
+        let targetFont = NSFont.systemFont(ofSize: textSize * zoom, weight: .semibold)
         let color = NSColor(srgbRed: annotation.color.red, green: annotation.color.green, blue: annotation.color.blue, alpha: annotation.color.alpha)
         let prefersDark = AnnotationRenderer.prefersDarkBadgeInk(on: annotation.color)
         let targetTextColor: NSColor
         let targetAlignment: NSTextAlignment
-        if annotation.textBackground != nil {
+        if textBackground != nil {
             container.layer?.backgroundColor = color.withAlphaComponent(0.94).cgColor
             let ink = prefersDark ? AnnotationRenderer.darkInkColor : AnnotationRenderer.lightInkColor
             targetTextColor = NSColor(srgbRed: ink.red, green: ink.green, blue: ink.blue, alpha: ink.alpha)
@@ -175,7 +177,7 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
         let liveText = field.currentEditor()?.string ?? field.stringValue
         let layout = computeLayout(for: annotation, text: liveText)
         container.frame = layout.containerFrame; field.frame = layout.fieldFrame
-        container.layer?.cornerRadius = annotation.textBackground != nil ? min(10.0 * zoom, layout.containerFrame.height * 0.38) : 6.0
+        container.layer?.cornerRadius = textBackground != nil ? min(10.0 * zoom, layout.containerFrame.height * 0.38) : 6.0
 
         let pStyle = NSMutableParagraphStyle(); pStyle.alignment = targetAlignment
         let placeholderAttr = NSAttributedString(string: "输入文字…", attributes: [.font: targetFont, .foregroundColor: targetTextColor.withAlphaComponent(0.58), .paragraphStyle: pStyle])
@@ -194,13 +196,14 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
     }
 
     private func computeLayout(for annotation: Annotation, text: String) -> (containerFrame: NSRect, fieldFrame: NSRect) {
+        guard case .text(_, let textSize, let textBackground, _) = annotation.payload else { return (.zero, .zero) }
         let displayText = text.isEmpty ? "输入文字…" : text, zoom = max(0.25, zoomProvider()), bounds = containerBounds()
-        let font = NSFont.systemFont(ofSize: annotation.textSize * zoom, weight: .semibold)
-        let padX: CGFloat = annotation.textBackground != nil ? max(6, annotation.textPillPadding.width * zoom) : 4
-        let padY: CGFloat = annotation.textBackground != nil ? max(3, annotation.textPillPadding.height * zoom) : 2
+        let font = NSFont.systemFont(ofSize: textSize * zoom, weight: .semibold)
+        let padX: CGFloat = textBackground != nil ? max(6, annotation.textPillPadding.width * zoom) : 4
+        let padY: CGFloat = textBackground != nil ? max(3, annotation.textPillPadding.height * zoom) : 2
         let originView = docToView(annotation.bounds.origin)
         let measured = (displayText as NSString).boundingRect(with: NSSize(width: max(120, bounds.maxX - originView.x - padX * 2 - 12), height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
-        let cw = max(56, ceil(measured.width) + 10) + padX * 2, ch = max(ceil(annotation.textSize * zoom * 1.28), ceil(measured.height) + 4) + padY * 2
+        let cw = max(56, ceil(measured.width) + 10) + padX * 2, ch = max(ceil(textSize * zoom * 1.28), ceil(measured.height) + 4) + padY * 2
         var cf = NSRect(x: originView.x - padX, y: originView.y - ch + padY, width: cw, height: ch)
         cf.origin.x = max(bounds.minX + 4, min(bounds.maxX - 4 - cf.width, cf.origin.x))
         cf.origin.y = max(bounds.minY + 4, min(bounds.maxY - 4 - cf.height, cf.origin.y))
@@ -211,7 +214,9 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
         guard let container, let field, let id = activeAnnotationID, let ann = storeProvider()?.document.annotations.first(where: { $0.id == id }) else { return }
         let layout = computeLayout(for: ann, text: field.currentEditor()?.string ?? field.stringValue)
         container.frame = layout.containerFrame; field.frame = layout.fieldFrame
-        if ann.textBackground != nil { container.layer?.cornerRadius = min(10.0 * max(0.25, zoomProvider()), layout.containerFrame.height * 0.38) }
+        if case .text(_, _, let background, _) = ann.payload, background != nil {
+            container.layer?.cornerRadius = min(10.0 * max(0.25, zoomProvider()), layout.containerFrame.height * 0.38)
+        }
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
@@ -226,7 +231,7 @@ final class InlineTextSession: NSObject, NSTextFieldDelegate {
 
     func controlTextDidEndEditing(_ obj: Notification) {
         guard !isClosing else { return }
-        if storeProvider()?.isEditingHexField == true {
+        if storeProvider()?.overlayState.isEditingHexField == true {
             if let tv = field?.currentEditor() as? NSTextView {
                 lastSelectedRange = tv.selectedRange()
             }

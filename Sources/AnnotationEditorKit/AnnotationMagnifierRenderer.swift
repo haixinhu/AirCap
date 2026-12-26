@@ -33,10 +33,10 @@ internal enum AnnotationMagnifierRenderer {
         zoom: Double
     ) -> AnnotationRenderer.MagnifierSamplingMetrics {
         let magnification: Double
-        if ArchitectureFlags.typedAnnotationEnabled, case .magnifier(let m, _) = annotation.payload {
+        if case .magnifier(let m, _) = annotation.payload {
             magnification = m
         } else {
-            magnification = annotation.magnification
+            magnification = 2.0
         }
         return magnifierSamplingMetrics(bounds: annotation.bounds, magnification: magnification, document: document, zoom: zoom)
     }
@@ -66,28 +66,6 @@ internal enum AnnotationMagnifierRenderer {
             sourcePixelRect: sourcePixelRect,
             effectiveRetinaRatio: effectiveRetinaRatio,
             usesMetalLanczosUpscale: effectiveRetinaRatio > 1.01
-        )
-    }
-
-    static func drawMagnifierLegacy(
-        _ annotation: Annotation,
-        document: AnnotationDocument,
-        activeBlurs: [Annotation],
-        imageFingerprint: CGImageContentFingerprint?,
-        canvasRect: CGRect,
-        cg: CGContext,
-        zoom: Double
-    ) {
-        drawMagnifier(
-            bounds: annotation.bounds,
-            magnification: annotation.magnification,
-            shape: annotation.effectShape,
-            document: document,
-            activeBlurs: activeBlurs,
-            imageFingerprint: imageFingerprint,
-            canvasRect: canvasRect,
-            cg: cg,
-            zoom: zoom
         )
     }
 

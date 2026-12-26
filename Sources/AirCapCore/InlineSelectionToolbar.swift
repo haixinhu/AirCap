@@ -13,13 +13,7 @@ struct InlineToolbarRootView: View {
     let toolbar: InlineSelectionToolbar
 
     var body: some View {
-        if ArchitectureFlags.observableEditorEnabled {
-            toolbar
-        } else {
-            LegacyObservedEditorBridge(store: editor) {
-                toolbar
-            }
-        }
+        toolbar
     }
 }
 
@@ -55,13 +49,13 @@ struct InlineSelectionToolbar: View {
         FloatingToolbarButton(
             symbol: tool.symbolName,
             help: tool.helpTitle,
-            isSelected: !editor.isTranslationActive && editor.tool == tool,
+            isSelected: !editor.isTranslationActive && editor.inspectorState.tool == tool,
             width: 32,
             height: 32,
             iconSize: 15
         ) {
             withAnimation(motionAnimation) {
-                editor.selectTool((!editor.isTranslationActive && editor.tool == tool) ? .select : tool)
+                editor.selectTool((!editor.isTranslationActive && editor.inspectorState.tool == tool) ? .select : tool)
             }
         }
     }
@@ -81,7 +75,7 @@ struct InlineSelectionToolbar: View {
                         FloatingToolbarButton(
                             symbol: "arrow.uturn.backward",
                             help: "撤销 (⌘Z)",
-                            isDisabled: !editor.canUndo && !editor.isEditingInlineText,
+                            isDisabled: !editor.canUndo && !editor.overlayState.isEditingInlineText,
                             width: 30,
                             height: 32,
                             iconSize: 14

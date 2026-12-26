@@ -110,7 +110,7 @@ struct EditorArchitectureTests {
             ))
         }
         let store = EditorStore(document: doc)
-        store.zoom = 1.0
+        store.viewportState.zoom = 1.0
         let canvas = EditorCanvasView(frame: NSRect(origin: .zero, size: doc.canvasSize))
         canvas.store = store
         let win = NSWindow(
@@ -136,10 +136,10 @@ struct EditorArchitectureTests {
         let cropCounts = try #require(canvas.dualLayerDrawCountsForTesting)
         #expect(cropCounts.staticDraws <= 2)
         #expect(cropCounts.overlayDraws >= 60)
-        #expect(store.pendingCrop != nil)
+        #expect(store.inspectorState.pendingCrop != nil)
 
         // Blur effect annotation drag must still succeed and commit pixel redaction cleanly.
-        store.pendingCrop = nil
+        store.inspectorState.pendingCrop = nil
         canvas.simulateDualLayerDragForTesting(from: CGPoint(x: 120, y: 120), to: CGPoint(x: 260, y: 220), steps: 6, tool: .blur)
         #expect(store.document.annotations.count == 14)
         #expect(try store.renderedImage().width > 0)
@@ -250,7 +250,7 @@ struct EditorArchitectureTests {
             ))
         }
         let store = EditorStore(document: doc)
-        store.zoom = 1.0
+        store.viewportState.zoom = 1.0
         let canvas = EditorCanvasView(frame: NSRect(origin: .zero, size: doc.canvasSize))
         canvas.store = store
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
@@ -290,59 +290,51 @@ struct EditorArchitectureTests {
         #expect(scrolledFrame.height <= 701.0)
     }
 
-    @Test("Interactive drag eliminates SwiftUI objectWillChange storm under legacy rollback flag while preserving post-drag publishing")
+    @Test("Interactive drag coalesces revision updates while preserving post-drag document sync")
     @MainActor
-    func interactiveDragEliminatesSwiftUIObjectWillChangeStorm() throws {
-        try ArchitectureFlags.withOverrides([ArchitectureFlags.observableEditorKey: false]) {
-            let image = try Self.makeSampleImage(width: 800, height: 600, seed: 42)
-            let store = EditorStore(document: AnnotationDocument(image: image, scale: 1.0))
-            store.zoom = 1.0
-            let canvas = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
-            canvas.store = store
-            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
-            win.isReleasedWhenClosed = false
-            win.contentView = canvas
-            canvas.syncLayerMode()
-            defer { win.close() }
+    func interactiveDragCoalescesRevisionUpdates() throws {
+        let image = try Self.makeSampleImage(width: 800, height: 600, seed: 42)
+        let store = EditorStore(document: AnnotationDocument(image: image, scale: 1.0))
+        store.viewportState.zoom = 1.0
+        let canvas = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        canvas.store = store
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        win.contentView = canvas
+        canvas.syncLayerMode()
+        defer { win.close() }
 
-            var changes = 0
-            let sub = store.objectWillChange.sink { changes += 1 }
-            defer { sub.cancel() }
+        let fullCycleStart = store.revisionState.renderRevision
+        canvas.simulateDualLayerDragForTesting(from: CGPoint(x: 80, y: 80), to: CGPoint(x: 440, y: 340), steps: 60, tool: .rectangle)
+        let fullCycleChanges = store.revisionState.renderRevision - fullCycleStart
 
-            changes = 0
-            canvas.simulateDualLayerDragForTesting(from: CGPoint(x: 80, y: 80), to: CGPoint(x: 440, y: 340), steps: 60, tool: .rectangle)
-            let fullCycleChanges = changes
-
-            // Measure strictly during the 60 update() steps via CanvasInteractionEngine
-            let engine = CanvasInteractionEngine(
-                supportsCropAndEffects: true,
-                docToView: { NSPoint(x: $0.x, y: 600 - $0.y) },
-                docRectToView: { NSRect(x: $0.minX, y: 600 - $0.maxY, width: $0.width, height: $0.height) },
-                zoomProvider: { 1.0 }
-            )
-            store.selectTool(.rectangle)
-            engine.begin(at: CGPoint(x: 100, y: 100), in: store, onStartDraftText: { _ in })
-            changes = 0
-            for step in 1...60 {
-                engine.update(to: CGPoint(x: 100 + step * 5, y: 100 + step * 3), square: false, in: store)
-            }
-            let duringDragChanges = changes
-            engine.finish(in: store, isInlineTextActive: false)
-            let finishChanges = changes - duringDragChanges
-
-            // Post-drag direct mutation must still notify legacy observer.
-            changes = 0
-            var copyDoc = store.document
-            copyDoc.annotations.removeAll()
-            store.document = copyDoc
-            let postDragDirectChanges = changes
-
-            print("[root-cause-after] editor_drag_objectWillChange_total=\(fullCycleChanges) during60Updates=\(duringDragChanges) onFinish=\(finishChanges) postDragDirect=\(postDragDirectChanges)")
-            #expect(duringDragChanges == 0)
-            #expect(finishChanges == 1)
-            #expect(fullCycleChanges <= 4)
-            #expect(postDragDirectChanges == 1)
+        let engine = CanvasInteractionEngine(
+            supportsCropAndEffects: true,
+            docToView: { NSPoint(x: $0.x, y: 600 - $0.y) },
+            docRectToView: { NSRect(x: $0.minX, y: 600 - $0.maxY, width: $0.width, height: $0.height) },
+            zoomProvider: { 1.0 }
+        )
+        store.selectTool(.rectangle)
+        engine.begin(at: CGPoint(x: 100, y: 100), in: store, onStartDraftText: { _ in })
+        let duringDragStart = store.revisionState.renderRevision
+        for step in 1...60 {
+            engine.update(to: CGPoint(x: 100 + step * 5, y: 100 + step * 3), square: false, in: store)
         }
+        let duringDragChanges = store.revisionState.renderRevision - duringDragStart
+        engine.finish(in: store, isInlineTextActive: false)
+        let finishChanges = store.revisionState.renderRevision - duringDragStart - duringDragChanges
+
+        let directAssignmentStart = store.revisionState.renderRevision
+        var copyDoc = store.document
+        copyDoc.annotations.removeAll()
+        store.document = copyDoc
+        let postDragDirectChanges = store.revisionState.renderRevision - directAssignmentStart
+
+        print("[root-cause-after] editor_drag_revision_total=\(fullCycleChanges) during60Updates=\(duringDragChanges) onFinish=\(finishChanges) postDragDirect=\(postDragDirectChanges)")
+        #expect(duringDragChanges == 0)
+        #expect(finishChanges == 1)
+        #expect(fullCycleChanges <= 4)
+        #expect(postDragDirectChanges == 0)
     }
 
     @Test("HDR staticLayer coalesces open and rapid invalidations into a single Float16 render")
@@ -360,9 +352,9 @@ struct EditorArchitectureTests {
         let hdrProvider = try #require(CGDataProvider(data: hdrData as CFData))
         let hdrRaw = try #require(CGImage(width: 160, height: 120, bitsPerComponent: 16, bitsPerPixel: 64, bytesPerRow: bpr, space: BitmapContextFactory.extendedLinearDisplayP3, bitmapInfo: hdrInfo, provider: hdrProvider, decode: nil, shouldInterpolate: true, intent: .defaultIntent))
         let hdrImg = BitmapContextFactory.attachingHeadroom(3.5, to: hdrRaw)
-        HDRFeatureFlags.withOverrides([HDRFeatureFlags.displayKey: true]) {
+        HDRPolicy.withOverrides([HDRPolicy.displayKey: true]) {
             let hdrStore = EditorStore(document: AnnotationDocument(image: hdrImg, scale: 1.0))
-            hdrStore.zoom = 1.0
+            hdrStore.viewportState.zoom = 1.0
             let hdrCanvas = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: 160, height: 120))
             hdrCanvas.store = hdrStore
             hdrCanvas.syncLayerMode()
@@ -428,12 +420,11 @@ struct EditorArchitectureTests {
         print("[root-cause-after] prefs_login_reverted=\(!revertedPref && !persistedLaunch) prefs_unbookmarkable_snappedBack=false prefs_getter_sync_objectWillChange=\(syncChanges)")
     }
 
-    @Test("Observable slices isolate cross-view invalidations and support legacy rollback")
+    @Test("Observable slices isolate cross-view invalidations")
     @MainActor
-    func observableSlicesIsolateCrossViewInvalidationsAndSupportLegacyRollback() throws {
+    func observableSlicesIsolateCrossViewInvalidations() throws {
         let img = try Self.makeSampleImage(width: 400, height: 300, seed: 77)
         let store = EditorStore(document: AnnotationDocument(image: img, scale: 2.0))
-        #expect(ArchitectureFlags.observableEditorEnabled == true)
 
         @MainActor
         func measureFourViewInvalidations(_ mutate: () -> Void) -> (canvas: Int, attrBar: Int, dimsHDR: Int, zoomMenu: Int) {
@@ -480,10 +471,6 @@ struct EditorArchitectureTests {
             return (c.withLock { $0 }, a.withLock { $0 }, d.withLock { $0 }, z.withLock { $0 })
         }
 
-        var legacyBlasts = 0
-        let sub = store.objectWillChange.sink { legacyBlasts += 1 }
-        defer { sub.cancel() }
-
         var edrTotal = 0, zoomTotal = 0, colorTotal = 0, analyzingTotal = 0
         var edrCounts = (canvas: 0, attrBar: 0, dimsHDR: 0, zoomMenu: 0)
         var zoomCounts = (canvas: 0, attrBar: 0, dimsHDR: 0, zoomMenu: 0)
@@ -492,35 +479,34 @@ struct EditorArchitectureTests {
 
         for i in 0..<20 {
             let r = measureFourViewInvalidations {
-                store.screenCurrentEDR = 1.0 + Double(i + 1) * 0.1
+                store.viewportState.screenCurrentEDR = 1.0 + Double(i + 1) * 0.1
             }
             edrCounts = (edrCounts.canvas + r.canvas, edrCounts.attrBar + r.attrBar, edrCounts.dimsHDR + r.dimsHDR, edrCounts.zoomMenu + r.zoomMenu)
             edrTotal += r.canvas + r.attrBar + r.dimsHDR + r.zoomMenu
         }
         for i in 0..<20 {
             let r = measureFourViewInvalidations {
-                store.zoom = 1.0 + Double(i + 1) * 0.05
+                store.viewportState.zoom = 1.0 + Double(i + 1) * 0.05
             }
             zoomCounts = (zoomCounts.canvas + r.canvas, zoomCounts.attrBar + r.attrBar, zoomCounts.dimsHDR + r.dimsHDR, zoomCounts.zoomMenu + r.zoomMenu)
             zoomTotal += r.canvas + r.attrBar + r.dimsHDR + r.zoomMenu
         }
         for i in 0..<20 {
             let r = measureFourViewInvalidations {
-                store.color = Color(.sRGB, red: Double(i % 10) / 10.0, green: 0.3, blue: 0.5, opacity: 1)
+                store.inspectorState.color = Color(.sRGB, red: Double(i % 10) / 10.0, green: 0.3, blue: 0.5, opacity: 1)
             }
             colorCounts = (colorCounts.canvas + r.canvas, colorCounts.attrBar + r.attrBar, colorCounts.dimsHDR + r.dimsHDR, colorCounts.zoomMenu + r.zoomMenu)
             colorTotal += r.canvas + r.attrBar + r.dimsHDR + r.zoomMenu
         }
         for i in 0..<20 {
             let r = measureFourViewInvalidations {
-                store.isLiveTextAnalyzing = (i % 2 == 0)
+                store.overlayState.isLiveTextAnalyzing = (i % 2 == 0)
             }
             analyzingCounts = (analyzingCounts.canvas + r.canvas, analyzingCounts.attrBar + r.attrBar, analyzingCounts.dimsHDR + r.dimsHDR, analyzingCounts.zoomMenu + r.zoomMenu)
             analyzingTotal += r.canvas + r.attrBar + r.dimsHDR + r.zoomMenu
         }
 
         let totalInvalidations = edrTotal + zoomTotal + colorTotal + analyzingTotal
-        #expect(legacyBlasts == 0)
         #expect(edrTotal == 0)
         #expect(zoomCounts.attrBar == 0 && zoomCounts.dimsHDR == 0)
         #expect(colorCounts.canvas == 0 && colorCounts.dimsHDR == 0 && colorCounts.zoomMenu == 0)
@@ -577,41 +563,13 @@ struct EditorArchitectureTests {
         #expect(duringDragTotal == 0)
         #expect(finRev == 1 && finView == 0 && finOverlay == 0)
 
-        // Verify instant rollback flag restores coarse-grained ObservableObject publishing.
-        var rollbackFinish = 0, rollbackDirect = 0, rollbackDuring = 0
-        ArchitectureFlags.withOverrides([ArchitectureFlags.observableEditorKey: false]) {
-            let rbStore = EditorStore(document: AnnotationDocument(image: img, scale: 2.0))
-            let rbSub = rbStore.objectWillChange.sink { rollbackDirect += 1 }
-            defer { rbSub.cancel() }
-            rbStore.selectTool(.rectangle)
-            let rbEngine = CanvasInteractionEngine(
-                supportsCropAndEffects: true,
-                docToView: { NSPoint(x: $0.x, y: 300 - $0.y) },
-                docRectToView: { NSRect(x: $0.minX, y: 300 - $0.maxY, width: $0.width, height: $0.height) },
-                zoomProvider: { 1.0 }
-            )
-            rbEngine.begin(at: CGPoint(x: 20, y: 20), in: rbStore, onStartDraftText: { _ in })
-            rollbackDirect = 0
-            for step in 1...60 {
-                rbEngine.update(to: CGPoint(x: 20 + step * 2, y: 20 + step * 2), square: false, in: rbStore)
-            }
-            rollbackDuring = rollbackDirect
-            rbEngine.finish(in: rbStore, isInlineTextActive: false)
-            rollbackFinish = rollbackDirect - rollbackDuring
-            rollbackDirect = 0
-            var docCopy = rbStore.document
-            docCopy.annotations.removeAll()
-            rbStore.document = docCopy
-        }
-        #expect(rollbackDuring == 0 && rollbackFinish == 1 && rollbackDirect == 1)
 
-        print("[arch-step1-after] editorStore_published=0 editorStore_isSyncing=0 legacy_blasts=\(legacyBlasts) fourView_invalidations=\(totalInvalidations) (edr=\(edrTotal),zoom=\(zoomTotal),color=\(colorTotal),analyzing=\(analyzingTotal)) during60Drag=\(duringDragTotal) finRev=\(finRev) finView=\(finView) finOverlay=\(finOverlay) areaSelection_combine_pipelines=0")
+        print("[arch-step1-after] fourView_invalidations=\(totalInvalidations) (edr=\(edrTotal),zoom=\(zoomTotal),color=\(colorTotal),analyzing=\(analyzingTotal)) during60Drag=\(duringDragTotal) finRev=\(finRev) finView=\(finView) finOverlay=\(finOverlay) areaSelection_combine_pipelines=0")
     }
 
-    @Test("Unified canvas controller enforces Deep Editor and Inline Capture parity and supports rollback")
+    @Test("Unified canvas controller enforces Deep Editor and Inline Capture parity")
     @MainActor
-    func unifiedCanvasControllerEnforcesParityAndRollback() throws {
-        #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
+    func unifiedCanvasControllerEnforcesParity() throws {
         let img = try Self.makeSampleImage(width: 500, height: 360, seed: 91)
         var rng = EditorArchitecturePRNG(seed: 0x57E2)
 
@@ -648,7 +606,7 @@ struct EditorArchitectureTests {
         let makePair: () throws -> (deepWin: NSWindow, deep: EditorCanvasView, deepStore: EditorStore, inlineWin: NSWindow, inline: AreaSelectionView, inlineStore: EditorStore, rectID: UUID) = {
             let rect = Annotation(kind: .rectangle, start: CGPoint(x: 0, y: 40), end: CGPoint(x: 160, y: 140), isFilled: true)
             let deepStore = EditorStore(document: AnnotationDocument(image: img, scale: 1.0, annotations: [rect]))
-            deepStore.zoom = 1.0
+            deepStore.viewportState.zoom = 1.0
             let deep = EditorCanvasView(frame: NSRect(x: 0, y: 0, width: 500, height: 360))
             deep.store = deepStore
             deep.annotationController.bindInlineTextCallbacks(to: deepStore)
@@ -747,12 +705,12 @@ struct EditorArchitectureTests {
 
         // Exit intelligence clears hovered block, inspector, and LiveText selection cleanly.
         p.inline.annotationController.handleMouseMoved(at: NSPoint(x: inlineHit.cardRect.midX, y: inlineHit.cardRect.midY))
-        p.inlineStore.liveTextSelectedText = "snippet"
+        p.inlineStore.overlayState.liveTextSelectedText = "snippet"
         #expect(p.inline.exitIntelligenceModeIfActive())
         #expect(!p.inlineStore.isTranslationActive)
         #expect(p.inline.annotationController.hoveredTranslationBlockID == nil)
         #expect(!p.inline.annotationController.isTranslationInspectorPresented)
-        #expect(p.inlineStore.liveTextSelectedText.isEmpty)
+        #expect(p.inlineStore.overlayState.liveTextSelectedText.isEmpty)
 
         // LiveText selection deselects annotation, and mouseDown clears liveTextSelectedText on both.
         p.deepStore.setTranslationActive(false)
@@ -760,17 +718,17 @@ struct EditorArchitectureTests {
         p.inlineStore.selectAnnotation(id: p.rectID)
         p.deep.annotationController.handleLiveTextSelectionChanged("copied")
         p.inline.annotationController.handleLiveTextSelectionChanged("copied")
-        #expect(p.deepStore.selectedID == nil && p.inlineStore.selectedID == nil)
+        #expect(p.deepStore.inspectorState.selectedID == nil && p.inlineStore.inspectorState.selectedID == nil)
         _ = p.deep.annotationController.handleMouseDown(localPoint: NSPoint(x: 420, y: 300), clickCount: 1, modifierFlags: [])
         _ = p.inline.annotationController.handleAnnotationMouseDown(localPoint: NSPoint(x: 520, y: 380), clickCount: 1, modifierFlags: [])
-        #expect(p.deepStore.liveTextSelectedText.isEmpty && p.inlineStore.liveTextSelectedText.isEmpty)
+        #expect(p.deepStore.overlayState.liveTextSelectedText.isEmpty && p.inlineStore.overlayState.liveTextSelectedText.isEmpty)
 
         // Deep Editor Escape clears isEditingHexField before deselecting annotation.
         p.deepStore.selectAnnotation(id: p.rectID)
-        p.deepStore.isEditingHexField = true
+        p.deepStore.overlayState.isEditingHexField = true
         p.deep.cancelOperation(nil)
-        #expect(!p.deepStore.isEditingHexField)
-        #expect(p.deepStore.selectedID == p.rectID)
+        #expect(!p.deepStore.overlayState.isEditingHexField)
+        #expect(p.deepStore.inspectorState.selectedID == p.rectID)
 
         // Shared keyboard editing: Cmd+D duplicate, Right Arrow nudge, Delete.
         let cmdD = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: 0, context: nil, characters: "d", charactersIgnoringModifiers: "d", isARepeat: false, keyCode: 2))
@@ -790,29 +748,8 @@ struct EditorArchitectureTests {
         #expect(p.inline.handleKeyboardShortcut(event: delKey))
         #expect(p.deepStore.document.annotations.count == 1 && p.inlineStore.document.annotations.count == 1)
 
-        // 3. Instant rollback flag restores legacy inline hover/mouseExited drift cleanly.
-        var rollbackOpenHand = false
-        var rollbackKeptHoverOnExit = false
-        try ArchitectureFlags.withOverrides([ArchitectureFlags.unifiedCanvasKey: false]) {
-            let rb = try makePair()
-            defer {
-                rb.inline.teardownForDealloc()
-                rb.inlineWin.close()
-                rb.deepWin.close()
-            }
-            rb.inline.annotationController.handleMouseMoved(at: inlineBodyPt)
-            rollbackOpenHand = rb.inline.annotationController.hoveredAnnotationCursor
-            rb.inlineStore.setTranslationActive(true)
-            rb.inlineStore.translationStore.blocks = [sampleBlock]
-            rb.inline.annotationController.handleMouseMoved(at: NSPoint(x: inlineHit.cardRect.midX, y: inlineHit.cardRect.midY))
-            rb.inline.annotationController.handleMouseExited()
-            rollbackKeptHoverOnExit = rb.inline.annotationController.hoveredTranslationBlockID == sampleBlock.id
-                && rb.inline.annotationController.isTranslationInspectorPresented
-        }
-        #expect(!rollbackOpenHand)
-        #expect(rollbackKeptHoverOnExit)
 
-        print("[arch-step2-after] parity_openHand=true parity_outOfSelection_safe=true parity_translation_mouseExited_hide=true parity_liveText_clear=true parity_hex_escape=true parity_keyboard=true rollback_legacy_verified=true")
+        print("[arch-step2-after] parity_openHand=true parity_outOfSelection_safe=true parity_translation_mouseExited_hide=true parity_liveText_clear=true parity_hex_escape=true parity_keyboard=true")
     }
 
     @Test("HDRPolicy kill switch atomically disables all 5 HDR stages end-to-end and restores cleanly when disengaged")
@@ -909,21 +846,21 @@ struct EditorArchitectureTests {
         // Persist .heic while enabled so we can verify downgrade under kill switch.
         defaults.set(ImageExportFormat.heic.rawValue, forKey: "aircap.pref.exportFormat")
 
-        // Engage AIRCAP_HDR_KILL_SWITCH=1: atomically disables all 5 stages even with runtime defaults + legacy overrides.
+        // Engage AIRCAP_HDR_KILL_SWITCH=1: atomically disables all 5 stages even with runtime defaults + scoped overrides.
         var killedStageCount = 0
         try HDRPolicy.withKillSwitch(true) {
-            try HDRFeatureFlags.withOverrides([
-                HDRFeatureFlags.pipelineKey: true,
-                HDRFeatureFlags.captureKey: true,
-                HDRFeatureFlags.renderKey: true,
-                HDRFeatureFlags.displayKey: true,
-                HDRFeatureFlags.exportKey: true,
-                HDRFeatureFlags.metalBackdropKey: true
+            try HDRPolicy.withOverrides([
+                HDRPolicy.pipelineKey: true,
+                HDRPolicy.captureKey: true,
+                HDRPolicy.renderKey: true,
+                HDRPolicy.displayKey: true,
+                HDRPolicy.exportKey: true,
+                HDRPolicy.metalBackdropKey: true
             ]) {
                 BackdropRenderer.clearCache()
                 let killedPolicy = HDRPolicy.current
                 #expect(killedPolicy == .disabled)
-                #expect(!HDRFeatureFlags.pipelineEnabled)
+                #expect(!HDRPolicy.pipelineEnabled)
 
                 let kCapture = CaptureService.shouldCaptureHDR(currentEDR: 4.0)
                 let kRender = try #require(AnnotationRenderer.render(document: doc))
@@ -986,10 +923,9 @@ struct EditorArchitectureTests {
         print("[arch-step4-after] kill_switch_stages_disabled=\(killedStageCount)/5 restored_all5=\(restored.allowsCapture && restored.allowsRender && restored.allowsDisplay && restored.allowsExport && restored.allowsMetalBackdrop) onRenderBPC=\(onRender.bitsPerComponent) onPNGBPC=\(onPNGImg.bitsPerComponent) onBackdropBPC=\(onBackdrop.bitsPerComponent)")
     }
 
-    @Test("Step 3: SessionCacheScope isolates all migrated cache namespaces, purges deterministically, and supports AIRCAP_ARCH_SCOPED_CACHES=0 rollback")
+    @Test("Step 3: SessionCacheScope isolates all migrated cache namespaces and purges deterministically")
     @MainActor
-    func step3ScopedCachesIsolateAllNamespacesPurgeDeterministicallyAndRollback() async throws {
-        #expect(ArchitectureFlags.scopedCachesEnabled == true)
+    func step3ScopedCachesIsolateAllNamespacesPurgeDeterministically() async throws {
         SessionCacheScope.clearProcessFallback()
         defer { SessionCacheScope.clearProcessFallback() }
 
@@ -1188,45 +1124,8 @@ struct EditorArchitectureTests {
         #expect(secondEditorCtx.activeCacheNamespaceCount == 0)
         #expect(envForSession.captureStore.editor == nil)
 
-        // 7. Instant AIRCAP_ARCH_SCOPED_CACHES=0 rollback routes all namespaces to processFallback.
-        let rollbackOCRCalls = OSAllocatedUnfairLock(initialState: 0)
-        let rollbackTranslateCalls = OSAllocatedUnfairLock(initialState: 0)
-        try await ArchitectureFlags.withOverrides([ArchitectureFlags.scopedCachesKey: false]) {
-            let rbA = CaptureSessionContext()
-            let rbB = CaptureSessionContext()
-            try await OCRService.$accurateRecognizeOverride.withValue({ _ in
-                rollbackOCRCalls.withLock { $0 += 1 }
-                return [OCRTextObservation(text: "Rollback", normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.1), confidence: 1)]
-            }) {
-                try await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
-                    rollbackTranslateCalls.withLock { $0 += 1 }
-                    return texts.map { "RB:\($0)" }
-                }) {
-                    try await SessionCacheScope.withSession(rbA) {
-                        _ = try await OCRService.recognize(image: img)
-                        _ = try await TranslationService.translateBlocks(["Rollback"], direction: .englishToChinese)
-                        _ = PixelColorSampler.sample(from: img, pixelX: 4, pixelY: 4)
-                    }
-                    try await SessionCacheScope.withSession(rbB) {
-                        _ = try await OCRService.recognize(image: img)
-                        _ = try await TranslationService.translateBlocks(["Rollback"], direction: .englishToChinese)
-                    }
-                }
-            }
-            #expect(rollbackOCRCalls.withLock { $0 } == 1)
-            #expect(rollbackTranslateCalls.withLock { $0 } == 1)
-            #expect(rbA.activeCacheNamespaceCount == 0)
-            #expect(rbB.activeCacheNamespaceCount == 0)
-            #expect(OCRService.cacheEntryCount == 1)
-            #expect(TranslationService.cacheEntryCount == 1)
-            #expect(PixelColorSampler.cacheEntryCount > 0)
-            SessionCacheScope.clearProcessFallback()
-            #expect(OCRService.cacheEntryCount == 0)
-            #expect(TranslationService.cacheEntryCount == 0)
-            #expect(PixelColorSampler.cacheEntryCount == 0)
-        }
 
-        print("[arch-step3-after] stored_static_caches=0 migrated_namespaces=\(namespacesInA) cross_session_leaks=\(leakedToB) fallback_leaks=\(leakedToFallback) post_purge_entries=\(totalAfterPurgeA) rollback_shared_ocr_calls=\(rollbackOCRCalls.withLock { $0 }) rollback_shared_translate_calls=\(rollbackTranslateCalls.withLock { $0 })")
+        print("[arch-step3-after] stored_static_caches=0 migrated_namespaces=\(namespacesInA) cross_session_leaks=\(leakedToB) fallback_leaks=\(leakedToFallback) post_purge_entries=\(totalAfterPurgeA)")
     }
 
     @Test("Step 3: AppEnvironment DI isolates preferences, dock icon, onboarding, captureStore, bootstrap, and views with zero cross-instance pollution")

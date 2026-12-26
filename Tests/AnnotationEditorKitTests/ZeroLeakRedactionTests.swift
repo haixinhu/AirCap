@@ -376,8 +376,12 @@ struct ZeroLeakRedactionTests {
         var nonces = Set<UInt64>()
         for _ in 0..<100 {
             let ann = Annotation(kind: .blur, start: .zero, end: CGPoint(x: 40, y: 20))
-            #expect(ann.redactionNonce != 0)
-            nonces.insert(ann.redactionNonce)
+            guard case .blur(_, let nonce) = ann.payload else {
+                Issue.record("Expected blur payload")
+                return
+            }
+            #expect(nonce != 0)
+            nonces.insert(nonce)
         }
         #expect(nonces.count == 100)
 
@@ -417,27 +421,28 @@ struct ZeroLeakRedactionTests {
             redactionNonce: fixedNonce
         )
         let dup = blur.duplicated()
-        #expect(dup.blurStyle == .syntheticMosaic)
-        #expect(dup.redactionNonce != 0)
-        #expect(dup.redactionNonce != fixedNonce)
+        guard case .blur(let duplicateStyle, let duplicateNonce) = dup.payload else {
+            Issue.record("Expected blur payload")
+            return
+        }
+        #expect(duplicateStyle == .syntheticMosaic)
+        #expect(duplicateNonce != 0)
+        #expect(duplicateNonce != fixedNonce)
 
         var doc = AnnotationDocument(image: img, scale: 1.0, annotations: [blur])
+        let expectedPayload = AnnotationPayload.blur(style: .syntheticMosaic, redactionNonce: fixedNonce)
         try doc.crop(to: CGRect(x: 40, y: 30, width: 260, height: 180))
-        #expect(doc.annotations.first?.blurStyle == .syntheticMosaic)
-        #expect(doc.annotations.first?.redactionNonce == fixedNonce)
+        #expect(doc.annotations.first?.payload == expectedPayload)
 
         try doc.crop(to: CGRect(x: 40, y: 40, width: 160, height: 100))
-        #expect(doc.annotations.first?.blurStyle == .syntheticMosaic)
-        #expect(doc.annotations.first?.redactionNonce == fixedNonce)
+        #expect(doc.annotations.first?.payload == expectedPayload)
 
         doc.resetCrop()
-        #expect(doc.annotations.first?.blurStyle == .syntheticMosaic)
-        #expect(doc.annotations.first?.redactionNonce == fixedNonce)
+        #expect(doc.annotations.first?.payload == expectedPayload)
 
         for _ in 0..<4 {
             try doc.rotateClockwise()
-            #expect(doc.annotations.first?.blurStyle == .syntheticMosaic)
-            #expect(doc.annotations.first?.redactionNonce == fixedNonce)
+            #expect(doc.annotations.first?.payload == expectedPayload)
         }
     }
 

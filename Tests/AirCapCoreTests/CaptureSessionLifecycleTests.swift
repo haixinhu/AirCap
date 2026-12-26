@@ -790,25 +790,25 @@ extension UIInvariantTests {
         #expect(copiedOutcomes == 1)
 
         // 2. Non-empty LiveText selection yields ⌘C
-        inline.editor.liveTextSelectedText = "Copied Live Text"
+        inline.editor.overlayState.liveTextSelectedText = "Copied Live Text"
         #expect(inline.editor.shouldYieldCopyShortcut)
         #expect(!inline.view.handleKeyboardShortcut(event: cmdCEvent))
         #expect(copiedOutcomes == 1)
-        inline.editor.liveTextSelectedText = ""
+        inline.editor.overlayState.liveTextSelectedText = ""
 
         // 3. Editing hex field yields ⌘C
-        inline.editor.isEditingHexField = true
+        inline.editor.overlayState.isEditingHexField = true
         #expect(inline.editor.shouldYieldCopyShortcut)
         #expect(!inline.view.handleKeyboardShortcut(event: cmdCEvent))
         #expect(copiedOutcomes == 1)
-        inline.editor.isEditingHexField = false
+        inline.editor.overlayState.isEditingHexField = false
 
         // 4. Editing inline text annotation yields ⌘C
-        inline.editor.isEditingInlineText = true
+        inline.editor.overlayState.isEditingInlineText = true
         #expect(inline.editor.shouldYieldCopyShortcut)
         #expect(!inline.view.handleKeyboardShortcut(event: cmdCEvent))
         #expect(copiedOutcomes == 1)
-        inline.editor.isEditingInlineText = false
+        inline.editor.overlayState.isEditingInlineText = false
 
         // 5. Seeded truth-table check across modifier & yield states
         var rng = SessionIntegrationSplitMix64(seed: 0x3401_0001)
@@ -824,9 +824,9 @@ extension UIInvariantTests {
             let isLiveTextSel = rng.nextBool()
             let isHex = rng.nextBool()
             let isInline = rng.nextBool()
-            inline.editor.liveTextSelectedText = isLiveTextSel ? "sel" : ""
-            inline.editor.isEditingHexField = isHex
-            inline.editor.isEditingInlineText = isInline
+            inline.editor.overlayState.liveTextSelectedText = isLiveTextSel ? "sel" : ""
+            inline.editor.overlayState.isEditingHexField = isHex
+            inline.editor.overlayState.isEditingInlineText = isInline
 
             let ev = try #require(NSEvent.keyEvent(
                 with: .keyDown,

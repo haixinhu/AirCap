@@ -69,7 +69,7 @@ func rotationTransformsEveryFreehandPoint() throws {
         )]
     )
     try document.rotateClockwise()
-    #expect(document.annotations[0].points == [CGPoint(x: 80, y: 10), CGPoint(x: 60, y: 30)])
+    #expect(document.annotations[0].payload == .freehand(points: [CGPoint(x: 80, y: 10), CGPoint(x: 60, y: 30)], style: .smooth, extraStrokes: []))
 }
 
 @Test
