@@ -46,7 +46,8 @@ public final class CaptureStore: ObservableObject {
 
     private var captured: CapturedImage?
     private let preferences: AppPreferences
-    private let session = CaptureSessionController()
+    private let onboarding: PermissionOnboardingWindowController
+    private let session: CaptureSessionController
     public let delayedCapture = DelayedCaptureCoordinator()
     public let scrollingCoordinator = ScrollingCaptureCoordinator()
     public let pinnedManager = PinnedWindowManager()
@@ -56,6 +57,8 @@ public final class CaptureStore: ObservableObject {
     var isHotKeysSuspendedForTesting: Bool { isHotKeysSuspended }
     private(set) var hasCompletedCurrentSession = false
     public private(set) var activeSessionContext: CaptureSessionContext?
+
+    public var appPreferences: AppPreferences { preferences }
 
     var documentRenderHandler: DocumentRenderHandler = { doc in
         try await AnnotationRenderer.renderOffscreen(document: doc)
@@ -127,8 +130,13 @@ public final class CaptureStore: ObservableObject {
         hasCompletedCurrentSession = false
     }
 
-    init(preferences: AppPreferences = .shared) {
+    public init(
+        preferences: AppPreferences = .shared,
+        onboarding: PermissionOnboardingWindowController = .shared
+    ) {
         self.preferences = preferences
+        self.onboarding = onboarding
+        self.session = CaptureSessionController(preferences: preferences)
         pinnedManager.onOpenInEditor = { [weak self] image, scale in
             guard let self else { return }
             self.present(CapturedImage(image: image, scale: scale, displayID: nil, sourceName: "贴图编辑", elapsed: nil))
@@ -245,17 +253,20 @@ public final class CaptureStore: ObservableObject {
     }
 
     private func completeSilentQuickOCR(for image: CGImage) async {
+        let quickContext = CaptureSessionContext()
+        defer { quickContext.purge() }
         status = "正在识别图中文字…"
         do {
-            let merged: String
-            if let quickOCRHandler {
-                let rawText = try await quickOCRHandler(image)
-                merged = OCRTextFormatter.mergeNewlines(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
-            } else {
-                let result = try await OCRService.recognize(image: image)
-                let ordered = result.layout.orderedPlainText
-                let rawText = ordered.isEmpty ? OCRTextFormatter.mergeNewlines(result.lines.joined(separator: "\n")) : ordered
-                merged = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let merged: String = try await SessionCacheScope.withSession(quickContext) {
+                if let quickOCRHandler {
+                    let rawText = try await quickOCRHandler(image)
+                    return OCRTextFormatter.mergeNewlines(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    let result = try await OCRService.recognize(image: image)
+                    let ordered = result.layout.orderedPlainText
+                    let rawText = ordered.isEmpty ? OCRTextFormatter.mergeNewlines(result.lines.joined(separator: "\n")) : ordered
+                    return rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
             }
             guard !merged.isEmpty else {
                 status = "未识别到文字"
@@ -283,13 +294,15 @@ public final class CaptureStore: ObservableObject {
             showMainWindowAfter: false,
             requiresSystemCapture: customSession == nil
         ) {
-            let outcome: QuickTranslateOutcome
-            if let customSession {
-                outcome = try await customSession { image in
-                    try await Self.buildQuickTranslateOverlay(for: image)
+            let quickContext = CaptureSessionContext()
+            defer { quickContext.purge() }
+            let outcome: QuickTranslateOutcome = try await SessionCacheScope.withSession(quickContext) {
+                if let customSession {
+                    return try await customSession { image in
+                        try await Self.buildQuickTranslateOverlay(for: image)
+                    }
                 }
-            } else {
-                outcome = try await session.captureQuickTranslateSession(
+                return try await session.captureQuickTranslateSession(
                     translator: { image in
                         try await Self.buildQuickTranslateOverlay(for: image)
                     },
@@ -762,16 +775,6 @@ public final class CaptureStore: ObservableObject {
         if activeSessionContext?.id != nextEditor.sessionContext.id {
             activeSessionContext?.purge()
             activeSessionContext = nextEditor.sessionContext
-            nextEditor.sessionContext.registerCleanup {
-                Task { @MainActor in
-                    AnnotationRenderer.clearRenderCaches()
-                    PixelColorSampler.clearCache()
-                    OCRService.clearCache()
-                    TranslationService.clearCache()
-                    LiveTextService.clearCache()
-                    TranslationOverlayRenderer.clearLayoutCache()
-                }
-            }
         }
         editor = nextEditor
         canCopyOrSave = true
@@ -780,7 +783,7 @@ public final class CaptureStore: ObservableObject {
 
     private func ensurePermission() throws {
         guard CaptureService.preflight() else {
-            PermissionOnboardingWindowController.shared.show()
+            onboarding.show()
             status = "请在引导窗口中开启屏幕录制权限"
             throw CaptureError.screenRecordingPermissionMissing
         }
@@ -799,7 +802,7 @@ public final class CaptureStore: ObservableObject {
     func hideMainWindow() {
         editorWindow.hide()
         let preserved = Set([
-            PermissionOnboardingWindowController.shared.captureExemptWindow
+            onboarding.captureExemptWindow
         ].compactMap { $0 }.map(ObjectIdentifier.init))
         NSApp?.windows
             .filter { window in
@@ -813,15 +816,18 @@ public final class CaptureStore: ObservableObject {
     }
 
     func handleEditorSessionEnded() {
+        let endedEditor = editor
         editor = nil
         captured = nil
         canCopyOrSave = false
         if let ctx = activeSessionContext {
             activeSessionContext = nil
             ctx.purge()
-        } else {
-            purgeAllSensitiveCaches()
         }
+        if let editorCtx = endedEditor?.sessionContext, !editorCtx.isPurged {
+            editorCtx.purge()
+        }
+        purgeAllSensitiveCaches()
     }
 
     private func handleAllPinnedClosed() {
@@ -839,6 +845,7 @@ public final class CaptureStore: ObservableObject {
     }
 
     private func purgeAllSensitiveCaches() {
+        SessionCacheScope.clearProcessFallback()
         purgeRenderAndSamplingCaches()
         OCRService.clearCache()
         TranslationService.clearCache()
@@ -855,9 +862,13 @@ public final class CaptureStore: ObservableObject {
             let translationBlocks: [TranslatedTextBlock] = (editor.isTranslationActive && !editor.translationStore.showingOriginal)
                 ? editor.translationStore.blocks
                 : []
-            var rendered = try await documentRenderHandler(doc)
-            if !translationBlocks.isEmpty {
-                rendered = try await translationCompositeHandler(rendered, translationBlocks, translationInset, scale)
+            let ctx = editor.sessionContext
+            let rendered = try await SessionCacheScope.withSession(ctx) {
+                var img = try await documentRenderHandler(doc)
+                if !translationBlocks.isEmpty {
+                    img = try await translationCompositeHandler(img, translationBlocks, translationInset, scale)
+                }
+                return img
             }
             return (rendered, scale)
         }

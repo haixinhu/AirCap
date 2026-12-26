@@ -26,6 +26,7 @@ final class AreaSelectionView: NSView {
     let snapshotCGFrame: ScreenRect
     private let snapshotDisplayID: CGDirectDisplayID
     private let mode: Mode
+    private let preferences: AppPreferences
     var onQuickFinish: ((NSRect) -> Void)?, onHoverSelecting: (() -> Void)?, onEnterInlineEdit: ((NSRect) -> Void)?
     var onBeginQuickTranslate: ((NSRect) -> Void)?
     var onFinishQuickTranslate: ((QuickTranslateOutcome) -> Void)? { get { quickTranslateController.onFinish } set { quickTranslateController.onFinish = newValue } }
@@ -101,17 +102,18 @@ final class AreaSelectionView: NSView {
     internal var snapshotLayerDynamicRangeForTesting: CALayer.DynamicRange? { snapshotLayerView.layer?.preferredDynamicRange }
     internal var snapshotLayerHeadroomForTesting: CGFloat? { snapshotLayerView.layer?.contentsHeadroom }
 
-    convenience init(snapshot: DisplaySnapshot, mode: Mode) {
-        self.init(snapshot: snapshot, image: snapshot.image, scale: snapshot.scale, cgFrame: snapshot.cgFrame, displayID: snapshot.displayID, mode: mode)
+    convenience init(snapshot: DisplaySnapshot, mode: Mode, preferences: AppPreferences = .shared) {
+        self.init(snapshot: snapshot, image: snapshot.image, scale: snapshot.scale, cgFrame: snapshot.cgFrame, displayID: snapshot.displayID, mode: mode, preferences: preferences)
     }
 
-    init(snapshot: DisplaySnapshot?, image: CGImage, scale: Double, cgFrame: ScreenRect, displayID: CGDirectDisplayID, mode: Mode) {
+    init(snapshot: DisplaySnapshot?, image: CGImage, scale: Double, cgFrame: ScreenRect, displayID: CGDirectDisplayID, mode: Mode, preferences: AppPreferences = .shared) {
         self.snapshot = snapshot
         self.snapshotImage = image
         self.snapshotScale = scale
         self.snapshotCGFrame = cgFrame
         self.snapshotDisplayID = displayID
         self.mode = mode
+        self.preferences = preferences
         super.init(frame: .zero)
         wantsLayer = true
         layerUsesCoreImageFilters = true
@@ -254,16 +256,20 @@ final class AreaSelectionView: NSView {
 
     private func drawInlineBlurAndSpotlight() {
         guard isAnnotating, isDragNone, let selection, let editor else { return }
-        NSGraphicsContext.saveGraphicsState(); NSBezierPath(rect: selection).addClip()
-        AnnotationRenderer.drawVectorOverlay(document: editor.document, in: selection, zoom: 1.0, selectedID: nil, hiddenID: _annotationController?.activeInlineTextAnnotationID, layers: [.blurs, .spotlights])
-        NSGraphicsContext.restoreGraphicsState()
+        SessionCacheScope.withSession(editor.sessionContext) {
+            NSGraphicsContext.saveGraphicsState(); NSBezierPath(rect: selection).addClip()
+            AnnotationRenderer.drawVectorOverlay(document: editor.document, in: selection, zoom: 1.0, selectedID: nil, hiddenID: _annotationController?.activeInlineTextAnnotationID, layers: [.blurs, .spotlights])
+            NSGraphicsContext.restoreGraphicsState()
+        }
     }
 
     private func drawInlineHighlighters(layers: RenderLayerMask) {
         guard isAnnotating, isDragNone, let selection, let editor else { return }
-        NSGraphicsContext.saveGraphicsState(); NSBezierPath(rect: selection).addClip()
-        AnnotationRenderer.drawVectorOverlay(document: editor.document, in: selection, zoom: 1.0, selectedID: nil, hiddenID: _annotationController?.activeInlineTextAnnotationID, layers: layers, rawHighlighterFill: true)
-        NSGraphicsContext.restoreGraphicsState()
+        SessionCacheScope.withSession(editor.sessionContext) {
+            NSGraphicsContext.saveGraphicsState(); NSBezierPath(rect: selection).addClip()
+            AnnotationRenderer.drawVectorOverlay(document: editor.document, in: selection, zoom: 1.0, selectedID: nil, hiddenID: _annotationController?.activeInlineTextAnnotationID, layers: layers, rawHighlighterFill: true)
+            NSGraphicsContext.restoreGraphicsState()
+        }
     }
 
     private func drawInlineAnnotations() {
@@ -272,10 +278,12 @@ final class AreaSelectionView: NSView {
             return
         }
         guard isAnnotating, isDragNone, let selection, let editor else { return }
-        NSGraphicsContext.saveGraphicsState(); NSBezierPath(rect: selection).addClip()
-        AnnotationRenderer.drawVectorOverlay(document: editor.document, in: selection, zoom: 1.0, selectedID: nil, hiddenID: _annotationController?.activeInlineTextAnnotationID, layers: [.foreground])
-        _annotationController?.drawOverlays()
-        NSGraphicsContext.restoreGraphicsState()
+        SessionCacheScope.withSession(editor.sessionContext) {
+            NSGraphicsContext.saveGraphicsState(); NSBezierPath(rect: selection).addClip()
+            AnnotationRenderer.drawVectorOverlay(document: editor.document, in: selection, zoom: 1.0, selectedID: nil, hiddenID: _annotationController?.activeInlineTextAnnotationID, layers: [.foreground])
+            _annotationController?.drawOverlays()
+            NSGraphicsContext.restoreGraphicsState()
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -382,7 +390,7 @@ final class AreaSelectionView: NSView {
         let store = EditorStore(document: AnnotationDocument(image: captured.image, scale: captured.scale), sdrReferenceImage: captured.sdrReferenceImage, hdrMetadata: captured.hdrMetadata)
         store.zoom = 1.0; editor = store; annotationController.bindInlineTextCallbacks(to: store)
         let toolbar = InlineSelectionToolbar(
-            editor: store, model: toolbarModel,
+            editor: store, model: toolbarModel, preferences: preferences,
             onPin: { [weak self] in self?.finishInline { img, ed in
                 let screenRect = (self?.selection).flatMap { r in (self?.window?.screen ?? NSScreen.main).map { NSRect(x: $0.frame.origin.x + r.origin.x, y: $0.frame.origin.y + r.origin.y, width: r.width, height: r.height) } } ?? .zero
                 return .pin(img, ed, screenRect)

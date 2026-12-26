@@ -118,3 +118,9 @@ public final class LRUCache<Key: Hashable & Sendable, Value: Sendable>: Sendable
         node.next = nil
     }
 }
+
+extension LRUCache: SessionPurgeableCache {
+    public func purgeCache() {
+        removeAll()
+    }
+}

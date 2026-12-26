@@ -184,7 +184,7 @@ public enum TranslationService {
         let text: String
     }
     private static let enUS = Locale.Language(identifier: "en-US")
-    private static let translationCache = LRUCache<CacheKey, String>(capacity: 256)
+    private static let storeNamespace = "translation.text"
     @TaskLocal internal static var testTranslatorOverride: (@Sendable ([String], Locale.Language, Locale.Language) async throws -> [String])? = nil
     @TaskLocal internal static var languageAvailabilityOverride: (@Sendable (Locale.Language, Locale.Language) async -> (strategy: TranslationSession.Strategy?, status: LanguageAvailability.Status))? = nil
     @TaskLocal internal static var translationTimeoutOverride: Duration? = nil
@@ -192,6 +192,10 @@ public enum TranslationService {
     @TaskLocal internal static var streamingTranslatorOverride: (@Sendable ([StreamingTranslationRequest]) -> AsyncThrowingStream<StreamingTranslationEvent, Error>)? = nil
     @TaskLocal public static var backendOverride: (any TranslationBackend)? = nil
     @TaskLocal private static var translationStrategyOverride: TranslationStrategyOverride? = nil
+
+    private static func activeStore() -> LRUCache<CacheKey, String> {
+        SessionCacheScope.lru(namespace: storeNamespace, capacity: 256)
+    }
 
     nonisolated(nonsending) public static func withTranslationStrategyOverride<T: Sendable>(
         _ strategy: TranslationStrategyOverride,
@@ -202,10 +206,15 @@ public enum TranslationService {
         }
     }
 
-    public static var cacheEntryCount: Int { translationCache.count }
-    public static var cacheGeneration: UInt64 { translationCache.generation }
+    public static var cacheEntryCount: Int {
+        SessionCacheScope.existingStore(
+            namespace: storeNamespace,
+            as: LRUCache<CacheKey, String>.self
+        )?.count ?? 0
+    }
+    public static var cacheGeneration: UInt64 { activeStore().generation }
 
-    public static func clearCache() { translationCache.removeAll() }
+    public static func clearCache() { SessionCacheScope.clearNamespace(storeNamespace) }
 
     @concurrent
     public static func translate(_ text: String, direction: TranslationDirection = .automatic) async throws -> TranslationPOCResult {
@@ -229,8 +238,9 @@ public enum TranslationService {
         onProgress: @Sendable @escaping ([String], Set<Int>) async -> Void
     ) async throws -> TranslationBatchResult {
         let start = ContinuousClock.now
-        let startGeneration = translationCache.generation
-        let prepared = try prepareBatch(texts, direction: direction)
+        let store = activeStore()
+        let startGeneration = store.generation
+        let prepared = try prepareBatch(texts, direction: direction, store: store)
         var outputs = prepared.items
         var completedIndices = Set<Int>()
         for index in prepared.items.indices {
@@ -289,7 +299,7 @@ public enum TranslationService {
         @Sendable func receive(offset: Int, translated: String) async {
             guard prepared.requests.indices.contains(offset), state.pendingOffsets.contains(offset) else { return }
             applyTranslation(
-                translated, offset: offset, prepared: prepared, outputs: &state.outputs, startGeneration: startGeneration
+                translated, offset: offset, prepared: prepared, outputs: &state.outputs, store: store, startGeneration: startGeneration
             )
             state.pendingOffsets.remove(offset)
             let key = prepared.requestKeys[offset]
@@ -398,7 +408,11 @@ public enum TranslationService {
         }
     }
 
-    private static func prepareBatch(_ texts: [String], direction: TranslationDirection) throws -> PreparedBatch {
+    private static func prepareBatch(
+        _ texts: [String],
+        direction: TranslationDirection,
+        store: LRUCache<CacheKey, String>
+    ) throws -> PreparedBatch {
         let items = texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         let combined = items.filter { !$0.isEmpty }.joined(separator: "\n")
         guard !combined.isEmpty else { throw TranslationServiceError.emptyText }
@@ -444,7 +458,7 @@ public enum TranslationService {
             }
             let key = CacheKey(sourceID: source.minimalIdentifier, targetID: target.minimalIdentifier, text: item)
             indicesByKey[key, default: []].append(index)
-            if let cached = translationCache.value(forKey: key) {
+            if let cached = store.value(forKey: key) {
                 available[index] = applyTerminology
                     ? TranslationTerminology.postProcess(translated: cached, source: item, targetIsChinese: targetIsChinese)
                     : cached
@@ -482,13 +496,14 @@ public enum TranslationService {
         _ translated: String,
         request: RequestSpec,
         key: CacheKey,
+        store: LRUCache<CacheKey, String>,
         startGeneration: UInt64
     ) -> String? {
         let restored = request.placeholders.isEmpty
             ? translated
             : TranslationTerminology.restoreProtectedPlaceholders(in: translated, placeholders: request.placeholders)
         guard let restored else { return nil }
-        _ = translationCache.insert(restored, forKey: key, ifGeneration: startGeneration)
+        _ = store.insert(restored, forKey: key, ifGeneration: startGeneration)
         return restored
     }
 
@@ -497,11 +512,12 @@ public enum TranslationService {
         offset: Int,
         prepared: PreparedBatch,
         outputs: inout [String],
+        store: LRUCache<CacheKey, String>,
         startGeneration: UInt64
     ) {
         let key = prepared.requestKeys[offset]
         let restored = restoreAndCache(
-            translated, request: prepared.requests[offset], key: key, startGeneration: startGeneration
+            translated, request: prepared.requests[offset], key: key, store: store, startGeneration: startGeneration
         )
         for index in prepared.indicesByKey[key] ?? [] {
             guard let restored else {

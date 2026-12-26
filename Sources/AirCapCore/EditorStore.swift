@@ -699,9 +699,12 @@ public final class EditorStore: ObservableObject {
             return
         }
         let logicalSize = document.baseCanvasSize
+        let ctx = sessionContext
         textLineLoadTask?.cancel()
         textLineLoadTask = Task(priority: .utility) { @MainActor [weak self] in
-            guard let result = try? await OCRService.recognize(image: image),
+            guard let result = try? await SessionCacheScope.withSession(ctx, operation: {
+                try await OCRService.recognize(image: image)
+            }),
                   !Task.isCancelled,
                   let self,
                   CGImageContentFingerprint.forSession(self.intelligenceImage) == fp else {
@@ -959,8 +962,10 @@ public final class EditorStore: ObservableObject {
 
     @discardableResult
     public func renderedImage() throws -> CGImage {
-        guard let image = AnnotationRenderer.render(document: document) else { throw AnnotationRenderError.renderingFailed }
-        return image
+        try SessionCacheScope.withSession(sessionContext) {
+            guard let image = AnnotationRenderer.render(document: document) else { throw AnnotationRenderError.renderingFailed }
+            return image
+        }
     }
 
     func translateAll(dx: Double, dy: Double) { document.annotations = document.annotations.map { var c = $0; c.translate(by: CGVector(dx: dx, dy: dy)); return c } }

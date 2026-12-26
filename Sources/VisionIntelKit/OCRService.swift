@@ -162,7 +162,7 @@ private enum OCRPOCError: Error { case timedOut }
 
 public actor OCRService {
     private static let shared = OCRService()
-    private static let resultCache = LRUCache<CGImageContentFingerprint, OCRPOCResult>(capacity: 12)
+    private static let storeNamespace = "ocr.result"
     @TaskLocal internal static var accurateRecognizeOverride: (@Sendable (CGImage) async throws -> [OCRTextObservation])? = nil
     @TaskLocal internal static var fingerprintOverride: (@Sendable (CGImage) -> CGImageContentFingerprint?)? = nil
 
@@ -175,10 +175,19 @@ public actor OCRService {
     private let ocrQueue = DispatchQueue(label: "com.aircap.ocr")
     private var prewarmTask: Task<Void, Never>?
 
-    public static var cacheEntryCount: Int { resultCache.count }
-    public static var cacheGeneration: UInt64 { resultCache.generation }
+    private static func activeStore() -> LRUCache<CGImageContentFingerprint, OCRPOCResult> {
+        SessionCacheScope.lru(namespace: storeNamespace, capacity: 12)
+    }
 
-    public static func clearCache() { resultCache.removeAll() }
+    public static var cacheEntryCount: Int {
+        SessionCacheScope.existingStore(
+            namespace: storeNamespace,
+            as: LRUCache<CGImageContentFingerprint, OCRPOCResult>.self
+        )?.count ?? 0
+    }
+    public static var cacheGeneration: UInt64 { activeStore().generation }
+
+    public static func clearCache() { SessionCacheScope.clearNamespace(storeNamespace) }
 
     public static func prewarm() async {
         await shared.performPrewarm()
@@ -211,16 +220,11 @@ public actor OCRService {
 
     private func performRecognition(image: CGImage, timeoutSeconds: Double) async throws -> OCRPOCResult {
         let start = ContinuousClock.now
-        let activeCache: LRUCache<CGImageContentFingerprint, OCRPOCResult>
-        if let ctx = CaptureSessionContext.current {
-            activeCache = ctx.cache(namespace: "ocr.result", capacity: 12)
-        } else {
-            activeCache = Self.resultCache
-        }
-        let startGen = activeCache.generation
+        let activeStore = Self.activeStore()
+        let startGen = activeStore.generation
         let key = try await fingerprint(for: image)
         try Task.checkCancellation()
-        if let key, let cached = activeCache.value(forKey: key) {
+        if let key, let cached = activeStore.value(forKey: key) {
             let result = OCRPOCResult(
                 lines: cached.lines,
                 observations: cached.observations,
@@ -255,7 +259,7 @@ public actor OCRService {
                 usedDocumentEngine: true
             )
             if let key {
-                _ = activeCache.insert(res, forKey: key, ifGeneration: startGen)
+                _ = activeStore.insert(res, forKey: key, ifGeneration: startGen)
             }
             return res
         }
@@ -278,7 +282,7 @@ public actor OCRService {
                     accurateTimedOut: false
                 )
                 if let key {
-                    _ = activeCache.insert(res, forKey: key, ifGeneration: startGen)
+                    _ = activeStore.insert(res, forKey: key, ifGeneration: startGen)
                 }
                 return res
             }
@@ -303,7 +307,7 @@ public actor OCRService {
             accurateTimedOut: timedOut
         )
         if let key {
-            _ = activeCache.insert(res, forKey: key, ifGeneration: startGen)
+            _ = activeStore.insert(res, forKey: key, ifGeneration: startGen)
         }
         return res
     }

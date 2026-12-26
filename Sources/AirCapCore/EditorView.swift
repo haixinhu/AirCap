@@ -8,8 +8,14 @@ import TranslationKit
 struct EditorView: View {
     let store: EditorStore
     @ObservedObject var captureStore: CaptureStore
-    @ObservedObject private var preferences = AppPreferences.shared
+    @ObservedObject var preferences: AppPreferences
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(store: EditorStore, captureStore: CaptureStore, preferences: AppPreferences? = nil) {
+        self.store = store
+        self._captureStore = ObservedObject(wrappedValue: captureStore)
+        self._preferences = ObservedObject(wrappedValue: preferences ?? captureStore.appPreferences)
+    }
 
     private var motionAnimation: Animation {
         reduceMotion ? .easeInOut(duration: 0.2) : .spring(duration: 0.25, bounce: 0.2)
@@ -257,8 +263,24 @@ private struct EditorAccessoryCenterView: View {
             if overlayState.isTranslationActive {
                 ImageIntelligenceActionBar(
                     store: store.translationStore,
-                    onSelectDirection: { dir in Task { await store.translationStore.setDirection(dir, image: store.intelligenceImage) } },
-                    onDownloadLanguagePack: { Task { await store.translationStore.prepareTranslationDownload(image: store.intelligenceImage) } },
+                    onSelectDirection: { dir in
+                        let ctx = store.sessionContext
+                        let image = store.intelligenceImage
+                        Task {
+                            await SessionCacheScope.withSession(ctx) {
+                                await store.translationStore.setDirection(dir, image: image)
+                            }
+                        }
+                    },
+                    onDownloadLanguagePack: {
+                        let ctx = store.sessionContext
+                        let image = store.intelligenceImage
+                        Task {
+                            await SessionCacheScope.withSession(ctx) {
+                                await store.translationStore.prepareTranslationDownload(image: image)
+                            }
+                        }
+                    },
                     onClose: { withAnimation(motionAnimation) { store.setTranslationActive(false) } }
                 )
             } else if overlayState.isBackdropPanelActive && viewportState.hasBackdrop {

@@ -26,7 +26,7 @@ struct InlineToolbarRootView: View {
 struct InlineSelectionToolbar: View {
     let editor: EditorStore
     @ObservedObject var model: InlineSelectionToolbarModel
-    @ObservedObject private var preferences = AppPreferences.shared
+    @ObservedObject var preferences: AppPreferences = .shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var saveFormatLabel: String { editor.exportFormatLabel(using: preferences) }

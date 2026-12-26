@@ -175,12 +175,21 @@ public enum BackdropPalette {
         let secondary: BackdropColor
         let luminance: Double
     }
-    private static let paletteCache = LRUCache<CGImageContentFingerprint, PaletteResult>(capacity: 16)
-    public static func clearCache() { paletteCache.removeAll() }
+    private static let paletteNamespace = "backdrop.palette"
+    private static func activePaletteStore() -> LRUCache<CGImageContentFingerprint, PaletteResult> {
+        SessionCacheScope.lru(namespace: paletteNamespace, capacity: 16)
+    }
+    public static var cacheEntryCount: Int {
+        SessionCacheScope.existingStore(
+            namespace: paletteNamespace,
+            as: LRUCache<CGImageContentFingerprint, PaletteResult>.self
+        )?.count ?? 0
+    }
+    public static func clearCache() { SessionCacheScope.clearNamespace(paletteNamespace) }
 
     private static func samplePalette(from image: CGImage) -> (BackdropColor, BackdropColor, Double) {
         let fingerprint = CGImageContentFingerprint.forSession(image)
-        let res = paletteCache.getOrInsert(fingerprint) {
+        let res = activePaletteStore().getOrInsert(fingerprint) {
             let side = 16
             var pixels = [UInt8](repeating: 0, count: side * side * 4)
             guard let ctx = CGContext(data: &pixels, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
@@ -215,11 +224,34 @@ public enum BackdropRenderer {
         let usesMetal: Bool
     }
 
-    private static let renderCache = LRUCache<RenderCacheKey, CGImage>(capacity: 8)
-    private static let opacityCache = LRUCache<CGImageContentFingerprint, Bool>(capacity: 16)
+    private static let renderNamespace = "backdrop.render"
+    private static let opacityNamespace = "backdrop.opacity"
+
+    private static func activeRenderStore() -> LRUCache<RenderCacheKey, CGImage> {
+        SessionCacheScope.lru(namespace: renderNamespace, capacity: 8)
+    }
+
+    private static func activeOpacityStore() -> LRUCache<CGImageContentFingerprint, Bool> {
+        SessionCacheScope.lru(namespace: opacityNamespace, capacity: 16)
+    }
+
+    public static var renderCacheEntryCount: Int {
+        SessionCacheScope.existingStore(
+            namespace: renderNamespace,
+            as: LRUCache<RenderCacheKey, CGImage>.self
+        )?.count ?? 0
+    }
+
+    public static var opacityCacheEntryCount: Int {
+        SessionCacheScope.existingStore(
+            namespace: opacityNamespace,
+            as: LRUCache<CGImageContentFingerprint, Bool>.self
+        )?.count ?? 0
+    }
+
     public static func clearCache() {
-        renderCache.removeAll()
-        opacityCache.removeAll()
+        SessionCacheScope.clearNamespace(renderNamespace)
+        SessionCacheScope.clearNamespace(opacityNamespace)
         BackdropPalette.clearCache()
         MetalRenderContext.shared.clearTransientBuffers()
     }
@@ -255,7 +287,7 @@ public enum BackdropRenderer {
         let precision = BitmapContextFactory.resolvedPrecision(for: image)
         let usesMetal = shouldUseMetalBackdrop(image: image, config: config, pixelWidth: pw, pixelHeight: ph)
         if pw <= 4096 && ph <= 4096 {
-            return renderCache.getOrInsert(
+            return activeRenderStore().getOrInsert(
                 RenderCacheKey(
                     imageFingerprint: CGImageContentFingerprint.forSession(image),
                     config: config,
@@ -311,7 +343,7 @@ public enum BackdropRenderer {
         let precision = BitmapContextFactory.resolvedPrecision(for: image)
         let usesMetal = shouldUseMetalBackdrop(image: image, config: config, pixelWidth: pw, pixelHeight: ph)
         if pw <= 4096 && ph <= 4096,
-           let cached = renderCache.getOrInsert(
+           let cached = activeRenderStore().getOrInsert(
                RenderCacheKey(
                    imageFingerprint: CGImageContentFingerprint.forSession(image),
                    config: config,
@@ -407,7 +439,7 @@ public enum BackdropRenderer {
             break
         }
         let fp = CGImageContentFingerprint.forSession(image)
-        return opacityCache.getOrInsert(fp) {
+        return activeOpacityStore().getOrInsert(fp) {
             computeIsImageEffectivelyOpaque(image)
         } ?? false
     }

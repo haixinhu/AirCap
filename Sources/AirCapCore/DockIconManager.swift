@@ -1,4 +1,5 @@
 import AppKit
+import Foundation
 import Observation
 
 public enum DockIconStyle: String, CaseIterable, Identifiable, Sendable {
@@ -26,11 +27,21 @@ public final class DockIconManager {
     public private(set) var selectedStyle: DockIconStyle
 
     @ObservationIgnored
-    private var observerTokens: [NSObjectProtocol] = []
+    private let defaults: UserDefaults
+    @ObservationIgnored
+    private let manageSystemAppearance: Bool
+    @ObservationIgnored
+    private var defaultCenterTokens: [NSObjectProtocol] = []
+    @ObservationIgnored
+    private var distributedCenterTokens: [NSObjectProtocol] = []
 
-    private init() {
-        let raw = UserDefaults.standard.string(forKey: Self.storageKey)
+    public init(defaults: UserDefaults = .standard, manageSystemAppearance: Bool = true) {
+        self.defaults = defaults
+        self.manageSystemAppearance = manageSystemAppearance
+        let raw = defaults.string(forKey: Self.storageKey)
         self.selectedStyle = raw.flatMap(DockIconStyle.init(rawValue:)) ?? .automatic
+
+        guard manageSystemAppearance else { return }
 
         let didLaunchToken = NotificationCenter.default.addObserver(
             forName: NSApplication.didFinishLaunchingNotification,
@@ -63,7 +74,17 @@ public final class DockIconManager {
             }
         }
 
-        observerTokens = [didLaunchToken, didBecomeActiveToken, themeToken]
+        defaultCenterTokens = [didLaunchToken, didBecomeActiveToken]
+        distributedCenterTokens = [themeToken]
+    }
+
+    isolated deinit {
+        for token in defaultCenterTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        for token in distributedCenterTokens {
+            DistributedNotificationCenter.default().removeObserver(token)
+        }
     }
 
     public static func resolvedIconName(for style: DockIconStyle, isDarkAppearance: Bool) -> String {
@@ -78,18 +99,19 @@ public final class DockIconManager {
     }
 
     public func apply(_ style: DockIconStyle) {
-        UserDefaults.standard.set(style.rawValue, forKey: Self.storageKey)
+        defaults.set(style.rawValue, forKey: Self.storageKey)
         selectedStyle = style
         applyCurrentIcon()
     }
 
     public func restore() {
-        let raw = UserDefaults.standard.string(forKey: Self.storageKey)
+        let raw = defaults.string(forKey: Self.storageKey)
         selectedStyle = raw.flatMap(DockIconStyle.init(rawValue:)) ?? .automatic
         applyCurrentIcon()
     }
 
     private func applyCurrentIcon() {
+        guard manageSystemAppearance else { return }
         let app = NSApplication.shared
         let isDark = app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let iconName = Self.resolvedIconName(for: selectedStyle, isDarkAppearance: isDark)

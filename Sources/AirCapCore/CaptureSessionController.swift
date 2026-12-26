@@ -164,7 +164,12 @@ final class CaptureSessionController {
     private nonisolated static let escapeHotKeySignature = OSType(0x41435343)
     private nonisolated static let escapeHotKeyID: UInt32 = 1
 
+    private let preferences: AppPreferences
     private var panels: [NSPanel] = []
+
+    init(preferences: AppPreferences = .shared) {
+        self.preferences = preferences
+    }
     private var areaViews: [AreaSelectionView] = []
     private var snapshots: [DisplaySnapshot] = []
     private var windows: [CaptureWindowDescriptor] = []
@@ -532,7 +537,7 @@ final class CaptureSessionController {
         }
         areaViews = snapshots.compactMap { snap in
             guard let scr = NSScreen.screens.first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == snap.displayID }) else { return nil }
-            let view = AreaSelectionView(snapshot: snap, mode: mode)
+            let view = AreaSelectionView(snapshot: snap, mode: mode, preferences: preferences)
             view.onHoverSelecting = { [weak self] in self?.updateHoveredWindow() }
             view.onQuickFinish = { [weak self] in self?.finishQuickRegion(snapshot: snap, screen: scr, viewRect: $0) }
             view.onEnterInlineEdit = { [weak self, weak view] r in

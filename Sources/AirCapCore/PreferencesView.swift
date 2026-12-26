@@ -35,9 +35,31 @@ public struct AirCapSettingsView: View {
 
     @AppStorage(AirCapSettingsView.currentTabStorageKey) public var currentTab: PreferencesTab = .general
     @ObservedObject var preferences: AppPreferences
+    private let dockIconManager: DockIconManager
+    private let onboarding: PermissionOnboardingWindowController
+    private let openScreenRecordingSettings: @MainActor () -> Void
 
-    public init(preferences: AppPreferences = .shared) {
+    public init(environment: AppEnvironment) {
+        self.preferences = environment.preferences
+        self.dockIconManager = environment.dockIconManager
+        self.onboarding = environment.onboarding
+        self.openScreenRecordingSettings = { [weak store = environment.captureStore] in
+            store?.openScreenRecordingSettings()
+        }
+    }
+
+    public init(
+        preferences: AppPreferences = .shared,
+        dockIconManager: DockIconManager = .shared,
+        onboarding: PermissionOnboardingWindowController = .shared,
+        openScreenRecordingSettings: (@MainActor () -> Void)? = nil
+    ) {
         self.preferences = preferences
+        self.dockIconManager = dockIconManager
+        self.onboarding = onboarding
+        self.openScreenRecordingSettings = openScreenRecordingSettings ?? {
+            CaptureStore.shared.openScreenRecordingSettings()
+        }
     }
 
     private var sidebarSelection: Binding<PreferencesTab?> {
@@ -75,7 +97,12 @@ public struct AirCapSettingsView: View {
             ScrollView(.vertical) {
                 switch currentTab {
                 case .general:
-                    GeneralSettingsView(preferences: preferences)
+                    GeneralSettingsView(
+                        preferences: preferences,
+                        dockIconManager: dockIconManager,
+                        onboarding: onboarding,
+                        openScreenRecordingSettings: openScreenRecordingSettings
+                    )
                 case .hotKeys:
                     HotKeysSettingsView(preferences: preferences)
                 case .captureAndExport:
@@ -91,11 +118,30 @@ public struct AirCapSettingsView: View {
 
 public struct GeneralSettingsView: View {
     @ObservedObject var preferences: AppPreferences
-    @AppStorage(DockIconManager.storageKey) private var dockIconStyle: DockIconStyle = .automatic
+    private let dockIconManager: DockIconManager
+    private let onboarding: PermissionOnboardingWindowController
+    private let openScreenRecordingSettings: @MainActor () -> Void
     @State private var hasScreenPermission = CaptureService.preflight()
 
-    public init(preferences: AppPreferences) {
+    public init(
+        preferences: AppPreferences,
+        dockIconManager: DockIconManager = .shared,
+        onboarding: PermissionOnboardingWindowController = .shared,
+        openScreenRecordingSettings: (@MainActor () -> Void)? = nil
+    ) {
         self.preferences = preferences
+        self.dockIconManager = dockIconManager
+        self.onboarding = onboarding
+        self.openScreenRecordingSettings = openScreenRecordingSettings ?? {
+            CaptureStore.shared.openScreenRecordingSettings()
+        }
+    }
+
+    private var dockIconStyleBinding: Binding<DockIconStyle> {
+        Binding(
+            get: { dockIconManager.selectedStyle },
+            set: { dockIconManager.apply($0) }
+        )
     }
 
     public var body: some View {
@@ -103,15 +149,12 @@ public struct GeneralSettingsView: View {
             Section("外观与启动") {
                 Toggle("仅在菜单栏显示", isOn: $preferences.hideDockIcon)
                 if !preferences.hideDockIcon {
-                    Picker("Dock 图标", selection: $dockIconStyle) {
+                    Picker("Dock 图标", selection: dockIconStyleBinding) {
                         ForEach(DockIconStyle.allCases) { style in
                             Text(style.title).tag(style)
                         }
                     }
                     .pickerStyle(.menu)
-                    .onChange(of: dockIconStyle) { _, newValue in
-                        DockIconManager.shared.apply(newValue)
-                    }
                 }
                 Toggle("开机自动启动", isOn: $preferences.launchAtLogin)
                 if let err = preferences.launchAtLoginError {
@@ -126,12 +169,12 @@ public struct GeneralSettingsView: View {
                     HStack(spacing: 8) {
                         if !hasScreenPermission {
                             Button("查看引导…") {
-                                PermissionOnboardingWindowController.shared.show()
+                                onboarding.show()
                             }
                             .buttonStyle(.bordered)
                         }
                         Button("打开系统设置…") {
-                            CaptureStore.shared.openScreenRecordingSettings()
+                            openScreenRecordingSettings()
                         }
                         .buttonStyle(.bordered)
                     }

@@ -1,5 +1,6 @@
 import AppKit
 import CaptureKitEngine
+import CoreFoundationKit
 import Foundation
 import IntelligenceOverlayKit
 import OutputAndCloudKit
@@ -20,6 +21,7 @@ final class QuickTranslateOverlayController {
     private var copyFeedbackTask: Task<Void, Never>?
     private var copyImageTask: Task<Void, Never>?
     private var isCopyingImage = false
+    private var sessionContext = CaptureSessionContext()
 
     var hasBlocksToDisplay: Bool {
         guard let result else { return false }
@@ -31,6 +33,8 @@ final class QuickTranslateOverlayController {
     }
 
     func begin(captured: CapturedImage, rect: NSRect, in hostView: NSView) {
+        sessionContext.purge()
+        sessionContext = CaptureSessionContext()
         isActive = true
         self.captured = captured
         result = nil
@@ -50,10 +54,12 @@ final class QuickTranslateOverlayController {
 
     func drawOverlay(in selection: NSRect) {
         guard isActive, let result, !result.blocks.isEmpty else { return }
-        NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(rect: selection).addClip()
-        TranslationOverlayRenderer.draw(blocks: result.blocks, in: selection, hoveredID: nil)
-        NSGraphicsContext.restoreGraphicsState()
+        SessionCacheScope.withSession(sessionContext) {
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: selection).addClip()
+            TranslationOverlayRenderer.draw(blocks: result.blocks, in: selection, hoveredID: nil)
+            NSGraphicsContext.restoreGraphicsState()
+        }
     }
 
     func handleMouseDown(localPoint: NSPoint, selection: NSRect?) {
@@ -92,6 +98,7 @@ final class QuickTranslateOverlayController {
         isActive = false
         captured = nil
         result = nil
+        sessionContext.purge()
         copyFeedbackTask?.cancel()
         copyFeedbackTask = nil
         copyImageTask?.cancel()
@@ -133,12 +140,14 @@ final class QuickTranslateOverlayController {
         isCopyingImage = true
         let composited: CGImage
         do {
-            composited = try TranslationOverlayRenderer.renderCompositeImage(
-                base: captured.sdrImage,
-                blocks: result.blocks,
-                imageInset: 0,
-                scale: captured.scale
-            )
+            composited = try SessionCacheScope.withSession(sessionContext) {
+                try TranslationOverlayRenderer.renderCompositeImage(
+                    base: captured.sdrImage,
+                    blocks: result.blocks,
+                    imageInset: 0,
+                    scale: captured.scale
+                )
+            }
         } catch {
             isCopyingImage = false
             onCopyError?(error.localizedDescription)

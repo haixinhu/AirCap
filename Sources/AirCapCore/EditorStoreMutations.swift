@@ -488,7 +488,9 @@ extension EditorStore {
 
     func makeBackdropConfig() -> BackdropConfig {
         let c = srgbComponents(of: customBackdropColor, fallback: .white)
-        return BackdropPalette.config(for: backdropPreset, image: document.image, customColor: BackdropColor(red: c.red, green: c.green, blue: c.blue, alpha: c.alpha), padding: backdropPadding, logicalSize: document.baseCanvasSize, outerRounded: true)
+        return SessionCacheScope.withSession(sessionContext) {
+            BackdropPalette.config(for: backdropPreset, image: document.image, customColor: BackdropColor(red: c.red, green: c.green, blue: c.blue, alpha: c.alpha), padding: backdropPadding, logicalSize: document.baseCanvasSize, outerRounded: true)
+        }
     }
 
     public func setBackdropEnabled(_ enabled: Bool) {

@@ -202,15 +202,17 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
         if !active && !store.liveTextSelectedText.isEmpty {
             store.liveTextSelectedText = ""
         }
-        liveTextController.sync(
-            in: hostView,
-            below: anchorView,
-            frame: frame,
-            active: active,
-            image: store.intelligenceImage,
-            delegate: self,
-            onAnalyzingChange: onAnalyzingChange
-        )
+        SessionCacheScope.withSession(store.sessionContext) {
+            liveTextController.sync(
+                in: hostView,
+                below: anchorView,
+                frame: frame,
+                active: active,
+                image: store.intelligenceImage,
+                delegate: self,
+                onAnalyzingChange: onAnalyzingChange
+            )
+        }
     }
 
     func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect {
@@ -253,15 +255,17 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
     func handleMouseMoved(at localPoint: NSPoint, suppressAnnotationHover: Bool = false) {
         guard let hostView, let store = storeProvider(), let geo = geometryProvider() else { return }
         if store.isTranslationActive && !store.translationStore.showingOriginal && !store.translationStore.blocks.isEmpty {
-            let res = TranslationHoverHelper.updateHover(
-                at: localPoint,
-                blocks: store.translationStore.blocks,
-                imageRect: geo.imageRect,
-                in: hostView,
-                inspector: translationInspector,
-                level: config.inspectorWindowLevel,
-                currentHoveredID: hoveredTranslationBlockID
-            )
+            let res = SessionCacheScope.withSession(store.sessionContext) {
+                TranslationHoverHelper.updateHover(
+                    at: localPoint,
+                    blocks: store.translationStore.blocks,
+                    imageRect: geo.imageRect,
+                    in: hostView,
+                    inspector: translationInspector,
+                    level: config.inspectorWindowLevel,
+                    currentHoveredID: hoveredTranslationBlockID
+                )
+            }
             if hoveredHandleCursor != nil || hoveredAnnotationCursor {
                 hoveredHandleCursor = nil
                 hoveredAnnotationCursor = false
@@ -344,7 +348,9 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
                 store.liveTextSelectedText = ""
             }
         }
-        return TranslationHoverHelper.handleClickCopy(at: localPoint, store: store, imageRect: geo.imageRect)
+        return SessionCacheScope.withSession(store.sessionContext) {
+            TranslationHoverHelper.handleClickCopy(at: localPoint, store: store, imageRect: geo.imageRect)
+        }
     }
 
     func handleMouseDown(
@@ -577,11 +583,13 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
     func drawOverlays() {
         guard let store = storeProvider(), let geo = geometryProvider() else { return }
         if store.isTranslationActive, !store.translationStore.showingOriginal, !store.translationStore.blocks.isEmpty {
-            TranslationOverlayRenderer.draw(
-                blocks: store.translationStore.blocks,
-                in: geo.imageRect,
-                hoveredID: hoveredTranslationBlockID
-            )
+            SessionCacheScope.withSession(store.sessionContext) {
+                TranslationOverlayRenderer.draw(
+                    blocks: store.translationStore.blocks,
+                    in: geo.imageRect,
+                    hoveredID: hoveredTranslationBlockID
+                )
+            }
         } else {
             if config.supportsCropAndEffects, let rect = interactionEngine.dragRect ?? store.pendingCrop {
                 let vr = geo.viewRect(rect)

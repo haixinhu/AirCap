@@ -16,7 +16,7 @@ struct SurfaceBackdropPatch: @unchecked Sendable {
     let retainedBytes: Int
 }
 
-final class BoundedPatchCache: @unchecked Sendable {
+final class BoundedPatchCache: @unchecked Sendable, SessionPurgeableCache {
     private struct State {
         var entries: [UUID: SurfaceBackdropPatch] = [:]
         var order: [UUID] = []
@@ -74,6 +74,10 @@ final class BoundedPatchCache: @unchecked Sendable {
         }
     }
 
+    func purgeCache() {
+        removeAll()
+    }
+
     private func touch(_ key: UUID, in state: inout State) {
         state.order.removeAll { $0 == key }
         state.order.append(key)
@@ -112,25 +116,68 @@ public enum TranslationOverlayRenderer {
         let imageRect: CGRect
         let blocks: [TranslatedTextBlock]
     }
-    static let layoutCache = LRUCache<LayoutCacheKey, [RenderedTranslationBlock]>(capacity: 16)
-    private static let defaultPatchCache = BoundedPatchCache(maxCount: 256, maxBytes: 4_500_000)
-    @TaskLocal internal static var patchCacheOverride: BoundedPatchCache?
-    static var patchCache: BoundedPatchCache { patchCacheOverride ?? defaultPatchCache }
+    static let layoutNamespace = "translation.layout"
+    static let streamingLayoutNamespace = "translation.streamingLayout"
+    private static let patchNamespace = "translation.patch"
+    private static let paragraphStyleNamespace = "translation.paragraphStyle"
 
-    public static var layoutCacheEntryCount: Int { layoutCache.count }
-    public static var surfacePatchCacheEntryCount: Int { patchCache.count }
+    static var layoutCache: LRUCache<LayoutCacheKey, [RenderedTranslationBlock]> {
+        SessionCacheScope.lru(namespace: layoutNamespace, capacity: 16)
+    }
+    @TaskLocal internal static var patchCacheOverride: BoundedPatchCache?
+    static var patchCache: BoundedPatchCache {
+        if let override = patchCacheOverride { return override }
+        return SessionCacheScope.store(namespace: patchNamespace) {
+            BoundedPatchCache(maxCount: 256, maxBytes: 4_500_000)
+        }
+    }
+
+    public static var layoutCacheEntryCount: Int {
+        SessionCacheScope.existingStore(
+            namespace: layoutNamespace,
+            as: LRUCache<LayoutCacheKey, [RenderedTranslationBlock]>.self
+        )?.count ?? 0
+    }
+    public static var streamingLayoutCacheEntryCount: Int {
+        SessionCacheScope.existingStore(
+            namespace: streamingLayoutNamespace,
+            as: LRUCache<StreamingLayoutCacheKey, [RenderedTranslationBlock]>.self
+        )?.count ?? 0
+    }
+    public static var paragraphStyleCacheEntryCount: Int {
+        SessionCacheScope.existingStore(
+            namespace: paragraphStyleNamespace,
+            as: LRUCache<ParagraphStyleKey, CachedParagraphStyle>.self
+        )?.count ?? 0
+    }
+    public static var surfacePatchCacheEntryCount: Int {
+        if let override = patchCacheOverride { return override.count }
+        return SessionCacheScope.existingStore(
+            namespace: patchNamespace,
+            as: BoundedPatchCache.self
+        )?.count ?? 0
+    }
     public static func surfacePatchCacheRetainedBytes(for blocks: [TranslatedTextBlock]) -> Int {
         _ = blocks
-        return patchCache.totalBytes
+        if let override = patchCacheOverride { return override.totalBytes }
+        return SessionCacheScope.existingStore(
+            namespace: patchNamespace,
+            as: BoundedPatchCache.self
+        )?.totalBytes ?? 0
     }
 
     public static func clearLayoutCache() {
-        layoutCache.removeAll()
-        streamingLayoutCache.removeAll()
-        patchCache.removeAll()
+        SessionCacheScope.clearNamespace(layoutNamespace)
+        SessionCacheScope.clearNamespace(streamingLayoutNamespace)
+        SessionCacheScope.clearNamespace(paragraphStyleNamespace)
+        if let override = patchCacheOverride {
+            override.removeAll()
+        } else {
+            SessionCacheScope.clearNamespace(patchNamespace)
+        }
     }
 
-    private struct ParagraphStyleKey: Hashable {
+    private struct ParagraphStyleKey: Hashable, Sendable {
         let fontSizeQuarterPt: Int
         let alignmentRaw: Int
         let lineSpacingMillis: Int
@@ -139,7 +186,10 @@ public enum TranslationOverlayRenderer {
     private struct CachedParagraphStyle: @unchecked Sendable {
         let value: CTParagraphStyle
     }
-    private static let paragraphStyleCache = OSAllocatedUnfairLock<[ParagraphStyleKey: CachedParagraphStyle]>(initialState: [:])
+
+    private static func activeParagraphStyleStore() -> LRUCache<ParagraphStyleKey, CachedParagraphStyle> {
+        SessionCacheScope.lru(namespace: paragraphStyleNamespace, capacity: 256)
+    }
 
     private static func makeParagraphStyle(
         fontSize: CGFloat,
@@ -153,7 +203,8 @@ public enum TranslationOverlayRenderer {
             lineSpacingMillis: Int((max(0.0, min(1.8, fontSize * lineSpacingFactor)) * 1000.0).rounded()),
             tailTruncate: tailTruncate
         )
-        if let hit = paragraphStyleCache.withLock({ $0[key] }) {
+        let store = activeParagraphStyleStore()
+        if let hit = store.value(forKey: key) {
             return hit.value
         }
         var lineBreakMode = tailTruncate ? CTLineBreakMode.byTruncatingTail : CTLineBreakMode.byWordWrapping
@@ -194,13 +245,7 @@ public enum TranslationOverlayRenderer {
                 }
             }
         }
-        let wrapped = CachedParagraphStyle(value: style)
-        paragraphStyleCache.withLock { cache in
-            if cache.count >= 256 {
-                cache.removeAll(keepingCapacity: true)
-            }
-            cache[key] = wrapped
-        }
+        _ = store.insert(CachedParagraphStyle(value: style), forKey: key)
         return style
     }
 
@@ -377,9 +422,10 @@ public enum TranslationOverlayRenderer {
     }
 
     private static func buildMissingInpaintedPatches(image: CGImage, jobs: [PatchJob], scale: CGFloat) {
-        let pending = jobs.filter { patchCache.value(forKey: $0.id) == nil }
+        let activePatchCache = patchCache
+        let pending = jobs.filter { activePatchCache.value(forKey: $0.id) == nil }
         guard !pending.isEmpty else { return }
-        let generation = patchCache.generation
+        let generation = activePatchCache.generation
         if pending.count == 1 {
             let job = pending[0]
             guard let created = TranslationInpainter.makeInpaintedSurfacePatch(
@@ -391,7 +437,7 @@ public enum TranslationOverlayRenderer {
                 fgRGB: job.fgRGB,
                 scale: scale
             ) else { return }
-            _ = patchCache.insert(created, forKey: job.id, ifGeneration: generation)
+            _ = activePatchCache.insert(created, forKey: job.id, ifGeneration: generation)
             return
         }
         let count = pending.count
@@ -417,7 +463,7 @@ public enum TranslationOverlayRenderer {
         }
         for idx in 0..<count {
             if let patch = outPtr[idx] {
-                _ = patchCache.insert(patch, forKey: pending[idx].id, ifGeneration: generation)
+                _ = activePatchCache.insert(patch, forKey: pending[idx].id, ifGeneration: generation)
             }
         }
     }

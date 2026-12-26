@@ -12,6 +12,7 @@ import ImageProcessingKit
 @testable import OutputAndCloudKit
 import SwiftUI
 import Testing
+@testable import TranslationKit
 @testable import VisionIntelKit
 import os
 
@@ -983,5 +984,328 @@ struct EditorArchitectureTests {
         #expect(restored.isEnabled)
 
         print("[arch-step4-after] kill_switch_stages_disabled=\(killedStageCount)/5 restored_all5=\(restored.allowsCapture && restored.allowsRender && restored.allowsDisplay && restored.allowsExport && restored.allowsMetalBackdrop) onRenderBPC=\(onRender.bitsPerComponent) onPNGBPC=\(onPNGImg.bitsPerComponent) onBackdropBPC=\(onBackdrop.bitsPerComponent)")
+    }
+
+    @Test("Step 3: SessionCacheScope isolates all migrated cache namespaces, purges deterministically, and supports AIRCAP_ARCH_SCOPED_CACHES=0 rollback")
+    @MainActor
+    func step3ScopedCachesIsolateAllNamespacesPurgeDeterministicallyAndRollback() async throws {
+        #expect(ArchitectureFlags.scopedCachesEnabled == true)
+        SessionCacheScope.clearProcessFallback()
+        defer { SessionCacheScope.clearProcessFallback() }
+
+        let img = try Self.makeSampleImage(width: 240, height: 160, seed: 61)
+        let tallImg = try Self.makeSampleImage(width: 32, height: 17_000, seed: 73)
+        let block = TranslatedTextBlock(
+            sourceText: "Hello World",
+            translatedText: "你好世界",
+            normalizedRect: CGRect(x: 0.1, y: 0.2, width: 0.6, height: 0.25),
+            lineCount: 1,
+            backgroundRed: 0.15,
+            backgroundGreen: 0.25,
+            backgroundBlue: 0.35,
+            isDarkBackground: true,
+            isComplexBackground: true
+        )
+        let pendingBlock = TranslatedTextBlock(
+            id: block.id,
+            sourceText: block.sourceText,
+            translatedText: block.sourceText,
+            normalizedRect: block.normalizedRect,
+            lineCount: 1,
+            backgroundRed: 0.15,
+            backgroundGreen: 0.25,
+            backgroundBlue: 0.35,
+            isDarkBackground: true,
+            isComplexBackground: true,
+            isPendingTranslation: true
+        )
+        let blurDoc = AnnotationDocument(
+            image: img,
+            scale: 1.0,
+            annotations: [Annotation(kind: .blur, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 120, y: 90))]
+        )
+        let tallDoc = AnnotationDocument(image: tallImg, scale: 1.0)
+        let tallRep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 200,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        let tallGraphics = try #require(NSGraphicsContext(bitmapImageRep: tallRep))
+
+        let ocrCalls = OSAllocatedUnfairLock(initialState: 0)
+        let translateCalls = OSAllocatedUnfairLock(initialState: 0)
+
+        let ctxA = CaptureSessionContext()
+        let ctxB = CaptureSessionContext()
+
+        func populateAll(in ctx: CaptureSessionContext) async throws {
+            try await OCRService.$accurateRecognizeOverride.withValue({ _ in
+                ocrCalls.withLock { $0 += 1 }
+                return [OCRTextObservation(text: "Hello World", normalizedRect: CGRect(x: 0.1, y: 0.2, width: 0.6, height: 0.25), confidence: 1)]
+            }) {
+                try await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
+                    translateCalls.withLock { $0 += 1 }
+                    return texts.map { "译:\($0)" }
+                }) {
+                    try await SessionCacheScope.withSession(ctx) {
+                        _ = try await OCRService.recognize(image: img)
+                        if LiveTextService.isSupported {
+                            _ = try? await LiveTextService.analyze(image: img)
+                        }
+                        _ = try await TranslationService.translateBlocks(["Hello World"], direction: .englishToChinese)
+                        _ = PixelColorSampler.sample(from: img, pixelX: 12, pixelY: 12)
+                        let cfg = BackdropPalette.adaptiveConfig(for: img, padding: 24, logicalSize: CGSize(width: 240, height: 160), outerRounded: true)
+                        _ = BackdropRenderer.isImageEffectivelyOpaque(img)
+                        _ = BackdropRenderer.renderedImage(image: img, logicalSize: CGSize(width: 240, height: 160), config: cfg, pixelWidth: 288, pixelHeight: 208, zoom: 1.0)
+                        _ = AnnotationRenderer.render(document: blurDoc)
+                        NSGraphicsContext.saveGraphicsState()
+                        NSGraphicsContext.current = tallGraphics
+                        let tallRect = NSRect(x: 0, y: 0, width: 32, height: 200)
+                        AnnotationRenderer.draw(document: tallDoc, in: tallRect, zoom: 200.0 / 17_000.0, selectedID: nil, visibleRect: tallRect)
+                        NSGraphicsContext.restoreGraphicsState()
+                        _ = TranslationOverlayRenderer.layoutBlocks([pendingBlock], in: NSRect(x: 0, y: 0, width: 240, height: 160))
+                        _ = TranslationOverlayRenderer.layoutBlocks([block], in: NSRect(x: 0, y: 0, width: 240, height: 160))
+                        TranslationOverlayRenderer.prewarmSurfacePatches(image: img, blocks: [block], scale: 1.0)
+                    }
+                }
+            }
+        }
+
+        func snapshotCounts(in ctx: CaptureSessionContext?) -> [String: Int] {
+            let read: () -> [String: Int] = {
+                [
+                    "ocr": OCRService.cacheEntryCount,
+                    "liveText": LiveTextService.cacheEntryCount,
+                    "translation": TranslationService.cacheEntryCount,
+                    "pixelColor": PixelColorSampler.cacheEntryCount,
+                    "backdropPalette": BackdropPalette.cacheEntryCount,
+                    "backdropRender": BackdropRenderer.renderCacheEntryCount,
+                    "backdropOpacity": BackdropRenderer.opacityCacheEntryCount,
+                    "annotationBlur": AnnotationRenderer.blurCacheEntryCount,
+                    "annotationTile": AnnotationRenderer.tileCacheEntryCount,
+                    "translationLayout": TranslationOverlayRenderer.layoutCacheEntryCount,
+                    "translationStreaming": TranslationOverlayRenderer.streamingLayoutCacheEntryCount,
+                    "translationPatch": TranslationOverlayRenderer.surfacePatchCacheEntryCount,
+                    "translationParagraphStyle": TranslationOverlayRenderer.paragraphStyleCacheEntryCount
+                ]
+            }
+            if let ctx {
+                return SessionCacheScope.withSession(ctx, operation: read)
+            }
+            return read()
+        }
+
+        // 1. Populate ALL migrated namespaces in ctxA.
+        try await populateAll(in: ctxA)
+        let countsA = snapshotCounts(in: ctxA)
+        let requiredKeys = [
+            "ocr", "translation", "pixelColor",
+            "backdropPalette", "backdropRender", "backdropOpacity",
+            "annotationBlur", "annotationTile",
+            "translationLayout", "translationStreaming", "translationPatch", "translationParagraphStyle"
+        ]
+        for key in requiredKeys {
+            #expect((countsA[key] ?? 0) > 0, "Expected namespace \(key) populated in ctxA")
+        }
+
+        // 2. Cross-session isolation: ctxB and processFallback must see ZERO entries from ctxA!
+        let countsBBefore = snapshotCounts(in: ctxB)
+        let countsFallbackBefore = snapshotCounts(in: nil)
+        let leakedToB = countsBBefore.values.reduce(0, +)
+        let leakedToFallback = countsFallbackBefore.values.reduce(0, +)
+        #expect(leakedToB == 0)
+        #expect(leakedToFallback == 0)
+
+        // 3. Populating ctxB must NOT reuse ctxA's OCR or Translation cache (separate calls == 2).
+        try await populateAll(in: ctxB)
+        #expect(ocrCalls.withLock { $0 } == 2)
+        #expect(translateCalls.withLock { $0 } == 2)
+        let namespacesInA = ctxA.activeCacheNamespaceCount
+        #expect(namespacesInA >= 12)
+
+        // 4. Deterministic 0-entry purge on session end (ctxA) without disturbing ctxB.
+        ctxA.purge()
+        let countsAAfterPurge = snapshotCounts(in: ctxA)
+        let totalAfterPurgeA = countsAAfterPurge.values.reduce(0, +)
+        #expect(ctxA.isPurged == true)
+        #expect(ctxA.activeCacheNamespaceCount == 0)
+        #expect(totalAfterPurgeA == 0)
+        let countsBAfterPurgeA = snapshotCounts(in: ctxB)
+        for key in requiredKeys {
+            #expect((countsBAfterPurgeA[key] ?? 0) > 0, "Purging ctxA must not disturb ctxB namespace \(key)")
+        }
+        ctxB.purge()
+        #expect(ctxB.activeCacheNamespaceCount == 0)
+
+        // 5. Mid-flight purge generation barrier rejects stale writeback on session end.
+        let ctxMid = CaptureSessionContext()
+        let midStarted = OSAllocatedUnfairLock(initialState: false)
+        let midCont = OSAllocatedUnfairLock<CheckedContinuation<[OCRTextObservation], Error>?>(initialState: nil)
+        let midTask = Task {
+            try await OCRService.$accurateRecognizeOverride.withValue({ _ in
+                try await withCheckedThrowingContinuation { cont in
+                    midCont.withLock { $0 = cont }
+                    midStarted.withLock { $0 = true }
+                }
+            }) {
+                try await SessionCacheScope.withSession(ctxMid) {
+                    try await OCRService.recognize(image: img)
+                }
+            }
+        }
+        while !midStarted.withLock({ $0 }) { await Task.yield() }
+        ctxMid.purge()
+        midCont.withLock { c -> CheckedContinuation<[OCRTextObservation], Error>? in
+            let current = c; c = nil; return current
+        }?.resume(returning: [OCRTextObservation(text: "StaleAfterPurge", normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.1))])
+        _ = try await midTask.value
+        #expect(ctxMid.activeCacheNamespaceCount == 0)
+        #expect(SessionCacheScope.withSession(ctxMid) { OCRService.cacheEntryCount } == 0)
+
+        // 6. EditorStore.replaceBaseImage and CaptureStore.handleEditorSessionEnded purge active session deterministically.
+        let sessionSuite = "com.aircap.tests.step3.session.\(UUID().uuidString)"
+        let sessionDefaults = try #require(UserDefaults(suiteName: sessionSuite))
+        sessionDefaults.removePersistentDomain(forName: sessionSuite)
+        defer { sessionDefaults.removePersistentDomain(forName: sessionSuite) }
+        let envForSession = AppEnvironment(defaults: sessionDefaults, manageSystemServices: false)
+        let editor = EditorStore(document: blurDoc)
+        let firstEditorCtx = editor.sessionContext
+        _ = try editor.renderedImage()
+        #expect(firstEditorCtx.activeCacheNamespaceCount > 0)
+        editor.replaceBaseImage(img, scale: 1.0)
+        #expect(firstEditorCtx.isPurged == true)
+        #expect(firstEditorCtx.activeCacheNamespaceCount == 0)
+        #expect(editor.sessionContext.id != firstEditorCtx.id)
+
+        envForSession.captureStore.editor = editor
+        let secondEditorCtx = editor.sessionContext
+        editor.addAnnotation(Annotation(kind: .blur, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 120, y: 90)))
+        editor.setBackdropEnabled(true)
+        _ = try editor.renderedImage()
+        #expect(secondEditorCtx.activeCacheNamespaceCount > 0)
+        envForSession.captureStore.handleEditorSessionEnded()
+        #expect(secondEditorCtx.isPurged == true)
+        #expect(secondEditorCtx.activeCacheNamespaceCount == 0)
+        #expect(envForSession.captureStore.editor == nil)
+
+        // 7. Instant AIRCAP_ARCH_SCOPED_CACHES=0 rollback routes all namespaces to processFallback.
+        let rollbackOCRCalls = OSAllocatedUnfairLock(initialState: 0)
+        let rollbackTranslateCalls = OSAllocatedUnfairLock(initialState: 0)
+        try await ArchitectureFlags.withOverrides([ArchitectureFlags.scopedCachesKey: false]) {
+            let rbA = CaptureSessionContext()
+            let rbB = CaptureSessionContext()
+            try await OCRService.$accurateRecognizeOverride.withValue({ _ in
+                rollbackOCRCalls.withLock { $0 += 1 }
+                return [OCRTextObservation(text: "Rollback", normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.1), confidence: 1)]
+            }) {
+                try await TranslationService.$testTranslatorOverride.withValue({ texts, _, _ in
+                    rollbackTranslateCalls.withLock { $0 += 1 }
+                    return texts.map { "RB:\($0)" }
+                }) {
+                    try await SessionCacheScope.withSession(rbA) {
+                        _ = try await OCRService.recognize(image: img)
+                        _ = try await TranslationService.translateBlocks(["Rollback"], direction: .englishToChinese)
+                        _ = PixelColorSampler.sample(from: img, pixelX: 4, pixelY: 4)
+                    }
+                    try await SessionCacheScope.withSession(rbB) {
+                        _ = try await OCRService.recognize(image: img)
+                        _ = try await TranslationService.translateBlocks(["Rollback"], direction: .englishToChinese)
+                    }
+                }
+            }
+            #expect(rollbackOCRCalls.withLock { $0 } == 1)
+            #expect(rollbackTranslateCalls.withLock { $0 } == 1)
+            #expect(rbA.activeCacheNamespaceCount == 0)
+            #expect(rbB.activeCacheNamespaceCount == 0)
+            #expect(OCRService.cacheEntryCount == 1)
+            #expect(TranslationService.cacheEntryCount == 1)
+            #expect(PixelColorSampler.cacheEntryCount > 0)
+            SessionCacheScope.clearProcessFallback()
+            #expect(OCRService.cacheEntryCount == 0)
+            #expect(TranslationService.cacheEntryCount == 0)
+            #expect(PixelColorSampler.cacheEntryCount == 0)
+        }
+
+        print("[arch-step3-after] stored_static_caches=0 migrated_namespaces=\(namespacesInA) cross_session_leaks=\(leakedToB) fallback_leaks=\(leakedToFallback) post_purge_entries=\(totalAfterPurgeA) rollback_shared_ocr_calls=\(rollbackOCRCalls.withLock { $0 }) rollback_shared_translate_calls=\(rollbackTranslateCalls.withLock { $0 })")
+    }
+
+    @Test("Step 3: AppEnvironment DI isolates preferences, dock icon, onboarding, captureStore, bootstrap, and views with zero cross-instance pollution")
+    @MainActor
+    func step3AppEnvironmentDIIsolatesInstancesWithoutTouchingSharedSingletons() throws {
+        let suiteA = "com.aircap.tests.step3.envA.\(UUID().uuidString)"
+        let suiteB = "com.aircap.tests.step3.envB.\(UUID().uuidString)"
+        let defaultsA = try #require(UserDefaults(suiteName: suiteA))
+        let defaultsB = try #require(UserDefaults(suiteName: suiteB))
+        defaultsA.removePersistentDomain(forName: suiteA)
+        defaultsB.removePersistentDomain(forName: suiteB)
+        defer {
+            defaultsA.removePersistentDomain(forName: suiteA)
+            defaultsB.removePersistentDomain(forName: suiteB)
+        }
+
+        let sharedBeforeFormat = AppEnvironment.shared.preferences.exportFormat
+        let sharedBeforeDock = AppEnvironment.shared.dockIconManager.selectedStyle
+        let sharedBeforeStatus = AppEnvironment.shared.captureStore.status
+
+        let envA = AppEnvironment(defaults: defaultsA, manageSystemServices: false)
+        let envB = AppEnvironment(defaults: defaultsB, manageSystemServices: false)
+
+        // Distinct instances across all 4 injected dependencies and from .shared.
+        #expect(envA.preferences !== envB.preferences && envA.preferences !== AppPreferences.shared)
+        #expect(envA.dockIconManager !== envB.dockIconManager && envA.dockIconManager !== DockIconManager.shared)
+        #expect(envA.onboarding !== envB.onboarding && envA.onboarding !== PermissionOnboardingWindowController.shared)
+        #expect(envA.captureStore !== envB.captureStore && envA.captureStore !== CaptureStore.shared)
+        #expect(envA.captureStore.appPreferences === envA.preferences)
+        #expect(envB.captureStore.appPreferences === envB.preferences)
+
+        // Independent mutations on envA vs envB produce zero cross-instance or global pollution.
+        envA.preferences.exportFormat = .jpeg
+        envA.preferences.autoSaveEnabled = true
+        envA.preferences.filenameTemplate = "EnvA-{date}"
+        envA.dockIconManager.apply(.dark)
+        envA.captureStore.status = "EnvA-status"
+
+        envB.preferences.exportFormat = .png
+        envB.preferences.autoSaveEnabled = false
+        envB.preferences.filenameTemplate = "EnvB-{date}"
+        envB.dockIconManager.apply(.light)
+        envB.captureStore.status = "EnvB-status"
+
+        #expect(envA.preferences.exportFormat == .jpeg && envB.preferences.exportFormat == .png)
+        #expect(envA.preferences.autoSaveEnabled == true && envB.preferences.autoSaveEnabled == false)
+        #expect(envA.dockIconManager.selectedStyle == .dark && envB.dockIconManager.selectedStyle == .light)
+        #expect(envA.captureStore.status == "EnvA-status" && envB.captureStore.status == "EnvB-status")
+        #expect(AppEnvironment.shared.preferences.exportFormat == sharedBeforeFormat)
+        #expect(AppEnvironment.shared.dockIconManager.selectedStyle == sharedBeforeDock)
+        #expect(AppEnvironment.shared.captureStore.status == sharedBeforeStatus)
+
+        // Onboarding callback isolation.
+        var openedA = 0
+        var openedB = 0
+        envA.onboarding.onOpenScreenRecordingSettings = { openedA += 1 }
+        envB.onboarding.onOpenScreenRecordingSettings = { openedB += 1 }
+        envA.onboarding.onOpenScreenRecordingSettings?()
+        #expect(openedA == 1 && openedB == 0)
+
+        // Views and bootstrap compose directly through their injected AppEnvironment.
+        let img = try Self.makeSampleImage(width: 120, height: 80, seed: 29)
+        let editorA = EditorStore(document: AnnotationDocument(image: img, scale: 1.0))
+        let editorB = EditorStore(document: AnnotationDocument(image: img, scale: 1.0))
+        let viewA = EditorView(store: editorA, captureStore: envA.captureStore)
+        let viewB = EditorView(store: editorB, captureStore: envB.captureStore)
+        #expect(viewA.saveFormatLabel == "JPEG")
+        #expect(viewB.saveFormatLabel == "PNG")
+
+        let settingsA = AirCapSettingsView(environment: envA)
+        let settingsB = AirCapSettingsView(environment: envB)
+        #expect(settingsA.preferences === envA.preferences)
+        #expect(settingsB.preferences === envB.preferences)
+        _ = AirCapMenuBarContent(environment: envA)
+
+        let bootstrapA = AirCapAppBootstrap(environment: envA)
+        let bootstrapB = AirCapAppBootstrap(environment: envB)
+        #expect(bootstrapA.environment === envA && bootstrapB.environment === envB && bootstrapA !== AirCapAppBootstrap.shared)
+
+        print("[arch-step3-after] di_isolated_envs=2 cross_env_pollution=0 shared_singleton_mutations=0")
     }
 }

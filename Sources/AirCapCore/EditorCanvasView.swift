@@ -300,10 +300,12 @@ public final class EditorCanvasView: NSView {
         if store.isHDRDisplayEnabled && store.isHDRDocument && !store.isHDRPreviewEnabled {
             doc.image = store.intelligenceImage
         }
-        if let cg {
-            AnnotationRenderer.draw(document: doc, in: canvasRect, cg: cg, zoom: store.zoom, selectedID: nil, hiddenID: hiddenID, visibleRect: localBounds)
-        } else {
-            AnnotationRenderer.draw(document: doc, in: canvasRect, zoom: store.zoom, selectedID: nil, hiddenID: hiddenID, visibleRect: localBounds)
+        SessionCacheScope.withSession(store.sessionContext) {
+            if let cg {
+                AnnotationRenderer.draw(document: doc, in: canvasRect, cg: cg, zoom: store.zoom, selectedID: nil, hiddenID: hiddenID, visibleRect: localBounds)
+            } else {
+                AnnotationRenderer.draw(document: doc, in: canvasRect, zoom: store.zoom, selectedID: nil, hiddenID: hiddenID, visibleRect: localBounds)
+            }
         }
     }
 
@@ -311,15 +313,17 @@ public final class EditorCanvasView: NSView {
         guard let store else { return }
         let origin = dualLayerController?.hostView.frame.origin ?? .zero
         let canvasRect = NSRect(x: -origin.x, y: -origin.y, width: bounds.width, height: bounds.height)
-        if let dragID = activeDragVectorID, let ann = store.document.annotations.first(where: { $0.id == dragID }) {
-            var singleDoc = store.document
-            singleDoc.annotations = [ann]
-            AnnotationRenderer.drawVectorOverlay(document: singleDoc, in: canvasRect, zoom: store.zoom, selectedID: nil, hiddenID: nil, visibleRect: localBounds)
+        SessionCacheScope.withSession(store.sessionContext) {
+            if let dragID = activeDragVectorID, let ann = store.document.annotations.first(where: { $0.id == dragID }) {
+                var singleDoc = store.document
+                singleDoc.annotations = [ann]
+                AnnotationRenderer.drawVectorOverlay(document: singleDoc, in: canvasRect, zoom: store.zoom, selectedID: nil, hiddenID: nil, visibleRect: localBounds)
+            }
+            NSGraphicsContext.saveGraphicsState()
+            let xform = NSAffineTransform(); xform.translateX(by: -origin.x, yBy: -origin.y); xform.concat()
+            _annotationController?.drawOverlays()
+            NSGraphicsContext.restoreGraphicsState()
         }
-        NSGraphicsContext.saveGraphicsState()
-        let xform = NSAffineTransform(); xform.translateX(by: -origin.x, yBy: -origin.y); xform.concat()
-        _annotationController?.drawOverlays()
-        NSGraphicsContext.restoreGraphicsState()
     }
 
     private func isVectorOnlyAnnotation(_ id: UUID?) -> Bool {
@@ -373,9 +377,11 @@ public final class EditorCanvasView: NSView {
     public override func draw(_ dirtyRect: NSRect) {
         if dualLayerController != nil { return }
         PerfMetrics.measure("canvas.draw") {
-            if store.document.backdrop == nil { NSColor.white.setFill(); bounds.fill() }
-            AnnotationRenderer.draw(document: store.document, in: bounds, zoom: store.zoom, selectedID: nil, hiddenID: _annotationController?.activeInlineTextAnnotationID, visibleRect: dirtyRect)
-            _annotationController?.drawOverlays()
+            SessionCacheScope.withSession(store.sessionContext) {
+                if store.document.backdrop == nil { NSColor.white.setFill(); bounds.fill() }
+                AnnotationRenderer.draw(document: store.document, in: bounds, zoom: store.zoom, selectedID: nil, hiddenID: _annotationController?.activeInlineTextAnnotationID, visibleRect: dirtyRect)
+                _annotationController?.drawOverlays()
+            }
         }
     }
 

@@ -8,13 +8,22 @@ import SwiftUI
 
 @MainActor
 public final class AirCapAppBootstrap {
-    public static let shared = AirCapAppBootstrap()
+    public static let shared = AirCapAppBootstrap(environment: .shared)
 
+    public let environment: AppEnvironment
     private var hasStarted = false
     private var isProductionHDRRuntimeConfigured = false
     private var didLaunchObserver: NSObjectProtocol?
 
-    private init() {}
+    public init(environment: AppEnvironment) {
+        self.environment = environment
+    }
+
+    isolated deinit {
+        if let didLaunchObserver {
+            NotificationCenter.default.removeObserver(didLaunchObserver)
+        }
+    }
 
     public func configureProductionHDRRuntime(defaults: UserDefaults = .standard) {
         isProductionHDRRuntimeConfigured = true
@@ -54,33 +63,34 @@ public final class AirCapAppBootstrap {
 
         StripDiskStagingBuffer.cleanupLegacyStagingDirectories()
 
-        let prefs = AppPreferences.shared
+        let prefs = environment.preferences
+        let captureStore = environment.captureStore
         NSApp.setActivationPolicy(prefs.hideDockIcon ? .accessory : .regular)
         prefs.onDockVisibilityChanged = { hide in
             NSApp.setActivationPolicy(hide ? .accessory : .regular)
         }
         if isProductionHDRRuntimeConfigured {
-            prefs.onHDREnabledChanged = { enabled in
+            prefs.onHDREnabledChanged = { [weak prefs] enabled in
                 HDRPolicy.setRuntimeEnabled(enabled)
                 if enabled && HDRPolicy.current.allowsMetalBackdrop {
                     MetalRenderContext.shared.prewarmAsync()
-                } else if !enabled && AppPreferences.shared.exportFormat == .heic {
-                    AppPreferences.shared.exportFormat = .jpeg
+                } else if !enabled && prefs?.exportFormat == .heic {
+                    prefs?.exportFormat = .jpeg
                 }
             }
         }
-        prefs.onHotKeysChanged = {
-            CaptureStore.shared.registerHotKeys()
+        prefs.onHotKeysChanged = { [weak captureStore] in
+            captureStore?.registerHotKeys()
         }
 
-        DockIconManager.shared.restore()
+        environment.dockIconManager.restore()
 
         let args = CommandLine.arguments
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak captureStore] in
             if launchSelfTestHandler?(args) == true {
                 return
             }
-            CaptureStore.shared.registerHotKeys()
+            captureStore?.registerHotKeys()
         }
     }
 }
@@ -143,18 +153,23 @@ public struct AirCapMenuBarLabel: View {
 }
 
 public struct AirCapMenuBarContent: View {
-    @ObservedObject private var captureStore = CaptureStore.shared
-    @ObservedObject private var preferences = AppPreferences.shared
+    private let environment: AppEnvironment
+    @ObservedObject private var captureStore: CaptureStore
+    @ObservedObject private var preferences: AppPreferences
     @Environment(\.openSettings) private var openSettings
     @State private var hasScreenPermission = CaptureService.preflight()
 
-    public init() {}
+    public init(environment: AppEnvironment = .shared) {
+        self.environment = environment
+        self._captureStore = ObservedObject(wrappedValue: environment.captureStore)
+        self._preferences = ObservedObject(wrappedValue: environment.preferences)
+    }
 
     public var body: some View {
         Group {
             if !hasScreenPermission {
                 Button {
-                    PermissionOnboardingWindowController.shared.show()
+                    environment.onboarding.show()
                 } label: {
                     Label("需要开启屏幕录制权限…", systemImage: "exclamationmark.triangle.fill")
                 }
@@ -162,31 +177,31 @@ public struct AirCapMenuBarContent: View {
             }
 
             hotKeyMenuButton("区域截图", systemImage: "crop", action: .captureArea) {
-                Task { await CaptureStore.shared.captureArea() }
+                Task { await captureStore.captureArea() }
             }
             hotKeyMenuButton("截图识字", systemImage: "text.viewfinder", action: .quickOCR) {
-                Task { await CaptureStore.shared.captureQuickOCR() }
+                Task { await captureStore.captureQuickOCR() }
             }
             hotKeyMenuButton("截图翻译", systemImage: "translate", action: .quickTranslate) {
-                Task { await CaptureStore.shared.captureQuickTranslate() }
+                Task { await captureStore.captureQuickTranslate() }
             }
 
             Divider()
 
             hotKeyMenuButton("全屏截图", systemImage: "display", action: .captureFullScreen) {
-                Task { await CaptureStore.shared.captureFullScreen() }
+                Task { await captureStore.captureFullScreen() }
             }
             hotKeyMenuButton("窗口截图", systemImage: "macwindow.on.rectangle", action: .captureWindow) {
-                Task { await CaptureStore.shared.captureWindow() }
+                Task { await captureStore.captureWindow() }
             }
             hotKeyMenuButton("滚动长截图", systemImage: "arrow.up.and.down.text.horizontal", action: .captureScrolling) {
-                Task { await CaptureStore.shared.captureScrolling() }
+                Task { await captureStore.captureScrolling() }
             }
 
             Menu {
                 ForEach([3, 5, 10], id: \.self) { sec in
                     Button("\(sec) 秒后截图") {
-                        Task { await CaptureStore.shared.captureDelayed(seconds: sec) }
+                        Task { await captureStore.captureDelayed(seconds: sec) }
                     }
                 }
             } label: {
@@ -196,14 +211,14 @@ public struct AirCapMenuBarContent: View {
             Divider()
 
             Button {
-                CaptureStore.shared.showMainWindow()
+                captureStore.showMainWindow()
             } label: {
                 Label("打开编辑器", systemImage: "slider.horizontal.3")
             }
 
             if captureStore.pinnedCount > 0 {
                 Button {
-                    CaptureStore.shared.closeAllPinned()
+                    captureStore.closeAllPinned()
                 } label: {
                     Label("关闭全部置顶贴图 (\(captureStore.pinnedCount))", systemImage: "pin.slash")
                 }

@@ -49,13 +49,13 @@ public enum PixelColorSampler {
     private static let tileSize = 64
     private static let maxCachedTiles = 64
 
-    private struct TileKey: Hashable {
+    fileprivate struct TileKey: Hashable {
         let fingerprint: CGImageContentFingerprint
         let x: Int
         let y: Int
     }
 
-    private final class SRGBTile: @unchecked Sendable {
+    fileprivate final class SRGBTile: @unchecked Sendable {
         let width: Int
         let height: Int
         let ptr: UnsafeMutablePointer<UInt8>
@@ -73,7 +73,7 @@ public enum PixelColorSampler {
         }
     }
 
-    private struct CacheState {
+    fileprivate struct CacheState {
         struct RecentTile {
             let tileX: Int
             let tileY: Int
@@ -87,19 +87,61 @@ public enum PixelColorSampler {
         var fastSlots = [RecentTile?](repeating: nil, count: 16)
         var fastCount = 0
         var generation: UInt64 = 0
+        var contextPurged = false
     }
 
-    private static let cacheLock = OSAllocatedUnfairLock(initialState: CacheState())
+    internal final class TileStore: SessionPurgeableCache {
+        fileprivate let lock = OSAllocatedUnfairLock(initialState: CacheState())
+
+        var entryCount: Int {
+            lock.withLock { $0.entries.count }
+        }
+
+        var byteCount: Int {
+            lock.withLock { state in
+                state.entries.values.reduce(0) { $0 + $1.byteCount }
+            }
+        }
+
+        var hasLastTile: Bool {
+            lock.withLock { $0.fastCount > 0 }
+        }
+
+        func purgeCache() {
+            lock.withLock { state in
+                for i in 0..<16 { state.fastSlots[i] = nil }
+                state.fastCount = 0
+                state.entries.removeAll(keepingCapacity: false)
+                state.order.removeAll(keepingCapacity: false)
+                state.generation &+= 1
+            }
+        }
+
+        func markContextPurged() {
+            lock.withLock { state in
+                state.contextPurged = true
+                for i in 0..<16 { state.fastSlots[i] = nil }
+                state.fastCount = 0
+                state.entries.removeAll(keepingCapacity: false)
+                state.order.removeAll(keepingCapacity: false)
+                state.generation &+= 1
+            }
+        }
+    }
+
+    internal static let storeNamespace = "pixel.colorSampler"
     internal static let decodeHookLock = OSAllocatedUnfairLock<(@Sendable (CGImage, Int, Int) -> Void)?>(initialState: nil)
     internal static let cacheCommitHookLock = OSAllocatedUnfairLock<(@Sendable (CGImage) -> Void)?>(initialState: nil)
 
-    public static var cacheEntryCount: Int { cacheLock.withLock { $0.entries.count } }
-    internal static var cacheByteCount: Int {
-        cacheLock.withLock { state in
-            state.entries.values.reduce(0) { $0 + $1.byteCount }
-        }
+    public static var cacheEntryCount: Int {
+        SessionCacheScope.activeContext.pixelTileStore.entryCount
     }
-    internal static var hasLastTile: Bool { cacheLock.withLock { $0.fastCount > 0 } }
+    internal static var cacheByteCount: Int {
+        SessionCacheScope.activeContext.pixelTileStore.byteCount
+    }
+    internal static var hasLastTile: Bool {
+        SessionCacheScope.activeContext.pixelTileStore.hasLastTile
+    }
 
     @inline(__always)
     private static func fastSlotIndex(tileX: Int, tileY: Int) -> Int {
@@ -107,13 +149,7 @@ public enum PixelColorSampler {
     }
 
     public static func clearCache() {
-        cacheLock.withLock { state in
-            for i in 0..<16 { state.fastSlots[i] = nil }
-            state.fastCount = 0
-            state.entries.removeAll(keepingCapacity: false)
-            state.order.removeAll(keepingCapacity: false)
-            state.generation &+= 1
-        }
+        SessionCacheScope.activeContext.pixelTileStore.purgeCache()
     }
 
     private static func touch(_ key: TileKey, in state: inout CacheState) {
@@ -169,8 +205,10 @@ public enum PixelColorSampler {
         let localX = x &- tileX
         let localY = y &- tileY
         let slot = fastSlotIndex(tileX: tileX, tileY: tileY)
+        let activeCtx = SessionCacheScope.activeContext
+        let store = activeCtx.pixelTileStore
 
-        if let hit = cacheLock.withLock({ state -> SampledPixelColor? in
+        if let hit = store.lock.withLock({ state -> SampledPixelColor? in
             guard let recent = state.fastSlots[slot],
                   recent.tileX == tileX,
                   recent.tileY == tileY,
@@ -183,13 +221,16 @@ public enum PixelColorSampler {
         }
 
         let key = TileKey(fingerprint: CGImageContentFingerprint.forSession(image), x: tileX, y: tileY)
-        let lookup: (tile: SRGBTile?, generation: UInt64) = cacheLock.withLock { state in
+        let lookup: (tile: SRGBTile?, generation: UInt64, purged: Bool) = store.lock.withLock { state in
+            if state.contextPurged {
+                return (nil, state.generation, true)
+            }
             if let tile = state.entries[key] {
                 touch(key, in: &state)
                 recordRecent(key, image: image, tile: tile, in: &state)
-                return (tile, state.generation)
+                return (tile, state.generation, false)
             }
-            return (nil, state.generation)
+            return (nil, state.generation, false)
         }
         if let tile = lookup.tile {
             return color(in: tile, pixelX: localX, pixelY: localY)
@@ -201,12 +242,18 @@ public enum PixelColorSampler {
             return sampleUncached(from: image, pixelX: x, pixelY: y)
         }
         cacheCommitHookLock.withLock { $0 }?(image)
-        cacheLock.withLock { state in
-            guard state.generation == lookup.generation else { return }
-            state.entries.updateValue(tile, forKey: key)
-            touch(key, in: &state)
-            recordRecent(key, image: image, tile: tile, in: &state)
-            trimCache(&state)
+        if !lookup.purged {
+            let committed = store.lock.withLock { state -> Bool in
+                guard !state.contextPurged, state.generation == lookup.generation else { return false }
+                state.entries.updateValue(tile, forKey: key)
+                touch(key, in: &state)
+                recordRecent(key, image: image, tile: tile, in: &state)
+                trimCache(&state)
+                return true
+            }
+            if committed {
+                activeCtx.registerPixelTileStoreIfNeeded()
+            }
         }
         return color(in: tile, pixelX: localX, pixelY: localY)
     }

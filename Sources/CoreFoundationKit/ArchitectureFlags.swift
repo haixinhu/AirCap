@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 
@@ -26,28 +27,36 @@ public enum ArchitectureFlags: Sendable {
         runtimeDefaultsLock.withLock { $0.removeAll() }
     }
 
+    private static func envBool(_ key: String) -> Bool? {
+        guard let cStr = getenv(key) else {
+            return nil
+        }
+        let raw = String(cString: cStr)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        switch raw {
+        case "1", "true", "yes":
+            return true
+        case "0", "false", "no":
+            return false
+        default:
+            return nil
+        }
+    }
+
     private static func flagValue(_ key: String) -> Bool? {
         if let overridden = overrides[key] {
             return overridden
         }
-        if let raw = ProcessInfo.processInfo.environment[key]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased() {
-            switch raw {
-            case "1", "true", "yes":
-                return true
-            case "0", "false", "no":
-                return false
-            default:
-                break
-            }
+        if let envValue = envBool(key) {
+            return envValue
         }
         return runtimeDefaultsLock.withLock { $0[key] }
     }
 
     public static var observableEditorEnabled: Bool { flagValue(observableEditorKey) ?? true }
     public static var unifiedCanvasEnabled: Bool { flagValue(unifiedCanvasKey) ?? true }
-    public static var scopedCachesEnabled: Bool { flagValue(scopedCachesKey) ?? false }
+    public static var scopedCachesEnabled: Bool { flagValue(scopedCachesKey) ?? true }
     public static var typedAnnotationEnabled: Bool { flagValue(typedAnnotationKey) ?? false }
     public static var scrollingV3FacadeEnabled: Bool { flagValue(scrollingV3FacadeKey) ?? false }
 

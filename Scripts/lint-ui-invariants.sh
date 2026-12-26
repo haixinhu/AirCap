@@ -113,8 +113,13 @@ ban_pattern "Disallowed legacy EditorOverlayUIState or isSyncing re-entrancy gua
     'EditorOverlayUIState|isSyncingOverlayMode|isSyncingSelection' \
     Sources
 static_cache_count=$( (grep -rnE 'static (let|var) [A-Za-z0-9_]*(Cache|cache|cacheLock)\b' Sources 2>/dev/null || true) | wc -l | tr -d ' ' )
-if [[ "${static_cache_count:-0}" -gt 15 ]]; then
-    printf '[LINT FAIL] Global static cache count regressed: %s (ratchet max: 15)\n' "$static_cache_count" >&2
+if [[ "${static_cache_count:-0}" -gt 3 ]]; then
+    printf '[LINT FAIL] Global static cache count regressed: %s (ratchet max: 3 — only stateless SessionCacheScope computed accessors allowed)\n' "$static_cache_count" >&2
+    fail=1
+fi
+stored_static_cache_count=$( (grep -rnE 'static (let|var) [A-Za-z0-9_]*(Cache|cache|cacheLock)\b[^\{]*=' Sources 2>/dev/null || true) | wc -l | tr -d ' ' )
+if [[ "${stored_static_cache_count:-0}" -gt 0 ]]; then
+    printf '[LINT FAIL] Stored global static cache count regressed: %s (ratchet max: 0 — route all caches through SessionCacheScope)\n' "$stored_static_cache_count" >&2
     fail=1
 fi
 test_hook_count=$( (grep -rnE 'ForTesting|ForVerification|verificationCanvas|--[a-z-]+-test' Sources 2>/dev/null || true) | wc -l | tr -d ' ' )

@@ -49,12 +49,14 @@ private final class PermissionOnboardingLifecycle: ObservableObject {
 public final class PermissionOnboardingWindowController: NSObject, NSWindowDelegate {
     public static let shared = PermissionOnboardingWindowController()
 
+    public var onOpenScreenRecordingSettings: (@MainActor () -> Void)?
     private var window: NSWindow?
     private var lifecycle: PermissionOnboardingLifecycle?
     var captureExemptWindow: NSWindow? { window }
     var isLifecycleActiveForTesting: Bool { lifecycle?.isActive == true }
 
-    override private init() {
+    public init(onOpenScreenRecordingSettings: (@MainActor () -> Void)? = nil) {
+        self.onOpenScreenRecordingSettings = onOpenScreenRecordingSettings
         super.init()
     }
 
@@ -63,7 +65,14 @@ public final class PermissionOnboardingWindowController: NSObject, NSWindowDeleg
             let sessionLifecycle = PermissionOnboardingLifecycle()
             let view = PermissionOnboardingView(
                 lifecycle: sessionLifecycle,
-                onDismiss: { [weak self] in self?.close() }
+                onDismiss: { [weak self] in self?.close() },
+                onOpenSettings: { [weak self] in
+                    if let handler = self?.onOpenScreenRecordingSettings {
+                        handler()
+                    } else {
+                        CaptureStore.shared.openScreenRecordingSettings()
+                    }
+                }
             )
             let host = NSHostingController(rootView: view)
             let win = NSWindow(contentViewController: host)
@@ -106,6 +115,7 @@ public final class PermissionOnboardingWindowController: NSObject, NSWindowDeleg
 private struct PermissionOnboardingView: View {
     @ObservedObject var lifecycle: PermissionOnboardingLifecycle
     let onDismiss: () -> Void
+    let onOpenSettings: () -> Void
 
     @State private var hasPermission = CaptureService.preflight()
 
@@ -182,7 +192,7 @@ private struct PermissionOnboardingView: View {
 
                 Button("前往系统设置") {
                     _ = CaptureService.requestPermission()
-                    CaptureStore.shared.openScreenRecordingSettings()
+                    onOpenSettings()
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)

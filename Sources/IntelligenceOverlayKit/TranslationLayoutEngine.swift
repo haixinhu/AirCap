@@ -156,7 +156,9 @@ extension TranslationOverlayRenderer {
         let imageRect: CGRect
         let ids: [UUID]
     }
-    static let streamingLayoutCache = LRUCache<StreamingLayoutCacheKey, [RenderedTranslationBlock]>(capacity: 16)
+    static var streamingLayoutCache: LRUCache<StreamingLayoutCacheKey, [RenderedTranslationBlock]> {
+        SessionCacheScope.lru(namespace: streamingLayoutNamespace, capacity: 16)
+    }
 
     public static func layoutBlocks(_ blocks: [TranslatedTextBlock], in imageRect: NSRect) -> [RenderedTranslationBlock] {
         guard imageRect.width > 4, imageRect.height > 4, !blocks.isEmpty else {
@@ -164,16 +166,12 @@ extension TranslationOverlayRenderer {
         }
         let isStreaming = blocks.contains(where: { $0.isPendingTranslation })
         let streamingKey = StreamingLayoutCacheKey(imageRect: imageRect, ids: blocks.map(\.id))
-        let streamingStartGen = isStreaming ? streamingLayoutCache.generation : nil
-        if isStreaming, let frozen = streamingLayoutCache.value(forKey: streamingKey), frozen.count == blocks.count {
+        let activeStreamingCache = isStreaming ? streamingLayoutCache : nil
+        let streamingStartGen = activeStreamingCache?.generation
+        if isStreaming, let frozen = activeStreamingCache?.value(forKey: streamingKey), frozen.count == blocks.count {
             return blocks.indices.map { frozen[$0].replacingBlock(blocks[$0]) }
         }
-        let activeLayoutCache: LRUCache<LayoutCacheKey, [RenderedTranslationBlock]>
-        if let ctx = CaptureSessionContext.current {
-            activeLayoutCache = ctx.cache(namespace: "translation.layout", capacity: 16)
-        } else {
-            activeLayoutCache = layoutCache
-        }
+        let activeLayoutCache = layoutCache
         let startGen = activeLayoutCache.generation
         let key = LayoutCacheKey(imageRect: imageRect, blocks: blocks)
         if let hit = activeLayoutCache.value(forKey: key) { return hit }
@@ -322,8 +320,8 @@ extension TranslationOverlayRenderer {
             )
         }
         _ = activeLayoutCache.insert(finalItems, forKey: key, ifGeneration: startGen)
-        if isStreaming {
-            _ = streamingLayoutCache.insert(finalItems, forKey: streamingKey, ifGeneration: streamingStartGen)
+        if let activeStreamingCache {
+            _ = activeStreamingCache.insert(finalItems, forKey: streamingKey, ifGeneration: streamingStartGen)
         }
         return finalItems
     }

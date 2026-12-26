@@ -8,20 +8,35 @@ import VisionKit
 public enum LiveTextService {
     public static var isSupported: Bool { ImageAnalyzer.isSupported }
 
-    private static let analyzer = ImageAnalyzer()
-    private static var cache: [CGImageContentFingerprint: ImageAnalysis] = [:]
-    private static var cacheOrder: [CGImageContentFingerprint] = []
-    private static var cacheGenerationValue: UInt64 = 0
-    private static let maxCacheEntries = 8
+    private struct CachedAnalysis: @unchecked Sendable {
+        let value: ImageAnalysis
+    }
 
-    public static var cacheEntryCount: Int { cache.count }
-    public static var cacheGeneration: UInt64 { cacheGenerationValue }
+    private static let analyzer = ImageAnalyzer()
+    private static let storeNamespace = "vision.livetext"
+    private static let maxEntries = 8
+
+    private static func activeStore() -> LRUCache<CGImageContentFingerprint, CachedAnalysis> {
+        SessionCacheScope.lru(namespace: storeNamespace, capacity: maxEntries)
+    }
+
+    public static var cacheEntryCount: Int {
+        SessionCacheScope.existingStore(
+            namespace: storeNamespace,
+            as: LRUCache<CGImageContentFingerprint, CachedAnalysis>.self
+        )?.count ?? 0
+    }
+
+    public static var cacheGeneration: UInt64 {
+        activeStore().generation
+    }
 
     public static func analyze(image: CGImage) async throws -> ImageAnalysis {
-        let startGen = cacheGenerationValue
+        let store = activeStore()
+        let startGen = store.generation
         let key = CGImageContentFingerprint.strong(image)
-        if let key, let cached = cache[key] {
-            return cached
+        if let key, let cached = store.value(forKey: key) {
+            return cached.value
         }
         let start = ContinuousClock.now
         let analysis = try await analyzer.analyze(
@@ -30,24 +45,13 @@ public enum LiveTextService {
             configuration: ImageAnalyzer.Configuration([.text])
         )
         PerfMetrics.record("livetext.analyze", elapsed: start.duration(to: .now))
-        guard cacheGenerationValue == startGen else {
-            return analysis
-        }
         if let key {
-            cache[key] = analysis
-            cacheOrder.removeAll { $0 == key }
-            cacheOrder.append(key)
-        }
-        if cacheOrder.count > maxCacheEntries, let evicted = cacheOrder.first {
-            cacheOrder.removeFirst()
-            cache.removeValue(forKey: evicted)
+            _ = store.insert(CachedAnalysis(value: analysis), forKey: key, ifGeneration: startGen)
         }
         return analysis
     }
 
     public static func clearCache() {
-        cacheGenerationValue &+= 1
-        cache.removeAll()
-        cacheOrder.removeAll()
+        SessionCacheScope.clearNamespace(storeNamespace)
     }
 }

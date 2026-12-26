@@ -29,11 +29,29 @@ internal enum SharedRenderResources {
     ])
     static let ciLock = NSLock()
 
-    static let blurCache = LRUCache<BlurCacheKey, CGImage>(capacity: 32)
-    static let tileCache = LRUCache<TileCacheKey, CGImage>(capacity: 16)
+    private static let blurNamespace = "annotation.blur"
+    private static let tileNamespace = "annotation.tile"
 
-    static var blurEntryCount: Int { blurCache.count }
-    static var tileEntryCount: Int { tileCache.count }
+    private static func activeBlurStore() -> LRUCache<BlurCacheKey, CGImage> {
+        SessionCacheScope.lru(namespace: blurNamespace, capacity: 32)
+    }
+
+    private static func activeTileStore() -> LRUCache<TileCacheKey, CGImage> {
+        SessionCacheScope.lru(namespace: tileNamespace, capacity: 16)
+    }
+
+    static var blurEntryCount: Int {
+        SessionCacheScope.existingStore(
+            namespace: blurNamespace,
+            as: LRUCache<BlurCacheKey, CGImage>.self
+        )?.count ?? 0
+    }
+    static var tileEntryCount: Int {
+        SessionCacheScope.existingStore(
+            namespace: tileNamespace,
+            as: LRUCache<TileCacheKey, CGImage>.self
+        )?.count ?? 0
+    }
 
     static func cachedVerticalTile(
         for image: CGImage,
@@ -43,7 +61,7 @@ internal enum SharedRenderResources {
     ) -> CGImage? {
         let fp = fingerprint ?? CGImageContentFingerprint.forSession(image)
         let key = TileCacheKey(imageFingerprint: fp, startY: startY, tileHeight: height)
-        return tileCache.getOrInsert(key) {
+        return activeTileStore().getOrInsert(key) {
             image.cropping(to: CGRect(x: 0, y: startY, width: image.width, height: height))
         }
     }
@@ -68,7 +86,7 @@ internal enum SharedRenderResources {
             redactionNonce: redactionNonce,
             precision: precision
         )
-        return blurCache.getOrInsert(key, produce: produce)
+        return activeBlurStore().getOrInsert(key, produce: produce)
     }
 
     static func createCGImage(_ image: CIImage, from rect: CGRect, precision: BitmapPixelPrecision = .sdr8Bit) -> CGImage? {
@@ -88,8 +106,8 @@ internal enum SharedRenderResources {
     }
 
     static func clear() {
-        blurCache.removeAll()
-        tileCache.removeAll()
+        SessionCacheScope.clearNamespace(blurNamespace)
+        SessionCacheScope.clearNamespace(tileNamespace)
         ciLock.withLock {
             ciContext.clearCaches()
         }

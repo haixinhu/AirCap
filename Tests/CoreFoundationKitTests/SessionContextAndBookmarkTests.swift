@@ -84,6 +84,53 @@ struct SessionContextAndBookmarkTests {
         }
         #expect(asyncValue == "ExportsB")
     }
+    @Test("SessionCacheScope isolates stores, purges generation barriers, and supports rollback")
+    func sessionCacheScopeRoutingPurgeAndRollback() {
+        SessionCacheScope.clearProcessFallback()
+        defer { SessionCacheScope.clearProcessFallback() }
+
+        let ctxA = CaptureSessionContext()
+        let ctxB = CaptureSessionContext()
+
+        let cacheA: LRUCache<String, Int> = SessionCacheScope.withSession(ctxA) {
+            let store: LRUCache<String, Int> = SessionCacheScope.lru(namespace: "test.scope", capacity: 4)
+            store.insert(101, forKey: "key")
+            return store
+        }
+        let genBeforePurge = cacheA.generation
+
+        let valInB = SessionCacheScope.withSession(ctxB) {
+            SessionCacheScope.existingStore(namespace: "test.scope", as: LRUCache<String, Int>.self)?.value(forKey: "key")
+        }
+        #expect(valInB == nil)
+        #expect(SessionCacheScope.existingStore(namespace: "test.scope", as: LRUCache<String, Int>.self)?.value(forKey: "key") == nil)
+
+        // Purging ctxA synchronously empties the underlying store and bumps its generation barrier.
+        ctxA.purge()
+        #expect(cacheA.count == 0)
+        #expect(cacheA.generation != genBeforePurge)
+        #expect(!cacheA.insert(999, forKey: "key", ifGeneration: genBeforePurge))
+        #expect(ctxA.activeCacheNamespaceCount == 0)
+
+        // Instant rollback via AIRCAP_ARCH_SCOPED_CACHES=0 routes both contexts to processFallback.
+        ArchitectureFlags.withOverrides([ArchitectureFlags.scopedCachesKey: false]) {
+            let ctxR1 = CaptureSessionContext()
+            let ctxR2 = CaptureSessionContext()
+            SessionCacheScope.withSession(ctxR1) {
+                let s: LRUCache<String, Int> = SessionCacheScope.lru(namespace: "test.rollback", capacity: 4)
+                s.insert(77, forKey: "shared")
+            }
+            let seenInR2 = SessionCacheScope.withSession(ctxR2) {
+                SessionCacheScope.lru(namespace: "test.rollback", capacity: 4).value(forKey: "shared") as Int?
+            }
+            #expect(seenInR2 == 77)
+            #expect(ctxR1.activeCacheNamespaceCount == 0)
+            #expect(ctxR2.activeCacheNamespaceCount == 0)
+            SessionCacheScope.clearProcessFallback()
+            let afterClear = SessionCacheScope.existingStore(namespace: "test.rollback", as: LRUCache<String, Int>.self)?.count ?? 0
+            #expect(afterClear == 0)
+        }
+    }
 }
 
 @Suite("ArchitectureFlagsTests", .serialized)
@@ -95,30 +142,30 @@ struct ArchitectureFlagsTests {
 
         #expect(ArchitectureFlags.observableEditorEnabled == true)
         #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
-        #expect(ArchitectureFlags.scopedCachesEnabled == false)
+        #expect(ArchitectureFlags.scopedCachesEnabled == true)
         #expect(ArchitectureFlags.typedAnnotationEnabled == false)
         #expect(ArchitectureFlags.scrollingV3FacadeEnabled == false)
 
         ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.observableEditorKey)
         ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.unifiedCanvasKey)
-        ArchitectureFlags.setRuntimeDefault(true, forKey: ArchitectureFlags.scopedCachesKey)
+        ArchitectureFlags.setRuntimeDefault(false, forKey: ArchitectureFlags.scopedCachesKey)
         #expect(ArchitectureFlags.observableEditorEnabled == false)
         #expect(ArchitectureFlags.unifiedCanvasEnabled == false)
-        #expect(ArchitectureFlags.scopedCachesEnabled == true)
+        #expect(ArchitectureFlags.scopedCachesEnabled == false)
 
         ArchitectureFlags.withOverrides([
             ArchitectureFlags.observableEditorKey: true,
             ArchitectureFlags.unifiedCanvasKey: true,
-            ArchitectureFlags.scopedCachesKey: false
+            ArchitectureFlags.scopedCachesKey: true
         ]) {
             #expect(ArchitectureFlags.observableEditorEnabled == true)
             #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
-            #expect(ArchitectureFlags.scopedCachesEnabled == false)
+            #expect(ArchitectureFlags.scopedCachesEnabled == true)
         }
 
         ArchitectureFlags.clearRuntimeDefaults()
         #expect(ArchitectureFlags.observableEditorEnabled == true)
         #expect(ArchitectureFlags.unifiedCanvasEnabled == true)
-        #expect(ArchitectureFlags.scopedCachesEnabled == false)
+        #expect(ArchitectureFlags.scopedCachesEnabled == true)
     }
 }

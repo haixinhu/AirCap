@@ -54,10 +54,10 @@ private struct DeepEditorRootView: View {
         Group {
             if let editor = store.editor {
                 if ArchitectureFlags.observableEditorEnabled {
-                    EditorView(store: editor, captureStore: store).id(ObjectIdentifier(editor))
+                    EditorView(store: editor, captureStore: store, preferences: store.appPreferences).id(ObjectIdentifier(editor))
                 } else {
                     LegacyObservedEditorBridge(store: editor) {
-                        EditorView(store: editor, captureStore: store)
+                        EditorView(store: editor, captureStore: store, preferences: store.appPreferences)
                     }
                     .id(ObjectIdentifier(editor))
                 }
