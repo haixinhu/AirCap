@@ -62,10 +62,20 @@ private struct DeepEditorRootView: View {
                     .id(ObjectIdentifier(editor))
                 }
             } else {
-                Text("暂无待编辑截图，可通过菜单栏或快捷键截图。")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(nsColor: .windowBackgroundColor))
+                let areaShortcut = store.appPreferences.hotKeys[.captureArea]?.displayString ?? "⌃⌥⌘P"
+                VStack(spacing: 10) {
+                    Image(systemName: "camera.viewfinder")
+                        .font(.system(size: 32, weight: .light))
+                        .foregroundStyle(.tertiary)
+                    Text("暂无待编辑截图")
+                        .font(.headline)
+                        .foregroundStyle(.secondary)
+                    Text("按 \(areaShortcut) 区域截图，或点击顶部菜单栏图标开始")
+                        .font(.callout)
+                        .foregroundStyle(.tertiary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .windowBackgroundColor))
             }
         }
         .frame(minWidth: 940, minHeight: 460)

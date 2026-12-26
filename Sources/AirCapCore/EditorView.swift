@@ -82,7 +82,7 @@ struct EditorView: View {
                 )) {
                     Label("翻译", systemImage: "translate")
                 }
-                .help("原图翻译")
+                .help(store.overlayState.isTranslationActive ? "退出翻译" : "原图翻译")
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button { Task { await captureStore.pinCurrentImage() } } label: { Label("置顶贴图", systemImage: "pin") }.disabled(!captureStore.canPerformOutput).help("置顶贴图")
@@ -115,7 +115,7 @@ struct EditorView: View {
         Toggle(isOn: Binding(
             get: { !store.overlayState.isBackdropPanelActive && !store.overlayState.isTranslationActive && store.inspectorState.tool == tool },
             set: { if $0 { withAnimation(motionAnimation) { store.selectTool(tool) } } }
-        )) { Label(tool.title, systemImage: tool.symbolName) }.help(tool.title)
+        )) { Label(tool.title, systemImage: tool.symbolName) }.help(tool.helpTitle)
     }
 
     private func triggerCopyFeedback() {
@@ -223,7 +223,9 @@ private struct EditorDimensionsAndHDRBadgeView: View {
                 }
                 .buttonStyle(.plain)
                 .fixedSize()
-                .help(String(format: "HDR 峰值 %.1f× · 点击切换 SDR 预览", peak))
+                .help(viewportState.isHDRPreviewEnabled
+                    ? String(format: "HDR 峰值 %.1f× · 点击切换 SDR 预览", peak)
+                    : String(format: "当前为 SDR 预览 · 点击恢复 HDR 显示（峰值 %.1f×）", peak))
             }
         }
     }
@@ -337,7 +339,7 @@ private struct EditorBackdropControlsView: View {
     }
 }
 
-private struct EditorSecondaryPillsView: View {
+struct EditorSecondaryPillsView: View {
     let store: EditorStore
     let inspectorState: EditorToolInspectorState
     let viewportState: EditorViewportState
@@ -348,63 +350,104 @@ private struct EditorSecondaryPillsView: View {
         reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity)
     }
 
-    @ViewBuilder
-    private func floatingPill<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        FloatingToolbar(spacing: 10, horizontalPadding: 12, verticalPadding: 6, shape: .capsule) {
-            content()
-        }
-        .transition(pillTransition)
+    private var motionAnimation: Animation {
+        reduceMotion ? .easeInOut(duration: 0.2) : .spring(duration: 0.22, bounce: 0.18)
     }
 
     var body: some View {
         GlassEffectContainer(spacing: 8) {
             VStack(spacing: 6) {
                 if copyFeedback {
-                    floatingPill {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                        Text("已复制到剪贴板").font(.caption.weight(.medium))
+                    FloatingToolbar(spacing: 8, horizontalPadding: 14, verticalPadding: 8, shape: .capsule) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.green)
+                        Text("已复制到剪贴板")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.primary)
                     }
+                    .transition(pillTransition)
                 }
-                if inspectorState.pendingCrop != nil {
-                    floatingPill {
-                        Image(systemName: "crop").foregroundStyle(Color.accentColor)
-                        Text("已框选裁剪区域").font(.caption.weight(.medium))
-                        Button("取消") { store.pendingCrop = nil }
-                            .buttonStyle(.plain)
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3.5)
-                            .background(Color.primary.opacity(0.09), in: Capsule())
-                        Button("应用裁剪") { store.applyCrop() }
-                            .buttonStyle(.plain)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 3.5)
-                            .background(Color.accentColor, in: Capsule())
+                if let crop = inspectorState.pendingCrop {
+                    let cropW = max(1, Int((crop.width * viewportState.canvasScale).rounded()))
+                    let cropH = max(1, Int((crop.height * viewportState.canvasScale).rounded()))
+                    FloatingToolbar(spacing: 6, horizontalPadding: 12, verticalPadding: 6, shape: .capsule) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "crop")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                            Text("\(cropW) × \(cropH) px")
+                                .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.primary)
+                        }
+                        FloatingToolbarDivider(height: 18, horizontalPadding: 2)
+                        FloatingToolbarButton(
+                            title: "取消",
+                            help: "取消裁剪 (Esc)",
+                            height: 28,
+                            horizontalPadding: 11,
+                            fontSize: 12.5
+                        ) {
+                            store.pendingCrop = nil
+                        }
                         if viewportState.canResetCrop {
-                            Button("恢复原图") { store.resetCrop() }
-                                .buttonStyle(.plain)
-                                .font(.caption.weight(.medium))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 3.5)
-                                .background(Color.primary.opacity(0.09), in: Capsule())
+                            FloatingToolbarButton(
+                                symbol: "arrow.counterclockwise",
+                                title: "恢复原图",
+                                help: "恢复裁剪前的原图",
+                                height: 28,
+                                horizontalPadding: 11,
+                                iconSize: 11.5,
+                                fontSize: 12.5
+                            ) {
+                                store.resetCrop()
+                            }
+                        }
+                        FloatingToolbarButton(
+                            symbol: "checkmark",
+                            title: "应用裁剪",
+                            help: "应用裁剪 (Enter)",
+                            isProminent: true,
+                            useGlassBackground: false,
+                            height: 28,
+                            horizontalPadding: 12,
+                            iconSize: 11.5,
+                            fontSize: 12.5,
+                            iconWeight: .semibold
+                        ) {
+                            store.applyCrop()
                         }
                     }
+                    .fixedSize()
+                    .transition(pillTransition)
                 } else if inspectorState.tool == .crop && viewportState.canResetCrop {
-                    floatingPill {
-                        Image(systemName: "crop").foregroundStyle(Color.accentColor)
-                        Text("已裁剪图像").font(.caption.weight(.medium))
-                        Button("恢复原图") { store.resetCrop() }
-                            .buttonStyle(.plain)
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3.5)
-                            .background(Color.primary.opacity(0.09), in: Capsule())
+                    FloatingToolbar(spacing: 8, horizontalPadding: 12, verticalPadding: 6, shape: .capsule) {
+                        Image(systemName: "crop")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                        Text("已裁剪图像")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                        FloatingToolbarDivider(height: 18, horizontalPadding: 2)
+                        FloatingToolbarButton(
+                            symbol: "arrow.counterclockwise",
+                            title: "恢复原图",
+                            help: "恢复裁剪前的原图",
+                            height: 28,
+                            horizontalPadding: 11,
+                            iconSize: 11.5,
+                            fontSize: 12.5
+                        ) {
+                            store.resetCrop()
+                        }
                     }
+                    .fixedSize()
+                    .transition(pillTransition)
                 }
             }
         }
+        .animation(motionAnimation, value: inspectorState.pendingCrop != nil)
+        .animation(motionAnimation, value: copyFeedback)
     }
 }
 

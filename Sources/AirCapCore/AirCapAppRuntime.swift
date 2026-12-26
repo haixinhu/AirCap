@@ -178,7 +178,7 @@ public struct AirCapMenuBarContent: View {
                 Divider()
             }
 
-            hotKeyMenuButton("区域截图", systemImage: "crop", action: .captureArea) {
+            hotKeyMenuButton("区域截图", systemImage: "rectangle.dashed", action: .captureArea) {
                 Task { await captureStore.captureArea() }
             }
             hotKeyMenuButton("截图识字", systemImage: "text.viewfinder", action: .quickOCR) {

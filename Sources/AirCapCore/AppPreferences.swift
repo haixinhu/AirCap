@@ -56,19 +56,44 @@ public struct HotKeyBinding: Codable, Sendable, Equatable, Hashable {
         return flags
     }
 
+    public var reservedShortcutConflictMessage: String? {
+        let keyName = Self.keyLabel(for: keyCode).isEmpty ? Self.reservedSpecialKeyLabel(for: keyCode) : Self.keyLabel(for: keyCode)
+        guard !keyName.isEmpty else { return nil }
+        let display = Self.modifierSymbolString(for: carbonModifiers) + keyName
+
+        if carbonModifiers == UInt32(cmdKey), Self.reservedSingleCommandKeyCodes.contains(keyCode) {
+            return "「\(display)」为系统或应用常用快捷键，请搭配 ⌃ 或 ⌥ 使用"
+        }
+        if carbonModifiers == UInt32(controlKey), keyCode == UInt32(kVK_Space) {
+            return "「\(display)」为系统输入法切换快捷键，请更换其他组合"
+        }
+        if carbonModifiers == UInt32(controlKey | cmdKey), keyCode == UInt32(kVK_ANSI_Q) {
+            return "「\(display)」为系统锁屏快捷键，请更换其他组合"
+        }
+        if carbonModifiers == UInt32(optionKey | cmdKey), keyCode == UInt32(kVK_Escape) {
+            return "「\(display)」为系统强制退出快捷键，请更换其他组合"
+        }
+        return nil
+    }
+
     public var isValidGlobalShortcut: Bool {
+        guard reservedShortcutConflictMessage == nil else { return false }
         let requiredMask = UInt32(cmdKey | controlKey | optionKey)
         guard (carbonModifiers & requiredMask) != 0 else { return false }
         return !Self.keyLabel(for: keyCode).isEmpty
     }
 
     public var displayString: String {
+        Self.modifierSymbolString(for: carbonModifiers) + Self.keyLabel(for: keyCode)
+    }
+
+    private static func modifierSymbolString(for modifiers: UInt32) -> String {
         var s = ""
-        if (carbonModifiers & UInt32(controlKey)) != 0 { s += "⌃" }
-        if (carbonModifiers & UInt32(optionKey)) != 0 { s += "⌥" }
-        if (carbonModifiers & UInt32(shiftKey)) != 0 { s += "⇧" }
-        if (carbonModifiers & UInt32(cmdKey)) != 0 { s += "⌘" }
-        return s + Self.keyLabel(for: keyCode)
+        if (modifiers & UInt32(controlKey)) != 0 { s += "⌃" }
+        if (modifiers & UInt32(optionKey)) != 0 { s += "⌥" }
+        if (modifiers & UInt32(shiftKey)) != 0 { s += "⇧" }
+        if (modifiers & UInt32(cmdKey)) != 0 { s += "⌘" }
+        return s
     }
 
     public var menuKeyEquivalent: String {
@@ -78,6 +103,24 @@ public struct HotKeyBinding: Codable, Sendable, Equatable, Hashable {
     private static func keyLabel(for keyCode: UInt32) -> String {
         keyLabelMap[keyCode] ?? ""
     }
+
+    private static func reservedSpecialKeyLabel(for keyCode: UInt32) -> String {
+        reservedSpecialKeyLabelMap[keyCode] ?? ""
+    }
+
+    private static let reservedSingleCommandKeyCodes: Set<UInt32> = [
+        UInt32(kVK_ANSI_Q), UInt32(kVK_ANSI_W), UInt32(kVK_ANSI_H), UInt32(kVK_ANSI_M),
+        UInt32(kVK_ANSI_C), UInt32(kVK_ANSI_V), UInt32(kVK_ANSI_X), UInt32(kVK_ANSI_Z),
+        UInt32(kVK_ANSI_A), UInt32(kVK_ANSI_S), UInt32(kVK_ANSI_N), UInt32(kVK_ANSI_O),
+        UInt32(kVK_ANSI_P), UInt32(kVK_ANSI_T), UInt32(kVK_ANSI_F), UInt32(kVK_ANSI_Comma),
+        UInt32(kVK_Tab), UInt32(kVK_Space)
+    ]
+
+    private static let reservedSpecialKeyLabelMap: [UInt32: String] = [
+        UInt32(kVK_Space): "Space",
+        UInt32(kVK_Tab): "Tab",
+        UInt32(kVK_Escape): "Esc"
+    ]
 
     private static let keyLabelMap: [UInt32: String] = [
         UInt32(kVK_ANSI_A): "A", UInt32(kVK_ANSI_B): "B", UInt32(kVK_ANSI_C): "C", UInt32(kVK_ANSI_D): "D",
@@ -228,8 +271,17 @@ public final class AppPreferences: ObservableObject {
     public var onHDREnabledChanged: ((Bool) -> Void)?
     var onHotKeysChanged: (() -> Void)?
     var onHotKeyRecordingChanged: ((Bool) -> Void)?
+    var onRevalidateHotKeys: (() -> Void)?
     var hotKeyConflictProbe: ((HotKeyAction, HotKeyBinding) -> OSStatus)?
     private var isHotKeyRecordingActive = false
+
+    public var hasHotKeyConflicts: Bool {
+        hotKeyStatuses.values.contains { $0 != noErr }
+    }
+
+    public func revalidateHotKeys() {
+        onRevalidateHotKeys?()
+    }
 
     public static var defaultHotKeys: [HotKeyAction: HotKeyBinding] {
         let mods = UInt32(controlKey | optionKey | cmdKey)
@@ -404,6 +456,9 @@ public final class AppPreferences: ObservableObject {
     public func setHotKey(_ binding: HotKeyBinding?, for action: HotKeyAction) -> String? {
         guard HotKeyAction.configurableActions.contains(action) else { return nil }
         if let binding {
+            if let reserved = binding.reservedShortcutConflictMessage {
+                return reserved
+            }
             guard binding.isValidGlobalShortcut else {
                 return "快捷键至少需包含 ⌘ / ⌃ / ⌥ 修饰键与有效主键"
             }
@@ -413,7 +468,7 @@ public final class AppPreferences: ObservableObject {
             if let probe = hotKeyConflictProbe {
                 let status = probe(action, binding)
                 if status != noErr {
-                    return "快捷键已被系统或其他应用占用"
+                    return "快捷键已被系统或其他应用占用，请更换其他组合"
                 }
             }
             hotKeys[action] = binding

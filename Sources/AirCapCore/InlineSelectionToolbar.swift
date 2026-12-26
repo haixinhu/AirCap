@@ -54,7 +54,7 @@ struct InlineSelectionToolbar: View {
     private func toolButton(_ tool: EditorTool) -> some View {
         FloatingToolbarButton(
             symbol: tool.symbolName,
-            help: tool.title,
+            help: tool.helpTitle,
             isSelected: !editor.isTranslationActive && editor.tool == tool,
             width: 32,
             height: 32,
@@ -117,7 +117,7 @@ struct InlineSelectionToolbar: View {
                         FloatingToolbarDivider(height: 18, horizontalPadding: 2)
                         FloatingToolbarButton(symbol: "pin", help: "置顶贴图", width: 30, height: 32, iconSize: 14.5, action: onPin)
                         FloatingToolbarButton(symbol: "square.and.arrow.down", help: saveHelp, width: 30, height: 32, iconSize: 14.5, action: onSave)
-                        FloatingToolbarButton(symbol: "slider.horizontal.3", help: "编辑", width: 30, height: 32, iconSize: 14.5, action: onOpenDeepEditor)
+                        FloatingToolbarButton(symbol: "slider.horizontal.3", help: "打开编辑器", width: 30, height: 32, iconSize: 14.5, action: onOpenDeepEditor)
                     }
 
                     // Isolated Cancel & Prominent Confirm Copy

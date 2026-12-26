@@ -69,6 +69,7 @@ public struct FloatingToolbarButton: View {
     private let action: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
 
     public init(
         symbol: String? = nil,
@@ -124,6 +125,8 @@ public struct FloatingToolbarButton: View {
                 Capsule().fill(tint ?? Color.accentColor)
             } else if isSelected && !isProminent {
                 Capsule().fill((tint ?? Color.accentColor).opacity(0.90))
+            } else if isHovered && !isDisabled {
+                Capsule().fill(Color.primary.opacity(0.08))
             }
         }
         .contentShape(Capsule())
@@ -133,6 +136,7 @@ public struct FloatingToolbarButton: View {
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
+        .onHover { isHovered = $0 }
         .help(help)
         .accessibilityLabel(help)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -304,7 +308,7 @@ public struct ImageIntelligenceActionBar: View {
                 if let onOpenEditor {
                     FloatingToolbarButton(
                         symbol: "slider.horizontal.3",
-                        help: "编辑",
+                        help: "打开编辑器",
                         width: 26,
                         height: 24,
                         iconSize: 12.5,

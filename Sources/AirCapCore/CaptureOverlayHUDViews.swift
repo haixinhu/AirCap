@@ -204,8 +204,8 @@ struct QuickTranslateStatusPillView: View {
         GlassEffectContainer(spacing: 8) {
             FloatingToolbar(
                 spacing: 4,
-                horizontalPadding: model.phase == .translating ? 12 : 8,
-                verticalPadding: model.phase == .translating ? 6 : 4,
+                horizontalPadding: model.phase == .translating ? 14 : 10,
+                verticalPadding: model.phase == .translating ? 7 : 5,
                 shape: .capsule
             ) {
                 switch model.phase {
@@ -213,7 +213,7 @@ struct QuickTranslateStatusPillView: View {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
                         Text("翻译中…")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
                     .transition(contentTransition)
@@ -226,23 +226,23 @@ struct QuickTranslateStatusPillView: View {
                             title: copiedText ? "已复制" : "译文",
                             help: "复制译文 (⌘C)",
                             tint: copiedText ? .green : nil,
-                            height: 26,
-                            horizontalPadding: 9,
+                            height: 28,
+                            horizontalPadding: 10,
                             iconSize: 12.5,
-                            fontSize: 12,
+                            fontSize: 12.5,
                             action: onCopyText
                         )
-                        FloatingToolbarDivider(height: 16, horizontalPadding: 2)
+                        FloatingToolbarDivider(height: 18, horizontalPadding: 2)
                         let copiedImage = model.copiedTarget == .image
                         FloatingToolbarButton(
                             symbol: copiedImage ? "checkmark.circle.fill" : "photo",
                             title: copiedImage ? "已复制" : "译图",
                             help: "复制译图 (⇧⌘C)",
                             tint: copiedImage ? .green : nil,
-                            height: 26,
-                            horizontalPadding: 9,
+                            height: 28,
+                            horizontalPadding: 10,
                             iconSize: 12.5,
-                            fontSize: 12,
+                            fontSize: 12.5,
                             action: onCopyImage
                         )
                     }

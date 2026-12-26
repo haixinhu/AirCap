@@ -44,6 +44,48 @@ public enum EditorTool: String, CaseIterable, Identifiable {
         case .crop: "crop"
         }
     }
+    public var shortcutKey: String {
+        switch self {
+        case .select: "V"
+        case .arrow: "A"
+        case .rectangle: "R"
+        case .ellipse: "O"
+        case .text: "T"
+        case .counter: "N"
+        case .highlighter: "H"
+        case .freehand: "D"
+        case .blur: "B"
+        case .magnifier: "M"
+        case .spotlight: "S"
+        case .crop: "C"
+        }
+    }
+    public var aliasShortcutKeys: [String] {
+        switch self {
+        case .ellipse: ["E"]
+        case .blur: ["P"]
+        default: []
+        }
+    }
+    public var isDeepEditorOnly: Bool {
+        switch self {
+        case .magnifier, .spotlight, .crop: true
+        default: false
+        }
+    }
+    public var helpTitle: String {
+        "\(title) (\(shortcutKey))"
+    }
+    public static func tool(forShortcutKey key: String, supportsCropAndEffects: Bool) -> EditorTool? {
+        let normalized = key.lowercased()
+        guard let matched = Self.allCases.first(where: {
+            $0.shortcutKey.lowercased() == normalized
+                || $0.aliasShortcutKeys.contains { $0.lowercased() == normalized }
+        }) else {
+            return nil
+        }
+        return (supportsCropAndEffects || !matched.isDeepEditorOnly) ? matched : nil
+    }
 }
 
 @MainActor

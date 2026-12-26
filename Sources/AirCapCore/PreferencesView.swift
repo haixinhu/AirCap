@@ -76,8 +76,17 @@ public struct AirCapSettingsView: View {
     public var body: some View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
             List(PreferencesTab.allCases, selection: sidebarSelection) { tab in
-                Label(tab.title, systemImage: tab.symbolName)
-                    .tag(tab)
+                HStack(spacing: 6) {
+                    Label(tab.title, systemImage: tab.symbolName)
+                    if tab == .hotKeys && preferences.hasHotKeyConflicts {
+                        Spacer(minLength: 4)
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 7, height: 7)
+                            .accessibilityLabel("存在快捷键冲突")
+                    }
+                }
+                .tag(tab)
             }
             .listStyle(.sidebar)
             .safeAreaInset(edge: .bottom, alignment: .leading) {
@@ -213,6 +222,20 @@ public struct HotKeysSettingsView: View {
         self.preferences = preferences
     }
 
+    private static let editorShortcutTools: [EditorTool] = [
+        .select, .arrow, .rectangle, .ellipse, .text, .counter,
+        .highlighter, .freehand, .blur, .magnifier, .spotlight, .crop
+    ]
+
+    private static let editorWorkflowShortcuts: [(key: String, title: String)] = [
+        ("Enter", "应用裁剪 / 复制截图"),
+        ("Esc", "取消当前操作"),
+        ("Delete", "删除选中标注"),
+        ("⌘D", "复制选中标注"),
+        ("⌘Z / ⇧⌘Z", "撤销 / 重做"),
+        ("方向键 / ⇧方向键", "微调 1 / 10 pt")
+    ]
+
     public var body: some View {
         Form {
             Section {
@@ -227,6 +250,7 @@ public struct HotKeysSettingsView: View {
                                     .help("快捷键已被占用")
                             }
                             HotKeyRecorderControl(
+                                actionTitle: action.displayTitle,
                                 binding: preferences.hotKeys[action],
                                 isRecording: recordingAction == action,
                                 hasError: errorAction == action,
@@ -273,6 +297,11 @@ public struct HotKeysSettingsView: View {
                                 .font(.caption)
                                 .foregroundStyle(.red)
                                 .transition(.opacity)
+                        } else if let st = preferences.hotKeyStatuses[action], st != noErr {
+                            Text("当前快捷键已被系统或其他应用占用，请点击右侧重新录入")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .transition(.opacity)
                         }
                     }
                 }
@@ -296,10 +325,75 @@ public struct HotKeysSettingsView: View {
                     .disabled(preferences.hotKeys == AppPreferences.defaultHotKeys)
                 }
             }
+
+            Section {
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)],
+                    alignment: .leading,
+                    spacing: 8
+                ) {
+                    ForEach(Self.editorShortcutTools) { tool in
+                        HStack(spacing: 6) {
+                            Image(systemName: tool.symbolName)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 16, alignment: .center)
+                            Text(tool.title)
+                                .font(.callout)
+                                .lineLimit(1)
+                            if tool.isDeepEditorOnly {
+                                Text("编辑器")
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            }
+                            Spacer(minLength: 4)
+                            keycapBadge(tool.shortcutKey)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+
+                Divider()
+
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)],
+                    alignment: .leading,
+                    spacing: 8
+                ) {
+                    ForEach(Self.editorWorkflowShortcuts, id: \.key) { item in
+                        HStack(spacing: 6) {
+                            Text(item.title)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            keycapBadge(item.key)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            } header: {
+                Text("标注与编辑快捷键")
+            } footer: {
+                Text("单键工具快捷键在框选标注与深度编辑器中均可直接切换；标记「编辑器」的工具仅在深度编辑器可用")
+            }
         }
         .formStyle(.grouped)
         .scrollDisabled(true)
         .fixedSize(horizontal: false, vertical: true)
+        .onAppear {
+            if recordingAction == nil {
+                preferences.revalidateHotKeys()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if recordingAction == nil {
+                preferences.revalidateHotKeys()
+            }
+        }
         .onChange(of: recordingAction) { _, newValue in
             preferences.setHotKeyRecordingActive(newValue != nil)
         }
@@ -311,6 +405,21 @@ public struct HotKeysSettingsView: View {
             recordingAction = nil
             preferences.setHotKeyRecordingActive(false)
         }
+    }
+
+    private func keycapBadge(_ label: String) -> some View {
+        Text(label)
+            .font(.system(size: 11, weight: .medium).monospaced())
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .frame(minWidth: 22)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.75)
+            )
+            .fixedSize()
     }
 }
 
@@ -363,7 +472,7 @@ public struct CaptureExportSettingsView: View {
             } header: {
                 Text("导出格式")
             } footer: {
-                if HDRPolicy.current.allowsExport {
+                if preferences.hdrEnabled && HDRPolicy.current.allowsExport {
                     Text("保存为 HEIC、JPEG 或 PNG 时保留 HDR；复制到剪贴板自动兼容标准色彩")
                 } else {
                     Text("关闭后按标准动态范围（SDR）截图与导出")
@@ -443,6 +552,7 @@ private struct ShakeGeometryEffect: GeometryEffect {
 }
 
 private struct HotKeyRecorderControl: View {
+    let actionTitle: String
     let binding: HotKeyBinding?
     let isRecording: Bool
     let hasError: Bool
@@ -509,6 +619,7 @@ private struct HotKeyRecorderControl: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("\(actionTitle) 快捷键")
     }
 
     private func installMonitor() {
@@ -518,11 +629,11 @@ private struct HotKeyRecorderControl: View {
                 onCancelRecording()
                 return nil
             }
-            if event.keyCode == UInt16(kVK_Delete) || event.keyCode == UInt16(kVK_ForwardDelete) {
+            let carbonMods = HotKeyBinding.carbonModifiers(from: event.modifierFlags)
+            if (event.keyCode == UInt16(kVK_Delete) || event.keyCode == UInt16(kVK_ForwardDelete)), carbonMods == 0 {
                 onClear()
                 return nil
             }
-            let carbonMods = HotKeyBinding.carbonModifiers(from: event.modifierFlags)
             let candidate = HotKeyBinding(keyCode: UInt32(event.keyCode), carbonModifiers: carbonMods)
             onRecorded(candidate)
             return nil

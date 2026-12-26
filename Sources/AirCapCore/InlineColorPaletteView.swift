@@ -412,7 +412,7 @@ struct InlineBackdropCustomColorButton: View {
         }
         .buttonStyle(.plain)
         .help("自定义颜色")
-        .accessibilityLabel("自选配色")
+        .accessibilityLabel("自定义颜色")
         .popover(isPresented: $showPopover, arrowEdge: .bottom) {
             IPhoneStyleColorPickerView(
                 selectedColor: $selectedColor,

@@ -502,6 +502,14 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
             store.applySpotlightOpacity(key)
             return true
         }
+        if config.supportsCropAndEffects,
+           store.pendingCrop != nil,
+           event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+           event.keyCode == 36 || event.keyCode == 76 {
+            store.applyCrop()
+            onInvalidateCanvas(nil)
+            return true
+        }
         if event.keyCode == 51 || event.keyCode == 117 {
             store.deleteSelected()
             onInvalidateCanvas(nil)
@@ -522,21 +530,7 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
     }
 
     static func tool(forShortcutKey key: String, supportsCropAndEffects: Bool) -> EditorTool? {
-        switch key {
-        case "v": .select
-        case "a": .arrow
-        case "r": .rectangle
-        case "o", "e": .ellipse
-        case "t": .text
-        case "n": .counter
-        case "h": .highlighter
-        case "d": .freehand
-        case "b", "p": .blur
-        case "m": supportsCropAndEffects ? .magnifier : nil
-        case "s": supportsCropAndEffects ? .spotlight : nil
-        case "c": supportsCropAndEffects ? .crop : nil
-        default: nil
-        }
+        EditorTool.tool(forShortcutKey: key, supportsCropAndEffects: supportsCropAndEffects)
     }
 
     func cancelInlineTextOrHexForEscape() -> Bool {

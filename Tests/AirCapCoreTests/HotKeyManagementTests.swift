@@ -223,5 +223,71 @@ extension UIInvariantTests {
             }
         }
     }
+
+    @Test
+    func reservedSystemShortcutsAreRejectedAndInternalConflictsNameAction() throws {
+        let setup = try makeIsolatedPreferences()
+        let prefs = setup.prefs
+        defer { setup.defaults.removePersistentDomain(forName: setup.suiteName) }
+
+        let originalArea = try #require(prefs.hotKeys[.captureArea])
+        let reservedCases: [(HotKeyBinding, String)] = [
+            (HotKeyBinding(keyCode: UInt32(kVK_ANSI_Q), carbonModifiers: UInt32(cmdKey)), "⌘Q"),
+            (HotKeyBinding(keyCode: UInt32(kVK_ANSI_W), carbonModifiers: UInt32(cmdKey)), "⌘W"),
+            (HotKeyBinding(keyCode: UInt32(kVK_ANSI_C), carbonModifiers: UInt32(cmdKey)), "⌘C"),
+            (HotKeyBinding(keyCode: UInt32(kVK_ANSI_V), carbonModifiers: UInt32(cmdKey)), "⌘V"),
+            (HotKeyBinding(keyCode: UInt32(kVK_ANSI_Z), carbonModifiers: UInt32(cmdKey)), "⌘Z"),
+            (HotKeyBinding(keyCode: UInt32(kVK_ANSI_S), carbonModifiers: UInt32(cmdKey)), "⌘S"),
+            (HotKeyBinding(keyCode: UInt32(kVK_ANSI_Comma), carbonModifiers: UInt32(cmdKey)), "⌘,"),
+            (HotKeyBinding(keyCode: UInt32(kVK_Tab), carbonModifiers: UInt32(cmdKey)), "⌘Tab"),
+            (HotKeyBinding(keyCode: UInt32(kVK_Space), carbonModifiers: UInt32(cmdKey)), "⌘Space"),
+            (HotKeyBinding(keyCode: UInt32(kVK_Space), carbonModifiers: UInt32(controlKey)), "⌃Space"),
+            (HotKeyBinding(keyCode: UInt32(kVK_ANSI_Q), carbonModifiers: UInt32(controlKey | cmdKey)), "⌃⌘Q"),
+            (HotKeyBinding(keyCode: UInt32(kVK_Escape), carbonModifiers: UInt32(optionKey | cmdKey)), "⌥⌘Esc")
+        ]
+
+        var probeCalls = 0
+        prefs.hotKeyConflictProbe = { _, _ in
+            probeCalls += 1
+            return noErr
+        }
+
+        for (binding, label) in reservedCases {
+            #expect(!binding.isValidGlobalShortcut, "Expected \(label) to be rejected")
+            let err = try #require(prefs.setHotKey(binding, for: .captureArea))
+            #expect(err.contains(label), "Expected error '\(err)' to mention '\(label)'")
+            #expect(prefs.hotKeys[.captureArea] == originalArea)
+        }
+        #expect(probeCalls == 0)
+
+        // ⇧⌘4 delegates to live OS probe rather than hard-blocking
+        let shiftCmd4 = HotKeyBinding(keyCode: UInt32(kVK_ANSI_4), carbonModifiers: UInt32(shiftKey | cmdKey))
+        #expect(shiftCmd4.isValidGlobalShortcut)
+        #expect(prefs.setHotKey(shiftCmd4, for: .captureArea) == nil)
+        #expect(probeCalls == 1)
+
+        // Internal duplicate conflict explicitly names the conflicting action
+        let dupErr = try #require(prefs.setHotKey(shiftCmd4, for: .captureFullScreen))
+        #expect(dupErr.contains("区域截图"))
+    }
+
+    @Test
+    func hasHotKeyConflictsAndRevalidateHookContract() throws {
+        let setup = try makeIsolatedPreferences()
+        let prefs = setup.prefs
+        defer { setup.defaults.removePersistentDomain(forName: setup.suiteName) }
+
+        #expect(!prefs.hasHotKeyConflicts)
+        prefs.hotKeyStatuses[.captureArea] = OSStatus(eventHotKeyExistsErr)
+        #expect(prefs.hasHotKeyConflicts)
+
+        var revalidated = 0
+        prefs.onRevalidateHotKeys = { revalidated += 1 }
+        prefs.revalidateHotKeys()
+        #expect(revalidated == 1)
+
+        prefs.hotKeyStatuses[.captureArea] = noErr
+        #expect(!prefs.hasHotKeyConflicts)
+    }
     }
 }

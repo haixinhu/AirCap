@@ -161,6 +161,9 @@ public final class CaptureStore: ObservableObject {
         preferences.onHotKeyRecordingChanged = { [weak self] active in
             self?.setHotKeysSuspended(active)
         }
+        preferences.onRevalidateHotKeys = { [weak self] in
+            self?.registerHotKeys()
+        }
         preferences.hotKeyConflictProbe = { [weak self] action, binding in
             guard let self else {
                 return noErr

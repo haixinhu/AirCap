@@ -83,7 +83,7 @@ public final class PermissionOnboardingWindowController: NSObject, NSWindowDeleg
             win.titleVisibility = .hidden
             win.isReleasedWhenClosed = false
             win.delegate = self
-            win.setContentSize(NSSize(width: 540, height: 356))
+            win.setContentSize(NSSize(width: 540, height: 396))
             win.center()
             window = win
             lifecycle = sessionLifecycle
@@ -121,6 +121,10 @@ private struct PermissionOnboardingView: View {
 
     @State private var hasPermission = CaptureService.preflight()
 
+    private var areaShortcutText: String {
+        AppPreferences.shared.hotKeys[.captureArea]?.displayString ?? "⌃⌥⌘P"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 14) {
@@ -153,7 +157,7 @@ private struct PermissionOnboardingView: View {
                     stepRow(
                         number: 2,
                         text: "打开「AirCap」右侧开关，即可开始截图",
-                        note: "若系统提示需要重启，点击「退出并重新打开」即可"
+                        note: "若提示重启，点击「退出并重新打开」；若自行重新编译后仍提示无权限，请先在列表中移除旧条目或关闭再重新开启"
                     )
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -171,6 +175,16 @@ private struct PermissionOnboardingView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
             )
+
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "menubar.rectangle")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text("开启后 AirCap 会常驻顶部菜单栏，可随时按 \(areaShortcutText) 开始区域截图，标注时支持单键切换工具（可在设置中查看）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             HStack(spacing: 8) {
                 Circle()
@@ -203,7 +217,7 @@ private struct PermissionOnboardingView: View {
         .padding(.horizontal, 24)
         .padding(.top, 28)
         .padding(.bottom, 22)
-        .frame(width: 540, height: 356)
+        .frame(width: 540, height: 396)
         .onAppear {
             startPolling()
         }

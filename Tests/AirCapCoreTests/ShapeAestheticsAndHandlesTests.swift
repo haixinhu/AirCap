@@ -1,6 +1,7 @@
 import AnnotationEditorKit
 import AppKit
 import CoreGraphics
+import SwiftUI
 import Testing
 @testable import AirCapCore
 
@@ -350,5 +351,105 @@ struct ShapeAestheticsAndHandlesTests {
         #expect(UnifiedAnnotationCanvasController.tool(forShortcutKey: "s", supportsCropAndEffects: false) == nil)
 
         print("[cleanshot-align-after] default_arrow=tapered white_rim_counter=true light_ellipse_hairline=true crop_8handle_move_resize=true single_key_shortcuts=12/12")
+    }
+
+    @Test("EditorTool is the single source of truth for all 12 single-key shortcuts, aliases, and tooltips")
+    func editorToolSingleSourceOfTruthShortcutAndTooltipParity() {
+        let allTools = EditorTool.allCases
+        #expect(allTools.count == 12)
+
+        let primaryKeys = allTools.map(\.shortcutKey)
+        #expect(Set(primaryKeys).count == allTools.count)
+
+        let tooltips = allTools.map(\.helpTitle)
+        #expect(Set(tooltips).count == allTools.count)
+
+        for tool in allTools {
+            #expect(!tool.shortcutKey.isEmpty)
+            #expect(tool.helpTitle == "\(tool.title) (\(tool.shortcutKey))")
+
+            let lower = tool.shortcutKey.lowercased()
+            #expect(EditorTool.tool(forShortcutKey: lower, supportsCropAndEffects: true) == tool)
+            #expect(UnifiedAnnotationCanvasController.tool(forShortcutKey: lower, supportsCropAndEffects: true) == tool)
+
+            let expectedInline: EditorTool? = tool.isDeepEditorOnly ? nil : tool
+            #expect(EditorTool.tool(forShortcutKey: lower, supportsCropAndEffects: false) == expectedInline)
+            #expect(UnifiedAnnotationCanvasController.tool(forShortcutKey: lower, supportsCropAndEffects: false) == expectedInline)
+
+            for alias in tool.aliasShortcutKeys {
+                #expect(EditorTool.tool(forShortcutKey: alias, supportsCropAndEffects: true) == tool)
+                #expect(UnifiedAnnotationCanvasController.tool(forShortcutKey: alias, supportsCropAndEffects: true) == tool)
+                #expect(UnifiedAnnotationCanvasController.tool(forShortcutKey: alias, supportsCropAndEffects: false) == expectedInline)
+            }
+        }
+        #expect(EditorTool.tool(forShortcutKey: "e", supportsCropAndEffects: false) == .ellipse)
+        #expect(EditorTool.tool(forShortcutKey: "p", supportsCropAndEffects: false) == .blur)
+    }
+
+    @Test("Return and numpad Enter apply pendingCrop via UnifiedAnnotationCanvasController")
+    func enterAndNumpadEnterApplyPendingCrop() throws {
+        for keyCode: UInt16 in [36, 76] {
+            let base = try Self.makeCanvas(width: 400, height: 300)
+            let store = EditorStore(document: AnnotationDocument(image: base, scale: 1.0))
+            let host = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+            let controller = UnifiedAnnotationCanvasController(
+                hostView: host,
+                config: .deepEditor,
+                storeProvider: { store },
+                geometryProvider: { AnnotationCanvasGeometry(containerRect: host.bounds, imageRect: host.bounds, zoom: 1.0) },
+                onInvalidateCanvas: { _ in },
+                onInvalidateOverlay: { _ in },
+                onCursorStateChanged: {}
+            )
+            store.selectTool(.crop)
+            store.pendingCrop = CGRect(x: 50, y: 40, width: 200, height: 150)
+
+            let event = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "\r",
+                charactersIgnoringModifiers: "\r",
+                isARepeat: false,
+                keyCode: keyCode
+            ))
+            #expect(controller.handleEditingKeyDown(event: event))
+            #expect(store.pendingCrop == nil)
+            #expect(store.canResetCrop)
+            #expect(store.document.baseCanvasSize == CGSize(width: 200, height: 150))
+        }
+    }
+
+    @Test("Crop confirmation pill and HotKeysSettingsView render with non-cramped Liquid Glass / grouped metrics")
+    func cropConfirmationPillAndHotKeysSettingsHostingMetrics() throws {
+        let base = try Self.makeCanvas(width: 400, height: 300)
+        let store = EditorStore(document: AnnotationDocument(image: base, scale: 2.0))
+        store.selectTool(.crop)
+        store.pendingCrop = CGRect(x: 20, y: 20, width: 180, height: 120)
+
+        let pillHost = NSHostingView(rootView: EditorSecondaryPillsView(
+            store: store,
+            inspectorState: store.inspectorState,
+            viewportState: store.viewportState,
+            copyFeedback: false
+        ))
+        pillHost.layoutSubtreeIfNeeded()
+        let pillSize = pillHost.fittingSize
+        print("[crop-pill-metrics] width=\(pillSize.width) height=\(pillSize.height)")
+        #expect(pillSize.height >= 38)
+        #expect(pillSize.width >= 260)
+
+        let suiteName = "com.aircap.tests.hotkeyui.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = AppPreferences(defaults: defaults, manageSystemServices: false)
+        let settingsHost = NSHostingView(rootView: HotKeysSettingsView(preferences: prefs).frame(width: 460))
+        settingsHost.layoutSubtreeIfNeeded()
+        let settingsSize = settingsHost.fittingSize
+        print("[hotkey-settings-metrics] width=\(settingsSize.width) height=\(settingsSize.height)")
+        #expect(settingsSize.height >= 420)
     }
 }

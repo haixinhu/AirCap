@@ -2,7 +2,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-IDENTITY="${SIGN_IDENTITY:-Apple Development}"
+if [[ -n "${SIGN_IDENTITY+x}" ]]; then
+    IDENTITY="$SIGN_IDENTITY"
+elif security find-identity -v -p codesigning 2>/dev/null | grep -q "Apple Development"; then
+    IDENTITY="Apple Development"
+else
+    IDENTITY="-"
+    printf '[build-app] No '\''Apple Development'\'' certificate found; falling back to local ad-hoc signing ('\''-'\'').\n' >&2
+fi
 
 PRODUCT="AirCap"
 APP_NAME="AirCap.app"
@@ -56,7 +63,11 @@ if [[ -f "$SHADER_SRC" ]] && xcrun -sdk macosx metal --version >/dev/null 2>&1; 
     xcrun -sdk macosx metallib "$STAGE/AirCapShaders.air" -o "$STAGE_APP/Contents/Resources/AirCapShaders.metallib"
 fi
 
-codesign --force --options runtime --timestamp --sign "$IDENTITY" "$STAGE_APP"
+if [[ "$IDENTITY" == "-" ]]; then
+    codesign --force --sign - "$STAGE_APP"
+else
+    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$STAGE_APP"
+fi
 codesign --verify --deep --strict --verbose=2 "$STAGE_APP"
 
 if pgrep -x "$EXECUTABLE_NAME" >/dev/null 2>&1; then
