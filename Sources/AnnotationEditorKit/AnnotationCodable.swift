@@ -52,7 +52,7 @@ extension Annotation: Codable {
             payload = .ellipse(isFilled: isFilled)
         case .arrow:
             let controlPoint = try container.decodeIfPresent(CGPoint.self, forKey: .controlPoint)
-            let arrowStyle = try container.decodeIfPresent(ArrowStyle.self, forKey: .arrowStyle) ?? .openChevron
+            let arrowStyle = try container.decodeIfPresent(ArrowStyle.self, forKey: .arrowStyle) ?? .tapered
             payload = .arrow(controlPoint: controlPoint, style: arrowStyle)
         case .freehand:
             let points = try container.decodeIfPresent([CGPoint].self, forKey: .points) ?? []

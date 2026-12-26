@@ -305,34 +305,83 @@ internal enum AnnotationBlurRedactionRenderer {
         }
 
         let minCompCells = max(12, Int((Double(cellCount) * 0.08).rounded()))
+        let maxInteriorMergeCells = Int((Double(cellCount) * 0.25).rounded())
+        let mergeDistSq = 0.0009
+        struct FlatComponent {
+            var cells: [Int]
+            var touchesBorder: Bool
+            var median: RGBTriplet
+            var span: Double
+        }
         var visited = [Bool](repeating: false, count: cellCount)
         var queue: [Int] = [], comp: [Int] = []
         queue.reserveCapacity(cellCount); comp.reserveCapacity(cellCount)
-        var flatCount = 0
+        var surviving: [FlatComponent] = []
+        var sampleR: [Double] = [], sampleG: [Double] = [], sampleB: [Double] = []
+        var adjustedColors = cellColors
+
         for i in 0..<cellCount where isFlat[i] && !visited[i] {
             queue.removeAll(keepingCapacity: true); comp.removeAll(keepingCapacity: true)
             visited[i] = true; queue.append(i)
+            var touchesBorder = false
             var head = 0
             while head < queue.count {
                 let cur = queue[head]; head += 1; comp.append(cur)
                 let cx = cur % fCols, cy = cur / fCols, c0 = cellColors[cur]
-                if cx > 0, isFlat[cur - 1], !visited[cur - 1], normDistSq(c0, cellColors[cur - 1]) < 0.006 {
+                if cx == 0 || cx == fCols - 1 || cy == 0 || cy == fRows - 1 { touchesBorder = true }
+                if cx > 0, isFlat[cur - 1], !visited[cur - 1], normDistSq(c0, cellColors[cur - 1]) < mergeDistSq {
                     visited[cur - 1] = true; queue.append(cur - 1)
                 }
-                if cx + 1 < fCols, isFlat[cur + 1], !visited[cur + 1], normDistSq(c0, cellColors[cur + 1]) < 0.006 {
+                if cx + 1 < fCols, isFlat[cur + 1], !visited[cur + 1], normDistSq(c0, cellColors[cur + 1]) < mergeDistSq {
                     visited[cur + 1] = true; queue.append(cur + 1)
                 }
-                if cy > 0, isFlat[cur - fCols], !visited[cur - fCols], normDistSq(c0, cellColors[cur - fCols]) < 0.006 {
+                if cy > 0, isFlat[cur - fCols], !visited[cur - fCols], normDistSq(c0, cellColors[cur - fCols]) < mergeDistSq {
                     visited[cur - fCols] = true; queue.append(cur - fCols)
                 }
-                if cy + 1 < fRows, isFlat[cur + fCols], !visited[cur + fCols], normDistSq(c0, cellColors[cur + fCols]) < 0.006 {
+                if cy + 1 < fRows, isFlat[cur + fCols], !visited[cur + fCols], normDistSq(c0, cellColors[cur + fCols]) < mergeDistSq {
                     visited[cur + fCols] = true; queue.append(cur + fCols)
                 }
             }
             if comp.count < minCompCells {
                 for idx in comp { isFlat[idx] = false }
-            } else {
-                flatCount += comp.count
+                continue
+            }
+            let sampleStep = max(1, comp.count / 512)
+            sampleR.removeAll(keepingCapacity: true); sampleG.removeAll(keepingCapacity: true); sampleB.removeAll(keepingCapacity: true)
+            var minR = cellColors[comp[0]].r, maxR = minR, minG = cellColors[comp[0]].g, maxG = minG, minB = cellColors[comp[0]].b, maxB = minB
+            var sIdx = 0
+            while sIdx < comp.count {
+                let c = cellColors[comp[sIdx]]
+                sampleR.append(c.r); sampleG.append(c.g); sampleB.append(c.b)
+                if c.r < minR { minR = c.r }; if c.r > maxR { maxR = c.r }
+                if c.g < minG { minG = c.g }; if c.g > maxG { maxG = c.g }
+                if c.b < minB { minB = c.b }; if c.b > maxB { maxB = c.b }
+                sIdx += sampleStep
+            }
+            sampleR.sort(); sampleG.sort(); sampleB.sort()
+            let mid = sampleR.count / 2
+            let median: RGBTriplet = (sampleR[mid], sampleG[mid], sampleB[mid])
+            let span = max(maxR - minR, max(maxG - minG, maxB - minB))
+            surviving.append(FlatComponent(cells: comp, touchesBorder: touchesBorder, median: median, span: span))
+        }
+
+        // Reject interior low-contrast badges/code pills that sit inside the dominant page background,
+        // while keeping high-contrast distinct surfaces (e.g. emerald chat bubbles on dark backgrounds).
+        var flatCount = 0
+        if let dominant = surviving.max(by: { $0.cells.count < $1.cells.count }) {
+            for component in surviving {
+                if !component.touchesBorder
+                    && component.cells.count < maxInteriorMergeCells
+                    && normDistSq(component.median, dominant.median) < 0.02 {
+                    for idx in component.cells { isFlat[idx] = false }
+                    continue
+                }
+                let lum = 0.2126 * component.median.r + 0.7152 * component.median.g + 0.0722 * component.median.b
+                let flatSpanCap = isHDR ? 0.04 * max(1.0, lum) : 0.04
+                if component.span <= flatSpanCap {
+                    for idx in component.cells { adjustedColors[idx] = component.median }
+                }
+                flatCount += component.cells.count
             }
         }
 
@@ -351,7 +400,7 @@ internal enum AnnotationBlurRedactionRenderer {
         let flatRatio = Double(flatCount) / Double(max(1, cellCount))
         var filled = [RGBTriplet](repeating: (0.0, 0.0, 0.0), count: cellCount)
 
-        if flatRatio >= 0.08 {
+        if flatRatio >= 0.05 {
             let inf = 1_000_000
             var leftIdx = [Int](repeating: -1, count: cellCount), leftDist = [Int](repeating: inf, count: cellCount)
             var rightIdx = [Int](repeating: -1, count: cellCount), rightDist = [Int](repeating: inf, count: cellCount)
@@ -388,7 +437,8 @@ internal enum AnnotationBlurRedactionRenderer {
                 }
             }
 
-            let photoBlend = AnnotationRedactionSampling.smoothstep(0.08, 0.25, flatRatio)
+            let isDocumentLike = flatRatio >= 0.16
+            let photoBlend = AnnotationRedactionSampling.smoothstep(0.05, 0.16, flatRatio)
             let invVoteDenom = 1.0 / (2.0 * 0.06 * 0.06)
             for y in 0..<fRows {
                 let v = (Double(y) + 0.5) / Double(fRows)
@@ -399,22 +449,22 @@ internal enum AnnotationBlurRedactionRenderer {
                     var minD: Double
                     var hasRecon = true
                     if isFlat[i] {
-                        recon = cellColors[i]; minD = 0.0
-                    } else if upIdx[i] >= 0, downIdx[i] >= 0, normDistSq(cellColors[upIdx[i]], cellColors[downIdx[i]]) < 0.005 {
-                        let uc = cellColors[upIdx[i]], dc = cellColors[downIdx[i]]
+                        recon = adjustedColors[i]; minD = 0.0
+                    } else if upIdx[i] >= 0, downIdx[i] >= 0, normDistSq(adjustedColors[upIdx[i]], adjustedColors[downIdx[i]]) < 0.005 {
+                        let uc = adjustedColors[upIdx[i]], dc = adjustedColors[downIdx[i]]
                         recon = ((uc.r + dc.r) * 0.5, (uc.g + dc.g) * 0.5, (uc.b + dc.b) * 0.5)
                         minD = Double(min(min(upDist[i], downDist[i]), min(leftDist[i], rightDist[i])))
-                    } else if leftIdx[i] >= 0, rightIdx[i] >= 0, normDistSq(cellColors[leftIdx[i]], cellColors[rightIdx[i]]) < 0.005 {
-                        let lc = cellColors[leftIdx[i]], rc = cellColors[rightIdx[i]]
+                    } else if leftIdx[i] >= 0, rightIdx[i] >= 0, normDistSq(adjustedColors[leftIdx[i]], adjustedColors[rightIdx[i]]) < 0.005 {
+                        let lc = adjustedColors[leftIdx[i]], rc = adjustedColors[rightIdx[i]]
                         recon = ((lc.r + rc.r) * 0.5, (lc.g + rc.g) * 0.5, (lc.b + rc.b) * 0.5)
                         minD = Double(min(min(upDist[i], downDist[i]), min(leftDist[i], rightDist[i])))
                     } else {
                         var cands: [(c: RGBTriplet, d: Int)] = []
                         cands.reserveCapacity(4)
-                        if upIdx[i] >= 0 { cands.append((cellColors[upIdx[i]], upDist[i])) }
-                        if downIdx[i] >= 0 { cands.append((cellColors[downIdx[i]], downDist[i])) }
-                        if leftIdx[i] >= 0 { cands.append((cellColors[leftIdx[i]], leftDist[i])) }
-                        if rightIdx[i] >= 0 { cands.append((cellColors[rightIdx[i]], rightDist[i])) }
+                        if upIdx[i] >= 0 { cands.append((adjustedColors[upIdx[i]], upDist[i])) }
+                        if downIdx[i] >= 0 { cands.append((adjustedColors[downIdx[i]], downDist[i])) }
+                        if leftIdx[i] >= 0 { cands.append((adjustedColors[leftIdx[i]], leftDist[i])) }
+                        if rightIdx[i] >= 0 { cands.append((adjustedColors[rightIdx[i]], rightDist[i])) }
                         if !cands.isEmpty {
                             var bestScore = -1.0, bestC = cands[0].c, bestMinDist = cands[0].d
                             for a in 0..<cands.count {
@@ -431,7 +481,11 @@ internal enum AnnotationBlurRedactionRenderer {
                             recon = (0.0, 0.0, 0.0); minD = 999.0; hasRecon = false
                         }
                     }
-                    let localConf = hasRecon ? photoBlend * (1.0 - AnnotationRedactionSampling.smoothstep(14.0, 26.0, minD)) : 0.0
+                    let localConf: Double = if isDocumentLike {
+                        hasRecon ? 1.0 : 0.0
+                    } else {
+                        hasRecon ? photoBlend * (1.0 - AnnotationRedactionSampling.smoothstep(14.0, 26.0, minD)) : 0.0
+                    }
                     if localConf >= 0.9999 {
                         filled[i] = recon
                     } else {

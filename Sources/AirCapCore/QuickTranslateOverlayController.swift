@@ -18,6 +18,8 @@ final class QuickTranslateOverlayController {
     private var captured: CapturedImage?
     private let pillModel = QuickTranslatePillModel()
     private var pillHost: NSHostingView<QuickTranslateStatusPillView>?
+    private weak var lastHostView: NSView?
+    private var lastSelection: NSRect?
     private var copyFeedbackTask: Task<Void, Never>?
     private var copyImageTask: Task<Void, Never>?
     private var isCopyingImage = false
@@ -106,16 +108,26 @@ final class QuickTranslateOverlayController {
         isCopyingImage = false
         pillHost?.removeFromSuperview()
         pillHost = nil
+        lastHostView = nil
+        lastSelection = nil
+    }
+
+    private func relayoutLastPill() {
+        if let hostView = lastHostView, let selection = lastSelection {
+            layoutPill(for: selection, in: hostView)
+        }
     }
 
     private func scheduleCopiedReset(target: QuickTranslatePillModel.CopiedTarget) {
         pillModel.copiedTarget = target
+        relayoutLastPill()
         copyFeedbackTask?.cancel()
         copyFeedbackTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled, let self else { return }
             if self.pillModel.copiedTarget == target {
                 self.pillModel.copiedTarget = nil
+                self.relayoutLastPill()
             }
         }
     }
@@ -175,9 +187,13 @@ final class QuickTranslateOverlayController {
     }
 
     private func layoutPill(for rect: NSRect, in hostView: NSView) {
+        lastHostView = hostView
+        lastSelection = rect
+        let isNew: Bool
         let host: NSHostingView<QuickTranslateStatusPillView>
         if let existing = pillHost {
             host = existing
+            isNew = false
         } else {
             let view = QuickTranslateStatusPillView(
                 model: pillModel,
@@ -187,14 +203,16 @@ final class QuickTranslateOverlayController {
             let created = NSHostingView(rootView: view)
             created.wantsLayer = true
             created.layer?.backgroundColor = NSColor.clear.cgColor
+            created.alphaValue = 0
             hostView.addSubview(created)
             pillHost = created
             host = created
+            isNew = true
         }
         host.layoutSubtreeIfNeeded()
         let fit = host.fittingSize
-        let w = max(76, fit.width)
-        let h = max(34, fit.height)
+        let w = max(92, fit.width)
+        let h = max(36, fit.height)
         let x = max(12, min(hostView.bounds.width - w - 12, rect.midX - w / 2))
         var y = rect.minY - h - 10
         if y < 12 {
@@ -203,7 +221,24 @@ final class QuickTranslateOverlayController {
                 y = max(12, rect.minY + 12)
             }
         }
-        host.frame = NSRect(x: x, y: y, width: w, height: h)
+        let targetFrame = NSRect(x: x, y: y, width: w, height: h)
+        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         host.isHidden = false
+        if isNew {
+            host.frame = targetFrame
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = reduce ? 0.14 : 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                host.animator().alphaValue = 1
+            }
+        } else if host.frame != targetFrame || host.alphaValue < 0.99 {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = reduce ? 0.14 : 0.22
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                ctx.allowsImplicitAnimation = true
+                host.animator().frame = targetFrame
+                host.animator().alphaValue = 1
+            }
+        }
     }
 }

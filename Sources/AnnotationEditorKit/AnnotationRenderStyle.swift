@@ -171,7 +171,7 @@ internal enum AnnotationRenderStyle {
             cg.strokePath()
             cg.restoreGState()
         } else {
-            withDualShadow(cg: cg, zoom: zoom) {
+            withElevationShadow(cg: cg, zoom: zoom) {
                 cg.addPath(path)
                 cg.setLineWidth(lineWidth)
                 cg.setLineCap(lineCap)

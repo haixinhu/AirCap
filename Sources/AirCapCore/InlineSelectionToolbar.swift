@@ -39,52 +39,64 @@ struct InlineSelectionToolbar: View {
     var onCancel: () -> Void
     var onStartScrolling: (() -> Void)? = nil
 
-    private static let inlineTools: [EditorTool] = [.select, .rectangle, .ellipse, .arrow, .counter, .text, .freehand, .highlighter, .blur]
+    private static let shapeTools: [EditorTool] = [.arrow, .rectangle, .ellipse, .text, .counter]
+    private static let inkAndRedactTools: [EditorTool] = [.highlighter, .freehand, .blur]
 
     private var motionAnimation: Animation {
         reduceMotion ? .easeInOut(duration: 0.2) : .spring(duration: 0.22, bounce: 0.2)
     }
 
     private var panelTransition: AnyTransition {
-        reduceMotion ? .opacity : .scale.combined(with: .opacity)
+        reduceMotion ? .opacity : .scale(scale: 0.96).combined(with: .opacity)
+    }
+
+    @ViewBuilder
+    private func toolButton(_ tool: EditorTool) -> some View {
+        FloatingToolbarButton(
+            symbol: tool.symbolName,
+            help: tool.title,
+            isSelected: !editor.isTranslationActive && editor.tool == tool,
+            width: 32,
+            height: 32,
+            iconSize: 15
+        ) {
+            withAnimation(motionAnimation) {
+                editor.selectTool((!editor.isTranslationActive && editor.tool == tool) ? .select : tool)
+            }
+        }
     }
 
     var body: some View {
-        GlassEffectContainer(spacing: 10) {
-            VStack(alignment: .leading, spacing: 10) {
+        GlassEffectContainer(spacing: 8) {
+            VStack(alignment: .center, spacing: 8) {
                 HStack(spacing: 8) {
-                    FloatingToolbar(spacing: 4, horizontalPadding: 10, verticalPadding: 5, shape: .capsule) {
-                        ForEach(Self.inlineTools) { tool in
-                            FloatingToolbarButton(
-                                symbol: tool.symbolName,
-                                help: tool.title,
-                                isSelected: !editor.isTranslationActive && editor.tool == tool,
-                                width: 34,
-                                height: 32,
-                                iconSize: 15.5
-                            ) {
-                                withAnimation(motionAnimation) {
-                                    editor.selectTool((!editor.isTranslationActive && editor.tool == tool) ? .select : tool)
-                                }
-                            }
-                        }
-                        FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                    // Capsule 1: Semantic annotation tools + undo
+                    FloatingToolbar(spacing: 3, horizontalPadding: 9, verticalPadding: 5, shape: .capsule) {
+                        toolButton(.select)
+                        FloatingToolbarDivider(height: 18, horizontalPadding: 2)
+                        ForEach(Self.shapeTools) { toolButton($0) }
+                        FloatingToolbarDivider(height: 18, horizontalPadding: 2)
+                        ForEach(Self.inkAndRedactTools) { toolButton($0) }
+                        FloatingToolbarDivider(height: 18, horizontalPadding: 2)
                         FloatingToolbarButton(
                             symbol: "arrow.uturn.backward",
                             help: "撤销 (⌘Z)",
                             isDisabled: !editor.canUndo && !editor.isEditingInlineText,
-                            width: 32,
+                            width: 30,
                             height: 32,
-                            iconSize: 14.5
+                            iconSize: 14
                         ) {
                             editor.undo()
                         }
-                        FloatingToolbarDivider(height: 20, horizontalPadding: 3)
+                    }
+
+                    // Capsule 2: Smart actions & outputs (isolated from destructive Cancel)
+                    FloatingToolbar(spacing: 3, horizontalPadding: 8, verticalPadding: 5, shape: .capsule) {
                         FloatingToolbarButton(
                             symbol: "translate",
                             help: editor.isTranslationActive ? "退出翻译" : "原图翻译",
                             isSelected: editor.isTranslationActive,
-                            width: 32,
+                            width: 30,
                             height: 32,
                             iconSize: 14.5
                         ) {
@@ -96,45 +108,21 @@ struct InlineSelectionToolbar: View {
                             FloatingToolbarButton(
                                 symbol: "arrow.up.and.down.text.horizontal",
                                 help: "滚动长截图",
-                                width: 32,
+                                width: 30,
                                 height: 32,
                                 iconSize: 14.5,
                                 action: onStartScrolling
                             )
                         }
-                        FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-                        FloatingToolbarButton(
-                            symbol: "pin",
-                            help: "置顶贴图",
-                            width: 32,
-                            height: 32,
-                            iconSize: 14.5,
-                            action: onPin
-                        )
-                        FloatingToolbarButton(
-                            symbol: "square.and.arrow.down",
-                            help: saveHelp,
-                            width: 32,
-                            height: 32,
-                            iconSize: 14.5,
-                            action: onSave
-                        )
-                        FloatingToolbarButton(
-                            symbol: "slider.horizontal.3",
-                            help: "编辑",
-                            width: 32,
-                            height: 32,
-                            iconSize: 14.5,
-                            action: onOpenDeepEditor
-                        )
-                        FloatingToolbarButton(
-                            symbol: "xmark",
-                            help: "取消 (Esc)",
-                            width: 32,
-                            height: 32,
-                            iconSize: 14.5,
-                            action: onCancel
-                        )
+                        FloatingToolbarDivider(height: 18, horizontalPadding: 2)
+                        FloatingToolbarButton(symbol: "pin", help: "置顶贴图", width: 30, height: 32, iconSize: 14.5, action: onPin)
+                        FloatingToolbarButton(symbol: "square.and.arrow.down", help: saveHelp, width: 30, height: 32, iconSize: 14.5, action: onSave)
+                        FloatingToolbarButton(symbol: "slider.horizontal.3", help: "编辑", width: 30, height: 32, iconSize: 14.5, action: onOpenDeepEditor)
+                    }
+
+                    // Isolated Cancel & Prominent Confirm Copy
+                    FloatingToolbar(spacing: 0, horizontalPadding: 5, verticalPadding: 5, shape: .capsule) {
+                        FloatingToolbarButton(symbol: "xmark", help: "取消 (Esc)", width: 32, height: 32, iconSize: 14.5, action: onCancel)
                     }
 
                     FloatingToolbarButton(

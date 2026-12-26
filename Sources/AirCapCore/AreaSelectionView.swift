@@ -220,10 +220,17 @@ final class AreaSelectionView: NSView {
 
         if quickTranslateController.isActive, let selection {
             let showOverlay = quickTranslateController.hasBlocksToDisplay
+            let nextColor = (quickTranslateController.result == nil ? NSColor.controlAccentColor.withAlphaComponent(0.9) : NSColor.white.withAlphaComponent(0.55)).cgColor
+            let nextWidth: CGFloat = quickTranslateController.result == nil ? 2 : 1
             selectionBorderLayer.fillColor = nil
             selectionBorderLayer.path = CGPath(rect: selection, transform: nil)
-            selectionBorderLayer.strokeColor = (quickTranslateController.result == nil ? NSColor.controlAccentColor.withAlphaComponent(0.9) : NSColor.white.withAlphaComponent(0.55)).cgColor
-            selectionBorderLayer.lineWidth = quickTranslateController.result == nil ? 2 : 1
+            if selectionBorderLayer.lineWidth != nextWidth {
+                let dur: CFTimeInterval = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.14 : 0.20
+                let ca = CABasicAnimation(keyPath: "strokeColor"); ca.fromValue = selectionBorderLayer.strokeColor; ca.toValue = nextColor; ca.duration = dur; ca.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                let wa = CABasicAnimation(keyPath: "lineWidth"); wa.fromValue = selectionBorderLayer.lineWidth; wa.toValue = nextWidth; wa.duration = dur; wa.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                selectionBorderLayer.add(ca, forKey: "qtStroke"); selectionBorderLayer.add(wa, forKey: "qtWidth")
+            }
+            selectionBorderLayer.strokeColor = nextColor; selectionBorderLayer.lineWidth = nextWidth
             handlesLayer.path = nil
             blurOverlayView.isHidden = true; highlighterMultiplyView.isHidden = true; highlighterScreenView.isHidden = true; annotationOverlayView.isHidden = !showOverlay
             CATransaction.commit()
@@ -487,7 +494,7 @@ final class AreaSelectionView: NSView {
         if annotationController.handleEditingKeyDown(event: event) { return true }
         if canAdjustSelection, let selection {
             let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
-            let delta: CGPoint? = switch event.keyCode { case 123, 0: CGPoint(x: -step, y: 0); case 124, 2: CGPoint(x: step, y: 0); case 125, 1: CGPoint(x: 0, y: -step); case 126, 13: CGPoint(x: 0, y: step); default: nil }
+            let delta: CGPoint? = switch event.keyCode { case 123: CGPoint(x: -step, y: 0); case 124: CGPoint(x: step, y: 0); case 125: CGPoint(x: 0, y: -step); case 126: CGPoint(x: 0, y: step); default: nil }
             if let delta {
                 let moved = SelectionRectGeometry.snapToPixels(SelectionRectGeometry.move(selection, delta: delta, in: bounds), scale: CGFloat(snapshotScale), in: bounds)
                 self.selection = moved; applyRecroppedSelection(moved); layoutToolbar(for: moved, recomputeSize: false); invalidateAnnotationOverlay(); return true
@@ -501,7 +508,7 @@ final class AreaSelectionView: NSView {
         if recomputeSize || cachedToolbarSize == .zero {
             toolbarHost.layoutSubtreeIfNeeded()
             let f = toolbarHost.fittingSize
-            cachedToolbarSize = NSSize(width: max(480, f.width), height: max(56, f.height))
+            cachedToolbarSize = NSSize(width: max(420, f.width), height: max(56, f.height))
         }
         let w = cachedToolbarSize.width, h = cachedToolbarSize.height
         let x = max(12, min(bounds.width - w - 12, rect.midX - w / 2))

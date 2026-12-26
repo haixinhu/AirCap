@@ -1117,4 +1117,103 @@ struct ZeroLeakRedactionTests {
 
         print("[audit-f1-cc] minFinderLuma=\(minFinderLuma) qrDetected=\(qrDetected) giant56ptBoldDarkPx=\(bigDarkPx)")
     }
+
+    @Test("Markdown white page with inline code pills and 8 bullet lines erases with zero ghost bands and zero text leak")
+    func markdownWhitePageWithInlineCodePillsAndEightBulletLinesErasesZeroGhosts() throws {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let fixedNonce: UInt64 = 0xCAFE_BABE_8888_4242
+        let w = 854, h = 486
+        let linesCorpus: [[String]] = [
+            ["• Lint 棘轮：lint-ui-invariants.sh 全部通过", "• 编译警告：0 个警告（Debug + Release）", "• 单元测试：539 / 539 全部通过", "• Intelligence：OCR 0.184s 翻译复制", "• Delay：倒计时取消与非法参数校验", "• Pin：置顶窗口缩放透明度跨桌面", "• Scrolling：P50 2.74ms P95 3.33ms", "• HDR：S1-S6 全绿 fdDelta=0 签名有效"],
+            ["• Secret Token：sk-9911-ABCD-XYZ", "• Password：Hunter2!@2026-Prod", "• Database：postgres://root:pass@db", "• PrivateKey：BEGIN OPENSSH KEY", "• Email：alice@example.org 内部", "• Phone：+86 138-0000-1234", "• Address：Building 42 Floor 8", "• Notes：Confidential Roadmap Q4"],
+            ["", "", "", "", "", "", "", ""],
+            ["• 0000000000000000000000000000", "• WWWWWWWWWWWWWWWWWWWWWWWWWWWW", "• iiiiiiiiiiiiiiiiiiiiiiiiiiii", "• ████████████████████████████", "• 1234567890123456789012345678", "• ABCDEFGHIJKLMNOPQRSTUVWXYZ01", "• abcdefghijklmnopqrstuvwxyz99", "• !@#$%^&*()_+-=[]{}|;:',.<>?/"]
+        ]
+
+        func renderMarkdownPage(_ lines: [String]) throws -> CGImage {
+            let ctx = try #require(CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            // Keep clean header above the redaction box (mirroring uploaded screenshot)
+            let header = NSAttributedString(string: "三、端到端全量验收结果 (main @ 0be5281)", attributes: [
+                .font: NSFont.boldSystemFont(ofSize: 20),
+                .foregroundColor: NSColor.black
+            ])
+            let hLine = CTLineCreateWithAttributedString(header)
+            ctx.textMatrix = .identity
+            ctx.textPosition = CGPoint(x: 42, y: CGFloat(h - 52))
+            CTLineDraw(hLine, ctx)
+
+            for (idx, text) in lines.enumerated() where !text.isEmpty {
+                let y = CGFloat(h - 110 - idx * 42)
+                // Draw inline light-gray code pill (#F3F4F6, rgb 243,244,246) whose RGB d^2 to white is 0.00527
+                let pillRect = CGRect(x: 110, y: y - 5, width: 220, height: 24)
+                ctx.setFillColor(CGColor(srgbRed: 243.0 / 255.0, green: 244.0 / 255.0, blue: 246.0 / 255.0, alpha: 1))
+                ctx.addPath(CGPath(roundedRect: pillRect, cornerWidth: 6, cornerHeight: 6, transform: nil))
+                ctx.fillPath()
+                let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
+                    .font: NSFont.systemFont(ofSize: 15, weight: .medium),
+                    .foregroundColor: NSColor.black
+                ]))
+                ctx.textMatrix = .identity
+                ctx.textPosition = CGPoint(x: 56, y: y)
+                CTLineDraw(line, ctx)
+            }
+            return try #require(ctx.makeImage())
+        }
+
+        let boxPt = CGRect(x: 20, y: 40, width: Double(w / 2) - 40, height: Double(h / 2) - 48)
+        let boxPx = CGRect(x: boxPt.minX * 2, y: boxPt.minY * 2, width: boxPt.width * 2, height: boxPt.height * 2)
+        var outputs: [[UInt8]] = []
+        var firstMinLuma = 255.0
+        var firstGhostBands = 0
+
+        for (i, lines) in linesCorpus.enumerated() {
+            let page = try renderMarkdownPage(lines)
+            let ann = Annotation(kind: .blur, start: boxPt.origin, end: CGPoint(x: boxPt.maxX, y: boxPt.maxY), blurStyle: .cleanMatte, redactionNonce: fixedNonce)
+            let out = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: page, scale: 2.0, annotations: [ann])))
+            let bytes = try Self.regionBytes(out, rect: boxPx)
+            outputs.append(bytes)
+            if i == 0 {
+                let ptr = try #require(CFDataGetBytePtr(try #require(out.dataProvider?.data)))
+                let bpr = out.bytesPerRow
+                var rowMins: [Double] = []
+                for py in Int(boxPx.minY)..<Int(boxPx.maxY) {
+                    var rMin = 255.0
+                    for px in Int(boxPx.minX)..<Int(boxPx.maxX) {
+                        let o = py * bpr + px * 4
+                        let luma = 0.2126 * Double(ptr[o]) + 0.7152 * Double(ptr[o + 1]) + 0.0722 * Double(ptr[o + 2])
+                        if luma < rMin { rMin = luma }
+                    }
+                    rowMins.append(rMin)
+                    if rMin < firstMinLuma { firstMinLuma = rMin }
+                }
+                var inBand = false
+                for m in rowMins {
+                    if m < 251.0 {
+                        if !inBand { firstGhostBands += 1; inBand = true }
+                    } else {
+                        inBand = false
+                    }
+                }
+            }
+        }
+
+        let uniqueCount = Set(outputs).count
+        var maxL2 = 0.0
+        for i in 0..<outputs.count {
+            for j in (i + 1)..<outputs.count {
+                maxL2 = max(maxL2, Self.l2Distance(outputs[i], outputs[j]))
+            }
+        }
+        let maxDelta = 255.0 - firstMinLuma
+        print(String(format: "[cleanMatte-v2-after] ghost_bands=%d min_luma=%.1f max_delta_from_white=%.1f markdown_unique=%d max_l2=%.2f",
+                     firstGhostBands, firstMinLuma, maxDelta, uniqueCount, maxL2))
+        #expect(firstGhostBands == 0, "Expected 0 ghost text/pill bands on white markdown page, got \(firstGhostBands) (minLuma=\(firstMinLuma))")
+        #expect(firstMinLuma >= 251.0, "Expected pure white erase with micro-grain (>=251), got \(firstMinLuma)")
+        #expect(uniqueCount == 1 && maxL2 == 0.0, "Expected 0-bit content leak across markdown pages, got unique=\(uniqueCount) maxL2=\(maxL2)")
+    }
 }

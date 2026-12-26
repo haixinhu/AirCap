@@ -169,9 +169,9 @@ struct TypedAnnotationPayloadAndRenderSplitTests {
             }
             if kind != .arrow {
                 ann.controlPoint = CGPoint(x: 999, y: 888); totalCrossKindWrites += 1
-                ann.arrowStyle = .tapered; totalCrossKindWrites += 1
+                ann.arrowStyle = .openChevron; totalCrossKindWrites += 1
                 #expect(ann.controlPoint == nil)
-                #expect(ann.arrowStyle == .openChevron)
+                #expect(ann.arrowStyle == .tapered)
             }
             if kind != .freehand && kind != .highlighter {
                 ann.points = [CGPoint(x: 1, y: 2), CGPoint(x: 3, y: 4)]; totalCrossKindWrites += 1

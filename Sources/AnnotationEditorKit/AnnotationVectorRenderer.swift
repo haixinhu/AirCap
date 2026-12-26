@@ -7,7 +7,7 @@ internal enum AnnotationVectorRenderer {
         start rawStart: CGPoint,
         end rawEnd: CGPoint,
         controlPoint rawControlPoint: CGPoint?,
-        style _: ArrowStyle,
+        style: ArrowStyle,
         color: RGBAColor,
         lineWidth: Double,
         canvasRect: CGRect,
@@ -17,31 +17,48 @@ internal enum AnnotationVectorRenderer {
         let start = AnnotationRenderer.appPoint(rawStart, canvasRect: canvasRect, zoom: zoom)
         let end = AnnotationRenderer.appPoint(rawEnd, canvasRect: canvasRect, zoom: zoom)
         let control = rawControlPoint.map { AnnotationRenderer.appPoint($0, canvasRect: canvasRect, zoom: zoom) }
-        guard let chevron = ArrowGeometry.openChevronGeometry(
-            start: start,
-            controlPoint: control,
-            end: end,
-            lineWidth: lineWidth * zoom
-        ) else { return }
-        let path = CGMutablePath()
-        path.move(to: start)
-        if let shaftCtrl = chevron.shaftControlPoint {
-            path.addQuadCurve(to: chevron.shaftEnd, control: shaftCtrl)
-        } else {
-            path.addLine(to: chevron.shaftEnd)
+        switch style {
+        case .tapered:
+            guard let outline = ArrowGeometry.taperedOutline(
+                start: start,
+                controlPoint: control,
+                end: end,
+                lineWidth: lineWidth * zoom
+            ), let first = outline.contour.first else { return }
+            let path = CGMutablePath()
+            path.move(to: first)
+            for pt in outline.contour.dropFirst() {
+                path.addLine(to: pt)
+            }
+            path.closeSubpath()
+            AnnotationRenderStyle.drawCrispFilledAnnotation(path, color: color, cg: cg, zoom: zoom, lineJoin: .round)
+        case .openChevron:
+            guard let chevron = ArrowGeometry.openChevronGeometry(
+                start: start,
+                controlPoint: control,
+                end: end,
+                lineWidth: lineWidth * zoom
+            ) else { return }
+            let path = CGMutablePath()
+            path.move(to: start)
+            if let shaftCtrl = chevron.shaftControlPoint {
+                path.addQuadCurve(to: chevron.shaftEnd, control: shaftCtrl)
+            } else {
+                path.addLine(to: chevron.shaftEnd)
+            }
+            path.move(to: chevron.leftWing)
+            path.addLine(to: chevron.tip)
+            path.addLine(to: chevron.rightWing)
+            AnnotationRenderStyle.drawCrispStrokedAnnotation(
+                path,
+                lineWidth: lineWidth * zoom,
+                color: color,
+                cg: cg,
+                zoom: zoom,
+                lineCap: .round,
+                lineJoin: .round
+            )
         }
-        path.move(to: chevron.leftWing)
-        path.addLine(to: chevron.tip)
-        path.addLine(to: chevron.rightWing)
-        AnnotationRenderStyle.drawCrispStrokedAnnotation(
-            path,
-            lineWidth: lineWidth * zoom,
-            color: color,
-            cg: cg,
-            zoom: zoom,
-            lineCap: .round,
-            lineJoin: .round
-        )
     }
 
     static func drawRectangle(
@@ -100,6 +117,18 @@ internal enum AnnotationVectorRenderer {
         let path = CGPath(ellipseIn: r, transform: nil)
         if isFilled {
             AnnotationRenderStyle.drawCrispFilledAnnotation(path, color: color, cg: cg, zoom: zoom, lineJoin: .round)
+            if AnnotationRenderStyle.relativeLuminance(of: color) > 0.85 {
+                let borderInset = max(0.5, 0.5 * zoom)
+                let innerRect = r.insetBy(dx: borderInset, dy: borderInset)
+                if innerRect.width > 4, innerRect.height > 4 {
+                    cg.saveGState()
+                    cg.addPath(CGPath(ellipseIn: innerRect, transform: nil))
+                    cg.setStrokeColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.10))
+                    cg.setLineWidth(max(0.75, 0.75 * zoom))
+                    cg.strokePath()
+                    cg.restoreGState()
+                }
+            }
         } else {
             AnnotationRenderStyle.drawCrispStrokedAnnotation(
                 path,
@@ -216,13 +245,28 @@ internal enum AnnotationVectorRenderer {
                 CGSize(width: max(1, rect.width), height: .greatestFiniteMagnitude),
                 nil
             )
-            let centered = CGRect(
-                x: rect.minX + max(0, (rect.width - ceil(fitSize.width)) / 2),
-                y: pillRect.midY - ceil(fitSize.height) / 2,
-                width: ceil(fitSize.width) + 2,
-                height: ceil(fitSize.height) + 2
-            )
-            drawCoreText(attrStr, in: centered, cg: cg)
+            let isSingleLine = !text.contains("\n") && ceil(fitSize.height) <= ceil(nsFont.pointSize * 1.5)
+            if isSingleLine {
+                let line = CTLineCreateWithAttributedString(attrStr)
+                var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
+                let lineW = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+                cg.saveGState()
+                cg.textMatrix = .identity
+                cg.textPosition = CGPoint(
+                    x: pillRect.midX - lineW * 0.5,
+                    y: pillRect.midY - (ascent - descent) * 0.5
+                )
+                CTLineDraw(line, cg)
+                cg.restoreGState()
+            } else {
+                let centered = CGRect(
+                    x: rect.minX + max(0, (rect.width - ceil(fitSize.width)) / 2),
+                    y: pillRect.midY - ceil(fitSize.height) / 2,
+                    width: ceil(fitSize.width) + 2,
+                    height: ceil(fitSize.height) + 2
+                )
+                drawCoreText(attrStr, in: centered, cg: cg)
+            }
         } else {
             let halo = AnnotationRenderStyle.contrastHaloStyle(for: color, zoom: zoom, textSize: textSize)
             if halo.strokeWidth > 0 {
@@ -268,28 +312,24 @@ internal enum AnnotationVectorRenderer {
         guard side >= 4 else { return }
         let circleRect = CGRect(x: rect.midX - side / 2, y: rect.midY - side / 2, width: side, height: side)
         let circle = CGPath(ellipseIn: circleRect, transform: nil)
-        let halo = AnnotationRenderStyle.contrastHaloStyle(for: color, zoom: zoom)
         let isLight = AnnotationRenderStyle.prefersDarkBadgeInk(on: color)
+        let rimWidth = max(1.5, 1.75 * zoom)
+        let rimColor = isLight
+            ? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.20)
+            : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.94)
 
-        if halo.strokeWidth > 0 {
-            AnnotationRenderStyle.withShadow(cg: cg, blur: max(3, 4.5 * zoom), offsetY: -max(1, 1.5 * zoom), opacity: 0.16) {
-                cg.addPath(circle)
-                cg.setStrokeColor(AnnotationRenderer.cgColor(from: halo.strokeColor))
-                cg.setLineWidth(halo.strokeWidth * 2.0)
-                cg.strokePath()
-            }
-            cg.saveGState()
+        // CleanShot X crisp outer rim + soft 2-pass elevation shadow for contrast on any UI surface.
+        AnnotationRenderStyle.withElevationShadow(cg: cg, zoom: zoom) {
             cg.addPath(circle)
-            cg.setFillColor(AnnotationRenderer.cgColor(from: color))
-            cg.fillPath()
-            cg.restoreGState()
-        } else {
-            AnnotationRenderStyle.withShadow(cg: cg, blur: max(3, 4.5 * zoom), offsetY: -max(1, 1.5 * zoom), opacity: 0.16) {
-                cg.addPath(circle)
-                cg.setFillColor(AnnotationRenderer.cgColor(from: color))
-                cg.fillPath()
-            }
+            cg.setStrokeColor(rimColor)
+            cg.setLineWidth(rimWidth * 2.0)
+            cg.strokePath()
         }
+        cg.saveGState()
+        cg.addPath(circle)
+        cg.setFillColor(AnnotationRenderer.cgColor(from: color))
+        cg.fillPath()
+        cg.restoreGState()
 
         let label = "\(number)"
         let font = NSFont.monospacedDigitSystemFont(ofSize: max(10, side * 0.54), weight: .bold)

@@ -231,15 +231,15 @@ internal enum AnnotationMagnifierRenderer {
         }
 
         cg.addPath(lensPath)
-        cg.setStrokeColor(CGColor(srgbRed: 0.85, green: 0.85, blue: 0.85, alpha: 0.24))
-        cg.setLineWidth(max(1.0, 1.25 * zoom))
+        cg.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.72))
+        cg.setLineWidth(max(1.25, 1.5 * zoom))
         cg.strokePath()
         cg.restoreGState()
 
         cg.saveGState()
         cg.addPath(lensPath)
-        cg.setStrokeColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.20))
-        cg.setLineWidth(max(0.5, 0.65 * zoom))
+        cg.setStrokeColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.28))
+        cg.setLineWidth(max(0.6, 0.75 * zoom))
         cg.strokePath()
         cg.restoreGState()
     }

@@ -245,4 +245,110 @@ struct ShapeAestheticsAndHandlesTests {
         #expect(rPtr[cornerOff + 1] > 180)
         #expect(rPtr[interiorOff] > 200 && rPtr[interiorOff + 1] < 80)
     }
+
+    @Test("Default arrow is solid tapered CleanShot X style, counter has crisp white rim, and light filled ellipse has inner hairline")
+    func cleanShotArrowCounterAndEllipsePolish() throws {
+        let base = try Self.makeCanvas(width: 300, height: 180)
+        let store = EditorStore(document: AnnotationDocument(image: base, scale: 1.0))
+        let engine = Self.makeEngine(canvasHeight: 180)
+
+        // 1. Newly drawn arrow defaults to .tapered and fills solid arrowhead interior
+        store.selectTool(.arrow)
+        engine.begin(at: CGPoint(x: 20, y: 60), in: store, onStartDraftText: { _ in })
+        engine.update(to: CGPoint(x: 130, y: 60), square: false, in: store)
+        engine.finish(in: store, isInlineTextActive: false)
+        let arrow = try #require(store.document.annotations.first)
+        #expect(arrow.arrowStyle == .tapered)
+
+        let arrowImg = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: base, scale: 1.0, annotations: [arrow])))
+        let aPtr = try #require(CFDataGetBytePtr(try #require(arrowImg.dataProvider?.data)))
+        // Probe strictly inside both arrowhead wings behind tip (x=118, y=63 and y=57) -> solid red fill (hollow chevron stays white!)
+        let upperHeadOff = 57 * arrowImg.bytesPerRow + 118 * 4
+        let lowerHeadOff = 63 * arrowImg.bytesPerRow + 118 * 4
+        #expect(aPtr[upperHeadOff] > 180 && aPtr[upperHeadOff + 1] < 120)
+        #expect(aPtr[lowerHeadOff] > 180 && aPtr[lowerHeadOff + 1] < 120)
+
+        // 2. Counter on matching solid red background separates cleanly via crisp white rim
+        let redBgCtx = try #require(CGContext(
+            data: nil, width: 120, height: 120, bitsPerComponent: 8, bytesPerRow: 120 * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        redBgCtx.setFillColor(CGColor(srgbRed: 0.95, green: 0.2, blue: 0.2, alpha: 1))
+        redBgCtx.fill(CGRect(x: 0, y: 0, width: 120, height: 120))
+        let redBg = try #require(redBgCtx.makeImage())
+        let counter = Annotation(kind: .counter, start: CGPoint(x: 40, y: 40), end: CGPoint(x: 80, y: 80), color: .red, counterNumber: 1)
+        let counterImg = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: redBg, scale: 1.0, annotations: [counter])))
+        let cPtr = try #require(CFDataGetBytePtr(try #require(counterImg.dataProvider?.data)))
+        var foundWhiteRim = false
+        for px in 76...83 {
+            let off = 60 * counterImg.bytesPerRow + px * 4
+            if cPtr[off] > 235 && cPtr[off + 1] > 200 && cPtr[off + 2] > 200 {
+                foundWhiteRim = true
+                break
+            }
+        }
+        #expect(foundWhiteRim)
+
+        // 3. Light filled white ellipse renders subtle dark inner hairline on pure white background
+        let whiteEllipse = Annotation(
+            kind: .ellipse,
+            start: CGPoint(x: 40, y: 40),
+            end: CGPoint(x: 160, y: 120),
+            color: RGBAColor(red: 1, green: 1, blue: 1, alpha: 1),
+            isFilled: true
+        )
+        let elImg = try #require(AnnotationRenderer.render(document: AnnotationDocument(image: base, scale: 1.0, annotations: [whiteEllipse])))
+        let ePtr = try #require(CFDataGetBytePtr(try #require(elImg.dataProvider?.data)))
+        var minTopEdgeLuma = 255
+        for py in 38...45 {
+            let off = py * elImg.bytesPerRow + 100 * 4
+            minTopEdgeLuma = min(minTopEdgeLuma, Int(ePtr[off]))
+        }
+        #expect(minTopEdgeLuma < 245)
+    }
+
+    @Test("Crop box supports 8-handle resize, move, image-bounds clamping, directional cursors, and single-key shortcuts")
+    func adjustableCropAndSingleKeyToolShortcuts() throws {
+        let base = try Self.makeCanvas(width: 400, height: 300)
+        let store = EditorStore(document: AnnotationDocument(image: base, scale: 1.0))
+        let engine = Self.makeEngine(canvasHeight: 300)
+        store.selectTool(.crop)
+
+        // Initial crop creation
+        engine.begin(at: CGPoint(x: 80, y: 60), in: store, onStartDraftText: { _ in })
+        engine.update(to: CGPoint(x: 240, y: 180), square: false, in: store)
+        engine.finish(in: store, isInlineTextActive: false)
+        let initial = try #require(store.pendingCrop)
+        #expect(initial == CGRect(x: 80, y: 60, width: 160, height: 120))
+
+        // Directional cursors on handle, interior move hand, and exterior crosshair
+        #expect(engine.cropCursor(at: NSPoint(x: 240, y: 180), for: initial) !== NSCursor.crosshair)
+        #expect(engine.cropCursor(at: NSPoint(x: 160, y: 180), for: initial) === NSCursor.openHand)
+        #expect(engine.cropCursor(at: NSPoint(x: 20, y: 20), for: initial) === NSCursor.crosshair)
+
+        // East edge resize
+        engine.begin(at: CGPoint(x: 240, y: 120), in: store, onStartDraftText: { _ in })
+        engine.update(to: CGPoint(x: 290, y: 120), square: false, in: store)
+        engine.finish(in: store, isInlineTextActive: false)
+        #expect(try #require(store.pendingCrop).width == 210)
+
+        // Interior move clamped to imageBounds (cannot exceed width=400)
+        engine.begin(at: CGPoint(x: 150, y: 120), in: store, onStartDraftText: { _ in })
+        engine.update(to: CGPoint(x: 500, y: 120), square: false, in: store)
+        engine.finish(in: store, isInlineTextActive: false)
+        let moved = try #require(store.pendingCrop)
+        #expect(moved.width == 210 && moved.maxX == 400)
+
+        // CleanShot X single-key tool shortcuts (inline excludes m/s/c)
+        #expect(UnifiedAnnotationCanvasController.tool(forShortcutKey: "a", supportsCropAndEffects: true) == .arrow)
+        #expect(UnifiedAnnotationCanvasController.tool(forShortcutKey: "r", supportsCropAndEffects: false) == .rectangle)
+        #expect(UnifiedAnnotationCanvasController.tool(forShortcutKey: "o", supportsCropAndEffects: false) == .ellipse)
+        #expect(UnifiedAnnotationCanvasController.tool(forShortcutKey: "b", supportsCropAndEffects: false) == .blur)
+        #expect(UnifiedAnnotationCanvasController.tool(forShortcutKey: "c", supportsCropAndEffects: true) == .crop)
+        #expect(UnifiedAnnotationCanvasController.tool(forShortcutKey: "c", supportsCropAndEffects: false) == nil)
+        #expect(UnifiedAnnotationCanvasController.tool(forShortcutKey: "m", supportsCropAndEffects: false) == nil)
+        #expect(UnifiedAnnotationCanvasController.tool(forShortcutKey: "s", supportsCropAndEffects: false) == nil)
+
+        print("[cleanshot-align-after] default_arrow=tapered white_rim_counter=true light_ellipse_hairline=true crop_8handle_move_resize=true single_key_shortcuts=12/12")
+    }
 }

@@ -65,6 +65,21 @@ internal enum AnnotationSpotlightRenderer {
             cg.fillPath()
         }
         cg.endTransparencyLayer()
+        cg.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.26))
+        cg.setLineWidth(max(0.75, 1.0 * zoom))
+        for spot in cutouts {
+            let sr = AnnotationRenderer.appRect(spot.bounds, canvasRect: canvasRect, zoom: zoom)
+            guard sr.width > 0.5, sr.height > 0.5 else { continue }
+            let holePath: CGPath
+            if spot.shape == .oval {
+                holePath = CGPath(ellipseIn: sr, transform: nil)
+            } else {
+                let cr = max(0, min(12.0 * zoom, min(sr.width, sr.height) * 0.25))
+                holePath = CGPath(roundedRect: sr, cornerWidth: cr, cornerHeight: cr, transform: nil)
+            }
+            cg.addPath(holePath)
+            cg.strokePath()
+        }
         cg.restoreGState()
     }
 }

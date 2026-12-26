@@ -27,8 +27,8 @@ struct EditorView: View {
     @State private var copyFeedback = false
     @State private var feedbackTask: Task<Void, Never>?
 
-    private static let primaryDrawTools: [EditorTool] = [.select, .rectangle, .ellipse, .arrow, .counter, .text, .freehand, .highlighter]
-    private static let effectTools: [EditorTool] = [.blur, .magnifier, .spotlight]
+    private static let coreAnnotateTools: [EditorTool] = [.select, .arrow, .rectangle, .ellipse, .text, .counter]
+    private static let emphasisAndPrivacyTools: [EditorTool] = [.highlighter, .freehand, .blur, .spotlight, .magnifier]
 
     var body: some View {
         ZStack {
@@ -64,9 +64,9 @@ struct EditorView: View {
                     .disabled(!store.revisionState.canRedo).help("重做 (⇧⌘Z)")
                     .modifier(ConditionalShortcut(active: !store.overlayState.isEditingTextInput, key: "z", modifiers: [.command, .shift]))
             }
-            ToolbarItemGroup(placement: .principal) { ForEach(Self.primaryDrawTools) { toolToggle(for: $0) } }
+            ToolbarItemGroup(placement: .principal) { ForEach(Self.coreAnnotateTools) { toolToggle(for: $0) } }
             ToolbarSpacer(.fixed, placement: .principal)
-            ToolbarItemGroup(placement: .principal) { ForEach(Self.effectTools) { toolToggle(for: $0) } }
+            ToolbarItemGroup(placement: .principal) { ForEach(Self.emphasisAndPrivacyTools) { toolToggle(for: $0) } }
             ToolbarSpacer(.fixed, placement: .principal)
             ToolbarItemGroup(placement: .principal) {
                 toolToggle(for: .crop)
@@ -76,9 +76,6 @@ struct EditorView: View {
                 }
                 .disabled(store.isTallImage)
                 .help(store.isTallImage ? "超长图不支持背景" : "背景美化")
-            }
-            ToolbarSpacer(.fixed, placement: .principal)
-            ToolbarItemGroup(placement: .principal) {
                 Toggle(isOn: Binding(
                     get: { store.overlayState.isTranslationActive },
                     set: { v in withAnimation(motionAnimation) { store.setTranslationActive(v) } }
@@ -134,13 +131,9 @@ struct EditorView: View {
 
     private var dockedAccessoryBar: some View {
         VStack(spacing: 0) {
-            ZStack {
-                HStack(spacing: 0) {
-                    EditorDimensionsAndHDRBadgeView(store: store, viewportState: store.viewportState)
-                    Spacer(minLength: 0)
-                    EditorZoomMenuView(store: store, viewportState: store.viewportState)
-                }.padding(.horizontal, 14)
-
+            HStack(spacing: 10) {
+                EditorDimensionsAndHDRBadgeView(store: store, viewportState: store.viewportState)
+                Spacer(minLength: 8)
                 EditorAccessoryCenterView(
                     store: store,
                     overlayState: store.overlayState,
@@ -148,7 +141,14 @@ struct EditorView: View {
                     inspectorState: store.inspectorState,
                     motionAnimation: motionAnimation
                 )
-            }.frame(height: 38).frame(maxWidth: .infinity).background(.bar)
+                .layoutPriority(1)
+                Spacer(minLength: 8)
+                EditorZoomMenuView(store: store, viewportState: store.viewportState)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 38)
+            .frame(maxWidth: .infinity)
+            .background(.bar)
             Divider()
         }
     }

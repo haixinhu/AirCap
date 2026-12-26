@@ -54,7 +54,7 @@ public enum BlurStyle: String, Sendable, Equatable, CaseIterable, Codable {
 public enum AnnotationPayload: Equatable, Codable, Sendable {
     case rectangle(isFilled: Bool = false)
     case ellipse(isFilled: Bool = false)
-    case arrow(controlPoint: CGPoint? = nil, style: ArrowStyle = .openChevron)
+    case arrow(controlPoint: CGPoint? = nil, style: ArrowStyle = .tapered)
     case freehand(points: [CGPoint] = [], style: FreehandStrokeStyle = .smooth, extraStrokes: [[CGPoint]] = [])
     case highlighter(points: [CGPoint] = [], style: FreehandStrokeStyle = .smooth, highlightRects: [CGRect] = [])
     case text(text: String = "", size: Double = 24, background: RGBAColor? = nil, boxWidth: Double? = nil)
@@ -82,7 +82,7 @@ public enum AnnotationPayload: Equatable, Codable, Sendable {
         switch kind {
         case .rectangle: .rectangle(isFilled: false)
         case .ellipse: .ellipse(isFilled: false)
-        case .arrow: .arrow(controlPoint: nil, style: .openChevron)
+        case .arrow: .arrow(controlPoint: nil, style: .tapered)
         case .freehand: .freehand(points: [], style: .smooth, extraStrokes: [])
         case .highlighter: .highlighter(points: [], style: .smooth, highlightRects: [])
         case .text: .text(text: "", size: 24, background: nil, boxWidth: nil)
@@ -150,7 +150,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
     public var arrowStyle: ArrowStyle {
         get {
             if case .arrow(_, let style) = payload { return style }
-            return .openChevron
+            return .tapered
         }
         set {
             if case .arrow(let controlPoint, _) = payload {
@@ -409,7 +409,7 @@ public struct Annotation: Identifiable, Sendable, Equatable {
         isFilled: Bool = false, textBackground: RGBAColor? = nil,
         controlPoint: CGPoint? = nil, extraStrokes: [[CGPoint]] = [],
         freehandStyle: FreehandStrokeStyle = .smooth,
-        arrowStyle: ArrowStyle = .openChevron,
+        arrowStyle: ArrowStyle = .tapered,
         highlightRects: [CGRect] = [],
         blurStyle: BlurStyle = .cleanMatte,
         redactionNonce: UInt64? = nil,

@@ -4,6 +4,7 @@ import AppKit
 @MainActor
 final class CanvasInteractionEngine {
     private enum ArrowHandle { case start, end, midpoint }
+    private enum CropDragMode { case none, create(CGPoint), move(CGPoint, CGRect), resize(ResizeHandle, CGPoint, CGRect) }
 
     private let supportsCropAndEffects: Bool
     private let docToView: (CGPoint) -> NSPoint
@@ -19,6 +20,7 @@ final class CanvasInteractionEngine {
     private var dragOriginAnnotation: Annotation?
     private var draggingArrowHandle: ArrowHandle?
     private var arrowWasSnappedStraight = false
+    private var cropDragMode: CropDragMode = .none
     private(set) var creating = false
     private var changed = false
     var dragRect: CGRect?
@@ -52,7 +54,7 @@ final class CanvasInteractionEngine {
         dragStart = nil; dragLast = nil; draggingID = nil; activeResizeHandle = nil
         rawHighlighterPoints = []
         resizeOriginAnnotation = nil; dragOriginAnnotation = nil; draggingArrowHandle = nil
-        arrowWasSnappedStraight = false
+        arrowWasSnappedStraight = false; cropDragMode = .none
         creating = false; changed = false; dragRect = nil
         activeSnapGuides = []; lastSnappedX = nil; lastSnappedY = nil
         lastDragTimestamp = nil; smoothedDragSpeed = 0
@@ -129,7 +131,22 @@ final class CanvasInteractionEngine {
             draggingID = store.addCounter(at: point).id; creating = true
             store.beginInteractiveDrag()
         case .crop:
-            if supportsCropAndEffects { dragRect = CGRect(origin: point, size: .zero) }
+            if supportsCropAndEffects {
+                if let existing = store.pendingCrop {
+                    if let h = cropHandle(at: docToView(point), for: existing) {
+                        cropDragMode = .resize(h, point, existing)
+                        dragRect = existing
+                        return
+                    }
+                    if existing.contains(point) {
+                        cropDragMode = .move(point, existing)
+                        dragRect = existing
+                        return
+                    }
+                }
+                cropDragMode = .create(point)
+                dragRect = CGRect(origin: point, size: .zero)
+            }
         case .freehand:
             if let hit = store.document.hitTestForegroundAnnotation(at: point) {
                 selectOrOptionClone(hit, optionClone: optionClone, in: store)
@@ -197,7 +214,7 @@ final class CanvasInteractionEngine {
                 magnification: store.magnification,
                 effectShape: nil,
                 isFilled: kind.supportsFill ? store.shapeFillEnabled : false,
-                arrowStyle: .openChevron
+                arrowStyle: .tapered
             )
             store.document.annotations.append(ann)
             store.selectedID = ann.id
@@ -220,11 +237,44 @@ final class CanvasInteractionEngine {
 
     func update(to point: CGPoint, square: Bool, fromCenter: Bool = false, bypassSnap: Bool = false, in store: EditorStore) {
         defer { dragLast = point }
-        if supportsCropAndEffects, store.tool == .crop, let dragStart {
+        if supportsCropAndEffects, store.tool == .crop {
             let inset = store.document.backdrop?.padding ?? 0
             let imageBounds = CGRect(origin: CGPoint(x: inset, y: inset), size: store.document.baseCanvasSize)
-            let clamped = normalizedRect(from: dragStart, to: point, square: square).intersection(imageBounds)
-            dragRect = clamped.isNull ? nil : clamped; return
+            switch cropDragMode {
+            case .create(let start):
+                let clamped = normalizedRect(from: start, to: point, square: square).intersection(imageBounds)
+                dragRect = clamped.isNull ? nil : clamped
+            case .move(let start, let orig):
+                let dx = point.x - start.x
+                let dy = point.y - start.y
+                let maxX = max(imageBounds.minX, imageBounds.maxX - orig.width)
+                let maxY = max(imageBounds.minY, imageBounds.maxY - orig.height)
+                let nx = min(maxX, max(imageBounds.minX, orig.minX + dx))
+                let ny = min(maxY, max(imageBounds.minY, orig.minY + dy))
+                dragRect = CGRect(x: nx, y: ny, width: orig.width, height: orig.height)
+            case .resize(let handle, let start, let orig):
+                let dx = point.x - start.x
+                let dy = point.y - start.y
+                var minX = orig.minX, maxX = orig.maxX, minY = orig.minY, maxY = orig.maxY
+                let minSize: CGFloat = min(16.0, min(imageBounds.width, imageBounds.height))
+                if handle == .northWest || handle == .west || handle == .southWest { minX = min(maxX - minSize, max(imageBounds.minX, orig.minX + dx)) }
+                if handle == .northEast || handle == .east || handle == .southEast { maxX = max(minX + minSize, min(imageBounds.maxX, orig.maxX + dx)) }
+                if handle == .northWest || handle == .north || handle == .northEast { minY = min(maxY - minSize, max(imageBounds.minY, orig.minY + dy)) }
+                if handle == .southWest || handle == .south || handle == .southEast { maxY = max(minY + minSize, min(imageBounds.maxY, orig.maxY + dy)) }
+                if square {
+                    let w = maxX - minX, h = maxY - minY
+                    let side = min(max(w, h), min(imageBounds.width, imageBounds.height))
+                    if handle == .northWest || handle == .west || handle == .southWest { minX = max(imageBounds.minX, maxX - side) } else { maxX = min(imageBounds.maxX, minX + side) }
+                    if handle == .northWest || handle == .north || handle == .northEast { minY = max(imageBounds.minY, maxY - side) } else { maxY = min(imageBounds.maxY, minY + side) }
+                }
+                dragRect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+            case .none:
+                if let dragStart {
+                    let clamped = normalizedRect(from: dragStart, to: point, square: square).intersection(imageBounds)
+                    dragRect = clamped.isNull ? nil : clamped
+                }
+            }
+            return
         }
         if let arrowHandle = draggingArrowHandle, let draggingID, let i = store.document.annotations.firstIndex(where: { $0.id == draggingID }) {
             let current = store.document.annotations[i]
@@ -372,6 +422,7 @@ final class CanvasInteractionEngine {
         if supportsCropAndEffects, store.tool == .crop {
             store.pendingCrop = dragRect.flatMap { ($0.width > 1 && $0.height > 1) ? $0 : nil }
             dragRect = nil
+            cropDragMode = .none
         }
         if creating, let draggingID, let ann = store.document.annotations.first(where: { $0.id == draggingID }) {
             let tooSmall: Bool
@@ -606,14 +657,43 @@ final class CanvasInteractionEngine {
         return resizeHandle(at: viewPoint, for: annotation) != nil
     }
 
-    func cursorForSelectedHandle(at viewPoint: NSPoint, for annotation: Annotation) -> NSCursor? {
-        if annotation.kind == .arrow {
-            return arrowHandle(at: viewPoint, for: annotation) != nil ? .pointingHand : nil
+    func cropHandle(at pt: NSPoint, for cropRect: CGRect) -> ResizeHandle? {
+        let r = docRectToView(cropRect)
+        let corners: [(ResizeHandle, NSPoint)] = [
+            (.northWest, .init(x: r.minX, y: r.maxY)),
+            (.northEast, .init(x: r.maxX, y: r.maxY)),
+            (.southEast, .init(x: r.maxX, y: r.minY)),
+            (.southWest, .init(x: r.minX, y: r.minY))
+        ]
+        if let hit = corners
+            .map({ ($0.0, hypot($0.1.x - pt.x, $0.1.y - pt.y)) })
+            .filter({ $0.1 <= 12.0 })
+            .min(by: { $0.1 < $1.1 }) {
+            return hit.0
         }
-        guard let handle = resizeHandle(at: viewPoint, for: annotation) else {
-            return nil
+        let edgeTol: CGFloat = 6.0
+        let cornerPad: CGFloat = 12.0
+        if r.width >= cornerPad * 2 {
+            if abs(pt.y - r.maxY) <= edgeTol && pt.x >= r.minX + cornerPad && pt.x <= r.maxX - cornerPad { return .north }
+            if abs(pt.y - r.minY) <= edgeTol && pt.x >= r.minX + cornerPad && pt.x <= r.maxX - cornerPad { return .south }
         }
-        return switch handle {
+        if r.height >= cornerPad * 2 {
+            if abs(pt.x - r.minX) <= edgeTol && pt.y >= r.minY + cornerPad && pt.y <= r.maxY - cornerPad { return .west }
+            if abs(pt.x - r.maxX) <= edgeTol && pt.y >= r.minY + cornerPad && pt.y <= r.maxY - cornerPad { return .east }
+        }
+        return nil
+    }
+
+    func cropCursor(at pt: NSPoint, for cropRect: CGRect?) -> NSCursor {
+        guard let cropRect else { return .crosshair }
+        if let handle = cropHandle(at: pt, for: cropRect) {
+            return Self.cursor(for: handle)
+        }
+        return docRectToView(cropRect).contains(pt) ? .openHand : .crosshair
+    }
+
+    private static func cursor(for handle: ResizeHandle) -> NSCursor {
+        switch handle {
         case .northWest: NSCursor.frameResize(position: .topLeft, directions: .all)
         case .north: NSCursor.frameResize(position: .top, directions: .all)
         case .northEast: NSCursor.frameResize(position: .topRight, directions: .all)
@@ -623,6 +703,16 @@ final class CanvasInteractionEngine {
         case .southWest: NSCursor.frameResize(position: .bottomLeft, directions: .all)
         case .west: NSCursor.frameResize(position: .left, directions: .all)
         }
+    }
+
+    func cursorForSelectedHandle(at viewPoint: NSPoint, for annotation: Annotation) -> NSCursor? {
+        if annotation.kind == .arrow {
+            return arrowHandle(at: viewPoint, for: annotation) != nil ? .pointingHand : nil
+        }
+        guard let handle = resizeHandle(at: viewPoint, for: annotation) else {
+            return nil
+        }
+        return Self.cursor(for: handle)
     }
 
     func visibleHandles(for annotation: Annotation) -> [ResizeHandle: NSPoint] {

@@ -109,6 +109,7 @@ public struct FloatingToolbarButton: View {
             if let symbol {
                 Image(systemName: symbol)
                     .font(.system(size: iconSize, weight: resolvedWeight))
+                    .contentTransition(.symbolEffect(.replace))
             }
             if let title {
                 Text(title)

@@ -6,6 +6,7 @@ import Combine
 import CoreFoundationKit
 import CoreImage
 import Foundation
+import IntelligenceOverlayKit
 import OutputAndCloudKit
 import QuartzCore
 import SwiftUI
@@ -187,53 +188,72 @@ final class QuickTranslatePillModel: ObservableObject {
 
 struct QuickTranslateStatusPillView: View {
     @ObservedObject var model: QuickTranslatePillModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let onCopyText: () -> Void
     let onCopyImage: () -> Void
 
+    private var motion: Animation {
+        reduceMotion ? .easeInOut(duration: 0.2) : .spring(duration: 0.24, bounce: 0.18)
+    }
+
+    private var contentTransition: AnyTransition {
+        reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.94))
+    }
+
     var body: some View {
         GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 6) {
+            FloatingToolbar(
+                spacing: 4,
+                horizontalPadding: model.phase == .translating ? 12 : 8,
+                verticalPadding: model.phase == .translating ? 6 : 4,
+                shape: .capsule
+            ) {
                 switch model.phase {
                 case .translating:
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("翻译中…")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.primary)
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text("翻译中…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .transition(contentTransition)
 
                 case .ready:
-                    Button(action: onCopyText) {
-                        Image(systemName: model.copiedTarget == .text ? "checkmark" : "doc.text")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(model.copiedTarget == .text ? Color.green : Color.primary)
-                            .frame(width: 30, height: 26)
-                            .contentShape(Circle())
+                    HStack(spacing: 4) {
+                        let copiedText = model.copiedTarget == .text
+                        FloatingToolbarButton(
+                            symbol: copiedText ? "checkmark.circle.fill" : "doc.on.doc",
+                            title: copiedText ? "已复制" : "译文",
+                            help: "复制译文 (⌘C)",
+                            tint: copiedText ? .green : nil,
+                            height: 26,
+                            horizontalPadding: 9,
+                            iconSize: 12.5,
+                            fontSize: 12,
+                            action: onCopyText
+                        )
+                        FloatingToolbarDivider(height: 16, horizontalPadding: 2)
+                        let copiedImage = model.copiedTarget == .image
+                        FloatingToolbarButton(
+                            symbol: copiedImage ? "checkmark.circle.fill" : "photo",
+                            title: copiedImage ? "已复制" : "译图",
+                            help: "复制译图 (⇧⌘C)",
+                            tint: copiedImage ? .green : nil,
+                            height: 26,
+                            horizontalPadding: 9,
+                            iconSize: 12.5,
+                            fontSize: 12,
+                            action: onCopyImage
+                        )
                     }
-                    .buttonStyle(.plain)
-                    .help("复制译文 (⌘C)")
-
-                    Divider()
-                        .frame(height: 14)
-
-                    Button(action: onCopyImage) {
-                        Image(systemName: model.copiedTarget == .image ? "checkmark" : "photo")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(model.copiedTarget == .image ? Color.green : Color.primary)
-                            .frame(width: 30, height: 26)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("复制图片 (⇧⌘C)")
+                    .transition(contentTransition)
                 }
             }
-            .padding(.horizontal, model.phase == .translating ? 12 : 8)
-            .padding(.vertical, model.phase == .translating ? 6 : 4)
-            .glassEffect(.regular, in: .capsule)
         }
         .padding(4)
         .fixedSize()
-        .animation(.easeInOut(duration: 0.14), value: model.phase)
-        .animation(.easeInOut(duration: 0.14), value: model.copiedTarget)
+        .animation(motion, value: model.phase)
+        .animation(motion, value: model.copiedTarget)
     }
 }
 

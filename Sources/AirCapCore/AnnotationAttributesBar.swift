@@ -148,15 +148,12 @@ struct AnnotationAttributesBar: View {
                     store.applyLiveMagnification(isEditing: $0)
                 }
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-                FloatingToolbarButton(
-                    symbol: "rectangle",
-                    help: "放大镜形状",
-                    isSelected: inspector.magnifierShape == .roundedRect,
-                    width: 28,
-                    height: 26,
-                    iconSize: 12.5
-                ) {
-                    inspector.magnifierShape = inspector.magnifierShape == .roundedRect ? .oval : .roundedRect
+                FloatingToolbarButton(symbol: "circle", help: "圆形放大镜", isSelected: inspector.magnifierShape == .oval, width: 28, height: 26, iconSize: 12.5) {
+                    inspector.magnifierShape = .oval
+                    store.applyLiveMagnifierShape()
+                }
+                FloatingToolbarButton(symbol: "rectangle", help: "圆角矩形放大镜", isSelected: inspector.magnifierShape == .roundedRect, width: 28, height: 26, iconSize: 12.5) {
+                    inspector.magnifierShape = .roundedRect
                     store.applyLiveMagnifierShape()
                 }
 
@@ -165,15 +162,12 @@ struct AnnotationAttributesBar: View {
                     store.applyLiveSpotlightOpacity(isEditing: $0)
                 }
                 FloatingToolbarDivider(height: 20, horizontalPadding: 3)
-                FloatingToolbarButton(
-                    symbol: "circle",
-                    help: "聚光灯形状",
-                    isSelected: inspector.spotlightShape == .oval,
-                    width: 28,
-                    height: 26,
-                    iconSize: 12.5
-                ) {
-                    inspector.spotlightShape = inspector.spotlightShape == .oval ? .roundedRect : .oval
+                FloatingToolbarButton(symbol: "rectangle", help: "矩形聚光灯", isSelected: inspector.spotlightShape == .roundedRect, width: 28, height: 26, iconSize: 12.5) {
+                    inspector.spotlightShape = .roundedRect
+                    store.applyLiveSpotlightShape()
+                }
+                FloatingToolbarButton(symbol: "circle", help: "圆形聚光灯", isSelected: inspector.spotlightShape == .oval, width: 28, height: 26, iconSize: 12.5) {
+                    inspector.spotlightShape = .oval
                     store.applyLiveSpotlightShape()
                 }
 

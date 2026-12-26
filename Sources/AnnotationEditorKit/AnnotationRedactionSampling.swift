@@ -332,7 +332,14 @@ internal enum AnnotationRedactionSampling {
         let baseY = Int(floor(pixelRect.minY))
         let count = cols * rows
         let flatRadPx = max(2, Int((3.0 * max(1.0, scale)).rounded()))
-        let offsets = [-flatRadPx, -flatRadPx / 2, 0, flatRadPx / 2, flatRadPx]
+        let stridePx = max(1, Int(max(1.0, scale).rounded()))
+        var offsets: [Int] = []
+        var offsetVal = -flatRadPx
+        while offsetVal <= flatRadPx {
+            offsets.append(offsetVal)
+            offsetVal += stridePx
+        }
+        if offsets.last != flatRadPx { offsets.append(flatRadPx) }
 
         var colors = [RGBTriplet](repeating: (0.16, 0.17, 0.20), count: count)
         var isFlat = [Bool](repeating: false, count: count)
@@ -361,7 +368,7 @@ internal enum AnnotationRedactionSampling {
                             if b < minB { minB = b }; if b > maxB { maxB = b }
                         }
                     }
-                    isFlat[idx] = max(maxR - minR, max(maxG - minG, maxB - minB)) <= 10
+                    isFlat[idx] = max(maxR - minR, max(maxG - minG, maxB - minB)) <= 6
                 }
             }
         }
@@ -440,7 +447,7 @@ internal enum AnnotationRedactionSampling {
                             }
                             let localMax = max(maxR, max(maxG, maxB))
                             let span = max(maxR - minR, max(maxG - minG, maxB - minB))
-                            isFlat[idx] = span <= max(0.035, 0.05 * localMax)
+                            isFlat[idx] = span <= max(0.022, 0.035 * localMax)
                         }
                     }
                 }

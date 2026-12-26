@@ -278,6 +278,15 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
             return
         }
         clearHoveredTranslationBlock()
+        if config.supportsCropAndEffects && store.tool == .crop && !store.isLiveTextActive && !store.isBackdropPanelActive && !textSession.isActive {
+            let cropCursor = interactionEngine.cropCursor(at: localPoint, for: store.pendingCrop)
+            if hoveredHandleCursor !== cropCursor || hoveredAnnotationCursor {
+                hoveredHandleCursor = cropCursor
+                hoveredAnnotationCursor = false
+                onCursorStateChanged()
+            }
+            return
+        }
         if suppressAnnotationHover
             || store.isLiveTextActive
             || store.isBackdropPanelActive
@@ -498,7 +507,36 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
             onInvalidateCanvas(nil)
             return true
         }
+        if event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+           !store.isTranslationActive,
+           !store.isLiveTextActive,
+           !store.isBackdropPanelActive,
+           let ch = event.charactersIgnoringModifiers?.lowercased(),
+           ch.count == 1,
+           let mappedTool = Self.tool(forShortcutKey: ch, supportsCropAndEffects: config.supportsCropAndEffects) {
+            store.selectTool(mappedTool)
+            onInvalidateCanvas(nil)
+            return true
+        }
         return false
+    }
+
+    static func tool(forShortcutKey key: String, supportsCropAndEffects: Bool) -> EditorTool? {
+        switch key {
+        case "v": .select
+        case "a": .arrow
+        case "r": .rectangle
+        case "o", "e": .ellipse
+        case "t": .text
+        case "n": .counter
+        case "h": .highlighter
+        case "d": .freehand
+        case "b", "p": .blur
+        case "m": supportsCropAndEffects ? .magnifier : nil
+        case "s": supportsCropAndEffects ? .spotlight : nil
+        case "c": supportsCropAndEffects ? .crop : nil
+        default: nil
+        }
     }
 
     func cancelInlineTextOrHexForEscape() -> Bool {
@@ -593,13 +631,61 @@ final class UnifiedAnnotationCanvasController: NSObject, ImageAnalysisOverlayVie
         } else {
             if config.supportsCropAndEffects, let rect = interactionEngine.dragRect ?? store.pendingCrop {
                 let vr = geo.viewRect(rect)
-                NSColor.systemGreen.withAlphaComponent(0.12).setFill()
-                vr.fill()
-                NSColor.systemGreen.setStroke()
-                let p = NSBezierPath(rect: vr)
-                p.lineWidth = 2
-                p.setLineDash([6, 4], count: 2, phase: 0)
-                p.stroke()
+                NSGraphicsContext.saveGraphicsState()
+                let mask = NSBezierPath(rect: geo.imageRect)
+                mask.appendRect(vr)
+                mask.windingRule = .evenOdd
+                NSBezierPath(rect: geo.imageRect).addClip()
+                NSColor.black.withAlphaComponent(0.48).setFill()
+                mask.fill()
+                NSGraphicsContext.restoreGraphicsState()
+
+                NSGraphicsContext.saveGraphicsState()
+                let thirds = NSBezierPath()
+                for frac in [CGFloat(1.0 / 3.0), CGFloat(2.0 / 3.0)] {
+                    thirds.move(to: NSPoint(x: vr.minX + vr.width * frac, y: vr.minY))
+                    thirds.line(to: NSPoint(x: vr.minX + vr.width * frac, y: vr.maxY))
+                    thirds.move(to: NSPoint(x: vr.minX, y: vr.minY + vr.height * frac))
+                    thirds.line(to: NSPoint(x: vr.maxX, y: vr.minY + vr.height * frac))
+                }
+                thirds.lineWidth = 0.75
+                NSColor.white.withAlphaComponent(0.35).setStroke()
+                thirds.stroke()
+
+                let border = NSBezierPath(rect: vr)
+                border.lineWidth = 1.5
+                NSColor.white.withAlphaComponent(0.95).setStroke()
+                border.stroke()
+
+                let arm = min(14.0, min(vr.width, vr.height) * 0.25)
+                let midW = min(18.0, vr.width * 0.25)
+                let midH = min(18.0, vr.height * 0.25)
+                let handles = NSBezierPath()
+                handles.lineCapStyle = .round
+                handles.lineJoinStyle = .round
+                handles.lineWidth = 2.5
+                // 4 corner L-brackets
+                handles.move(to: NSPoint(x: vr.minX, y: vr.maxY - arm)); handles.line(to: NSPoint(x: vr.minX, y: vr.maxY)); handles.line(to: NSPoint(x: vr.minX + arm, y: vr.maxY))
+                handles.move(to: NSPoint(x: vr.maxX - arm, y: vr.maxY)); handles.line(to: NSPoint(x: vr.maxX, y: vr.maxY)); handles.line(to: NSPoint(x: vr.maxX, y: vr.maxY - arm))
+                handles.move(to: NSPoint(x: vr.maxX, y: vr.minY + arm)); handles.line(to: NSPoint(x: vr.maxX, y: vr.minY)); handles.line(to: NSPoint(x: vr.maxX - arm, y: vr.minY))
+                handles.move(to: NSPoint(x: vr.minX + arm, y: vr.minY)); handles.line(to: NSPoint(x: vr.minX, y: vr.minY)); handles.line(to: NSPoint(x: vr.minX, y: vr.minY + arm))
+                // 4 edge mid-bars
+                if vr.width >= 32 {
+                    handles.move(to: NSPoint(x: vr.midX - midW * 0.5, y: vr.maxY)); handles.line(to: NSPoint(x: vr.midX + midW * 0.5, y: vr.maxY))
+                    handles.move(to: NSPoint(x: vr.midX - midW * 0.5, y: vr.minY)); handles.line(to: NSPoint(x: vr.midX + midW * 0.5, y: vr.minY))
+                }
+                if vr.height >= 32 {
+                    handles.move(to: NSPoint(x: vr.minX, y: vr.midY - midH * 0.5)); handles.line(to: NSPoint(x: vr.minX, y: vr.midY + midH * 0.5))
+                    handles.move(to: NSPoint(x: vr.maxX, y: vr.midY - midH * 0.5)); handles.line(to: NSPoint(x: vr.maxX, y: vr.midY + midH * 0.5))
+                }
+                let shadow = NSShadow()
+                shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
+                shadow.shadowBlurRadius = 2.0
+                shadow.shadowOffset = NSSize(width: 0, height: -0.5)
+                shadow.set()
+                NSColor.white.setStroke()
+                handles.stroke()
+                NSGraphicsContext.restoreGraphicsState()
             }
             if !textSession.isActive, (!config.supportsCropAndEffects || store.tool != .crop), !store.isIntelligenceActive {
                 interactionEngine.drawHandles(for: store)
